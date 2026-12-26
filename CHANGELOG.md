@@ -1,5 +1,49 @@
 # Changelog — Tequila
 
+## v0.7.2 (2026-12-26) — Fixes for the native version, mods and Series S
+
+**Your shaders are kept:** nothing is rebuilt or prepared again when you come from 0.7.1.
+
+### Fixed in the native version
+- **Series S: pitch-black shadows and white glare** (#55, by ssobii2 in #57). In that mode a program of the game wrote past the end of its list and wiped the settings of the light probes behind it.
+- **Textures that were already gone** no longer stay in use by the graphics card, which could show wrong textures or end the game (by spidercraft in #60).
+- **Roads, walls and floors seen at a flat angle are sharp:** 16x anisotropic filtering on every surface texture (from Darner). `LARP_ANISO_ALL=0` goes back.
+- **Stains and markings** no longer lose whole squares of 8 by 8 pixels (from Darner).
+- **Moving objects no longer go missing from ray traced reflections** in crowded places, on cards with 10 GB or more (from LMB).
+- **HDR:** no more white dots with sharpening (from Darner).
+- **Sound no longer drops out at high frame rates,** and saving works at any frame rate (from LMB).
+- **Phone camera:** its picture is no longer too bright. The dark edges when aiming and driving fast follow your setting (from LMB).
+- **Loading screens and the main menu stop at 60 FPS,** so the graphics card no longer runs at full load there. The pause menu, the map and the game are not capped. `LARP_LOADING_FPS=0` turns it off.
+- **Frame Generation** starts once the picture is steady after a loading screen, and its panels are drawn right in borderless.
+- **PCs without Resizable BAR can use the native version** (by Ememas07 in #67). It is slower there. On Windows 10 with Resizable BAR on, `nvapi_cvv = on` in `settings.ini` is worth a try.
+- **PCs with two graphics cards:** the card that was checked is the one that is used.
+- **Cards under 10 GB:** Max Ray Tracing stays off where Ray Reconstruction would have to step aside for lack of memory. F10 shows if it is really on (by Ememas07 in #73).
+
+### Mods
+- **New Mods page:** drop a `.zip`, a folder, a `.dll` or an `.asi` on it, or use **Add files…** and **Add folder…**. It asks before it replaces a file, says when a mod cannot load and why, and **Remove** keeps the mod in `mods\removed`.
+- **Mods made for the classic version, and VISE, load in the native one too** (by Ememas07 in #66).
+- **MFG Unlocker's dynamic mode** works in the native version (by Ememas07 in #74).
+
+### Controllers
+- **First-person shortcut** for controllers, off by default, in F10 of the native version: Square/X with D-Pad Down, L3 with R3, or a Steam grip (from LMB).
+- **Xbox controllers:** vibration follows the game's slider and no longer stays on (by Ememas07 in #66).
+- **PlayStation button pictures** corrected (by Ememas07 in #35).
+- **A button that is stuck when the controller connects** is ignored until it is let go (from Darner).
+
+### New options in the native version (F10, all off or neutral by default)
+- **Sharper textures**, **Color temperature**, and the strength of the dark screen edges without a restart (from Darner).
+- **NR Passes** and **NR Color Tone** for DLSS 5 neural rendering (from Darner).
+
+### Launcher
+- **Prepare Shaders works for the native version** (by Ememas07 in #52): prepare everything before you play.
+- **Import from Previous TEQUILA**, in PC Setup: brings your saves, settings, keys, mods and compatible shaders from another folder. It only copies, and backs up what is there first.
+- **NVIDIA shader cache:** the button works on Windows accounts that are not administrators.
+- **Keybinds** opens even when `bindings.ini` has lines Tequila does not know, and keeps them (#54, by Ememas07 in #75 and timorjay in #70).
+- **All 14 translations** have the new texts.
+
+### Not tested
+- Tested on one PC (RTX 4080 SUPER). AMD cards, cards without ray tracing, PCs without Resizable BAR and PCs with two graphics cards were not tested by us.
+
 ## v0.7.1 (2026-12-26) — Native PC version: the update brings all its files
 
 **Your shaders are kept:** nothing is rebuilt when you come from 0.6.0 or 0.7.0.

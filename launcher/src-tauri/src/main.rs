@@ -831,7 +831,7 @@ fn main() {
             import_from_vodka,
             mods::list_mods,
             mods::set_mod_enabled,
-            mods::add_mod,
+            mods::install_mods,
             mods::remove_mod,
             mods::move_mod,
             mods::set_mods_off,
