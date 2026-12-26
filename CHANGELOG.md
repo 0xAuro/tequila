@@ -5,7 +5,7 @@
 **Your shaders are kept:** nothing is rebuilt or prepared again when you come from 0.7.1.
 
 ### Fixed in the native version
-- **Series S: pitch-black shadows and white glare** (#55, by ssobii2 in #57). In that mode a program of the game wrote past the end of its list and wiped the settings of the light probes behind it.
+- **Series S: pitch-black shadows** (#55, by ssobii2 in #57, with pictures before and after). In that mode a program of the game wrote past the end of its list and wiped the settings of the light probes behind it. This may help with the white glare too, but that is not confirmed.
 - **Textures that were already gone** no longer stay in use by the graphics card, which could show wrong textures or end the game (by spidercraft in #60).
 - **Roads, walls and floors seen at a flat angle are sharp:** 16x anisotropic filtering on every surface texture (from Darner). `LARP_ANISO_ALL=0` goes back.
 - **Stains and markings** no longer lose whole squares of 8 by 8 pixels (from Darner).
@@ -40,6 +40,9 @@
 - **NVIDIA shader cache:** the button works on Windows accounts that are not administrators.
 - **Keybinds** opens even when `bindings.ini` has lines Tequila does not know, and keeps them (#54, by Ememas07 in #75 and timorjay in #70).
 - **All 14 translations** have the new texts.
+
+### Known issues
+- **The native version closes at start with ray tracing off** (#55), as it did in 0.7.1. Keep ray tracing on there, or use the classic version.
 
 ### Not tested
 - Tested on one PC (RTX 4080 SUPER). AMD cards, cards without ray tracing, PCs without Resizable BAR and PCs with two graphics cards were not tested by us.

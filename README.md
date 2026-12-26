@@ -20,7 +20,7 @@
 
 No shader rebuild: your shader cache is kept.
 
-- **v0.7.2:** black shadows and white glare fixed in Series S mode, sharp roads and walls at flat angles, a new Mods page, and Prepare Shaders for the native version.
+- **v0.7.2:** black shadows fixed in Series S mode, sharp roads and walls at flat angles, a new Mods page, and Prepare Shaders for the native version.
 - **Native PC version (experimental, off by default):** made on your PC from your own copy of the game. See [The Native Version](#the-native-version-optional).
 - **Textures arrive faster,** with a limit per frame so that they do not cause hitches.
 - **FPS caps above 60 without Frame Generation:** 80, 100, 120, 144 and 240.
