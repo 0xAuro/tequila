@@ -80,6 +80,7 @@ pub(super) struct Menu {
     /// A line for the next panel.
     pub(super) note: Option<String>,
     limiter_seen: u64,
+    raw_seen: &'static str,
 }
 
 /// Where Tequila has an option in its menu; new ones stand on the first page.
@@ -168,6 +169,55 @@ fn when_said(when: When) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MaxRt {
+    Pending,
+    Off,
+    Active,
+    Ready,
+    Inactive,
+}
+
+impl MaxRt {
+    fn of(o: &Shown, state: &str) -> Self {
+        // The default and an explicit "off" have the same effect. An edit
+        // still being previewed hasn't changed the saved preference yet.
+        let on = |pick: Pick| pick.is_some_and(|i| o.def.choices[i].value == 1.0);
+        if on(o.running) != on(o.pick) {
+            Self::Pending
+        } else if !on(o.pick) {
+            Self::Off
+        } else if state.starts_with("Active:") {
+            Self::Active
+        } else if state.starts_with("Ready,") {
+            Self::Ready
+        } else {
+            // raw::status reports both startup refusals and temporary pauses.
+            Self::Inactive
+        }
+    }
+
+    fn badge(self) -> (&'static str, Tone) {
+        match self {
+            Self::Pending => ("next start", Tone::Later),
+            Self::Off => ("off", Tone::Dim),
+            Self::Active => ("active", Tone::Now),
+            Self::Ready => ("ready", Tone::Now),
+            Self::Inactive => ("inactive", Tone::Later),
+        }
+    }
+
+    fn effect(self) -> &'static str {
+        match self {
+            Self::Pending => "Change saved for the next launch. The current session is unchanged.",
+            Self::Off => "Max Ray Tracing is off.",
+            Self::Active => "Max Ray Tracing is active in this session.",
+            Self::Ready => "Max Ray Tracing is ready when the scene uses it.",
+            Self::Inactive => "Your preference is saved. Max Ray Tracing needs DLSS and Ray Reconstruction.",
+        }
+    }
+}
+
 /// How an option stands, where somebody can say.
 fn status(o: &Shown) -> String {
     let def = o.def;
@@ -180,7 +230,6 @@ fn status(o: &Shown) -> String {
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
         Target::NeuralRendering | Target::NeuralRenderingScale => render::neural::status(),
-        Target::BeerRr => render::raw::status().into(),
         Target::PerfAlerts => advisor::status(),
         _ => String::new(),
     }
@@ -305,7 +354,9 @@ impl Menu {
             if self.open {
                 self.show();
             }
-        } else if self.limiter_seen != advisor::generation() {
+        } else if self.limiter_seen != advisor::generation()
+            || (self.page == PICTURE_PAGE && render::raw::armed() && self.raw_seen != render::raw::status())
+        {
             self.show();
         }
         true
@@ -532,10 +583,11 @@ impl Menu {
 
     pub(super) fn show(&mut self) {
         self.limiter_seen = advisor::generation();
-        overlay::show(if self.page == CONTROLS_PAGE { self.controls_panel() } else { self.panel() });
+        self.raw_seen = if self.page == PICTURE_PAGE { render::raw::status() } else { "" };
+        overlay::show(if self.page == CONTROLS_PAGE { self.controls_panel() } else { self.panel(self.raw_seen) });
     }
 
-    fn panel(&mut self) -> Panel {
+    pub(super) fn panel(&mut self, raw_status: &str) -> Panel {
         let list = on_page(self.page);
         let at = self.cursor[self.page].min(list.len().saturating_sub(1));
         let top = self.top[self.page].min(at);
@@ -566,8 +618,15 @@ impl Menu {
                 spans.push(span(VALUE_AT, value.clone(), Tone::Fixed));
                 spans.push(span(WHEN_AT, "environment", Tone::Fixed));
             } else {
-                spans.push(span(VALUE_AT, edit.map_or_else(|| text(o, o.pick), |e| format!("< {} >", text(o, pick(e)))), Tone::Value));
-                let (when, tone) = when_text(when_of(o.def));
+                let rt = (o.def.target == Target::BeerRr).then(|| MaxRt::of(o, raw_status));
+                let (when, tone) = rt.map_or_else(|| when_text(when_of(o.def)), MaxRt::badge);
+                let value = match edit {
+                    Some(e) => format!("< {} >", text(o, pick(e))),
+                    // A plain "on" is rendered as "Enabled" in the detail card.
+                    None if matches!(rt, Some(MaxRt::Inactive)) => "Saved on".into(),
+                    None => text(o, o.pick),
+                };
+                spans.push(span(VALUE_AT, value, Tone::Value));
                 spans.push(span(WHEN_AT, when, tone));
             }
             rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
@@ -577,7 +636,14 @@ impl Menu {
         rows.extend(wrapped(selected.map_or("", |o| o.def.about), ABOUT_ROWS, Tone::Text));
         let (effect, tone, state) = match selected {
             Some(o) => match (&o.fixed, when_of(o.def)) {
-                (Some((value, by)), _) => (format!("Fixed by {by}={value} in the environment; the file's value is not used."), Tone::Fixed, String::new()),
+                (Some((value, by)), _) => {
+                    let state = if o.def.target == Target::BeerRr { raw_status } else { "" };
+                    (format!("Fixed by {by}={value} in the environment; the file's value is not used."), Tone::Fixed, state.into())
+                }
+                (None, _) if o.def.target == Target::BeerRr => {
+                    let rt = MaxRt::of(o, raw_status);
+                    (rt.effect().into(), rt.badge().1, raw_status.into())
+                }
                 (None, _) if previews(o.def) => ("Preview live. Confirm to save to settings.ini.".into(), Tone::Now, status(o)),
                 (None, when @ When::Start(_)) if o.running != o.pick => {
                     (when_said(when), Tone::Later, format!("This run: {}.", text(o, o.running)))
@@ -587,7 +653,8 @@ impl Menu {
             None => (String::new(), Tone::Dim, String::new()),
         };
         rows.extend(wrapped(&effect, EFFECT_ROWS, tone));
-        rows.push(row(Band::Plain, vec![span(1, self.note.clone().unwrap_or(state), Tone::Later)]));
+        let status_tone = if self.note.is_none() && selected.is_some_and(|o| o.def.target == Target::BeerRr) { tone } else { Tone::Later };
+        rows.push(row(Band::Plain, vec![span(1, self.note.clone().unwrap_or(state), status_tone)]));
         rows.push(rule());
         let hints = match selected {
             Some(o) if self.edit.is_some() && o.def.target == Target::FirstPersonFov => "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel",

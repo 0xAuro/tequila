@@ -62,6 +62,80 @@ fn folder(name: &str) -> PathBuf {
     folder
 }
 
+/// Feed the renderer's status to the same panel the overlay parses, without
+/// arming the engine or depending on the test machine's GPU.
+fn max_rt_panel(state: &str, value: &str, badge: &str) {
+    let mut menu = menu::Menu::default();
+    menu.cursor[menu::PICTURE_PAGE] = menu.rows().iter().position(|&key| key == "beer_rr").unwrap();
+    menu.scroll();
+    let panel = menu.panel(state);
+    let selected = panel.rows.iter().find(|r| r.band == overlay::Band::Selected).unwrap();
+    assert_eq!(selected.spans[0].text, "Max Ray Tracing");
+    assert_eq!(selected.spans[1].text, value);
+    assert_eq!(selected.spans[2].text, badge);
+    let details = &panel.rows[panel.rows.len() - 5..];
+    assert_eq!(details[2].spans[0].text, state);
+    let tone = match badge {
+        "active" | "ready" => overlay::Tone::Now,
+        "off" => overlay::Tone::Dim,
+        _ => overlay::Tone::Later,
+    };
+    assert_eq!(selected.spans[2].tone, tone);
+    assert_eq!(details[2].spans[0].tone, tone);
+    assert_eq!(details[0].spans[0].text.contains("next launch"), badge == "next start");
+    if pictures().is_some() {
+        overlay::show(panel);
+        seen(&format!("f10-max-rt-{badge}-{value}"), [1600, 900]);
+        overlay::hide();
+    }
+}
+
+#[test]
+fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("max-rt");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nbeer_rr = on\nray_reconstruction = on\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    max_rt_panel("Active: Ray Reconstruction gets the raw reflection rays.", "on", "active");
+    max_rt_panel("Ready, not used in this picture.", "on", "ready");
+    max_rt_panel("Waiting for Ray Reconstruction: turn it on to use Max Ray Tracing.", "Saved on", "inactive");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+    let blocked = original.replace("reconstruction = on", "reconstruction = off");
+    std::fs::write(&file, &blocked).unwrap();
+    settings::load(file.clone());
+    max_rt_panel("Not active: turn on DLSS and Ray Reconstruction, then restart the game.", "Saved on", "inactive");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), blocked);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn max_rt_only_marks_effective_changes_until_reverted_or_reloaded() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("max-rt-change");
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "[picture]\nbeer_rr = off\nray_reconstruction = on\n").unwrap();
+    settings::load(file.clone());
+    let set = |value| settings::choose("beer_rr", settings::named("beer_rr", value).unwrap()).unwrap();
+    set("default");
+    max_rt_panel("Off.", "default (off)", "off");
+    set("on");
+    max_rt_panel("Off.", "on", "next start");
+    set("off");
+    max_rt_panel("Off.", "off", "off");
+    set("on");
+    settings::load(file);
+    let active = "Active: Ray Reconstruction gets the raw reflection rays.";
+    max_rt_panel(active, "on", "active");
+    set("off");
+    max_rt_panel(active, "off", "next start");
+    set("on");
+    max_rt_panel(active, "on", "active");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -183,7 +257,7 @@ fn f9_shows_a_little_then_all_then_nothing() {
         ..Now::default()
     });
     let mut own = Panels { picture: output, ..Panels::default() };
-    let mut run = |millis: u64| {
+    let run = |millis: u64| {
         for n in 0..millis / 16 {
             tequila_overlay::generated_frame();
             tequila_overlay::frame(n * 5000);

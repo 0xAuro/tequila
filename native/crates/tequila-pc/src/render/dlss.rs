@@ -789,6 +789,11 @@ const A_MENU: u64 = 3600;
 /// Ray Reconstruction's feature goes when nobody has wanted it for so many pictures.
 const UNWANTED: u32 = 300;
 
+// Ememas07/tequila (GPL-3.0-or-later). Wait for RR's own pressure debounce before reclaiming it.
+fn release_rr(unwanted: u32, short: bool, release_on_pressure: bool) -> bool {
+    unwanted >= UNWANTED || (unwanted != 0 && short && release_on_pressure)
+}
+
 /// What Ray Reconstruction wants to know of the surfaces, out of the engine's textures.
 fn rays_guides(
     renderer: &super::recorder::Renderer,
@@ -959,7 +964,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         asked.last = asked.last.filter(|rays| *rays);
     }
     asked.unwanted = if rr::on() { 0 } else { asked.unwanted.saturating_add(1) };
-    if asked.unwanted >= UNWANTED || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
+    static RELEASE: OnceLock<bool> = OnceLock::new();
+    let idle = release_rr(asked.unwanted, super::card::short(), *RELEASE.get_or_init(|| says("LARP_PC_RR_RELEASE_ON_SHORT")));
+    if idle || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
         if asked.rays.is_some() && !rr::on() {
             rr::forget_guides();
         }
@@ -1264,6 +1271,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_releases_only_inactive_rr_without_waiting_for_idle() {
+        assert!(!release_rr(0, true, true));
+        assert!(release_rr(1, true, true));
+        assert!(!release_rr(1, false, true));
+        assert!(!release_rr(1, true, false));
+        assert!(release_rr(UNWANTED, false, false));
+    }
 
     /// The cases of Tequila's own test.
     #[test]
