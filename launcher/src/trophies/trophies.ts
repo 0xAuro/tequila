@@ -3,7 +3,6 @@
 // notice has, in the languages there are (names.json, from native/locales).
 
 import { invoke } from '@tauri-apps/api/core'
-import { open } from '@tauri-apps/plugin-dialog'
 import trophyArt from '../assets/trophy.png'
 import goldArt from '../assets/trophy-gold.png'
 import trophySound from '../assets/trophy.wav?url'
@@ -20,7 +19,6 @@ interface Trophy {
 interface Trophies {
   recorded: boolean
   trophies: Trophy[]
-  ownSound: boolean
 }
 
 export interface TrophiesHost {
@@ -36,7 +34,7 @@ export interface TrophiesHost {
   /** The notice as the player wants it. */
   look(): { trophySize: string; trophyPlace: string; trophyVolume: string }
   places: [string, string][]
-  icons: Record<'info' | 'folder' | 'revert' | 'chevron', string>
+  icons: Record<'info' | 'chevron', string>
 }
 
 export interface TrophiesPage {
@@ -54,11 +52,8 @@ type Filter = 'all' | 'unlocked' | 'locked'
 
 /** The game does not say how these are come by. */
 const SECRET = [46, 47, 48, 49]
-const PICKED = ['wav', 'mp3', 'ogg', 'flac', 'm4a', 'aac']
 /** How loud the game plays it (`LARP_ACHIEVEMENT_VOLUME`; as in src-tauri/src/config.rs). */
 const VOLUMES: Record<string, number> = { off: 0, low: 0.25, normal: 0.5, high: 0.85 }
-/** Seconds of the player's own sound that are kept. */
-const LONGEST = 6
 
 const names = catalog.names as unknown as Record<string, [string, string][]>
 const worth = catalog.worth
@@ -73,48 +68,15 @@ function nameOf(id: number): [string, string] {
   return list[id - 1]
 }
 
-/** 16-bit PCM in a RIFF file, which both engines play. */
-function toWav(sound: AudioBuffer): Uint8Array {
-  const rate = sound.sampleRate
-  const channels = Math.min(2, sound.numberOfChannels)
-  const frames = Math.min(sound.length, Math.floor(rate * LONGEST))
-  const fade = frames < sound.length ? Math.floor(rate * 0.4) : 0
-  const view = new DataView(new ArrayBuffer(44 + frames * channels * 2))
-  const word = (at: number, text: string) => [...text].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)))
-  word(0, 'RIFF')
-  view.setUint32(4, view.byteLength - 8, true)
-  word(8, 'WAVEfmt ')
-  view.setUint32(16, 16, true)
-  view.setUint16(20, 1, true)
-  view.setUint16(22, channels, true)
-  view.setUint32(24, rate, true)
-  view.setUint32(28, rate * channels * 2, true)
-  view.setUint16(32, channels * 2, true)
-  view.setUint16(34, 16, true)
-  word(36, 'data')
-  view.setUint32(40, frames * channels * 2, true)
-  for (let c = 0; c < channels; c++) {
-    const samples = sound.getChannelData(c)
-    for (let i = 0; i < frames; i++) {
-      const gain = fade ? Math.min(1, (frames - i) / fade) : 1
-      view.setInt16(44 + (i * channels + c) * 2, Math.max(-1, Math.min(1, samples[i] * gain)) * 32767, true)
-    }
-  }
-  return new Uint8Array(view.buffer)
-}
-
 export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
   const { esc, icons } = host
   let state: Trophies | undefined
   let failed: string | undefined
   let filter: Filter = 'all'
   let request = 0
-  let busy = false
   /** The part to customize the notice is unfolded. */
   let unfolded = false
-  let player: AudioContext | undefined
-  let ours: HTMLAudioElement | undefined
-  let theirs: AudioBufferSourceNode | undefined
+  let sound: HTMLAudioElement | undefined
 
   const volume = () => VOLUMES[host.look().trophyVolume] ?? VOLUMES.normal
   const redraw = () => {
@@ -163,13 +125,6 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
             <div class="flat-rows">
               ${host.row('trophySize')}
               ${host.row('trophyVolume')}
-              <div class="setting-row">
-                <div class="setting-info"><span class="setting-label">${strings.mine}</span><p class="setting-desc">${strings.mineText}</p></div>
-                <div class="setting-control-cell">
-                  ${state?.ownSound ? `<button type="button" class="btn sm ghost" data-action="trophies-ours">${icons.revert}<span>${strings.ours}</span></button>` : ''}
-                  <button type="button" class="btn sm" data-action="trophies-pick" ${state ? '' : 'disabled'}>${icons.folder}<span>${strings.pick}</span></button>
-                </div>
-              </div>
             </div>
           </div>
         </div></div>`
@@ -245,52 +200,13 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
     redraw()
   }
 
-  async function listen(): Promise<void> {
-    ours?.pause()
-    ours = undefined
-    theirs?.stop()
-    theirs = undefined
+  function listen(): void {
+    sound?.pause()
+    sound = undefined
     if (!volume()) return
-    if (!state?.ownSound) {
-      ours = new Audio(trophySound)
-      ours.volume = volume()
-      return ours.play()
-    }
-    player ??= new AudioContext()
-    const source = theirs = player.createBufferSource()
-    source.buffer = await player.decodeAudioData(await invoke<ArrayBuffer>('trophy_sound', { config: host.config() }))
-    const level = player.createGain()
-    level.gain.value = volume()
-    source.connect(level).connect(player.destination)
-    if (theirs === source) source.start()
-  }
-
-  async function keep(wav: number[] | null, done: string): Promise<void> {
-    state = await invoke<Trophies>('save_trophy_sound', { config: host.config(), wav })
-    request++
-    host.notice(done)
-    redraw()
-  }
-
-  async function pick(): Promise<void> {
-    const path = await open({
-      title: t(strings.pickTitle),
-      directory: false,
-      multiple: false,
-      filters: [{ name: t(strings.sounds), extensions: PICKED }],
-    })
-    if (!path) return
-    const bytes = await invoke<ArrayBuffer>('read_picked_sound', { path })
-    let sound: AudioBuffer
-    try {
-      sound = await new OfflineAudioContext(2, 1, 44100).decodeAudioData(bytes)
-    } catch {
-      host.notice(strings.badSound, true)
-      return
-    }
-    await keep(Array.from(toWav(sound)), strings.soundIn)
-    play()
-    await listen()
+    sound = new Audio(trophySound)
+    sound.volume = volume()
+    void sound.play().catch(error => host.notice(error, true))
   }
 
   return {
@@ -305,24 +221,13 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
       if (host.visible()) void refresh()
     },
     async action(name) {
-      if (!name.startsWith('trophies-')) return false
-      if (busy) return true
-      busy = true
-      try {
-        if (name === 'trophies-more') {
-          // (Not painted anew: it unfolds.)
-          unfolded = !unfolded
-          document.querySelector('.trophies-more')?.setAttribute('aria-expanded', String(unfolded))
-          const fold = document.querySelector<HTMLElement>('.trophies-fold')
-          fold?.classList.toggle('is-open', unfolded)
-          fold?.toggleAttribute('inert', !unfolded)
-        } else if (name === 'trophies-pick') await pick()
-        else if (name === 'trophies-ours') await keep(null, strings.soundOut)
-      } catch (error) {
-        host.notice(error, true)
-      } finally {
-        busy = false
-      }
+      if (name !== 'trophies-more') return false
+      // (Not painted anew: it unfolds.)
+      unfolded = !unfolded
+      document.querySelector('.trophies-more')?.setAttribute('aria-expanded', String(unfolded))
+      const fold = document.querySelector<HTMLElement>('.trophies-fold')
+      fold?.classList.toggle('is-open', unfolded)
+      fold?.toggleAttribute('inert', !unfolded)
       return true
     },
     click(button) {
@@ -336,7 +241,7 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
       if (again) document.querySelector<HTMLElement>(again)?.focus({ preventScroll: true })
       if (key === 'trophies') return
       play()
-      if (key === 'trophyVolume') void listen().catch(error => host.notice(error, true))
+      if (key === 'trophyVolume') listen()
     },
   }
 }
