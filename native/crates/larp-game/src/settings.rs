@@ -130,6 +130,8 @@ pub enum Target {
 /// What the PC program does for the player around the title. (The keys are those of the source of these rows, see ATTRIBUTION.md.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ours {
+    /// Session camera shortcut, independent of the saved camera mode.
+    PadFirstPerson,
     /// The card to draw with, by its place in the list of them (1 to 4).
     Adapter,
     /// Every frame of the world stays for so many refreshes of the screen: 0 off, -1 as few as it keeps up with.
@@ -266,6 +268,7 @@ impl Ours {
     /// What it is if nothing is chosen.
     pub const fn usual(self) -> &'static str {
         match self {
+            Ours::PadFirstPerson => "off",
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
             Ours::RecordSide | Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
@@ -1771,6 +1774,16 @@ pub const SETTINGS: &[Setting] = &[
         &[c("auto", 0.0), c("1", 1.0), c("2", 2.0), c("4", 4.0), c("6", 6.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0)],
         When::Start("shaders are compiled before the title starts"),
         Some("LARP_PRELOAD_JOBS"),
+    ),
+    // LMB v0.9.0 gameinput/pad_camera.rs and settings/overlay.rs (GPL-3.0-or-later).
+    ours(
+        "pad_first_person",
+        "First-person shortcut",
+        "Switch camera for this session. A full trigger keeps both chords free for aiming. Steam Grip uses the upper right paddle.",
+        Ours::PadFirstPerson,
+        &[c("off", 0.0), c("square_dpad_down", 1.0), c("stick_clicks", 2.0), c("steam_grip", 3.0)],
+        When::Now,
+        Some("LARP_PAD_FIRST_PERSON"),
     ),
 ];
 

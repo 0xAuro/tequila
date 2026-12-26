@@ -165,6 +165,7 @@ pub(crate) fn asked(what: Asked) {
         Asked::Menu if THREAD.get().is_some() => tell(Event::Menu),
         Asked::Figures => more_figures(),
         Asked::FirstPerson => settings::change_first_person(),
+        Asked::FirstPersonSession => settings::first_person_session(),
         Asked::Screenshot => screenshot::take(),
         Asked::Trainer(name) if crate::trainer::action_index(name).is_some() => {
             crate::trainer::action_index(name).into_iter().for_each(|i| notice::brief(&crate::trainer::rows::run(i)));

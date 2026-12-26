@@ -137,6 +137,63 @@ fn max_rt_only_marks_effective_changes_until_reverted_or_reloaded() {
 }
 
 #[test]
+fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
+    use tequila_input::pad_camera::{Bind, binding};
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("pad-camera");
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "[controls]\npad_first_person = off\nfirst_person = off\n").unwrap();
+    settings::load(file.clone());
+    let mut menu = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut menu, f1::TOGGLE);
+    menu.page = menu::HDR_FX_PAGE;
+    menu.cursor[menu.page] = menu.rows().iter().position(|&key| key == "pad_first_person").unwrap();
+    assert_eq!(binding(), Bind::Off);
+    for (bind, text) in [
+        (Bind::SquareDpadDown, "square_dpad_down"),
+        (Bind::StickClicks, "stick_clicks"),
+        (Bind::SteamGrip, "steam_grip"),
+        (Bind::Off, "off"),
+    ] {
+        press(&mut menu, menu::CONFIRM);
+        press(&mut menu, menu::RIGHT);
+        press(&mut menu, menu::CONFIRM);
+        assert_eq!(binding(), bind);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains(&format!("pad_first_person = {text}")));
+        settings::load(file.clone());
+        assert_eq!(binding(), bind);
+        for on in [true, false] {
+            crate::panels::asked(tequila_input::Asked::FirstPersonSession);
+            assert_eq!(crate::engine::first_person::on(), on);
+            assert_eq!(pick("first_person"), Some(usize::from(on)));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        }
+    }
+    press(&mut menu, f1::TOGGLE);
+
+    // F7 saves asynchronously. A pad toggle before its writer finishes must
+    // change the live view without changing the value F7 asked it to save.
+    let writer = settings::hold_writes();
+    settings::change_first_person();
+    assert!(crate::engine::first_person::on());
+    crate::panels::asked(tequila_input::Asked::FirstPersonSession);
+    assert!(!crate::engine::first_person::on());
+    assert_eq!(pick("first_person"), Some(0));
+    drop(writer);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !std::fs::read_to_string(&file).unwrap().lines().any(|line| line == "first_person = on") {
+        assert!(std::time::Instant::now() < until, "F7's choice was not saved");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let folder = folder("own-menu");

@@ -110,6 +110,9 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     if of.is_default_value(text) {
         return Some(None);
     }
+    if of.target == Target::Ours(Ours::PadFirstPerson) {
+        return tequila_input::pad_camera::Bind::parse(text).map(|bind| Some(usize::from(bind.choice())));
+    }
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || text.parse::<f64>().ok().and_then(|n| of.choices.iter().position(|c| (c.value - n).abs() < 1e-4));
     by_text.or_else(by_number).map(Some)
@@ -129,6 +132,18 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
     let text = text.trim();
     let word = text.to_ascii_lowercase();
     match of.target {
+        // LMB v0.9.0 hooks::aim_vignette_enabled (GPL-3.0-or-later).
+        // An empty override falls through to the saved choice.
+        Target::ScreenEffect(ScreenEffect::AimVignette) => match word.as_str() {
+            "" => None,
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => {
+                tracing::warn!("LARP_AIM_VIGNETTE={text:?} is not a switch word, treating it as on");
+                Some(1.0)
+            }
+        },
+        Target::Ours(Ours::PadFirstPerson) => tequila_input::pad_camera::Bind::parse(text).map(|bind| f64::from(bind.choice())),
         // larp-gpu's mip_bias::configured: the launcher can send offsets between menu steps.
         Target::MipBias => match word.as_str() {
             "" => None,
@@ -310,6 +325,11 @@ fn one_writes() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[cfg(test)]
+pub(crate) fn hold_writes() -> MutexGuard<'static, ()> {
+    one_writes()
+}
+
 /// Writes a value for one option into the file, as it is by now.
 fn keep(path: &Path, of: &Setting, value: &str) -> std::io::Result<()> {
     keep_line(path, of.key, value, file::section(of.page))
@@ -466,6 +486,7 @@ fn tell_rain(of: Target, value: Option<f64>) {
 /// (What is only asked for, [`wanted`], needs no word: the threads' and the pictures' folder.)
 fn tell_ours(what: Ours, value: Option<f64>) {
     match what {
+        Ours::PadFirstPerson => tequila_input::pad_camera::set_binding(value.unwrap_or(0.0) as u8),
         Ours::Adapter => crate::render::choose_card(value.map(|v| v as usize)),
         Ours::Pace => crate::render::refresh::set_pace(value.unwrap_or(0.0) as i32),
         Ours::DarkTitle => crate::system::comfort::dark_title(value.filter(|&v| v < 2.0).map(|v| v != 0.0)),
@@ -509,7 +530,17 @@ pub(crate) fn wanted(target: Target) -> Option<f64> {
 
 /// Whether one of the engine's effects of the screen stays.
 pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
-    wanted(Target::ScreenEffect(effect)) != Some(0.0)
+    let value = |what| wanted(Target::ScreenEffect(what));
+    if effect == ScreenEffect::AimVignette {
+        return aim_vignette_kept(value(effect), value(ScreenEffect::Vignette), value(ScreenEffect::DarkEdges));
+    }
+    value(effect) != Some(0.0)
+}
+
+// Native exposes the general vignette and the dark edges separately. Only
+// an explicit choice for aiming takes precedence over both, at startup.
+fn aim_vignette_kept(aim: Option<f64>, vignette: Option<f64>, dark_edges: Option<f64>) -> bool {
+    aim.map_or(vignette != Some(0.0) && dark_edges != Some(0.0), |v| v != 0.0)
 }
 
 /// The size of the picture the engine is to make, if the player chose one.
@@ -568,7 +599,8 @@ pub(crate) fn shown() -> Vec<Shown> {
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: o.def,
         usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
-        pick: o.pick,
+        // The camera can change just for this session while an F7 save is pending.
+        pick: if o.def.target == Target::FirstPerson { o.running } else { o.pick },
         running: o.running,
         fixed: o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default())),
     });
@@ -638,6 +670,24 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
         CHANGED.store(true, Release);
     }
     Ok((s.path.clone(), def))
+}
+
+/// LMB v0.9.0 settings/store.rs (GPL-3.0-or-later). The shortcut is saved
+/// separately. A camera change from it must never rewrite the startup view.
+pub(crate) fn first_person_session() {
+    let on = {
+        let mut guard = state();
+        let Some(o) = guard.as_mut().and_then(|s| s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)) else { return };
+        if o.env.is_some() {
+            return;
+        }
+        let on = !engine::first_person::on();
+        // F7's writer reads pick asynchronously. Only running belongs to the pad.
+        o.running = choice(o.def, if on { "on" } else { "off" }).flatten();
+        tell(o);
+        on
+    };
+    crate::panels::brief(if on { "First person" } else { "Third person" });
 }
 
 /// The player looks through the eyes of the person played, or does not any more; the file keeps it.
@@ -1174,6 +1224,33 @@ mod tests {
         assert_eq!(opt(&mut reloaded, key).value(), Some(2.0));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn aim_and_speed_follow_the_edges_unless_explicitly_set() {
+        let aim = |s| meant(setting("aim_vignette"), s);
+        assert!(aim_vignette_kept(None, None, None));
+        assert!(!aim_vignette_kept(aim(" "), Some(0.0), None));
+        assert!(!aim_vignette_kept(None, None, Some(0.0)));
+        for off in ["0", " Off ", "FALSE", "no"] {
+            assert!(!aim_vignette_kept(aim(off), Some(1.0), Some(1.0)));
+        }
+        for on in ["1", " ON ", "true", "yes"] {
+            assert!(aim_vignette_kept(aim(on), Some(0.0), Some(0.0)));
+        }
+    }
+
+    #[test]
+    fn pad_camera_legacy_numbers_are_distinct_from_menu_indices() {
+        let def = setting("pad_first_person");
+        assert_eq!(def.env, Some("LARP_PAD_FIRST_PERSON"));
+        assert_eq!(when_of(def), When::Now);
+        for (text, index) in [("off", 0), ("x_dpad_down", 1), ("3", 1), ("1", 2), ("2", 3), ("steam_grip", 3)] {
+            assert_eq!(choice(def, text), Some(Some(index)));
+            assert_eq!(meant(def, text), Some(index as f64));
+        }
+        assert_eq!(choice(def, "default"), Some(None));
+        assert_eq!(meant(def, "bogus"), None);
     }
 
     #[test]

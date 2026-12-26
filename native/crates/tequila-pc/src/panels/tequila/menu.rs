@@ -87,6 +87,7 @@ pub(super) struct Menu {
 fn page_of(def: &Setting) -> usize {
     use larp_game::settings::Page;
     match def.key {
+        "pad_first_person" => return HDR_FX_PAGE,
         "rr_preset" => return PICTURE_PAGE,
         "exposure" | "hdr_brightness_multiplier" | "hdr_peak_nits" => return HDR_FX_PAGE,
         _ => {}
@@ -109,7 +110,7 @@ fn page_of(def: &Setting) -> usize {
 /// The options on a page. (Those that Tequila has in its menu only, for as long as the game runs, stand beside their kin here too.)
 fn on_page(page: usize) -> Vec<Shown> {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
-    for (key, after) in [("rr_preset", "beer_rr"), ("exposure", "hdr_paper_white"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
+    for (key, after) in [("pad_first_person", "first_person"), ("rr_preset", "beer_rr"), ("exposure", "hdr_paper_white"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
         let at = |key: &str| all.iter().position(|o| o.def.key == key);
         if let (Some(from), Some(_)) = (at(key), at(after)) {
             let one = all.remove(from);
@@ -137,7 +138,16 @@ fn label(def: &Setting) -> &'static str {
 
 fn text(o: &Shown, pick: Pick) -> String {
     let target = o.def.target;
+    if o.def.key == "pad_first_person" {
+        return match pick {
+            Some(1) => "Square/X + D-Pad Down",
+            Some(2) => "L3 + R3",
+            Some(3) => "Steam Grip",
+            _ => "Off",
+        }.into();
+    }
     match pick {
+        None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
         None if target == Target::FirstPersonFov => "Game default".into(),
         Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
@@ -427,6 +437,7 @@ impl Menu {
         } else if act & CONFIRM != 0 {
             match &o.fixed {
                 Some((_, by)) => self.note = Some(format!("Fixed by {by} in the environment: not changed here.")),
+                None if o.def.key == "pad_first_person" => self.edit = Some(index(o.pick).max(1)),
                 None => self.edit = Some(index(o.pick)),
             }
         } else if act & BACK != 0 {
@@ -446,6 +457,11 @@ impl Menu {
                 _ if act & (RIGHT | UP) != 0 => self.look_at(o, (e + 1).min(n - 1)),
                 _ => {}
             }
+        } else if o.def.key == "pad_first_person" && act & DIRECTIONS != 0 {
+            // The default is Off. Show it just once.
+            let count = o.def.choices.len();
+            let step = if act & (UP | LEFT) != 0 { count - 1 } else { 1 };
+            self.look_at(o, 1 + (e.saturating_sub(1) + step) % count);
         } else if act & (UP | LEFT) != 0 {
             self.look_at(o, (e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
