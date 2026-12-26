@@ -104,6 +104,8 @@ import './shell.css'
 import './tequila-ui.css'
 import './mods/mods.css'
 import { createModsPage } from './mods/mods'
+import './trophies/trophies.css'
+import { createTrophiesPage } from './trophies/trophies'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
 type Bootstrap = Omit<BaseBootstrap, 'config' | 'defaultLaunch'> & { config: Config; defaultLaunch: LaunchOptions }
@@ -116,6 +118,7 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Settings', label: 'Settings', icon: icons.settings },
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
   { id: 'Mods', label: 'Mods', icon: icons.mods },
+  { id: 'Trophies', label: 'Trophies', icon: icons.trophies },
   { id: 'Console', label: 'Console', icon: icons.console },
 ]
 
@@ -949,6 +952,8 @@ function getTopbarSubtitle(): string {
     }
     case 'Mods':
       return 'Add, order and switch off the mods loaded with the game.'
+    case 'Trophies':
+      return 'Every trophy of the game, and how far you are.'
     case 'Console':
       return `${logLines.length.toLocaleString()} lines captured`
   }
@@ -3561,6 +3566,21 @@ const modsPage = createModsPage({
 })
 
 /* ============================================================================
+ * Trophies
+ * ============================================================================ */
+
+const trophiesPage = createTrophiesPage({
+  config: () => config,
+  recording: () => config.launch.trophies,
+  visible: () => tab === 'Trophies',
+  redraw: () => renderPane(),
+  notice: setNotice,
+  esc,
+  row: () => renderFieldByKey('trophies'),
+  icons,
+})
+
+/* ============================================================================
  * Main View Renderer
  * ============================================================================ */
 
@@ -3589,6 +3609,9 @@ function renderPane(): void {
       break
     case 'Mods':
       pane.innerHTML = modsPage.render()
+      break
+    case 'Trophies':
+      pane.innerHTML = trophiesPage.render()
       break
     case 'Console':
       pane.innerHTML = renderConsole()
@@ -3732,6 +3755,7 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       runtimeRequest++
       void refreshRuntimes(tab === 'Runtimes')
       modsPage.reset()
+      trophiesPage.reset()
     }
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
@@ -3974,6 +3998,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
   if (key === 'engine') void refreshMfgStatus()
+  if (key === 'trophies' && tab === 'Trophies') renderPane()
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions | 'aspectRatio'): void {
@@ -4834,6 +4859,7 @@ function selectTab(next: Tab, focus = false): void {
       else void refreshSetup()
     }
     if (tab === 'Mods') modsPage.opened()
+    if (tab === 'Trophies') trophiesPage.opened()
   }
   if (focus) el('tab-' + next)?.focus()
 }
@@ -4844,6 +4870,7 @@ function selectTab(next: Tab, focus = false): void {
 
 async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   if (await modsPage.action(name)) return
+  if (await trophiesPage.action(name)) return
   switch (name) {
     case 'dismiss-notice':
       setNotice()
@@ -5165,6 +5192,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         config = report.config
         tequilaReport = report
         modsPage.reset()
+        trophiesPage.reset()
         await Promise.all([refreshSettings(), refreshBindings(), refreshReady()])
         updateChrome()
         setNotice(
@@ -5456,6 +5484,8 @@ function wireEvents(): void {
         if (canvas) canvas.scrollTop = 0
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
+      } else if (button.dataset.trophyFilter) {
+        trophiesPage.click(button)
       } else if (button.dataset.modMove || button.dataset.modRemove) {
         await modsPage.click(button)
       } else if (button.dataset.pick) {

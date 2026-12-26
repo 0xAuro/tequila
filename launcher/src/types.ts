@@ -1,5 +1,5 @@
 export type Values = Record<string, string>
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Trophies' | 'Console'
 
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
@@ -41,6 +41,7 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   perfOverlay: boolean
   hidePipelineBanner: boolean
+  trophies: boolean
   keyboardMouse: boolean
   ultrawide: boolean
   allowTearing: boolean

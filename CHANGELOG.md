@@ -1,8 +1,14 @@
 # Changelog — Tequila
 
-## v0.7.2 (2026-12-26) — Fixes for the native version, mods and Series S
+## v0.7.2 (2026-12-26) — Trophies, fixes for the native version, mods and Series S
 
 **Your shaders are kept:** nothing is rebuilt or prepared again when you come from 0.7.1.
+
+### Trophies
+- **The game's 54 trophies, on your PC.** A new **Trophies** page in the launcher shows the ones you have and how far you are with the others. Those worth 50 G or more have a golden cup of their own.
+- **A notice in the game** when you unlock one, in the colours of your theme and with its own sound. **Choose my sound…** on the page plays yours.
+- **Classic and native** share the same list. What your save already has is taken over at the first start, without a row of notices.
+- **Off by default:** turn on **Record trophies** on that page. It stays on your PC and has no link to an Xbox account.
 
 ### Fixed in the native version
 - **Series S: pitch-black shadows** (#55, by ssobii2 in #57, with pictures before and after). In that mode a program of the game wrote past the end of its list and wiped the settings of the light probes behind it. This may help with the white glare too, but that is not confirmed.

@@ -32,6 +32,7 @@ mod saves;
 mod settings;
 mod share;
 mod support;
+mod trophies;
 mod updater;
 
 use std::{
@@ -836,6 +837,10 @@ fn main() {
             mods::move_mod,
             mods::set_mods_off,
             mods::open_mods_folder,
+            trophies::list_trophies,
+            trophies::trophy_sound,
+            trophies::read_picked_sound,
+            trophies::save_trophy_sound,
             benchmark::benchmark_available,
             benchmark::open_benchmark_results,
             benchmark::latest_benchmark_result,

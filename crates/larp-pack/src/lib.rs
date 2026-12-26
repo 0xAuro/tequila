@@ -872,7 +872,7 @@ mod tests {
         assert_eq!(["nvidia-32+", "nvidia-32+quarter"].map(str::parse::<Card>), [Err(()); 2]);
     }
 
-    /// A pack of 0.7.1 is used on: the pack this makes for a card with rays was compared with it, byte for byte. Whoever changes a file of [`MAKER`]
+    /// A pack of 0.7.1 is used on: the pack this makes for a card with rays was compared with it: the same programs in the same places, 62 joined halves written another way. Whoever changes a file of [`MAKER`]
     /// compares again (`make-pack --against`), then either writes the new word here or makes [`MADE_AS`] the new files.
     #[test]
     fn the_maker_makes_what_it_made() {
@@ -882,7 +882,7 @@ mod tests {
             files.iter().flat_map(|f| f.lines()).filter(|l| !l.contains("LOOKED_AT: &str")).for_each(|l| _ = all.update(l.as_bytes()).update(b"\n"));
             all.finalize().to_hex()[..16].to_owned()
         };
-        const LOOKED_AT: &str = "fbf6a12f4ce2cf3e";
+        const LOOKED_AT: &str = "7c1085d60d04d547";
         assert_eq!(word(&MAKER), LOOKED_AT);
         // A card without rays has packs of its own.
         assert_ne!(identity(CARD), identity(Card { no_rays: true, ..CARD }));

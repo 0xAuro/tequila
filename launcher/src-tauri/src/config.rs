@@ -101,6 +101,8 @@ pub struct LaunchOptions {
     pub perf_overlay: bool,
     /// Hides the "Compiling pipelines" bar of the game (`LARP_HIDE_PIPELINE_BANNER`).
     pub hide_pipeline_banner: bool,
+    /// The game's trophies are kept on this PC and announced (`LARP_ACHIEVEMENTS=1`).
+    pub trophies: bool,
     /// Off leaves the game to controllers alone and the cursor free (`LARP_MNK=0`).
     pub keyboard_mouse: bool,
     pub ultrawide: bool,
@@ -228,6 +230,7 @@ impl Default for LaunchOptions {
             lazy_pipelines: false,
             perf_overlay: false,
             hide_pipeline_banner: false,
+            trophies: false,
             keyboard_mouse: true,
             ultrawide: false,
             allow_tearing: true,
