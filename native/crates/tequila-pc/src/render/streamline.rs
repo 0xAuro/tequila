@@ -658,7 +658,7 @@ fn support_error(result: i32) -> String {
     format!("slIsFeatureSupported says {result}: {advice}")
 }
 
-type GetProcAddressFn = unsafe extern "system" fn(windows_sys::Win32::Foundation::HMODULE, *const u8) -> windows_sys::Win32::Foundation::FARPROC;
+pub(super) type GetProcAddressFn = unsafe extern "system" fn(windows_sys::Win32::Foundation::HMODULE, *const u8) -> windows_sys::Win32::Foundation::FARPROC;
 
 // MFG Unlocker Dynamic hooks the main program's GetProcAddress, not the DLL's.
 // Use the existing reader of the original imports. The replacement import
@@ -698,6 +698,14 @@ fn main_exe_get_proc_address() -> Option<GetProcAddressFn> {
     }
     // SAFETY: this loader export and any replacement installed by the mod use the GetProcAddress ABI.
     Some(unsafe { std::mem::transmute::<usize, GetProcAddressFn>(target) })
+}
+
+/// How the driver's own libraries (NGX, NVAPI) are looked through: past the unlocker's hook if a player has one, which is in the main program's import
+/// slot, and directly otherwise. Without it an unlocker does not see the models that are asked for. (From Ememas07/tequila #74, GPL-3.0-or-later.)
+pub(super) fn lookup() -> GetProcAddressFn {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    let hooked = (super::unlock::loaded() && says("LARP_PC_STREAMLINE_IAT")).then(main_exe_get_proc_address).flatten();
+    hooked.unwrap_or(GetProcAddress)
 }
 
 fn load(device: &ID3D12Device) -> Result<Api, String> {
@@ -1144,8 +1152,11 @@ pub(super) fn offers(ngx: Result<u32, String>) -> Result<u32, String> {
     if !active() {
         return ngx;
     }
-    // (It is asked here for how many it makes, which counts from then on.)
-    dlssg_state();
+    // (It is asked here for how many it makes, which counts from then on. Not with an unlocker: there is no window yet, and the question alone sets up what
+    // the unlocker is to change first. Nobody goes by the answer then: `unlock::most`.)
+    if !super::unlock::makes_most() {
+        dlssg_state();
+    }
     Ok(most(ngx.unwrap_or(1)))
 }
 
