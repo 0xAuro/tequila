@@ -6055,6 +6055,11 @@ async function detectHardware(): Promise<void> {
 async function main(): Promise<void> {
   document.documentElement.dataset.gameRunning = 'false'
   watchDom()
+  // The rings around what has the focus: only for who uses the Tab key (tequila-ui.css).
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Tab') document.documentElement.dataset.tabbing = ''
+  }, true)
+  document.addEventListener('pointerdown', () => delete document.documentElement.dataset.tabbing, true)
   initPicker()
   await setLanguage(readLanguagePreference()).catch(() => setLanguage('en'))
   mountShell()
