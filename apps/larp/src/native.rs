@@ -29,6 +29,172 @@ mod rr;
 mod saves;
 mod window;
 
+mod preflight {
+    //! Whether a card of this PC can draw what the native program asks of it, before anything is made for it: the same questions as the program's own
+    //! (`native/`'s `render/card.rs`), asked in a process of its own (`tequila native-card`), so that the classic start has no device of ours in it and a
+    //! driver that fails here ends nobody else. From Darner's `native/card.rs` (GPL-3.0-or-later).
+
+    use super::card::{self, NVIDIA};
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result, bail};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::core::Interface;
+
+    const CAN: &str = "card: ";
+    const CANNOT: &str = "no card: ";
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// The card the native program would take, with its driver's version. `Err`: there is none, and what each lacks.
+    pub(super) fn ask(options: card::Options) -> Result<Selected> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut other = Command::new(std::env::current_exe()?);
+        other.arg("native-card").env("LARP_CVV", if options.cvv { "1" } else { "0" }).env_remove("LARP_LOG_FILE")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+        if let Some(n) = options.adapter {
+            other.env("LARP_ADAPTER", format!("#{n}"));
+        } else {
+            other.env_remove("LARP_ADAPTER");
+        }
+        let mut other = other.spawn().context("asking the graphics card")?;
+        let began = Instant::now();
+        let ended = loop {
+            if let Some(ended) = other.try_wait()? {
+                break ended;
+            }
+            if began.elapsed() > PATIENCE {
+                let _ = other.kill();
+                let _ = other.wait();
+                bail!("the graphics card did not say what it can do within {} s", PATIENCE.as_secs());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut said = String::new();
+        other.stdout.take().context("what the card said")?.read_to_string(&mut said)?;
+        read(&said).unwrap_or_else(|| bail!("the graphics card could not be asked ({ended})"))
+    }
+
+    /// What the answer ends with: the kind of card its programs are made for (`larp_pack::Card`, in one word).
+    const KIND: &str = ", programs for ";
+
+    /// The kind of card in what [`ask`] says.
+    pub(super) fn kind(card: &str) -> &str {
+        card.rsplit_once(KIND).map_or("", |c| c.1)
+    }
+
+    /// The kind of a card, as `larp_pack::Card` reads and writes it: its maker, the most lanes of a wave it runs, and what else the translator asks of a
+    /// card (`larp-gpu`'s `host.rs` tells it the same for the classic renderer).
+    fn kind_of(said: &DXGI_ADAPTER_DESC1, name: &str, device: &ID3D12Device) -> String {
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: a structure of the size the query writes. Where the device does not know it, it stays at nought.
+        let known = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.is_ok();
+        let mut small = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        // SAFETY: as above.
+        let _ = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut small).cast(), size_of_val(&small) as u32) };
+        let (nvidia, amd) = (said.VendorId == NVIDIA, said.VendorId == 0x1002);
+        let maker = if nvidia { "nvidia" } else if amd { "amd" } else { "other" };
+        let mut kind = format!("{maker}-{}", if known { waves.WaveLaneCountMax } else { 32 });
+        let also = [
+            (small.Native16BitShaderOpsSupported.as_bool(), "+half"),
+            (larp_gpu::is_blackwell_adapter(nvidia, name), "+blackwell"),
+            (amd && larp_shader::emit::rdna2_device(said.DeviceId), "+rdna2"),
+            (said.VendorId == 0x1002 && matches!(said.DeviceId, 0x7550 | 0x7590), "+rx9000"),
+            (larp_gpu::on_wine(), "+wine"),
+        ];
+        also.iter().filter(|(is, _)| *is).for_each(|(_, word)| kind += word);
+        kind
+    }
+
+    /// Keep the boot-local identity and upload path out of the persistent preparation stamp.
+    #[derive(Debug)]
+    pub(super) struct Selected {
+        pub(super) luid: u64,
+        pub(super) description: String,
+        pub(super) upload: String,
+    }
+
+    fn read(said: &str) -> Option<Result<Selected>> {
+        let parse = |card: &str| {
+            let mut parts = card.splitn(3, '\t');
+            let id = parts.next().context("missing adapter LUID")?;
+            Ok(Selected {
+                luid: card::parse_luid(id).map_err(anyhow::Error::msg)?,
+                upload: parts.next().context("missing upload path")?.to_owned(),
+                description: parts.next().context("missing card description")?.to_owned(),
+            })
+        };
+        said.lines().find_map(|line| {
+            let can = line.strip_prefix(CAN).map(parse);
+            can.or_else(|| line.strip_prefix(CANNOT).map(|why| Err(anyhow::anyhow!("{}", why.trim()))))
+        })
+    }
+
+    pub(super) fn look() -> String {
+        match find() {
+            Ok(card) => format!("{CAN}{:016x}\t{}\t{}", card.luid, card.upload, card.description),
+            Err(why) => format!("{CANNOT}{why}"),
+        }
+    }
+
+    fn find() -> Result<Selected, String> {
+        let mut refused = Vec::new();
+        let options = card::options("", std::env::var("LARP_CVV").ok().as_deref(), std::env::var("LARP_ADAPTER").ok().as_deref());
+        for (adapter, said) in card::in_turn(options.adapter)? {
+            let name = card::name_of(&said);
+            let luid = card::luid(said.AdapterLuid);
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: a live hardware adapter and room for one device.
+            let made = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) };
+            let Some(device) = made.ok().and(device) else {
+                refused.push(format!("{name} (LUID {luid:016x}) makes no Direct3D 12 device"));
+                continue;
+            };
+            let upload = match card::check(&device, &said, options.cvv) {
+                Ok((_, upload)) => upload,
+                Err(why) => {
+                    refused.push(format!("{name} (LUID {luid:016x}) {why}"));
+                    continue;
+                }
+            };
+            // SAFETY: a plain query on the same adapter.
+            let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0) as u64;
+            let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
+            let description = format!("{name}, driver {}{KIND}{}", version.join("."), kind_of(&said, &name, &device));
+            return Ok(Selected { luid, description, upload: upload.description() });
+        }
+        Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_answer_comes_through_among_other_lines() {
+            let selected = read("D3D12 runtime: x\ncard: fedcba9800000012\tWindows GPU_UPLOAD\tCard 1, driver 32.0, programs for amd-64\r\n").unwrap().unwrap();
+            assert_eq!(selected.luid, 0xfedc_ba98_0000_0012);
+            assert_eq!(selected.description, "Card 1, driver 32.0, programs for amd-64");
+            assert_eq!(kind(&selected.description), "amd-64");
+            assert!(read("card: 2\tx\tGPU").unwrap().is_err());
+            assert!(read("card: 0011223344556677").unwrap().is_err());
+            assert_eq!(read("no card: Card 1 lacks mesh shaders\n").unwrap().unwrap_err().to_string(), "Card 1 lacks mesh shaders");
+            assert!(read("").is_none());
+            assert_eq!((kind("Card 1, driver 32.0, programs for amd-64"), kind("Card 1")), ("amd-64", ""));
+            // (Whatever this PC has: an answer, not a crash.)
+            assert!(read(&look()).is_some());
+            #[cfg(feature = "native-pack")]
+            for kind in ["nvidia-32+half", "amd-64+half+rdna2", "other-16"] {
+                assert_eq!(kind.parse::<larp_pack::Card>().unwrap().to_string(), kind);
+            }
+        }
+    }
+}
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -151,10 +317,10 @@ fn choose(run: &Run) -> Result<Start> {
     println!("engine         native");
     let asked = |variable: &str, file: &Path, key: &str| std::env::var(variable).ok().filter(|v| !v.trim().is_empty()).or_else(|| kept(file, key));
     let threads = threads(asked("LARP_PRELOAD_JOBS", &menu, "preload_workers").as_deref());
-    let cvv = is_on(asked("LARP_CVV", &settings, "nvapi_cvv").as_deref());
+    let options = card::options(&settings_text(&settings), std::env::var("LARP_CVV").ok().as_deref(), std::env::var("LARP_ADAPTER").ok().as_deref());
     let own = std::env::var_os("LARP_LOG_FILE").map(PathBuf::from).filter(|log| log.is_absolute());
     let logs = Logs { log: log_beside(own.as_deref().unwrap_or(&settings.with_file_name("logs").join("tequila.log"))), said_here: own.is_none() };
-    let start = Native { run, title, beside: &beside, folder: &folder, logs: &logs, config: &config, threads, cvv };
+    let start = Native { run, title, beside: &beside, folder: &folder, logs: &logs, config: &config, threads, options };
     match start.go() {
         // (Two games would write over each other's saves.)
         Err(why) if runs(&folder.join(PROGRAM)) => {
@@ -191,8 +357,21 @@ fn threads(asked: Option<&str>) -> usize {
     }
 }
 
-fn is_on(said: Option<&str>) -> bool {
-    said.is_some_and(|said| matches!(said.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes"))
+fn settings_text(path: &Path) -> String {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return String::new(),
+        Err(e) => {
+            tracing::warn!("could not read {}: {e}", path.display());
+            return String::new();
+        }
+    };
+    let wide = |read: fn([u8; 2]) -> u16| String::from_utf16_lossy(&bytes[2..].as_chunks().0.iter().map(|&pair| read(pair)).collect::<Vec<_>>());
+    match bytes[..] {
+        [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
+        _ => String::from_utf8_lossy(&bytes).into_owned(),
+    }
 }
 
 /// Where the native program writes its log.
@@ -217,7 +396,7 @@ struct Native<'a> {
     logs: &'a Logs,
     config: &'a larp_core::Config,
     threads: usize,
-    cvv: bool,
+    options: card::Options,
 }
 
 impl Native<'_> {
@@ -228,11 +407,11 @@ impl Native<'_> {
         if build.as_str() != BUILD {
             bail!("this is another version of the game than the native program is for (its BLAKE3 is {build})");
         }
-        let card = card::ask(self.cvv)?;
-        println!("native         {card}");
+        let preflight::Selected { luid, description: card, upload } = preflight::ask(self.options)?;
+        println!("native         {card}, LUID {luid:016x}, {upload}");
         // (Its programs are made for one kind of card, and again when another is put in.)
-        let made_for = format!("{build} {}", card::kind(&card));
-        let by = made_by(card::kind(&card));
+        let made_for = format!("{build} {}", preflight::kind(&card));
+        let by = made_by(preflight::kind(&card));
         let source = making::Source { build: &made_for, by: &by };
         let logs = self.logs.log.parent().context("the log's folder")?;
         std::fs::create_dir_all(logs).with_context(|| format!("making {}", logs.display()))?;
@@ -280,7 +459,7 @@ impl Native<'_> {
                 println!("native         pipelines are not made before play: {why}");
             } else {
                 let mut other = job.command("native-prepare")?;
-                self.around(&mut other);
+                self.around(&mut other, luid);
                 match window::show(other, &PREPARING, (steps, 0)) {
                     Outcome::Finished(Ok(ended)) if ended.success() => later = first.then_some(true),
                     Outcome::Finished(ended) => println!("native         not every pipeline was made before play: {}", failed(ended)),
@@ -292,7 +471,7 @@ impl Native<'_> {
                 }
             }
         }
-        self.play(&program, &job, later)
+        self.play(&program, &job, later, luid)
     }
 
     /// The game's Windows program, from the player's copy of the game.
@@ -308,8 +487,9 @@ impl Native<'_> {
     }
 
     /// Where everything is, for whatever runs the game's program: the same folders as this process has, by whichever way it found them.
-    fn around(&self, run: &mut Command) {
+    fn around(&self, run: &mut Command, luid: u64) {
         run.current_dir(self.folder)
+            .env(card::ADAPTER_LUID, format!("{luid:016x}"))
             .env("LARP_GAME_DIR", self.title)
             .env("LARP_DATA_DIR", &self.config.data_dir)
             .env("LARP_CACHE_DIR", &self.config.cache_dir);
@@ -340,9 +520,9 @@ impl Native<'_> {
         }
     }
 
-    fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>) -> Result<Start> {
+    fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>, luid: u64) -> Result<Start> {
         let mut run = Command::new(program);
-        self.around(&mut run);
+        self.around(&mut run, luid);
         // (What it was started by is settled. Left there, its menu could not choose another one for the next start.)
         run.args(self.run.arguments).env_remove(ENGINE);
         if later.is_some() && std::env::var_os("LARP_PC_RENDER_PREPARE").is_none() {
@@ -370,7 +550,7 @@ impl Native<'_> {
         }
         if later == Some(true) {
             let mut other = job.command("native-later")?;
-            self.around(&mut other);
+            self.around(&mut other, luid);
             follow::keep_our_output();
             match prepare::alone(&mut other).spawn() {
                 Ok(_) => println!("native         pipelines go on being made now that the game is closed"),
@@ -534,7 +714,7 @@ pub(crate) fn helper() -> Option<i32> {
     larp_core::logging::init();
     let came = match (&*what, &given[..]) {
         ("native-card", []) => {
-            println!("{}", card::look());
+            println!("{}", preflight::look());
             Ok(0)
         }
         #[cfg(feature = "native-pack")]
@@ -665,9 +845,23 @@ mod tests {
     }
 
     #[test]
+    fn preflight_reads_the_profile_without_changing_it() {
+        let at = Scratch::new("card-options");
+        let file = at.0.join("settings.ini");
+        assert_eq!(settings_text(&file), "");
+        assert!(!file.exists());
+        let text = "\u{feff}adapter = #2\r\nnvapi_cvv = on ; opt in\r\n";
+        for bytes in [text.as_bytes().to_vec(), text.encode_utf16().flat_map(u16::to_le_bytes).collect(), text.encode_utf16().flat_map(u16::to_be_bytes).collect()] {
+            std::fs::write(&file, &bytes).unwrap();
+            assert_eq!(card::options(&settings_text(&file), None, None), card::Options { cvv: true, adapter: Some(2) });
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn one_worker_is_not_taken_for_all_of_them() {
         assert_eq!([None, Some(""), Some("0"), Some("1"), Some("8")].map(threads), [1, 1, 1, 2, 8]);
-        assert_eq!([None, Some("default"), Some("off"), Some("On"), Some("1")].map(is_on), [false, false, false, true, true]);
+        assert_eq!([None, Some("default"), Some("off"), Some("On"), Some("1")].map(|v| card::options("", v, None).cvv), [false, false, false, true, true]);
     }
 
     #[test]
@@ -679,12 +873,14 @@ mod tests {
         let (title, folder) = (at.0.join("game"), at.0.join("native"));
         let logs = Logs { log: log_beside(&at.0.join("tequila.log")), said_here: false };
         assert_eq!(logs.log, at.0.join("tequila-native.log"));
-        let native = Native { run: &run, title: &title, beside: &at.0, folder: &folder, logs: &logs, config: &config, threads: 1, cvv: false };
+        let native = Native { run: &run, title: &title, beside: &at.0, folder: &folder, logs: &logs, config: &config, threads: 1, options: card::Options::default() };
         let mut command = Command::new("x");
-        native.around(&mut command);
+        native.around(&mut command, 0xfedc_ba98_0000_0012);
         let of = |name: &str| command.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| Some(PathBuf::from(v?)));
         assert_eq!((of("LARP_GAME_DIR"), of("LARP_DATA_DIR"), of("LARP_CACHE_DIR")), (Some(title.clone()), Some(at.0.join("data")), Some(at.0.join("cache"))));
         assert_eq!(command.get_current_dir(), Some(&*folder));
+        assert_eq!(of(card::ADAPTER_LUID), Some("fedcba9800000012".into()));
+        assert_eq!(of("LARP_PC_RENDER_SHARED"), None);
         if ["LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_CONSOLE", "LARP_STREAM_BUDGET_MB"].iter().all(|name| std::env::var_os(name).is_none()) {
             assert_eq!((of("LARP_DLSS_PATH"), of("LARP_FSR_PATH")), (Some(at.0.join("dlss")), None));
             assert_eq!((of("LARP_CONSOLE"), of("LARP_STREAM_BUDGET_MB"), of("LARP_CARD_BUDGET_MB")), (Some("series-s".into()), Some("3000".into()), None));

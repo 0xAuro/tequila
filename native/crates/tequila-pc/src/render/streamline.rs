@@ -21,6 +21,7 @@
 //! * `LARP_SL_BUFFERS`: how many those are, 2 (without it) to 8.
 //! * `LARP_SL_REFLEX_MARKERS_OPT=1`: the driver goes by the markers too while nothing is generated.
 //! * `LARP_FG_ONLY_GENERATED=1`: the engine's own pictures are not shown, to look at the others.
+//! Dynamic Streamline lookup (LARP_PC_STREAMLINE_IAT=0 for direct lookup) adapted from Ememas07/tequila (GPL-3.0-or-later).
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -496,6 +497,48 @@ fn support_error(result: i32) -> String {
     format!("slIsFeatureSupported says {result}: {advice}")
 }
 
+type GetProcAddressFn = unsafe extern "system" fn(windows_sys::Win32::Foundation::HMODULE, *const u8) -> windows_sys::Win32::Foundation::FARPROC;
+
+// MFG Unlocker Dynamic hooks the main program's GetProcAddress, not the DLL's.
+// Use the existing reader of the original imports. The replacement import
+// directory in .pcdata can lie above a classic mod's reduced SizeOfImage.
+fn loader_slot(imports: &[larp_pe::ImportModule], size: u32) -> Option<u32> {
+    imports.iter().filter(|module| {
+        let dll = module.dll.to_ascii_lowercase();
+        dll == "kernel32.dll" || dll.starts_with("api-ms-win-core-libraryloader-")
+    }).flat_map(|module| &module.entries).find_map(|entry| {
+        let larp_pe::ImportSymbol::Name { name, .. } = &entry.symbol else { return None };
+        let slot = entry.iat_slot_rva;
+        (name == "GetProcAddress" && slot != 0 && slot.checked_add(size_of::<usize>() as u32)? <= size).then_some(slot)
+    })
+}
+
+fn main_exe_get_proc_address() -> Option<GetProcAddressFn> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualQuery,
+    };
+    let info = crate::system::program::own()?.info;
+    let slot = loader_slot(&info.imports, info.size_of_image)?;
+    // SAFETY: the main module stays mapped. Its original import slots are filled in place by Windows.
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    if base == 0 {
+        return None;
+    }
+    let target = unsafe { ((base + slot as usize) as *const usize).read_unaligned() };
+    let mut page = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: VirtualQuery only inspects the address. Never call an unbound or non-executable slot.
+    let queried = unsafe { VirtualQuery(target as *const c_void, &mut page, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if queried == 0 || page.State != MEM_COMMIT || page.Protect & PAGE_GUARD != 0
+        || !matches!(page.Protect & 0xff, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+    {
+        return None;
+    }
+    // SAFETY: this loader export and any replacement installed by the mod use the GetProcAddress ABI.
+    Some(unsafe { std::mem::transmute::<usize, GetProcAddressFn>(target) })
+}
+
 fn load(device: &ID3D12Device) -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let own = folder()?;
@@ -514,18 +557,58 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     if module.is_null() {
         return Err(format!("{}: {}", library.display(), std::io::Error::last_os_error()));
     }
+    let mut get_proc_address: GetProcAddressFn = GetProcAddress;
+    if says("LARP_PC_STREAMLINE_IAT") {
+        if let Some(lookup) = main_exe_get_proc_address() {
+            let hooked = !std::ptr::fn_addr_eq(lookup, get_proc_address);
+            tracing::info!(hooked, "Streamline: resolving exports through the main executable's GetProcAddress IAT");
+            get_proc_address = lookup;
+        } else if super::unlock::loaded() {
+            tracing::warn!("Streamline: no usable main executable GetProcAddress import, using direct lookup");
+        }
+    }
     let export = |name: &CStr| {
         // SAFETY: a library that stays, a text with an end.
-        unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as *mut c_void).ok_or_else(|| format!("{LIBRARY} has no {}", name.to_string_lossy()))
+        unsafe { get_proc_address(module, name.as_ptr().cast()) }.map(|f| f as *mut c_void).ok_or_else(|| format!("{LIBRARY} has no {}", name.to_string_lossy()))
     };
+    // Resolve all interposer exports before `slInit` (matching Classic, Ememas07/tequila PR #74
+    // `411b8f3`, GPL-3.0-or-later) so hooks like MFG Unlocker's `GetProcAddress` install
+    // `slGetFeatureFunction` and `slSetTagForFrame` dynamic gateways prior to initialization.
     // SAFETY: the exports by their header, `sl_core_api.h`.
-    let (begin, shutdown, supported, set_device, feature_function): (Init, Shutdown, Supported, SetDevice, FeatureFunction) = unsafe {
+    let (
+        begin,
+        shutdown,
+        supported,
+        set_device,
+        feature_function,
+        upgrade_interface,
+        new_frame_token,
+        set_constants,
+        set_tag_for_frame,
+        free_resources,
+    ): (
+        Init,
+        Shutdown,
+        Supported,
+        SetDevice,
+        FeatureFunction,
+        unsafe extern "C" fn(*mut *mut c_void) -> i32,
+        unsafe extern "C" fn(*mut Token, *const u32) -> i32,
+        unsafe extern "C" fn(*const Constants, Token, *const Viewport) -> i32,
+        unsafe extern "C" fn(Token, *const Viewport, *const ResourceTag, u32, *mut c_void) -> i32,
+        unsafe extern "C" fn(u32, *const Viewport) -> i32,
+    ) = unsafe {
         (
             function_at(export(c"slInit")?),
             function_at(export(c"slShutdown")?),
             function_at(export(c"slIsFeatureSupported")?),
             function_at(export(c"slSetD3DDevice")?),
             function_at(export(c"slGetFeatureFunction")?),
+            function_at(export(c"slUpgradeInterface")?),
+            function_at(export(c"slGetNewFrameToken")?),
+            function_at(export(c"slSetConstants")?),
+            function_at(export(c"slSetTagForFrame")?),
+            function_at(export(c"slFreeResources")?),
         )
     };
     let folders = searched(own, super::nvidia_files::folders());
@@ -584,14 +667,14 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
             let result = unsafe { feature_function(feature, name.as_ptr(), &mut at) };
             if result == RESULT_OK && !at.is_null() { Ok(at) } else { Err(format!("no {} ({result}): is its plugin in the folder?", name.to_string_lossy())) }
         };
-        // SAFETY: the exports and the features' functions by their headers: `sl_core_api.h`, `sl_dlss_g.h`, `sl_reflex.h`, `sl_pcl.h`.
+        // SAFETY: the features' functions by their headers: `sl_dlss_g.h`, `sl_reflex.h`, `sl_pcl.h`.
         unsafe {
             Ok(Api {
-                upgrade_interface: function_at(export(c"slUpgradeInterface")?),
-                new_frame_token: function_at(export(c"slGetNewFrameToken")?),
-                set_constants: function_at(export(c"slSetConstants")?),
-                set_tag_for_frame: function_at(export(c"slSetTagForFrame")?),
-                free_resources: function_at(export(c"slFreeResources")?),
+                upgrade_interface,
+                new_frame_token,
+                set_constants,
+                set_tag_for_frame,
+                free_resources,
                 dlssg_set_options: function_at(of(FEATURE_DLSS_G, c"slDLSSGSetOptions")?),
                 dlssg_get_state: function_at(of(FEATURE_DLSS_G, c"slDLSSGGetState")?),
                 reflex_set_options: function_at(of(FEATURE_REFLEX, c"slReflexSetOptions")?),
@@ -1325,5 +1408,24 @@ mod tests {
         assert!((0..59).all(|_| !r.stalled(1, 0, later)));
         assert!(!r.stalled(2, 0, later + Duration::from_secs(2)), "they are back");
         assert_eq!((r.stalls, r.tries), (0, 0));
+    }
+
+    #[test]
+    fn only_a_named_loader_import_with_a_complete_slot_can_route_streamline() {
+        use larp_pe::{ImportEntry, ImportModule, ImportSymbol};
+        let find = |dll: &str, name: &str, slot| {
+            let entries = vec![
+                ImportEntry { symbol: ImportSymbol::Ordinal(1), iat_slot_rva: 16 },
+                ImportEntry { symbol: ImportSymbol::Name { name: name.into(), hint: 0 }, iat_slot_rva: slot },
+            ];
+            loader_slot(&[ImportModule { dll: dll.into(), entries }], 0x1000)
+        };
+        assert_eq!(find("KERNEL32.DLL", "GetProcAddress", 0xff8), Some(0xff8));
+        assert_eq!(find("api-ms-win-core-libraryloader-l1-2-0.dll", "GetProcAddress", 128), Some(128));
+        assert_eq!(find("other.dll", "GetProcAddress", 128), None);
+        assert_eq!(find("kernel32.dll", "LoadLibraryW", 128), None);
+        for slot in [0, 0xff9, u32::MAX] {
+            assert_eq!(find("kernel32.dll", "GetProcAddress", slot), None);
+        }
     }
 }
