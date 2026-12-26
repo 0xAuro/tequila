@@ -4,6 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -151,6 +152,50 @@ fn windows_build() -> Option<u32> {
     (unsafe { RtlGetVersion(&mut version) } >= 0).then_some(version.dwBuildNumber)
 }
 
+/// Windows has heaps of the card's memory that the processor writes by itself from this build on (11 24H2).
+const ITSELF: u32 = 26080;
+/// `D3D12GPUUploadHeapsOnUnsupportedOS` of `d3d12.h`: an older one has them for a program that asks, in its Developer Mode.
+const ON_OLDER: GUID = GUID::from_u128(0x45dc51f3_767f_4588_b206_0baa2b16fbae);
+/// An older Windows was asked and said no: its Developer Mode is off.
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
+fn is_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// (Wine calls itself an older Windows.)
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: plain lookups in ntdll, always loaded.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
+fn asks_windows(build: Option<u32>, wine: bool, switch: Option<&str>) -> bool {
+    !wine && !is_off(switch) && build.is_some_and(|build| build < ITSELF)
+}
+
+/// Asks a Windows before 11 24H2 for memory of the card that the processor writes. Before the first device of a process: it takes those made earlier
+/// away. NVIDIA's driver answers -104 on Windows 10 even with Resizable BAR on, so there this is the only way. (From Darner and Ememas07/tequila,
+/// GPL-3.0-or-later.)
+pub(crate) fn ask_windows() {
+    let build = windows_build();
+    if !asks_windows(build, on_wine(), std::env::var("LARP_UPLOAD_HEAPS_OPT_IN").ok().as_deref()) {
+        return;
+    }
+    let build = build.unwrap_or_default();
+    // SAFETY: one feature that takes no configuration, before there is a device.
+    match unsafe { D3D12EnableExperimentalFeatures(1, &ON_OLDER, None, None) } {
+        Ok(()) => tracing::info!("PC renderer: Windows build {build} was asked for GPU upload heaps, and agreed"),
+        Err(why) => {
+            REFUSED.store(true, Relaxed);
+            tracing::warn!("PC renderer: Windows build {build} has GPU upload heaps only in Developer Mode, which is off ({why})");
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WindowsUpload {
     Supported,
@@ -190,10 +235,15 @@ fn visible(status: i32, bytes: u64) -> Result<u64, Refusal> {
     }
 }
 
-fn diagnostic(build: Option<u32>, windows: WindowsUpload, why: Refusal) -> String {
+/// What a card without such memory is told. `refused`: an older Windows was asked for it, and its Developer Mode is off.
+fn diagnostic(build: Option<u32>, refused: bool, windows: WindowsUpload, why: Refusal) -> String {
     let mut text = String::new();
-    if let Some(build @ ..26080) = build {
-        text.push_str(&format!("Windows build {build} is below the required build 26080 for native GPU upload heaps. "));
+    match build {
+        Some(build) if build < ITSELF && refused => text.push_str(&format!(
+            "Windows build {build} (before 11 24H2) has GPU upload heaps only in Developer Mode: turn it on in Windows Settings, For developers, with Resizable BAR on in the BIOS. "
+        )),
+        Some(build) if build < ITSELF => text.push_str(&format!("Windows build {build} is below build {ITSELF} (11 24H2), which has GPU upload heaps by itself. ")),
+        _ => {}
     }
     match windows {
         WindowsUpload::Missing => text.push_str("The device reports no GPU_UPLOAD support. "),
@@ -202,12 +252,12 @@ fn diagnostic(build: Option<u32>, windows: WindowsUpload, why: Refusal) -> Strin
         WindowsUpload::Supported => unreachable!(),
     }
     match why {
-        Refusal::OtherVendor => text.push_str("Check Resizable BAR in the firmware and the graphics driver."),
-        Refusal::NotRequested => text.push_str("NVIDIA CPU-visible VRAM was not requested. Check nvapi_cvv in settings.ini and any LARP_CVV override."),
-        Refusal::Driver(error) => text.push_str(&format!("nvapi_cvv is enabled but NVAPI is unavailable ({error}).")),
-        Refusal::Status(-104) => text.push_str("nvapi_cvv is enabled but the NVIDIA driver returned NVAPI_NOT_SUPPORTED (-104) for CPU-visible VRAM."),
-        Refusal::Status(code) => text.push_str(&format!("nvapi_cvv is enabled but NvAPI_D3D12_QueryCpuVisibleVidmem returned {code}.")),
-        Refusal::Small(bytes) => text.push_str(&format!("nvapi_cvv is enabled but NVIDIA reports only {} MiB visible (more than 256 MiB required). Check whether Resizable BAR is off in the firmware.", bytes >> 20)),
+        Refusal::OtherVendor => text.push_str("Check Resizable BAR in the BIOS and the graphics driver."),
+        Refusal::NotRequested => text.push_str("NVIDIA's driver was not asked for it (LARP_CVV=0)."),
+        Refusal::Driver(error) => text.push_str(&format!("NVIDIA's driver could not be asked for it ({error}).")),
+        Refusal::Status(-104) => text.push_str("NVIDIA's driver does not offer it either: NVAPI_NOT_SUPPORTED (-104)."),
+        Refusal::Status(code) => text.push_str(&format!("NVIDIA's driver does not offer it either: NvAPI_D3D12_QueryCpuVisibleVidmem returned {code}.")),
+        Refusal::Small(bytes) => text.push_str(&format!("NVIDIA's driver shows only {} MiB of the card's memory (more than 256 MiB required): Resizable BAR is off in the BIOS.", bytes >> 20)),
     }
     text.push_str(" You can continue in Classic.");
     text
@@ -280,19 +330,25 @@ impl Upload {
         match self {
             Self::Windows => "Windows GPU_UPLOAD".into(),
             Self::Nvidia((bytes, _)) => format!("NVIDIA CPU-visible VRAM ({} MiB)", bytes >> 20),
-            Self::Shared => "shared system memory (slower, LARP_PC_RENDER_SHARED=0 disables)".into(),
+            Self::Shared => "shared system memory (very slow, asked for with LARP_PC_RENDER_SHARED=1)".into(),
         }
     }
 }
 
-// Automatic L0 fallback from Ememas07/tequila (GPL-3.0-or-later). Both adapter probes use this policy.
+// L0 fallback from Ememas07/tequila (GPL-3.0-or-later). Both adapter probes use this policy. Players who got it unasked had 7 to 15 frames a second,
+// far less than in Classic, so it has to be asked for.
 fn shared_fallback_allowed(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 pub(crate) fn shared() -> bool {
     static SHARED: OnceLock<bool> = OnceLock::new();
     *SHARED.get_or_init(|| shared_fallback_allowed(std::env::var("LARP_PC_RENDER_SHARED").ok().as_deref()))
+}
+
+/// Whether NVIDIA's driver may be asked where Windows has none. It is, unless `LARP_CVV` says no: a card is not to be refused that would do.
+pub(crate) fn driver_allowed(value: Option<&str>) -> bool {
+    !is_off(value)
 }
 
 fn probe(windows: WindowsUpload, vendor: u32, asked: bool, query: impl FnOnce() -> Result<(u64, CreateHeap), Refusal>) -> Result<Upload, Refusal> {
@@ -313,9 +369,9 @@ fn upload(device: &ID3D12Device, vendor: u32, asked: bool) -> Result<Upload, Str
     match probe(windows, vendor, asked, || seen(device)) {
         Ok(method) => Ok(method),
         Err(why) => {
-            let why = diagnostic(windows_build(), windows, why);
+            let why = diagnostic(windows_build(), REFUSED.load(Relaxed), windows, why);
             if shared() {
-                tracing::warn!("PC renderer: {why} Falling back to slower shared system memory (LARP_PC_RENDER_SHARED=0 disables this)");
+                tracing::warn!("PC renderer: {why} Drawing out of shared system memory, which is very slow (LARP_PC_RENDER_SHARED=1)");
                 Ok(Upload::Shared)
             } else {
                 Err(why)
@@ -413,13 +469,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_fallback_defaults_on_and_opts_out() {
-        for value in [None, Some(""), Some("on"), Some("1")] {
-            assert!(shared_fallback_allowed(value));
+    fn shared_memory_has_to_be_asked_for() {
+        for value in [None, Some(""), Some("0"), Some(" off "), Some("FALSE"), Some("No"), Some("x")] {
+            assert!(!shared_fallback_allowed(value), "{value:?}");
         }
-        for off in ["0", " off ", "FALSE", "No"] {
-            assert!(!shared_fallback_allowed(Some(off)));
+        for on in ["1", " on ", "TRUE", "Yes"] {
+            assert!(shared_fallback_allowed(Some(on)), "{on:?}");
         }
+    }
+
+    #[test]
+    fn the_driver_is_asked_unless_the_player_says_no() {
+        assert!([None, Some(""), Some("1"), Some("on")].into_iter().all(driver_allowed));
+        assert!(!["0", " OFF ", "false", "no"].into_iter().any(|v| driver_allowed(Some(v))));
+    }
+
+    #[test]
+    fn only_a_windows_without_such_heaps_is_asked_for_them() {
+        assert!([19045, 22631, ITSELF - 1].iter().all(|&build| asks_windows(Some(build), false, None)));
+        assert!([Some(ITSELF), Some(26300), None].iter().all(|&build| !asks_windows(build, false, None)));
+        assert!(!asks_windows(Some(19045), true, None) && !asks_windows(Some(19045), false, Some("0")));
+        assert_eq!(format!("{ON_OLDER:?}"), "45DC51F3-767F-4588-B206-0BAA2B16FBAE");
+        assert!(!on_wine());
     }
 
     #[test]
@@ -481,24 +552,27 @@ mod tests {
 
     #[test]
     fn windows_build_and_nvapi_status_are_independent() {
-        let why = diagnostic(Some(19045), WindowsUpload::Missing, Refusal::Status(-104));
-        assert!(why.contains("Windows build 19045 is below the required build 26080"));
+        let of = |build, windows, why| diagnostic(build, false, windows, why);
+        let why = of(Some(19045), WindowsUpload::Missing, Refusal::Status(-104));
+        assert!(why.contains("Windows build 19045 is below build 26080"));
         assert!(why.contains("NVAPI_NOT_SUPPORTED (-104)") && why.contains("Classic"));
-        assert!(!why.contains("Resizable BAR") && !why.contains("nvapi_cvv = on"));
-        let off = diagnostic(Some(19045), WindowsUpload::Missing, Refusal::NotRequested);
-        assert!(off.contains("19045") && off.contains("not requested") && off.contains("LARP_CVV"));
+        assert!(!why.contains("Resizable BAR") && !why.contains("Developer Mode"));
+        let mode = diagnostic(Some(19045), true, WindowsUpload::Missing, Refusal::Status(-104));
+        assert!(mode.contains("Windows build 19045") && mode.contains("Developer Mode") && mode.contains("Resizable BAR"));
+        let off = of(Some(19045), WindowsUpload::Missing, Refusal::NotRequested);
+        assert!(off.contains("19045") && off.contains("not asked") && off.contains("LARP_CVV=0"));
         assert!(!off.contains("-104"));
         for build in [None, Some(26080), Some(26300)] {
-            let failed = diagnostic(build, WindowsUpload::QueryFailed(0x80070057_u32 as i32), Refusal::Status(-5));
+            let failed = of(build, WindowsUpload::QueryFailed(0x80070057_u32 as i32), Refusal::Status(-5));
             assert!(failed.contains("query failed") && failed.contains("0x80070057") && failed.contains("-5"));
-            assert!(!failed.contains("below") && !failed.contains("-104") && !failed.contains("nvapi_cvv = on"));
-            let little = diagnostic(build, WindowsUpload::Missing, Refusal::Small(LITTLE));
-            assert!(little.contains("256 MiB") && little.contains("firmware") && little.contains("Resizable BAR"));
-            assert!(!little.contains("query failed") && !little.contains("nvapi_cvv = on"));
+            assert!(!failed.contains("below") && !failed.contains("-104"));
+            let little = of(build, WindowsUpload::Missing, Refusal::Small(LITTLE));
+            assert!(little.contains("256 MiB") && little.contains("BIOS") && little.contains("Resizable BAR"));
+            assert!(!little.contains("query failed"));
         }
-        let other = diagnostic(Some(26100), WindowsUpload::Missing, Refusal::OtherVendor);
-        assert!(!other.contains("NVIDIA") && !other.contains("nvapi_cvv"));
-        let masked = diagnostic(None, WindowsUpload::Masked, Refusal::Driver("no entry point".into()));
+        let other = of(Some(26100), WindowsUpload::Missing, Refusal::OtherVendor);
+        assert!(!other.contains("NVIDIA") && !other.contains("LARP_CVV"));
+        let masked = of(None, WindowsUpload::Masked, Refusal::Driver("no entry point".into()));
         assert!(masked.contains("LARP_PC_RENDER_GPU_UPLOAD") && masked.contains("no entry point"));
         assert!(windows_build().is_some_and(|build| build > 0));
     }

@@ -1,12 +1,13 @@
 //! Memory of the card's that the processor writes in place, by NVIDIA's driver: for its cards of which Windows says they have none.
 //!
 //! Windows offers such heaps (`GPU_UPLOAD`) from Windows 11 24H2 on, and not for every card, however much of the card's memory the processor can
-//! reach. NVIDIA's driver makes them where Windows does not (`NvAPI_D3D12_CreateHeap2`), and says how much there is
-//! (`NvAPI_D3D12_QueryCpuVisibleVidmem`). It is asked if the player says so (`nvapi_cvv = on`), and only where Windows has none.
+//! reach. An older one, 10 included, has them for a program that asks before its first device, in Developer Mode only (`probe::ask_windows`).
+//! NVIDIA's driver makes them where Windows does not (`NvAPI_D3D12_CreateHeap2`), and says how much there is
+//! (`NvAPI_D3D12_QueryCpuVisibleVidmem`). It is asked where Windows has none, unless `LARP_CVV=0` says not to.
 //! With Resizable BAR off a card shows up to 256 MiB, which is not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
 //!
 //! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker), ordinary memory that the card reads over the bus
-//! stands in automatically (slower the more of it a frame reads). `LARP_PC_RENDER_SHARED=0` turns that fallback off (so the classic version draws instead).
+//! stands in only with `LARP_PC_RENDER_SHARED=1` (slower the more of it a frame reads: players had 7 to 15 a second). Otherwise the classic version draws.
 //! A heap that NVIDIA's driver refuses comes from ordinary memory as well. (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where
 //! it is what every such card gets.)
 //!
@@ -62,7 +63,7 @@ fn for_adapter(id: u64, makes: CreateHeap, selected: u64) -> Option<CreateHeap> 
 }
 
 pub(super) fn requested() -> bool {
-    ASKED.load(Relaxed)
+    ASKED.load(Relaxed) || probe::driver_allowed(std::env::var("LARP_CVV").ok().as_deref())
 }
 
 /// A provider of local heaps. Individual NVAPI requests may still fall back to L0.

@@ -54,7 +54,7 @@ mod preflight {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut other = Command::new(std::env::current_exe()?);
-        other.arg("native-card").env("LARP_CVV", if options.cvv { "1" } else { "0" }).env_remove("LARP_LOG_FILE").env_remove(card::ADAPTER_LUID)
+        other.arg("native-card").env("LARP_CVV", if options.cvv || card::driver_allowed(std::env::var("LARP_CVV").ok().as_deref()) { "1" } else { "0" }).env_remove("LARP_LOG_FILE").env_remove(card::ADAPTER_LUID)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
         if let Some(n) = options.adapter {
             other.env("LARP_ADAPTER", format!("#{n}"));
@@ -145,6 +145,7 @@ mod preflight {
 
     fn find() -> Result<Selected, String> {
         let mut refused = Vec::new();
+        card::ask_windows();
         let options = card::options("", std::env::var("LARP_CVV").ok().as_deref(), std::env::var("LARP_ADAPTER").ok().as_deref());
         for (adapter, said) in card::in_turn(options.adapter)? {
             let name = card::name_of(&said);
