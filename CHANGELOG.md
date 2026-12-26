@@ -41,6 +41,7 @@
 - **NR Passes** and **NR Color Tone** for DLSS 5 neural rendering (from Darner).
 
 ### Launcher
+- **Lists (resolution, aspect ratio, DLSS and the others) open in the look of the launcher,** no longer as a grey Windows list.
 - **Prepare Shaders works for the native version** (by Ememas07 in #52): prepare everything before you play.
 - **Import from Previous TEQUILA**, in PC Setup: brings your saves, settings, keys, mods and compatible shaders from another folder. It only copies, and backs up what is there first.
 - **NVIDIA shader cache:** the button works on Windows accounts that are not administrators.

@@ -1149,9 +1149,14 @@ input.range:hover::-webkit-slider-thumb {
   background-color: var(--track-hi);
 }
 
+/* Clicked, a field shows no more than its hairline; the ring is for the keyboard */
 .input:focus,
 .select-native:focus {
   outline: none;
+  box-shadow: 0 0 0 1px var(--line-strong);
+}
+
+.select-native:focus-visible:not([data-picking]) {
   box-shadow: 0 0 0 1px var(--accent), 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
 }
 

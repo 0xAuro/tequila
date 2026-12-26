@@ -8,6 +8,7 @@ import cinemaStageUrl from './assets/cinema-stage.jpg'
 import { version as packageVersion } from '../package.json'
 import { initLiquidGlass } from './liquid-glass'
 import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, watchDom } from './i18n'
+import { initPicker } from './picker/picker'
 import { playSignatureSplash } from './splash'
 import {
   advancedEngineFields,
@@ -105,6 +106,7 @@ import './tequila-ui.css'
 import './mods/mods.css'
 import { createModsPage } from './mods/mods'
 import './trophies/trophies.css'
+import './picker/picker.css'
 import { createTrophiesPage } from './trophies/trophies'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
@@ -1952,7 +1954,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       </div>`
   } else if (field.control === 'bias') {
     controlHtml = `
-      <input id="${id}" class="input" data-option="mipBias" list="bias-modes" spellcheck="false"
+      <input id="${id}" class="input" data-option="mipBias" data-suggest="bias-modes" autocomplete="off" spellcheck="false"
         value="${esc(val)}" placeholder="stable" aria-label="Mip bias mode or numeric offset">
       <datalist id="bias-modes">${field.choices?.map(([v]) => `<option value="${esc(v)}"></option>`).join('')}</datalist>`
   } else if (field.control === 'toggle') {
@@ -6053,6 +6055,7 @@ async function detectHardware(): Promise<void> {
 async function main(): Promise<void> {
   document.documentElement.dataset.gameRunning = 'false'
   watchDom()
+  initPicker()
   await setLanguage(readLanguagePreference()).catch(() => setLanguage('en'))
   mountShell()
   watchHeader()
