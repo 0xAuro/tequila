@@ -5,8 +5,8 @@
 **Your shaders are kept:** nothing is rebuilt or prepared again when you come from 0.7.1.
 
 ### Trophies
-- **The game's 54 trophies, on your PC.** A new **Trophies** page in the launcher shows the ones you have and how far you are with the others. Those worth 50 G or more have a golden cup of their own.
-- **A notice in the game** when you unlock one, in the colours of your theme and with its own sound. **Choose my sound…** on the page plays yours.
+- **The game's 54 trophies, on your PC.** A new **Trophies** page in the launcher shows the ones you have and how far you are with the others. Those worth 50 G or more have a golden cup and a sound of their own.
+- **A notice in the game** when you unlock one, in the colours of your theme with a soft sound. **Choose my sound…** on the page plays yours.
 - **Classic and native** share the same list. What your save already has is taken over at the first start, without a row of notices.
 - **Off by default:** turn on **Record trophies** on that page. It stays on your PC and has no link to an Xbox account.
 

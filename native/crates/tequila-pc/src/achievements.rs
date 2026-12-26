@@ -267,10 +267,10 @@ impl Listener {
         }
     }
 
-    /// Plays it.
-    fn sound(&self) -> impl FnOnce() + Send + 'static {
+    /// Plays it; `rich`: the one of the few worth most.
+    fn sound(&self, rich: bool) -> impl FnOnce() + Send + 'static {
         let (volume, own) = (self.notices.volume, self.sounds.clone());
-        move || sound::play(volume, &own.each_ref().map(PathBuf::as_path))
+        move || sound::play(rich, volume, &own.each_ref().map(PathBuf::as_path))
     }
 
     /// The game said something of one of them.
@@ -298,10 +298,10 @@ impl Listener {
             News::Got { all } => {
                 let worth = WORTH[number as usize - 1];
                 let (heading, unit) = (text("achievements.unlocked"), "G".to_owned());
-                show(Notice { heading: heading.clone(), name: name(), about: about(), worth: worth.to_string(), unit, rich: worth >= RICH }, self.sound());
+                show(Notice { heading: heading.clone(), name: name(), about: about(), worth: worth.to_string(), unit, rich: worth >= RICH }, self.sound(worth >= RICH));
                 if all {
                     let name = "King of Leonida".to_owned();
-                    show(Notice { heading, name, about: String::new(), worth: "100".into(), unit: "%".into(), rich: true }, self.sound());
+                    show(Notice { heading, name, about: String::new(), worth: "100".into(), unit: "%".into(), rich: true }, self.sound(true));
                 }
             }
             News::Step if self.notices.steps => {

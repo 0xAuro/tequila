@@ -233,7 +233,7 @@ fn run(inbox: &Inbox) {
         {
             active = Some(Instant::now() + HOLD);
             if next.chime && volume > 0 {
-                sound::play(volume, &overrides);
+                sound::play(next.tier.is_rare(), volume, &overrides);
             }
             queue.pop_front();
         }

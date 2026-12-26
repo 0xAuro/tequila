@@ -7,6 +7,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import trophyArt from '../assets/trophy.png'
 import goldArt from '../assets/trophy-gold.png'
 import trophySound from '../assets/trophy.wav?url'
+import goldSound from '../assets/trophy-gold.wav?url'
 import { getLanguage, t } from '../i18n'
 import catalog from './names.json'
 import strings from './strings.json'
@@ -50,6 +51,8 @@ type Filter = 'all' | 'unlocked' | 'locked'
 /** The game does not say how these are come by. */
 const SECRET = [46, 47, 48, 49]
 const PICKED = ['wav', 'mp3', 'ogg', 'flac', 'm4a', 'aac']
+/** How loud the game plays it (`LARP_ACHIEVEMENT_VOLUME`, 50 of 100). */
+const AS_IN_GAME = 0.5
 /** Seconds of the player's own sound that are kept. */
 const LONGEST = 6
 
@@ -104,6 +107,7 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
   let request = 0
   let busy = false
   let player: AudioContext | undefined
+  let ours: HTMLAudioElement | undefined
 
   const redraw = () => {
     if (host.visible()) host.redraw()
@@ -199,13 +203,25 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
 
   async function listen(): Promise<void> {
     if (!state?.ownSound) {
-      await new Audio(trophySound).play()
+      // Both of ours, one after the other.
+      ours?.pause()
+      const first = ours = new Audio(trophySound)
+      first.volume = AS_IN_GAME
+      first.addEventListener('ended', () => {
+        if (ours !== first) return
+        ours = new Audio(goldSound)
+        ours.volume = AS_IN_GAME
+        void ours.play()
+      })
+      await first.play()
       return
     }
     player ??= new AudioContext()
     const source = player.createBufferSource()
     source.buffer = await player.decodeAudioData(await invoke<ArrayBuffer>('trophy_sound', { config: host.config() }))
-    source.connect(player.destination)
+    const level = player.createGain()
+    level.gain.value = AS_IN_GAME
+    source.connect(level).connect(player.destination)
     source.start()
   }
 

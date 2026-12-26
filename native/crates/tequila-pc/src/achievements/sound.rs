@@ -1,17 +1,19 @@
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
 //! The sound of an unlocked trophy, and its playback by Windows on a thread of
-//! its own. Ours is `trophy.wav`: three plucked notes made for Tequila, the
+//! its own. Ours are `trophy.wav`, three soft notes made for Tequila, and
+//! `trophy-gold.wav`, one step more and a wider chord for the few worth most; the
 //! first as the cup lands. A player's own comes first: `<data>/achievement-sound.wav`
 //! (or `<data>/<title_id>/achievement-sound.wav`).
 
 use std::path::Path;
 
 /// 44.1 kHz, 16 bits, two channels.
-static OURS: &[u8] = include_bytes!("../../../../../crates/larp-hle/src/modules/achievements/trophy.wav");
+/// The second for the few worth most.
+static OURS: [&[u8]; 2] = [include_bytes!("../../../../../crates/larp-hle/src/modules/achievements/trophy.wav"), include_bytes!("../../../../../crates/larp-hle/src/modules/achievements/trophy-gold.wav")];
 const MAX_OVERRIDE_WAV_BYTES: usize = 4 * 1024 * 1024;
 
-fn ours(volume: u8) -> Vec<u8> {
-    let mut wav = OURS.to_vec();
+fn ours(rich: bool, volume: u8) -> Vec<u8> {
+    let mut wav = OURS[rich as usize].to_vec();
     scale_pcm16_wav_in_place(&mut wav, volume);
     wav
 }
@@ -150,14 +152,14 @@ fn scale_pcm16_wav_in_place(wav: &mut [u8], volume: u8) {
 }
 
 /// Plays the player's sound, or ours. Not for the game's thread: it reads files.
-pub fn play(volume: u8, override_paths: &[&Path]) {
+pub fn play(rich: bool, volume: u8, override_paths: &[&Path]) {
     if volume == 0 {
         return;
     }
     let wav = override_paths
         .iter()
         .find_map(|p| load_override_wav(p, volume))
-        .unwrap_or_else(|| ours(volume));
+        .unwrap_or_else(|| ours(rich, volume));
     play_wav_memory(wav);
 }
 
@@ -195,12 +197,14 @@ mod tests {
 
     #[test]
     fn our_sound_is_whole_and_as_loud_as_asked() {
-        assert!(validate_wav_bounds(OURS) && OURS.len() < MAX_OVERRIDE_WAV_BYTES);
+        assert!(OURS.iter().all(|wav| validate_wav_bounds(wav) && wav.len() < MAX_OVERRIDE_WAV_BYTES));
         let peak = |wav: &[u8]| wav[44..].chunks_exact(2).map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])).abs()).max().unwrap();
-        let [none, half, all] = [0, 50, 100].map(|volume| peak(&ours(volume)));
-        assert_eq!(none, 0);
-        assert!(all > 8000 && all < 32767, "{all}");
-        assert!((2 * half - all).abs() <= 2, "{half} {all}");
+        for rich in [false, true] {
+            let [none, half, all] = [0, 50, 100].map(|volume| peak(&ours(rich, volume)));
+            assert_eq!(none, 0);
+            assert!(all > 8000 && all < 32767, "{all}");
+            assert!((2 * half - all).abs() <= 2, "{half} {all}");
+        }
     }
 
     #[test]
