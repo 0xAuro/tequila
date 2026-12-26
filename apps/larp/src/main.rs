@@ -334,6 +334,7 @@ enum Command {
     },
     /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`)
     /// using the exact same host device limits and cache key as `larp run`.
+    /// With `--native`, prepares the native PC version's shaders and pipelines instead.
     PrepareShaders {
         paths: Vec<PathBuf>,
         /// Also warm host D3D12 pipelines for each translated shader (alias for full).
@@ -346,6 +347,9 @@ enum Command {
         /// capped at 24 (8 on AMD). Low memory can reduce concurrency.
         #[arg(long)]
         jobs: Option<usize>,
+        /// Prepare the native PC version's shaders and pipelines instead of classic.
+        #[arg(long, conflicts_with_all = ["pipelines", "prepare_mode"])]
+        native: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -521,10 +525,19 @@ fn main() -> Result<()> {
             pipelines,
             prepare_mode,
             jobs,
+            native,
         } => {
             use translate::PrepareMode;
             // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
+            if native
+                || (!pipelines
+                    && prepare_mode.is_none()
+                    && std::env::var("LARP_ENGINE")
+                        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("native")))
+            {
+                return native::prepare_shaders(&paths, jobs);
+            }
             let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
             translate::prepare_shaders(paths, mode, jobs)
         }
@@ -625,6 +638,16 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+
+    #[test]
+    fn prepare_shaders_accepts_native_flag() {
+        let cli = Cli::try_parse_from(["tequila", "prepare-shaders", "C:/game", "--native"]).unwrap();
+        assert!(matches!(cli.command, Command::PrepareShaders { native: true, .. }));
+        assert!(Cli::try_parse_from(["tequila", "prepare-shaders", "--native", "--pipelines"]).is_err());
+        assert!(Cli::try_parse_from(["tequila", "prepare-shaders", "--native", "--prepare-mode", "balanced"]).is_err());
+        let classic = Cli::try_parse_from(["tequila", "prepare-shaders"]).unwrap();
+        assert!(matches!(classic.command, Command::PrepareShaders { native: false, .. }));
     }
 }
 

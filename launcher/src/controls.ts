@@ -89,7 +89,7 @@ export const nativeNotes: Record<string, string> = {
   quadPrewarm: noNativeEffect,
   rainBarriers: noNativeEffect,
   shaderReplace: noNativeEffect,
-  prepareMode: 'For the classic engine. The native one prepares itself before play.',
+  prepareMode: 'Classic only. Native builds its own pipelines with Prepare Shaders or before play.',
   // settings.ini
   rr_mode: noNativeEffect,
 }

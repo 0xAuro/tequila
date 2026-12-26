@@ -272,8 +272,11 @@ export interface Bindings {
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
-  /** Lines the game's own menus write (Walk, WalkScale, Horn, ...): sent back as they came. */
+  /** Unmanaged game and third-party settings preserved across saves. */
   others: [string, string][]
+  extraLines?: string[]
+  extraKeys?: Record<string, string[]>
+  warnings?: string[]
 }
 
 export interface BindingsPayload {

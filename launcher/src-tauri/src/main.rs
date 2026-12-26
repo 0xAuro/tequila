@@ -212,7 +212,7 @@ fn load_bindings(
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
     let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::load(&target))
+    reply(bindings::load(&target, config::third_party_bindings()))
 }
 
 #[tauri::command(async)]

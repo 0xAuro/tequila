@@ -15,6 +15,12 @@ pub const ENGINE_NATIVE: &str = "native";
 pub const ENGINE_CLASSIC: &str = "classic";
 /// What new profiles, and those from before the choice, start with.
 pub const DEFAULT_ENGINE: &str = ENGINE_CLASSIC;
+
+/// LARP_BINDINGS_COMPAT=0 restores strict parsing without changing the player's bindings.
+pub fn third_party_bindings() -> bool {
+    !env::var("LARP_BINDINGS_COMPAT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// What DLSS Frame Generation is told of the camera, in the words `LARP_FG_CAMERA` takes: the game's own, or one that
 /// never moves. Both engines read it while they run: no shader is made again for it.
 pub const FG_CAMERA_REAL: &str = "real";
