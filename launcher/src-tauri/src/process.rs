@@ -144,7 +144,18 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 fn ps_single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    // PowerShell also ends a '...' string at the typographic quotes, which are
+    // legal in Windows folder names. Doubling any of them keeps it literal.
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 fn clear_embed_files(dir: &Path) {
@@ -1808,10 +1819,25 @@ mod tests {
         assert_eq!(caller_dxcache(|name| (name == "LOCALAPPDATA").then(Default::default)), None);
     }
 
+    #[test]
+    fn powershell_quoting_doubles_every_quote_that_ends_a_string() {
+        assert_eq!(ps_single_quote("plain $x"), "'plain $x'");
+        assert_eq!(
+            ps_single_quote("a'b\u{2018}c\u{2019}d\u{201a}e\u{201b}f"),
+            "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201a}\u{201a}e\u{201b}\u{201b}f'"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn nvprofile_arguments_survive_windows_powershell_parsing_without_elevation() {
-        let root = Path::new(r"C:\User A's games\$test");
+        for root in ["C:\\User A's games\\$test", "C:\\O\u{2019}Connor \u{2018}\u{201a}\u{201b}; exit 7 #\\$test"] {
+            check_nvprofile_arguments(Path::new(root));
+        }
+    }
+
+    #[cfg(windows)]
+    fn check_nvprofile_arguments(root: &Path) {
         let cache = root.join("larp").join("dxcache");
         let script = nvprofile_script(&root.join("tequila.exe"), root, Some(&cache));
         // Exercise powershell.exe's real -Command quoting, replacing the launch

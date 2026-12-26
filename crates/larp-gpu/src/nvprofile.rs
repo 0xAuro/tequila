@@ -476,7 +476,25 @@ fn check_fixed_drive(drive: char) -> Result<(), String> {
     Ok(())
 }
 
-fn prepare_dxcache_dir(path: &Path) -> Result<String, String> {
+/// An `explicit` directory comes from the caller's profile while this process may
+/// be elevated: use it only if it exists, and never create anything there. Links
+/// are resolved (AppData may be redirected) and the checks apply to the target.
+fn prepare_dxcache_dir(path: &Path, explicit: bool) -> Result<String, String> {
+    if explicit {
+        if !path.is_absolute() {
+            return Err(format!("DXCache directory {} is not absolute", path.display()));
+        }
+        let real = std::fs::canonicalize(path)
+            .map_err(|e| format!("DXCache directory {} must already exist: {e}", path.display()))?;
+        if !real.is_dir() {
+            return Err(format!("DXCache directory {} is not a folder", path.display()));
+        }
+        let real = real.to_str().ok_or("resolved DXCache directory path is not valid Unicode")?;
+        let (normalized, drive) = normalize_dxcache_dir(real)?;
+        ensure_outside_repo(Path::new(&normalized))?;
+        check_fixed_drive(drive)?;
+        return Ok(normalized);
+    }
     let abs = std::path::absolute(path).map_err(|e| format!("resolving DXCache directory {}: {e}", path.display()))?;
     let abs = abs.to_str().ok_or("resolved DXCache directory path is not valid Unicode")?;
     let (normalized, drive) = normalize_dxcache_dir(abs)?;
@@ -597,7 +615,7 @@ fn write(api: &Api, dxcache_override: Option<PathBuf>) -> Result<Done, Refused> 
 
     let explicit = dxcache_override.is_some();
     let dxcache = match dxcache_dir(dxcache_override, |name| std::env::var_os(name)) {
-        Some(dir) => match prepare_dxcache_dir(&dir) {
+        Some(dir) => match prepare_dxcache_dir(&dir, explicit) {
             Ok(normalized) => Some(normalized),
             Err(why) if explicit => return Err(why.into()),
             Err(why) => {
@@ -917,5 +935,33 @@ mod tests {
     fn ensure_outside_repo_rejects_worktree_path() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("dxcache");
         assert!(ensure_outside_repo(&inside).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_dxcache_dir_is_resolved_but_never_created() {
+        let root = std::env::temp_dir().join(format!("larp-dxcache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let missing = root.join("missing");
+        assert!(prepare_dxcache_dir(&missing, true).is_err());
+        assert!(!root.exists());
+        assert!(prepare_dxcache_dir(Path::new("relative"), true).is_err());
+
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(prepare_dxcache_dir(&file, true).is_err());
+        let expected = prepare_dxcache_dir(&real, true).unwrap();
+        assert!(!expected.starts_with(r"\\"));
+
+        // A redirected folder keeps working: the driver gets the real target.
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(prepare_dxcache_dir(&link, true).unwrap(), expected);
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

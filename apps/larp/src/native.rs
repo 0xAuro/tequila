@@ -54,7 +54,7 @@ mod preflight {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut other = Command::new(std::env::current_exe()?);
-        other.arg("native-card").env("LARP_CVV", if options.cvv { "1" } else { "0" }).env_remove("LARP_LOG_FILE")
+        other.arg("native-card").env("LARP_CVV", if options.cvv { "1" } else { "0" }).env_remove("LARP_LOG_FILE").env_remove(card::ADAPTER_LUID)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
         if let Some(n) = options.adapter {
             other.env("LARP_ADAPTER", format!("#{n}"));

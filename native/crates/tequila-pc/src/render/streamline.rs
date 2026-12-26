@@ -341,8 +341,8 @@ const ENOUGH: u32 = 60;
 
 /// So many starts one after the other that did not come to [`ENOUGH`] presents, and the next one does without.
 const EARLY: u32 = 2;
-/// The same for its first generated pictures. (Once is enough: whoever comes to them has waited for the world to load, and would again.)
-const EARLY_PICTURES: u32 = 1;
+/// The same for its first generated pictures. (Not after one: a game that is ended there by hand, or falls for another reason, is no failure of it.)
+const EARLY_PICTURES: u32 = 2;
 
 /// Counted on disk before a step and struck out after it went well, so that a step the process does not survive is known the next time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1401,21 +1401,21 @@ mod tests {
     }
 
     #[test]
-    fn an_end_at_its_first_pictures_or_two_before_them_are_enough() {
+    fn two_ends_at_its_first_pictures_or_before_them_are_enough() {
         assert_eq!(Tries::read("1 2\n"), Tries { starts: 1, pictures: 2 });
         assert_eq!([Tries::read(""), Tries::read("x")], [Tries::default(); 2]);
-        assert!(!Tries { starts: 1, pictures: 0 }.too_many());
-        assert!(Tries { starts: 2, pictures: 0 }.too_many() && Tries { starts: 0, pictures: 1 }.too_many());
+        assert!(!Tries { starts: 1, pictures: 1 }.too_many());
+        assert!(Tries { starts: 2, pictures: 0 }.too_many() && Tries { starts: 0, pictures: 2 }.too_many());
         // The player's own end is none, and what is on disk says so.
         let folder = std::env::temp_dir().join(format!("tequila-streamline-tries-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         remembers_in(&folder);
         let kept = || Tries::read(&std::fs::read_to_string(folder.join("streamline-tries.txt")).unwrap());
-        tries(|t| (t.starts, t.pictures) = (1, 1));
+        tries(|t| (t.starts, t.pictures) = (1, 2));
         assert!(kept().too_many());
         // A start without it, ended well: what its pictures did is still known, whatever else went wrong is not held against it.
         ended(false);
-        assert_eq!(kept(), Tries { starts: 0, pictures: 1 });
+        assert_eq!(kept(), Tries { starts: 0, pictures: 2 });
         assert!(kept().too_many());
         ended(true);
         assert_eq!(kept(), Tries::default());
@@ -1423,13 +1423,13 @@ mod tests {
         picked();
         assert_eq!(kept(), Tries::default());
         // Normal presents clear the load marker independently of the first successful generated pictures.
-        tries(|t| (t.starts, t.pictures) = (1, 1));
+        tries(|t| (t.starts, t.pictures) = (1, 2));
         for _ in 1..ENOUGH {
             presented(false);
         }
-        assert_eq!(kept(), Tries { starts: 1, pictures: 1 });
+        assert_eq!(kept(), Tries { starts: 1, pictures: 2 });
         presented(false);
-        assert_eq!(kept(), Tries { starts: 0, pictures: 1 });
+        assert_eq!(kept(), Tries { starts: 0, pictures: 2 });
         for _ in 1..ENOUGH {
             presented(true);
         }

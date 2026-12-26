@@ -344,17 +344,18 @@ fn parse_file(text: &str, compat: bool) -> Result<Bindings> {
             b.extra_lines.push(raw.to_owned());
             continue;
         }
+        // Tequila writes no sections, so each one belongs to another tool: its
+        // keys stay there untouched, even if they are named like ours.
+        if in_section {
+            b.extra_lines.push(raw.to_owned());
+            continue;
+        }
         let (lhs, rhs) = raw.split_once('=').unwrap();
         let key = lhs.trim();
         let val = rhs.split(['#', ';']).next().unwrap_or("").trim();
         let action = canonical_action(key);
         let valid = match key.to_ascii_lowercase().as_str() {
-            "enabled" => {
-                if in_section {
-                    b.extra_lines.push(raw.to_owned());
-                }
-                continue;
-            }
+            "enabled" => continue,
             "sensitivity" => val.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v <= 5.0).map(|v| b.sensitivity = v),
             "aimsensitivity" => val.parse::<f32>().ok().filter(|v| (0.00005..=0.05).contains(v)).map(|v| b.aim_sensitivity = v),
             "nativeaim" => parse_flag(val).map(|v| b.native_aim = v),
@@ -373,8 +374,8 @@ fn parse_file(text: &str, compat: bool) -> Result<Bindings> {
                 }
                 if action.is_none() {
                     ensure!(compat, "bindings.ini line {line_no}: unknown binding '{key}'");
-                    // Section markers and their entries stay together and follow all launcher controls.
-                    if in_section || raw.contains([';', '#']) || key.is_empty() {
+                    // Lines kept verbatim follow all launcher controls.
+                    if raw.contains([';', '#']) || key.is_empty() {
                         b.extra_lines.push(raw.to_owned());
                     } else {
                         b.others.push((key.to_owned(), val.to_owned()));
@@ -609,6 +610,21 @@ mod tests {
     }
 
     #[test]
+    fn foreign_section_keys_never_replace_tequilas_own() {
+        let own = "Sensitivity = 2\nNativeAim = 0\nMoveUp = W\nA = Space\n";
+        let section = "[Mod]\nEnabled = 0\nSensitivity = 99\nNativeAim = 1\nMoveUp = Up\nA = nonsense\nFocus = 3 ; note\n";
+        let expected = parse(own).unwrap();
+        let b = parse(&format!("{own}{section}")).unwrap();
+        assert!(b.warnings.is_empty());
+        assert_eq!(b.extra_lines, section.lines().collect::<Vec<_>>());
+        let without_section = Bindings { extra_lines: expected.extra_lines.clone(), ..b.clone() };
+        assert_eq!(without_section, expected);
+        let saved = format_ini(&b);
+        assert!(saved.ends_with(section));
+        assert_eq!(parse(&saved).unwrap(), b);
+    }
+
+    #[test]
     fn default_bindings_roundtrip_and_preserve_rockstar_pc_defaults() {
         let def = Bindings::default();
         let text = format_ini(&def);
@@ -652,6 +668,7 @@ mod tests {
             "# comment",
             "Sensitivity = 0.14",
             "MoveUp = W",
+            "MoveDown = S, UnknownToken",
             "A = Space, Enter",
             "; semicolon comment",
             "[TrueKeys]",
@@ -663,7 +680,6 @@ mod tests {
         lines.push("INPUT_SELECT_NEXT_WEAPON = WheelDown @ INPUT_JUMP");
         lines.push("INPUT_VEH_ACCELERATE = none, W");
         lines.push("BadTokenLine = W, WheelDown @ INPUT_JUMP");
-        lines.push("MoveDown = S, UnknownToken");
         let text = lines.join("\n");
         let parsed = parse(&text).expect("TrueKeys-style bindings.ini must parse");
         assert_eq!(parsed.keys["MoveUp"], vec!["W"]);

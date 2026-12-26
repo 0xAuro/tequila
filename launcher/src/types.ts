@@ -389,14 +389,6 @@ export interface TequilaInstallPreview {
   detectedOptionsSummary: string
 }
 
-export interface AutoShaderImportReport {
-  imported: boolean
-  filesCopied: number
-  bytesCopied: number
-  source: string | null
-  summary: string
-}
-
 export interface TequilaImportReport {
   filesCopied: number
   backupPath: string

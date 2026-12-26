@@ -7,30 +7,16 @@
 //!
 //! What was put right:
 //! * the sorting of tiles for projected decals, translated: with waves of 32 a tile of two objects, one in its upper and one in its lower half,
-//!   was taken for one, and whole squares of 8 by 8 pixels lost their stains. Ours; its source is beside it in `shaders/programs`;
+//!   was taken for one, and whole squares of 8 by 8 pixels lost their stains. Ours; its source is beside it in `shaders/programs`.
 //!
-//! and these, from `shaders/replace` (all from VODKA 0.9.0 and 0.9.1, GPL-3.0-or-later):
-//! * the shadows of local lights (VODKA #1601, adapted from hodenbaer #2460), five programs: a tile's entry in the atlas and its flags reached half of the tile's pixels by luck;
-//! * their two filters (Zedjones, VODKA #4057): the sum of nine values, where their mean was meant, does not fit the atlas's byte.
+//! Darner has seven more here: the five shadows of local lights (VODKA #2460) and their two filters (VODKA #4057). Tequila's packs have those
+//! already, in versions of its own that are faster, so they stay out.
 //!
-//! Note: `f0c91b4d2578f5bf` (VODKA #4684 material masks) is intentionally excluded here because Tequila's `shaders/replace/f0c91b4d2578f5bf.compute.hlsl`
-//! already includes VODKA #4684 and uses Tequila's own `.tsrvs` slot layout (`t4=Texture2D`, `t17=Buffer`, vs Darner's swapped layout).
-//!
-//! They are made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -DDARNER_VIEW_HEAP_SIZE=1000000u -I shaders/replace`
-//! from `shaders/replace/<hash>.compute.hlsl`, those with `.tabled` with `-DDARNER_PACK_TABLES` too, as `crates/darner-pack/build.rs` makes them.
+//! It is made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug shaders/programs/<hash>.compute.hlsl`.
 use super::desc::Stage;
 
 /// Compute programs by hash, each in the forms a pack may have it in.
-static RENEWED: [(u64, &[&[u8]]); 8] = [
-    (0x002e_93a6_cc2a_a355, &[include_bytes!("../../shaders/programs/002e93a6cc2aa355.dxil")]),
-    (0x07c9_3bfb_77fe_cebb, &[include_bytes!("../../shaders/programs/07c93bfb77fecebb.dxil")]),
-    (0x0e64_f14f_ae06_0d04, &[include_bytes!("../../shaders/programs/0e64f14fae060d04.dxil")]),
-    (0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")]),
-    (0x96cc_b14e_f981_fd85, &[include_bytes!("../../shaders/programs/96ccb14ef981fd85.dxil")]),
-    (0xdbdb_f362_9872_7135, &[include_bytes!("../../shaders/programs/dbdbf36298727135.dxil")]),
-    (0xb1eb_5db3_61c1_0621, &[include_bytes!("../../shaders/programs/b1eb5db361c10621.tabled.dxil"), include_bytes!("../../shaders/programs/b1eb5db361c10621.dxil")]),
-    (0xc078_2359_1d4c_66c0, &[include_bytes!("../../shaders/programs/c07823591d4c66c0.tabled.dxil"), include_bytes!("../../shaders/programs/c07823591d4c66c0.dxil")]),
-];
+static RENEWED: [(u64, &[&[u8]]); 1] = [(0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")])];
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
@@ -101,20 +87,6 @@ mod tests {
                 assert_eq!(of(hash, Stage::Compute, form).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
             }
             assert!(of(hash, Stage::Pixel, forms[0]).is_none());
-        }
-    }
-
-    /// The shadows of local lights trace. In a pack for a card without rays that program does not, and stays, though it may bind the same.
-    #[test]
-    fn a_program_that_traces_takes_no_place_of_one_that_does_not() {
-        let tracing: Vec<_> = RENEWED.iter().filter(|(_, forms)| traces(forms[0])).collect();
-        assert_eq!(tracing.len(), 5);
-        for (hash, forms) in tracing {
-            let mut without = forms[0].to_vec();
-            let wants = part(&without, b"SFI0").unwrap().as_ptr() as usize - without.as_ptr() as usize;
-            without[wants + 2] &= !0x10;
-            assert!(!traces(&without) && declared(&without) == declared(forms[0]));
-            assert!(of(*hash, Stage::Compute, &without).is_none() && of(*hash, Stage::Compute, forms[0]).is_some(), "{hash:016x}");
         }
     }
 

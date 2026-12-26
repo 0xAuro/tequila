@@ -997,7 +997,10 @@ impl Views {
                     if self.of(place) != place {
                         if self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&place) {
                             // Programs find the slot by its number too. So it keeps its texture until it is emptied, when no list reads it ([`Self::vacate`]).
-                            self.vacant.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), place));
+                            // (It may stand there from an earlier time it borrowed: lists have read it since.)
+                            let mut vacant = self.vacant.lock().unwrap_or_else(|e| e.into_inner());
+                            vacant.retain(|&(_, other)| other != place);
+                            vacant.push_back((self.frame.load(Relaxed), place));
                         } else {
                             self.turn(place, None);
                         }

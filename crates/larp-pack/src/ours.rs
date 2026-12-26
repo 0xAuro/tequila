@@ -121,8 +121,9 @@ pub(crate) fn raw(hash: u64) -> Option<Ours> {
     own.allowed().then_some(own)
 }
 
-/// A digest of each of ours, with what it binds and its raw version, by the program it stands for.
-pub(crate) fn digests() -> BTreeMap<u64, [u8; 32]> {
+/// A digest of each of ours, with what it binds and its raw version, by the program it stands for. `no_rays`: with the version for a card without rays,
+/// which no other's pack holds.
+pub(crate) fn digests(no_rays: bool) -> BTreeMap<u64, [u8; 32]> {
     let mut all = BTreeMap::<u64, blake3::Hasher>::new();
     let mut part = |hash: u64, b: &[u8]| {
         all.entry(hash).or_default().update(&(b.len() as u64).to_le_bytes()).update(b);
@@ -130,7 +131,7 @@ pub(crate) fn digests() -> BTreeMap<u64, [u8; 32]> {
     for o in OURS {
         part(o.hash, o.stage.as_bytes());
         part(o.hash, o.code);
-        if let Some(code) = o.no_rays {
+        if let Some(code) = o.no_rays.filter(|_| no_rays) {
             part(o.hash, code);
         }
         [o.views, o.interface, o.cbvs, o.srvs, o.tsrvs, o.tuavs].into_iter().for_each(|t| part(o.hash, t.unwrap_or_default().as_bytes()));

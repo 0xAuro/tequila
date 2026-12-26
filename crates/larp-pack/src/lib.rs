@@ -181,6 +181,18 @@ pub fn identity(card: Card) -> [u8; 32] {
     *blake3::hash(recipe(card).as_bytes()).as_bytes()
 }
 
+/// This crate, as far as a pack comes from it.
+const MAKER: [&str; 4] = [include_str!("lib.rs"), include_str!("bindings.rs"), include_str!("handed.rs"), include_str!("ours.rs")];
+/// The version of it (0.7.1's) that makes the same packs for every card with rays: a player who has one of those keeps it, which saves the half hour
+/// of the pipelines behind it. When what this crate makes changes for those cards, [`MAKER`] takes its place (or a copy of what it is then), and a
+/// change that leaves the packs as they are only needs `the_maker_makes_what_it_made`'s word.
+const MADE_AS: [&str; 4] = [
+    include_str!("../made-as/lib.rs.txt"),
+    include_str!("../made-as/bindings.rs.txt"),
+    include_str!("../made-as/handed.rs.txt"),
+    include_str!("../made-as/ours.rs.txt"),
+];
+
 /// What the programs of a pack come from but the game's files. The first line is of all of them: the card, the translator, its switches (`LARP_*`
 /// in the environment) and this crate. Then one of each program of ours: the program it stands for, and a digest of it. Kept beside a pack, it
 /// tells the next maker what of that pack is as it would make it ([`Before`]).
@@ -193,9 +205,9 @@ pub fn recipe(card: Card) -> String {
     part(card.to_string().as_bytes());
     larp_shader::sources().iter().for_each(|s| part(s.as_bytes()));
     part(&emit::settings_hash(&emit::effective_settings()));
-    [include_str!("lib.rs"), include_str!("bindings.rs"), include_str!("handed.rs"), include_str!("ours.rs")].iter().for_each(|s| part(s.as_bytes()));
+    if card.no_rays { MAKER } else { MADE_AS }.iter().for_each(|s| part(s.as_bytes()));
     let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
-    let ours = ours::digests().iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
+    let ours = ours::digests(card.no_rays).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
     format!("all {}{ours}", all.finalize().to_hex())
 }
 
@@ -858,6 +870,22 @@ mod tests {
         assert_eq!("matrox-32".parse::<Card>(), Err(()));
         assert_eq!((CARD.to_string().as_str(), "amd-64+rdna2+wine".parse()), ("nvidia-32+half", Ok(Card { amd: true, lanes: 64, rdna2: true, wine: true, ..Card::default() })));
         assert_eq!(["nvidia-32+", "nvidia-32+quarter"].map(str::parse::<Card>), [Err(()); 2]);
+    }
+
+    /// A pack of 0.7.1 is used on: the pack this makes for a card with rays was compared with it, byte for byte. Whoever changes a file of [`MAKER`]
+    /// compares again (`make-pack --against`), then either writes the new word here or makes [`MADE_AS`] the new files.
+    #[test]
+    fn the_maker_makes_what_it_made() {
+        let word = |files: &[&str]| {
+            let mut all = blake3::Hasher::new();
+            // (Without this test's own word.)
+            files.iter().flat_map(|f| f.lines()).filter(|l| !l.contains("LOOKED_AT: &str")).for_each(|l| _ = all.update(l.as_bytes()).update(b"\n"));
+            all.finalize().to_hex()[..16].to_owned()
+        };
+        const LOOKED_AT: &str = "fbf6a12f4ce2cf3e";
+        assert_eq!(word(&MAKER), LOOKED_AT);
+        // A card without rays has packs of its own.
+        assert_ne!(identity(CARD), identity(Card { no_rays: true, ..CARD }));
     }
 
     /// A mesh program and a pixel program with the same nine components between them. `half`: whether four of them have 16 bits.

@@ -98,7 +98,6 @@ import type {
   TequilaImportOptions,
   TequilaImportReport as BaseTequilaImportReport,
   TequilaInstallPreview,
-  AutoShaderImportReport,
   SupportBundle,
 } from './types'
 import './theme.css'
@@ -6343,19 +6342,6 @@ async function main(): Promise<void> {
   window.setTimeout(() => {
     whenIdle('update', () => void checkForUpdates(false))
   }, 1200)
-  window.setTimeout(() => {
-    whenIdle('auto-shaders', () => {
-      void invoke<AutoShaderImportReport>('auto_import_shaders', { config })
-        .then(report => {
-          if (report.imported) {
-            setNotice(`Automatically imported compatible shaders (${report.summary}) from previous TEQUILA install.`)
-            void refreshReady()
-            if (tab === 'Setup') void refreshSetup()
-          }
-        })
-        .catch(error => setNotice("Could not import compatible shaders. " + String(error), true))
-    })
-  }, 600)
 
   // First start: open PC Setup once so new users see the recommended fixes.
   let setupSeen = true

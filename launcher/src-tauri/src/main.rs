@@ -566,27 +566,6 @@ async fn inspect_tequila_install(
 }
 
 #[tauri::command]
-async fn auto_import_shaders(
-    state: State<'_, Launcher>,
-    config: Config,
-) -> Reply<migrate::AutoShaderImportReport> {
-    let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        if std::env::var("LARP_PC_AUTO_IMPORT_SHADERS").is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "no" | "false" | "off")) {
-            return Ok(Default::default());
-        }
-        // Don't start copying over a running game, an update or manual import.
-        let Ok(_operation) = state.operations.try_lock() else { return Ok(Default::default()) };
-        if state.runner.busy() || native::running() {
-            return Ok(Default::default());
-        }
-        reply(migrate::auto_import_compatible_shaders(&state.base, launcher_folder().as_deref(), &config))
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
 async fn import_from_tequila(
     state: State<'_, Launcher>,
     config: Config,
@@ -848,7 +827,6 @@ fn main() {
             open_saves_folder,
             inspect_tequila_install,
             import_from_tequila,
-            auto_import_shaders,
             inspect_vodka_profile,
             import_from_vodka,
             mods::list_mods,

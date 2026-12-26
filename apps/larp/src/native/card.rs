@@ -94,7 +94,7 @@ pub(crate) fn named(cards: &[(IDXGIAdapter1, DXGI_ADAPTER_DESC1)]) -> Vec<(Strin
 }
 
 pub(crate) fn name_of(said: &DXGI_ADAPTER_DESC1) -> String {
-    String::from_utf16_lossy(&said.Description).trim_end_matches('\0').to_owned()
+    String::from_utf16_lossy(&said.Description).trim_end_matches('\0').trim().to_owned()
 }
 
 /// Keep the menu's numbering in DXGI order. A preference is a first try, while

@@ -1113,7 +1113,9 @@ pub(crate) unsafe fn playing(base: usize) -> bool {
 }
 
 // LMB v0.9.0 mousehook::pause_state_at (GPL-3.0-or-later). A normal
-// pause must not impose a loading cap. In gameplay only read image globals.
+// pause must not impose a loading cap. Only the image's own flags are read:
+// this is asked on the renderer's thread, while the game may be making or
+// ending the tables of its menus.
 fn loading_screen(frontend: bool, system_pause: bool, player: bool, paused: impl FnOnce() -> bool) -> bool {
     (frontend || system_pause || !player) && !paused()
 }
@@ -1125,10 +1127,8 @@ pub(crate) unsafe fn loading(base: usize) -> bool {
     unsafe {
         let flag = |rva| ((base + rva) as *const u8).read_volatile() != 0;
         let player = ((base + LOCAL_PLAYER) as *const u64).read_volatile() != 0;
-        loading_screen(flag(UI_FRONTEND_ACTIVE), flag(SYS_PAUSE), player, || {
-            flag(USER_PAUSE) || flag(MENU_PAUSE)
-                || hud_table(base).is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, HUD_PAUSE_MENU))
-        })
+        // (The game stopped by itself in the world, as behind its map: no loading screen either.)
+        loading_screen(flag(UI_FRONTEND_ACTIVE), flag(SYS_PAUSE) && !player, player, || flag(USER_PAUSE) || flag(MENU_PAUSE))
     }
 }
 

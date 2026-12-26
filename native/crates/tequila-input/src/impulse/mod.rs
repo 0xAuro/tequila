@@ -329,30 +329,30 @@ impl Config {
     fn with_gain(gain: f32) -> Self {
         Self {
             gain,
-            brake_gain: 0.08,
+            brake_gain: 0.14,
             abs_freq_hz: 15.0,
             abs_min_brake: 0.55,
-            abs_gain: 0.16,
+            abs_gain: 0.25,
             abs_min_decel: 3.0,
             abs_min_slip_deg: 6.0,
             launch_min_throttle: 0.75,
-            launch_gain: 0.25,
+            launch_gain: 0.45,
             launch_min_speed: 1.0,
             launch_max_speed: 22.0,
             drift_min_angle: 8.0,
-            drift_gain: 0.30,
+            drift_gain: 0.55,
             // About 29 km/h: below it a slow vehicle that steers by its rear
             // wheels (a forklift) slides sideways at its centre in every turn.
             drift_min_speed: 8.0,
-            wheel_drive_gain: 0.30,
-            wheel_side_gain: 0.22,
-            wheel_abs_gain: 0.22,
-            shift_gain: 0.16,
-            damage_gain: 0.14,
-            impact_gain: 0.35,
-            landing_gain: 0.32,
-            motor_floor: 0.05,
-            max_trigger: 0.65,
+            wheel_drive_gain: 0.55,
+            wheel_side_gain: 0.35,
+            wheel_abs_gain: 0.35,
+            shift_gain: 0.28,
+            damage_gain: 0.22,
+            impact_gain: 0.60,
+            landing_gain: 0.55,
+            motor_floor: 0.08,
+            max_trigger: 1.0,
         }
     }
 
@@ -661,8 +661,8 @@ mod tests {
     fn light_braking_hums_the_left_trigger_only() {
         let s: Vec<_> = (0..10).map(|i| car(i * 16, 20.0, 20.0, 0.0, 0.0, 0.4)).collect();
         let last = *run(&s).last().unwrap();
-        // 0.08 x 0.4 is below the floor the motor is felt at, so the floor.
-        assert_eq!(last, (0.05, 0.0));
+        // 0.14 x 0.4 is below the floor the motor is felt at, so the floor.
+        assert_eq!(last, (0.08, 0.0));
     }
 
     #[test]
@@ -672,7 +672,7 @@ mod tests {
             (0..40).map(|i| car(i * 16, 30.0 - i as f32, 30.0 - i as f32, 0.0, 0.0, 1.0)).collect();
         let left: Vec<f32> = run(&s).iter().skip(5).map(|m| m.0).collect();
         let (lo, hi) = left.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
-        assert!(hi > 0.14 && hi - lo > 0.04, "ABS should pulse: {left:?}");
+        assert!(hi > 0.2 && hi - lo > 0.05, "ABS should pulse: {left:?}");
     }
 
     #[test]
@@ -698,7 +698,7 @@ mod tests {
         s.push(car(400, 5.0, 5.0, 0.0, 0.0, 0.0));
         let out = run(&s);
         let hit = out[5];
-        assert!(hit.0 > 0.3 && hit.1 > 0.3, "{hit:?}");
+        assert!(hit.0 > 0.5 && hit.1 > 0.5, "{hit:?}");
         assert_eq!(out[6], (0.0, 0.0), "faded after 250 ms");
     }
 
@@ -708,8 +708,8 @@ mod tests {
         assert_eq!(shape(0.5, &c), 0.0);
         let c = Config::with_gain(1.0);
         assert_eq!(shape(0.01, &c), 0.0);
-        assert_eq!(shape(0.03, &c), 0.05, "raised to the floor");
-        assert_eq!(shape(2.0, &c), 0.65);
+        assert_eq!(shape(0.03, &c), 0.08, "raised to the floor");
+        assert_eq!(shape(2.0, &c), 1.0);
     }
 
     fn car_in_air(ms: u64, speed: f32, vertical: f32) -> Sample {
@@ -783,7 +783,7 @@ mod tests {
         let lock = with(wheels::Slip { brake: 1.0, ..grip }, 0.0, 1.0);
         for (samples, right) in [(&spin, true), (&slide, true), (&lock, false)] {
             let (l, r) = peak_without(None, samples);
-            assert!(if right { r > 0.12 && l == 0.0 } else { l > 0.18 && r == 0.0 }, "{l} {r}");
+            assert!(if right { r > 0.15 && l == 0.0 } else { l > 0.25 && r == 0.0 }, "{l} {r}");
         }
         assert_eq!(peak_without(Some(Source::Traction), &spin), (0.0, 0.0));
         assert_eq!(peak_without(Some(Source::Traction), &slide), (0.0, 0.0));

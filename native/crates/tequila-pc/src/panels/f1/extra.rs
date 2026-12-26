@@ -1389,6 +1389,8 @@ fn restart_full(switch: Option<&str>, forget: Option<&str>, profile: Option<&str
     if let Some(forget) = forget {
         cmd.env_remove(forget);
     }
+    // (The card this run was told to take: the menu may have another one now.)
+    cmd.env_remove("LARP_PC_ADAPTER_LUID");
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
