@@ -353,3 +353,53 @@ export interface VodkaImportReport {
   importedSections: string[]
   config: Config
 }
+
+// Adapted from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
+export interface TequilaImportOptions {
+  saves: boolean
+  mods: boolean
+  settings: boolean
+  bindings: boolean
+  launcherOptions: boolean
+  shaders: boolean
+}
+
+export interface TequilaInstallPreview {
+  found: boolean
+  autoDetected: boolean
+  sourceDir: string
+  installDir: string | null
+  dataDir: string
+  sameDataDir: boolean
+  sameInstallDir: boolean
+  saveSlots: number
+  saveFiles: number
+  saveBytes: number
+  modFiles: number
+  modBytes: number
+  settingsFiles: number
+  hasBindingsIni: boolean
+  bindingsPath: string | null
+  hasLauncherConfig: boolean
+  hasCompatibleShaders: boolean
+  shaderFiles: number
+  shaderBytes: number
+  shaderSummary: string
+  detectedGameDir: string | null
+  detectedOptionsSummary: string
+}
+
+export interface AutoShaderImportReport {
+  imported: boolean
+  filesCopied: number
+  bytesCopied: number
+  source: string | null
+  summary: string
+}
+
+export interface TequilaImportReport {
+  filesCopied: number
+  backupPath: string
+  importedSections: string[]
+  config: Config
+}

@@ -545,6 +545,65 @@ async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: Pat
     .await
 }
 
+// Previous-install imports from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
+fn launcher_folder() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned))
+}
+
+#[tauri::command]
+async fn inspect_tequila_install(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    cache_dir: Option<PathBuf>,
+    custom_dir: Option<PathBuf>,
+) -> Reply<migrate::TequilaInstallPreview> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        migrate::inspect_tequila_install(&base, &data_dir, launcher_folder().as_deref(), cache_dir.as_deref(), custom_dir.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn auto_import_shaders(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<migrate::AutoShaderImportReport> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        if std::env::var("LARP_PC_AUTO_IMPORT_SHADERS").is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "no" | "false" | "off")) {
+            return Ok(Default::default());
+        }
+        // Don't start copying over a running game, an update or manual import.
+        let Ok(_operation) = state.operations.try_lock() else { return Ok(Default::default()) };
+        if state.runner.busy() || native::running() {
+            return Ok(Default::default());
+        }
+        reply(migrate::auto_import_compatible_shaders(&state.base, launcher_folder().as_deref(), &config))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn import_from_tequila(
+    state: State<'_, Launcher>,
+    config: Config,
+    source_dir: PathBuf,
+    options: migrate::TequilaImportOptions,
+) -> Reply<migrate::TequilaImportReport> {
+    save_operation(state, SaveAccess::Replace, move |state| {
+        let _settings = state.settings_io.lock().unwrap();
+        let install_dir = launcher_folder();
+        if options.shaders && let Some(install) = &install_dir {
+            native::stop_later(&install.join("native"))?;
+        }
+        migrate::import_from_tequila(&state.base, install_dir.as_deref(), config, &source_dir, &options)
+    })
+    .await
+}
+
 #[tauri::command]
 fn inspect_vodka_profile(
     state: State<'_, Launcher>,
@@ -787,6 +846,9 @@ fn main() {
             list_save_backups,
             restore_save_backup,
             open_saves_folder,
+            inspect_tequila_install,
+            import_from_tequila,
+            auto_import_shaders,
             inspect_vodka_profile,
             import_from_vodka,
             mods::list_mods,

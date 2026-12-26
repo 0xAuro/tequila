@@ -407,7 +407,11 @@ enum Command {
     /// administrator rights, 3 nothing to do here.
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
-    Nvprofile,
+    Nvprofile {
+        /// Use this user's DXCache folder even when elevation changes LOCALAPPDATA.
+        #[arg(long, value_name = "PATH")]
+        dxcache_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -579,8 +583,8 @@ fn main() -> Result<()> {
             native::pipeline_list(&out, from, game, against.as_deref(), carry)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => {
-            let status = larp_hle::nvprofile::command();
+        Command::Nvprofile { dxcache_dir } => {
+            let status = larp_hle::nvprofile::command_with_dxcache(dxcache_dir);
             larp_core::logging::flush();
             std::process::exit(status)
         }
@@ -624,7 +628,11 @@ mod tests {
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
             let cli = Cli::try_parse_from(["vodka", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(matches!(cli.command, Command::Nvprofile), "{name}");
+            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: None }), "{name}");
+            let dir = r"C:\Users\User A\AppData\Local\larp\dxcache";
+            let cli = Cli::try_parse_from(["tequila", name, "--dxcache-dir", dir]).unwrap();
+            assert!(matches!(cli.command, Command::Nvprofile { dxcache_dir: Some(path) } if path == PathBuf::from(dir)));
+            assert!(Cli::try_parse_from(["tequila", name, "--dxcache-dir"]).is_err());
             let help = Cli::try_parse_from(["vodka", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
         }

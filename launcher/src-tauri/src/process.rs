@@ -193,13 +193,44 @@ fn watch_native_embed(app: AppHandle, dir: PathBuf, stop: Arc<AtomicBool>) {
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
-    let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+#[cfg(any(windows, test))]
+fn caller_dxcache(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if var("LARP_CACHE_DIR").is_some() {
+        return None;
+    }
+    let local = PathBuf::from(var("LOCALAPPDATA").filter(|v| !v.is_empty())?);
+    Some(local.join("larp").join("dxcache"))
+}
+
+#[cfg(any(windows, test))]
+fn nvprofile_script(exe: &Path, root: &Path, dxcache: Option<&Path>) -> String {
+    // Start-Process joins ArgumentList with spaces. Preserve literal double quotes
+    // for the child's argv as well as quoting the string for PowerShell itself.
+    let extra = dxcache.map_or_else(String::new, |path| {
+        format!(", '--dxcache-dir', {}", ps_single_quote(&format!("\"{}\"", path.display())))
+    });
+    format!(
+        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile'{extra} -WorkingDirectory {} -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode",
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&root.to_string_lossy()),
-    );
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
+    let dxcache = caller_dxcache(|name| std::env::var_os(name));
+    if let Some(dir) = &dxcache {
+        // Create it before UAC so a different administrator cannot become its owner.
+        if !dir.is_absolute() {
+            eprintln!("launcher: expected an absolute NVIDIA DXCache directory, got {}", dir.display());
+            return false;
+        }
+        if let Err(error) = fs::create_dir_all(dir) {
+            eprintln!("launcher: could not create NVIDIA DXCache directory {}: {error}", dir.display());
+            return false;
+        }
+    }
+    let script = nvprofile_script(exe, root, dxcache.as_deref());
     command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
         .status()
@@ -1760,6 +1791,45 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvprofile_elevation_quotes_both_shell_and_child_arguments() {
+        let root = Path::new(r"C:\User A's games\$test");
+        let exe = root.join("tequila.exe");
+        let cache = caller_dxcache(|name| (name == "LOCALAPPDATA").then(|| root.as_os_str().to_owned())).unwrap();
+        assert_eq!(cache, root.join("larp").join("dxcache"));
+        let script = nvprofile_script(&exe, root, Some(&cache));
+        assert!(script.contains(&format!("-FilePath {}", ps_single_quote(&exe.to_string_lossy()))));
+        assert!(script.contains(&format!("-ArgumentList 'nvprofile', '--dxcache-dir', '\"{}\"'", cache.display().to_string().replace('\'', "''"))));
+        assert!(script.contains(r"-WorkingDirectory 'C:\User A''s games\$test' -Verb RunAs -Wait -PassThru -ErrorAction Stop"));
+        assert!(nvprofile_script(&exe, root, None).contains("-ArgumentList 'nvprofile' -WorkingDirectory"));
+        assert_eq!(caller_dxcache(|_| Some("override".into())), None);
+        assert_eq!(caller_dxcache(|_| None), None);
+        assert_eq!(caller_dxcache(|name| (name == "LOCALAPPDATA").then(Default::default)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nvprofile_arguments_survive_windows_powershell_parsing_without_elevation() {
+        let root = Path::new(r"C:\User A's games\$test");
+        let cache = root.join("larp").join("dxcache");
+        let script = nvprofile_script(&root.join("tequila.exe"), root, Some(&cache));
+        // Exercise powershell.exe's real -Command quoting, replacing the launch
+        // with a local argument check. No UAC prompt or driver changes.
+        let probe = r#"function Test-Args {
+            param($FilePath, [string[]]$ArgumentList, $WorkingDirectory, $Verb, [switch]$Wait, [switch]$PassThru, $ErrorAction)
+            if ($ArgumentList.Count -ne 3 -or $ArgumentList[0] -ne 'nvprofile' -or
+                $ArgumentList[1] -ne '--dxcache-dir' -or $ArgumentList[2] -cne $env:TEST_CACHE_ARG) { exit 9 }
+            return @{ExitCode=0}
+        }
+        "#;
+        let script = script.replace("Start-Process", "Test-Args");
+        let output = command("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &format!("{probe}{script}")])
+            .env("TEST_CACHE_ARG", format!("\"{}\"", cache.display()))
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
 
     #[test]
     fn sunset_theme_reaches_the_overlay_as_the_sunset_preset() {
