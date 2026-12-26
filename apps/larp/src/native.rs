@@ -89,7 +89,7 @@ mod preflight {
 
     /// The kind of a card, as `larp_pack::Card` reads and writes it: its maker, the most lanes of a wave it runs, and what else the translator asks of a
     /// card (`larp-gpu`'s `host.rs` tells it the same for the classic renderer).
-    fn kind_of(said: &DXGI_ADAPTER_DESC1, name: &str, device: &ID3D12Device) -> String {
+    fn kind_of(said: &DXGI_ADAPTER_DESC1, name: &str, device: &ID3D12Device, traces: bool) -> String {
         let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         // SAFETY: a structure of the size the query writes. Where the device does not know it, it stays at nought.
         let known = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.is_ok();
@@ -105,6 +105,8 @@ mod preflight {
             (amd && larp_shader::emit::rdna2_device(said.DeviceId), "+rdna2"),
             (said.VendorId == 0x1002 && matches!(said.DeviceId, 0x7550 | 0x7590), "+rx9000"),
             (larp_gpu::on_wine(), "+wine"),
+            // Darner f45d664 (GPL-3.0-or-later). Keep existing DXR pack identities.
+            (!traces, "+without-rays"),
         ];
         also.iter().filter(|(is, _)| *is).for_each(|(_, word)| kind += word);
         kind
@@ -154,8 +156,8 @@ mod preflight {
                 refused.push(format!("{name} (LUID {luid:016x}) makes no Direct3D 12 device"));
                 continue;
             };
-            let upload = match card::check(&device, &said, options.cvv) {
-                Ok((_, upload)) => upload,
+            let (can, upload) = match card::check(&device, &said, options.cvv) {
+                Ok(found) => found,
                 Err(why) => {
                     refused.push(format!("{name} (LUID {luid:016x}) {why}"));
                     continue;
@@ -164,7 +166,7 @@ mod preflight {
             // SAFETY: a plain query on the same adapter.
             let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0) as u64;
             let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
-            let description = format!("{name}, driver {}{KIND}{}", version.join("."), kind_of(&said, &name, &device));
+            let description = format!("{name}, driver {}{KIND}{}", version.join("."), kind_of(&said, &name, &device, can.traces()));
             return Ok(Selected { luid, description, upload: upload.description() });
         }
         Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
@@ -188,7 +190,7 @@ mod preflight {
             // (Whatever this PC has: an answer, not a crash.)
             assert!(read(&look()).is_some());
             #[cfg(feature = "native-pack")]
-            for kind in ["nvidia-32+half", "amd-64+half+rdna2", "other-16"] {
+            for kind in ["nvidia-32+half", "nvidia-32+half+without-rays", "amd-64+half+rdna2", "other-16"] {
                 assert_eq!(kind.parse::<larp_pack::Card>().unwrap().to_string(), kind);
             }
         }

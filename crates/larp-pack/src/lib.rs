@@ -45,13 +45,15 @@ pub struct Card {
     pub rx_9000: bool,
     /// The game runs under Wine or Proton.
     pub wine: bool,
+    /// Darner f45d664 (GPL-3.0-or-later). DXR 1.1 is unavailable on this card.
+    pub no_rays: bool,
 }
 
 impl Card {
     /// What else it is, by the words [`Card`]'s own word has for it.
-    fn also(&mut self) -> [(&'static str, &mut bool); 5] {
-        let Self { half, blackwell, rdna2, rx_9000, wine, .. } = self;
-        [("half", half), ("blackwell", blackwell), ("rdna2", rdna2), ("rx9000", rx_9000), ("wine", wine)]
+    fn also(&mut self) -> [(&'static str, &mut bool); 6] {
+        let Self { half, blackwell, rdna2, rx_9000, wine, no_rays, .. } = self;
+        [("half", half), ("blackwell", blackwell), ("rdna2", rdna2), ("rx9000", rx_9000), ("wine", wine), ("without-rays", no_rays)]
     }
 }
 
@@ -285,6 +287,15 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
         Ok(Made { hash, stage, bindings: bindings::written(&host, &native)?, code: host.dxil, ours: false, form, note })
     };
     let missing = |why: String| Missing { hash, stage: Some(stage), why };
+    // Darner f45d664 (GPL-3.0-or-later). The regular translation and raw RT forms
+    // still contain inline queries. Only emit the compatible program for these sites.
+    if tight.no_rays && stage == Stage::Compute && let Some(own) = ours::without_rays(hash) {
+        let make = || {
+            let host = replaced(&own, container, &native)?;
+            Ok(Made { hash, stage, bindings: bindings::written(&host, &native)?, code: host.dxil, ours: true, form: USUAL, note: None })
+        };
+        return vec![make().map_err(missing)];
+    }
     let mut out: Vec<_> = reflections(hash, container, &native).map(|made| made.map_err(missing)).into_iter().collect();
     if let Some(raw) = ours::raw(hash).filter(|_| stage == Stage::Compute) {
         let raw = replaced(&raw, container, &native).and_then(|host| {
@@ -341,7 +352,10 @@ fn beside(own: &ours::Native, out: &mut Vec<Result<Made, Missing>>) {
 /// What the pairs hand on that are worth a packed form ([`PACKED`]): values of 16 bits among so many that the card holds few groups of the mesh
 /// program at a time, between two programs the game compiled together ([`pairs`]).
 #[derive(Default)]
-pub struct Tight(HashSet<Vec<(String, u32, u8)>>);
+pub struct Tight {
+    pairs: HashSet<Vec<(String, u32, u8)>>,
+    no_rays: bool,
+}
 
 impl Tight {
     /// With as many components as this (the position has four more) a pair of texture clusters of an NVIDIA card holds eight groups of 128 vertices
@@ -358,11 +372,11 @@ impl Tight {
             }
         }
         handed.retain(|values| taken.contains(values));
-        Self(handed)
+        Self { pairs: handed, no_rays: card.no_rays }
     }
 
     fn has(&self, container: &[u8], stage: Stage) -> bool {
-        matches!(stage, Stage::Mesh | Stage::Pixel) && handed::declared(container, stage == Stage::Mesh).is_ok_and(|values| self.0.contains(&values))
+        matches!(stage, Stage::Mesh | Stage::Pixel) && handed::declared(container, stage == Stage::Mesh).is_ok_and(|values| self.pairs.contains(&values))
     }
 }
 
@@ -820,6 +834,9 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     }
 
     let State { pack, mut went, failed, .. } = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    if card.no_rays && let Some(m) = went.missing.iter().find(|m| ours::without_rays(m.hash).is_some()) {
+        return Err(format!("cannot build the non-DXR program {:016x}: {}", m.hash, m.why));
+    }
     all.and(failed.map_or(Ok(()), Err)).and_then(|()| pack.finish(out)).map_err(of)?;
     tell(total, total);
     went.missing.sort_by_key(|m| (m.hash, m.stage));
@@ -830,11 +847,11 @@ pub fn make<C: AsRef<[u8]> + Sync>(
 mod tests {
     use super::*;
 
-    const CARD: Card = Card { nvidia: true, amd: false, lanes: 32, half: true, blackwell: false, rdna2: false, rx_9000: false, wine: false };
+    const CARD: Card = Card { nvidia: true, amd: false, lanes: 32, half: true, blackwell: false, rdna2: false, rx_9000: false, wine: false, no_rays: false };
 
     #[test]
     fn a_kind_of_card_is_one_word() {
-        for card in [CARD, Card { nvidia: false, amd: true, lanes: 64, ..Card::default() }, Card { nvidia: false, amd: false, lanes: 16, ..Card::default() }] {
+        for card in [CARD, Card { no_rays: true, ..CARD }, Card { nvidia: false, amd: true, lanes: 64, ..Card::default() }, Card { nvidia: false, amd: false, lanes: 16, ..Card::default() }] {
             assert_eq!(card.to_string().parse(), Ok(card));
         }
         assert_eq!("".parse::<Card>(), Err(()));

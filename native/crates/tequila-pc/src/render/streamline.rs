@@ -336,6 +336,157 @@ unsafe fn function_at<F: Copy>(at: *mut c_void) -> F {
 
 // ---- Whether it is there --------------------------------------------------------------------------------------------------------------------
 
+// Darner 772a180 (GPL-3.0-or-later). The two early-start checks survive a failure inside the driver.
+const ENOUGH: u32 = 60;
+
+/// So many starts one after the other that did not come to [`ENOUGH`] presents, and the next one does without.
+const EARLY: u32 = 2;
+/// The same for its first generated pictures. (Once is enough: whoever comes to them has waited for the world to load, and would again.)
+const EARLY_PICTURES: u32 = 1;
+
+/// Counted on disk before a step and struck out after it went well, so that a step the process does not survive is known the next time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Tries {
+    /// From loading it to its first [`ENOUGH`] presents.
+    starts: u32,
+    /// From its first generated picture on, as many again.
+    pictures: u32,
+}
+
+impl Tries {
+    fn read(text: &str) -> Tries {
+        let mut numbers = text.split_whitespace().map(|n| n.parse().unwrap_or(0));
+        Tries { starts: numbers.next().unwrap_or(0), pictures: numbers.next().unwrap_or(0) }
+    }
+
+    fn too_many(self) -> bool {
+        self.starts >= EARLY || self.pictures >= EARLY_PICTURES
+    }
+}
+
+static TRIES: Mutex<Option<(PathBuf, Tries)>> = Mutex::new(None);
+
+/// Where they are counted. (Without a place they are not.)
+pub(crate) fn remembers_in(folder: &Path) {
+    let file = folder.join("streamline-tries.txt");
+    let tries = std::fs::read_to_string(&file).map(|text| Tries::read(&text)).unwrap_or_default();
+    *TRIES.lock().unwrap_or_else(PoisonError::into_inner) = Some((file, tries));
+}
+
+/// The player ends the game: however soon that is, nothing went wrong.
+pub(crate) fn ended_in_good_order() {
+    ended(set_up().is_some());
+}
+
+/// `there`: Streamline was in this start. A start without it says nothing of its pictures, and that they ended one before stays known.
+fn ended(there: bool) {
+    tries(|t| *t = if there { Tries::default() } else { Tries { starts: 0, ..*t } });
+}
+
+/// The player picks it anew in the menu: it gets another try.
+pub(crate) fn picked() {
+    tries(|t| *t = Tries::default());
+}
+
+fn tries(change: impl FnOnce(&mut Tries)) {
+    if let Some((file, tries)) = TRIES.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        let before = *tries;
+        change(tries);
+        if before != *tries
+            && let Err(e) = std::fs::write(&*file, format!("{} {}\n", tries.starts, tries.pictures))
+        {
+            tracing::warn!("Streamline: {}: {e}", file.display());
+        }
+    }
+}
+
+/// The world's first seconds are for what a load leaves to do: programs, textures, the upscaler's own start, with frames of up to a second between.
+/// Streamline makes its things at its first picture, on a thread of its own, and a driver that breaks off there takes the game along; nobody misses
+/// generated pictures then. So the first one comes when the world has stood for [`CALM`]. Once in a start: after that it is there.
+#[derive(Default)]
+struct Calm {
+    /// The world's first frame, the last one, and the one since which there was no long one.
+    first: Option<Instant>,
+    last: Option<Instant>,
+    since: Option<Instant>,
+    over: bool,
+}
+
+const CALM: Duration = Duration::from_secs(3);
+/// A frame that breaks the calm (or a menu, a film or another window between two of the world's).
+const LONG: Duration = Duration::from_millis(250);
+/// It begins then, calm or not: some PCs always have long frames.
+const AT_LAST: Duration = Duration::from_secs(15);
+
+impl Calm {
+    /// For each frame of the world that could have pictures: whether they may begin.
+    fn stands(&mut self, now: Instant) -> bool {
+        if self.over {
+            return true;
+        }
+        let first = *self.first.get_or_insert(now);
+        if self.last.is_none_or(|last| now.duration_since(last) >= LONG) {
+            self.since = Some(now);
+        }
+        self.last = Some(now);
+        self.over = self.since.is_some_and(|since| now.duration_since(since) >= CALM) || now.duration_since(first) >= AT_LAST;
+        self.over
+    }
+
+    fn waits(&self) -> bool {
+        self.first.is_some() && !self.over
+    }
+}
+
+static SETTLED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn ready_for_tags() -> bool {
+    SETTLED.load(Relaxed)
+}
+
+/// The first complete frames, once per process even if the swap chain is recreated.
+pub(super) fn settled(front: bool) -> bool {
+    static START: Mutex<Calm> = Mutex::new(Calm { first: None, last: None, since: None, over: false });
+    if SETTLED.load(Relaxed) {
+        return true;
+    }
+    if !front {
+        return false;
+    }
+    let mut calm = START.lock().unwrap_or_else(PoisonError::into_inner);
+    let waited = calm.waits();
+    if !calm.stands(Instant::now()) {
+        if !waited {
+            tracing::info!("Streamline: waiting for {} seconds of steady world frames before generating pictures", CALM.as_secs());
+        }
+        return false;
+    }
+    tries(|t| t.pictures = t.pictures.saturating_add(1));
+    SETTLED.store(true, Relaxed);
+    true
+}
+
+/// Only the thread presenting the window counts these. No disk or lock access after the two milestones.
+pub(super) fn presented(generated: bool) {
+    static PRESENTS: AtomicU32 = AtomicU32::new(0);
+    static WITH: AtomicU32 = AtomicU32::new(0);
+    let enough = |count: &AtomicU32| count.load(Relaxed) < ENOUGH && count.fetch_add(1, Relaxed) + 1 == ENOUGH;
+    if enough(&PRESENTS) {
+        tries(|t| t.starts = 0);
+    }
+    if generated && enough(&WITH) {
+        tries(|t| t.pictures = 0);
+    }
+}
+
+fn stays_out(backend: Option<&str>, unfinished: bool) -> Option<&'static str> {
+    match backend.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "ngx" | "tequila" => Some("Tequila's own frame generation was selected"),
+        _ if unfinished => Some("the last start with Streamline ended early. Pick Streamline again in the menu to retry"),
+        _ => None,
+    }
+}
+
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// It was set up and is of no use: everything goes on as if it were not there.
 static LEFT: AtomicBool = AtomicBool::new(false);
@@ -352,13 +503,22 @@ fn api() -> Option<&'static Api> {
 }
 
 /// Whether it is set up: Reflex goes through it, it makes DLSS's pictures, and the window's buffers can be its own.
-pub(super) fn active() -> bool {
+pub(crate) fn active() -> bool {
     api().is_some()
 }
 
 /// Sets it up for the renderer's device: before NGX is, and before the window has buffers.
 pub(super) fn init(device: &ID3D12Device) {
-    let found = API.get_or_init(|| if says("LARP_NATIVE_STREAMLINE") { load(device) } else { Err("LARP_NATIVE_STREAMLINE turns it off".into()) });
+    let found = API.get_or_init(|| {
+        if !says("LARP_NATIVE_STREAMLINE") {
+            return Err("LARP_NATIVE_STREAMLINE turns it off".into());
+        }
+        let unfinished = TRIES.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|(_, t)| t.too_many());
+        if let Some(why) = stays_out(std::env::var("LARP_FG_BACKEND").ok().as_deref(), unfinished) {
+            return Err(why.into());
+        }
+        load(device).inspect_err(|_| tries(|t| t.starts = 0))
+    });
     match found {
         Ok(_) if on_demand() => tracing::info!("Streamline: ready; DLSS's generated pictures and Reflex go through it, the window only while those are asked for (LARP_SL_ON_DEMAND)"),
         Ok(_) => tracing::info!("Streamline: ready; DLSS's generated pictures, Reflex and the window go through it"),
@@ -369,6 +529,7 @@ pub(super) fn init(device: &ID3D12Device) {
 /// It does not do what it is there for: NGX and the driver are asked from here on.
 pub(super) fn leave(why: &str) {
     if active() && !LEFT.swap(true, Relaxed) {
+        ended(true);
         tracing::warn!("Streamline: left alone until the next start: {why}; DLSS's generated pictures are made through NGX, and Reflex is the driver's own");
     }
 }
@@ -551,6 +712,7 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     {
         check_ngx_path(&cache, Path::canonicalize)?;
     }
+    tries(|t| t.starts = t.starts.saturating_add(1));
     let name = wide(library.as_os_str());
     // SAFETY: a whole path with an end, of a signed library. It stays.
     let module = unsafe { LoadLibraryW(name.as_ptr()) };
@@ -1214,6 +1376,78 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn its_first_pictures_come_when_the_world_has_stood_for_a_while() {
+        let begin = Instant::now();
+        let at = |ms: u64| begin + Duration::from_millis(ms);
+        // Frames of 16 ms after a load whose first ones are long.
+        let mut calm = Calm::default();
+        assert!(!calm.waits());
+        assert!([0, 1160, 1380].iter().all(|&ms| !calm.stands(at(ms))) && calm.waits());
+        let came = (1..).map(|n| 1380 + 16 * n).find(|&ms| calm.stands(at(ms))).unwrap();
+        assert!((4160..4400).contains(&came), "{came}");
+        assert!(!calm.waits());
+        // It is there from then on: a menu or a long frame does not send it away.
+        assert!(calm.stands(at(60_000)) && calm.stands(at(61_000)));
+        // A menu between starts it over.
+        let mut calm = Calm::default();
+        assert!((0..100).all(|n| !calm.stands(at(16 * n))));
+        assert!((0..180).all(|n| !calm.stands(at(5000 + 16 * n))));
+        assert!(calm.stands(at(8010)));
+        // Where every frame is long it comes all the same.
+        let mut calm = Calm::default();
+        assert_eq!((0..).map(|n| 300 * n).find(|&ms| calm.stands(at(ms))), Some(15_000));
+    }
+
+    #[test]
+    fn an_end_at_its_first_pictures_or_two_before_them_are_enough() {
+        assert_eq!(Tries::read("1 2\n"), Tries { starts: 1, pictures: 2 });
+        assert_eq!([Tries::read(""), Tries::read("x")], [Tries::default(); 2]);
+        assert!(!Tries { starts: 1, pictures: 0 }.too_many());
+        assert!(Tries { starts: 2, pictures: 0 }.too_many() && Tries { starts: 0, pictures: 1 }.too_many());
+        // The player's own end is none, and what is on disk says so.
+        let folder = std::env::temp_dir().join(format!("tequila-streamline-tries-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        remembers_in(&folder);
+        let kept = || Tries::read(&std::fs::read_to_string(folder.join("streamline-tries.txt")).unwrap());
+        tries(|t| (t.starts, t.pictures) = (1, 1));
+        assert!(kept().too_many());
+        // A start without it, ended well: what its pictures did is still known, whatever else went wrong is not held against it.
+        ended(false);
+        assert_eq!(kept(), Tries { starts: 0, pictures: 1 });
+        assert!(kept().too_many());
+        ended(true);
+        assert_eq!(kept(), Tries::default());
+        tries(|t| t.pictures = 1);
+        picked();
+        assert_eq!(kept(), Tries::default());
+        // Normal presents clear the load marker independently of the first successful generated pictures.
+        tries(|t| (t.starts, t.pictures) = (1, 1));
+        for _ in 1..ENOUGH {
+            presented(false);
+        }
+        assert_eq!(kept(), Tries { starts: 1, pictures: 1 });
+        presented(false);
+        assert_eq!(kept(), Tries { starts: 0, pictures: 1 });
+        for _ in 1..ENOUGH {
+            presented(true);
+        }
+        assert!(kept().too_many());
+        presented(true);
+        assert_eq!(kept(), Tries::default());
+        *TRIES.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_saved_backend_does_not_retry_an_unfinished_start() {
+        for backend in [None, Some("auto"), Some("streamline"), Some("sl")] {
+            assert!(stays_out(backend, true).unwrap().contains("Pick Streamline again"));
+            assert!(stays_out(backend, false).is_none());
+        }
+        assert!(stays_out(Some("tequila"), false).is_some() && stays_out(Some("ngx"), false).is_some());
+    }
 
     #[test]
     fn its_folder_is_the_first_that_is_named_or_lies_near() {

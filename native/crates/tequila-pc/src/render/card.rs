@@ -19,6 +19,56 @@ use crate::d3d::err;
 use cvv::probe::{cards, check, in_turn, listed, name_of, named};
 pub(super) use cvv::probe::{ADAPTER_LUID, luid};
 
+// Darner 667a533 and f45d664 (GPL-3.0-or-later).
+/// AMD's cards by their kind: what their driver is spared goes by that ([`radeon`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Radeon {
+    /// The RX 6000 cards, and those inside a processor of that time.
+    Rdna2,
+    /// The RX 7000 cards for sure.
+    Rdna3,
+    /// Every other.
+    Later,
+}
+
+impl Radeon {
+    /// By a card's maker and number.
+    fn of(vendor: u32, device: u32) -> Option<Radeon> {
+        (vendor == 0x1002).then_some(match device {
+            0x744c | 0x747e | 0x73f0 | 0x7480 | 0x7483 | 0x7499 | 0x749f => Radeon::Rdna3,
+            0x73a0..=0x73ff | 0x7420..=0x743f | 0x163f | 0x1435 | 0x1681 | 0x164e | 0x13c0 | 0x1506 => Radeon::Rdna2,
+            _ => Radeon::Later,
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`radeon`] says on this thread (tests).
+    pub(super) static TEST_RADEON: std::cell::Cell<Option<Radeon>> = const { std::cell::Cell::new(None) };
+}
+
+/// Which of AMD's cards the renderer's is, if it is one. (Nobody's until there is one.)
+pub(super) fn radeon() -> Option<Radeon> {
+    #[cfg(test)]
+    if let Some(kind) = TEST_RADEON.get() {
+        return Some(kind);
+    }
+    get().and_then(|card| card.radeon)
+}
+
+/// Until a card is chosen, leave the player's setting alone.
+pub(super) fn traces() -> bool {
+    get().is_none_or(|card| card.traces)
+}
+
+pub(super) fn rays_of(device: &ID3D12Device) -> i32 {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a plain query into our own structure.
+    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32) }
+        .map_or(0, |()| options.RaytracingTier.0)
+}
+
 /// The card's device and the queue for graphics, once [`make`] has made them, and the bytes of memory it has.
 pub(super) struct Card {
     pub(super) device: ID3D12Device,
@@ -26,6 +76,8 @@ pub(super) struct Card {
     pub(super) memory: u64,
     /// Who made it (PCI's number).
     pub(super) vendor: u32,
+    radeon: Option<Radeon>,
+    traces: bool,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
 }
@@ -279,7 +331,11 @@ pub(super) fn make() -> Result<(), String> {
         super::theirs::for_card(said.VendorId, &name, driver);
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, LUID {id:016x}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, _samplers: samplers });
+        let radeon = Radeon::of(said.VendorId, said.DeviceId);
+        if let Some(kind) = radeon {
+            tracing::info!("PC renderer: AMD {kind:?} ({:#06x}), using safe ray structure builds", said.DeviceId);
+        }
+        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, radeon, traces: can.traces(), _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
@@ -312,6 +368,15 @@ mod tests {
         assert_eq!(of(&[("large", 16), ("in the processor", 0), ("small", 8), ("large", 16)]), [0, 2]);
         assert_eq!(of(&[("in the processor", 0)]), [0]);
         assert!(of(&[]).is_empty());
+    }
+
+    #[test]
+    fn amds_cards_are_told_apart() {
+        let of = |device| Radeon::of(0x1002, device);
+        assert_eq!([0x73df, 0x73ff, 0x73ef].map(of), [Some(Radeon::Rdna2); 3]);
+        assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
+        assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
+        assert_eq!(Radeon::of(0x10de, 0x73df), None);
     }
 
     #[test]

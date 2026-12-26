@@ -275,10 +275,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
-    // Automatic (nothing kept): `crate::panels::f1::base::gpu::slfg` picks, Streamline on Windows when its files
-    // are complete, else Darner's own path. Darner's path is kept as `darner`, not as the
-    // variable's `ngx`: older builds showed and exported `ngx` as the row's default while the
-    // automatic pick ran (`super::share`).
+    // Automatic tries Streamline where available. Keep an explicit NGX choice as "tequila" (see share).
     Start {
         key: "fg_backend",
         store: Store::Menu,
@@ -898,7 +895,7 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
         },
         // The variable's words (`crate::panels::f1::base::gpu::slfg`) as the row's.
         "LARP_FG_BACKEND" => match v.to_ascii_lowercase().as_str() {
-            "ngx" => Some("tequila".to_owned()),
+            "ngx" | "tequila" => Some("tequila".to_owned()),
             "streamline" | "sl" => Some("streamline".to_owned()),
             _ => None,
         },
@@ -1111,6 +1108,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             }
             return;
         }
+    }
+    // Darner 772a180 (GPL-3.0-or-later). Only a new explicit menu choice retries a failed first picture.
+    if o.key == "fg_backend" && value == "streamline" {
+        crate::render::streamline::picked();
     }
     if super::base::at_once::set(o.key, value) {
         tracing::info!("settings       menu: {} -> {}", o.key, name(o.values[to].1));

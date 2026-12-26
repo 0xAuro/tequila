@@ -387,13 +387,17 @@ impl Can {
         }
     }
 
+    // Darner f45d664 (GPL-3.0-or-later). The launcher and renderer share this probe.
+    pub(crate) fn traces(&self) -> bool {
+        self.rays >= D3D12_RAYTRACING_TIER_1_1.0
+    }
+
     pub(crate) fn lacks(&self) -> Vec<&'static str> {
         [
             (self.model >= D3D_SHADER_MODEL_6_6.0, "programs of shader model 6.6"),
             (self.binding >= D3D12_RESOURCE_BINDING_TIER_3.0, "room for a million views at once (resource binding tier 3)"),
             (self.tiles >= D3D12_TILED_RESOURCES_TIER_2.0, "memory filled in piece by piece (tiled resources tier 2)"),
             (self.mesh >= D3D12_MESH_SHADER_TIER_1.0, "mesh shaders"),
-            (self.rays >= D3D12_RAYTRACING_TIER_1_1.0, "ray tracing out of ordinary programs (DXR 1.1)"),
             (self.barriers, "enhanced barriers"),
             (self.in_place, "memory the processor writes in place (GPU upload heaps)"),
         ]
@@ -420,10 +424,15 @@ mod tests {
 
     #[test]
     fn a_card_that_is_not_enough_is_told_all_it_lacks() {
-        assert_eq!(Can::default().lacks().len(), 7);
+        assert_eq!(Can::default().lacks().len(), 6);
         let enough = Can { model: 0x66, binding: 3, tiles: 2, mesh: 10, rays: 11, barriers: true, in_place: true };
         assert_eq!(enough.lacks(), Vec::<&str>::new());
-        assert_eq!(Can { rays: 10, in_place: false, ..enough }.lacks().iter().map(|l| &l[..6]).collect::<Vec<_>>(), ["ray tr", "memory"]);
+        assert!(enough.traces());
+        for rays in [0, 10] {
+            let card = Can { rays, ..enough };
+            assert!(card.lacks().is_empty() && !card.traces());
+        }
+        assert_eq!(Can { mesh: 0, in_place: false, ..enough }.lacks().iter().map(|l| &l[..6]).collect::<Vec<_>>(), ["mesh s", "memory"]);
     }
 
     #[test]
