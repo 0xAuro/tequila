@@ -464,7 +464,6 @@ export default {
   "Record trophies": "記錄獎盃",
   "Keeps the game's trophies on this PC and tells you when you unlock one, in the classic and the native version. From the next start.": "將遊戲的獎盃儲存在本機，並在解鎖時通知你，經典版和原生版皆適用。下次啟動時生效。",
   "{0} of {1} unlocked": "已解鎖 {0} / {1}",
-  "Listen": "試聽",
   "Choose my sound…": "選擇我的聲音…",
   "Choose the sound of a trophy": "選擇獎盃的聲音",
   "Sounds": "聲音",

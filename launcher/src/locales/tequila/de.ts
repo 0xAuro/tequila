@@ -464,7 +464,6 @@ export default {
   "Record trophies": "Trophäen aufzeichnen",
   "Keeps the game's trophies on this PC and tells you when you unlock one, in the classic and the native version. From the next start.": "Speichert die Trophäen des Spiels auf diesem PC und meldet, wenn du eine freischaltest, in der klassischen und der nativen Version. Ab dem nächsten Start.",
   "{0} of {1} unlocked": "{0} von {1} freigeschaltet",
-  "Listen": "Anhören",
   "Choose my sound…": "Eigenen Ton wählen…",
   "Choose the sound of a trophy": "Ton einer Trophäe wählen",
   "Sounds": "Töne",

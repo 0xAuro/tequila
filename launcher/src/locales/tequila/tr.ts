@@ -464,7 +464,6 @@ export default {
   "Record trophies": "Kupaları kaydet",
   "Keeps the game's trophies on this PC and tells you when you unlock one, in the classic and the native version. From the next start.": "Oyunun kupalarını bu PC'de saklar ve yeni bir kupa kazandığında haber verir, klasik ve yerel sürümde. Sonraki başlatmadan itibaren.",
   "{0} of {1} unlocked": "{1} kupadan {0} tanesi kazanıldı",
-  "Listen": "Dinle",
   "Choose my sound…": "Kendi sesimi seç…",
   "Choose the sound of a trophy": "Kupa sesini seç",
   "Sounds": "Sesler",

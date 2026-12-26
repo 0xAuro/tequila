@@ -464,7 +464,6 @@ export default {
   "Record trophies": "Записывать трофеи",
   "Keeps the game's trophies on this PC and tells you when you unlock one, in the classic and the native version. From the next start.": "Хранит трофеи игры на этом ПК и сообщает о получении нового, в классической и нативной версии. Со следующего запуска.",
   "{0} of {1} unlocked": "Получено {0} из {1}",
-  "Listen": "Прослушать",
   "Choose my sound…": "Выбрать свой звук…",
   "Choose the sound of a trophy": "Выберите звук трофея",
   "Sounds": "Звуки",

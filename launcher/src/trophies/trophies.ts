@@ -7,7 +7,6 @@ import { open } from '@tauri-apps/plugin-dialog'
 import trophyArt from '../assets/trophy.png'
 import goldArt from '../assets/trophy-gold.png'
 import trophySound from '../assets/trophy.wav?url'
-import goldSound from '../assets/trophy-gold.wav?url'
 import { getLanguage, t } from '../i18n'
 import catalog from './names.json'
 import strings from './strings.json'
@@ -37,7 +36,7 @@ export interface TrophiesHost {
   /** The notice as the player wants it. */
   look(): { trophySize: string; trophyPlace: string; trophyVolume: string }
   places: [string, string][]
-  icons: Record<'info' | 'play' | 'folder' | 'revert' | 'chevron', string>
+  icons: Record<'info' | 'folder' | 'revert' | 'chevron', string>
 }
 
 export interface TrophiesPage {
@@ -217,7 +216,6 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
           <div class="trophies-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${ids.length}" aria-valuenow="${got.length}" aria-label="${esc(fill(t(strings.count), got.length, ids.length))}"><i style="width:${(points / total) * 100}%"></i></div>
         </div>
         <div class="trophies-sound">
-          <button type="button" class="btn sm" data-action="trophies-listen"${volume() ? '' : ' disabled'}>${icons.play}<span>${strings.listen}</span></button>
           ${host.recording() ? `<button type="button" class="btn sm trophies-more" data-action="trophies-more" aria-expanded="${unfolded}" aria-controls="trophies-look"><span>${strings.customize}</span>${icons.chevron}</button>` : ''}
         </div>
         <div class="flat-rows trophies-switch">${host.row('trophies')}</div>
@@ -247,27 +245,16 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
     redraw()
   }
 
-  /** `both`: ours for the golden ones after the other. */
-  async function listen(both: boolean): Promise<void> {
+  async function listen(): Promise<void> {
     ours?.pause()
     ours = undefined
     theirs?.stop()
     theirs = undefined
     if (!volume()) return
     if (!state?.ownSound) {
-      const first = ours = new Audio(trophySound)
-      first.volume = volume()
-      if (both) {
-        first.addEventListener('ended', () => {
-          if (ours !== first) return
-          ours = new Audio(goldSound)
-          ours.volume = volume()
-          play()
-          void ours.play()
-        })
-      }
-      await first.play()
-      return
+      ours = new Audio(trophySound)
+      ours.volume = volume()
+      return ours.play()
     }
     player ??= new AudioContext()
     const source = theirs = player.createBufferSource()
@@ -303,7 +290,7 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
     }
     await keep(Array.from(toWav(sound)), strings.soundIn)
     play()
-    await listen(false)
+    await listen()
   }
 
   return {
@@ -322,10 +309,7 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
       if (busy) return true
       busy = true
       try {
-        if (name === 'trophies-listen') {
-          play()
-          await listen(true)
-        } else if (name === 'trophies-more') {
+        if (name === 'trophies-more') {
           // (Not painted anew: it unfolds.)
           unfolded = !unfolded
           document.querySelector('.trophies-more')?.setAttribute('aria-expanded', String(unfolded))
@@ -352,7 +336,7 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
       if (again) document.querySelector<HTMLElement>(again)?.focus({ preventScroll: true })
       if (key === 'trophies') return
       play()
-      if (key === 'trophyVolume') void listen(false).catch(error => host.notice(error, true))
+      if (key === 'trophyVolume') void listen().catch(error => host.notice(error, true))
     },
   }
 }

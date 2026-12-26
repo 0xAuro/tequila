@@ -464,7 +464,6 @@ export default {
   "Record trophies": "تسجيل الكؤوس",
   "Keeps the game's trophies on this PC and tells you when you unlock one, in the classic and the native version. From the next start.": "يحفظ كؤوس اللعبة على هذا الحاسوب ويخبرك عند فتح كأس جديدة، في النسخة الكلاسيكية والنسخة الأصلية. بدءًا من التشغيل التالي.",
   "{0} of {1} unlocked": "فُتح {0} من {1}",
-  "Listen": "استماع",
   "Choose my sound…": "اختيار صوتي…",
   "Choose the sound of a trophy": "اختر صوت الكأس",
   "Sounds": "الأصوات",

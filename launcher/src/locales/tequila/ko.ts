@@ -464,7 +464,6 @@ export default {
   "Record trophies": "트로피 기록",
   "Keeps the game's trophies on this PC and tells you when you unlock one, in the classic and the native version. From the next start.": "게임의 트로피를 이 PC에 저장하고 새로 획득하면 알려 줍니다(클래식 및 네이티브 버전). 다음 시작부터 적용됩니다.",
   "{0} of {1} unlocked": "{1}개 중 {0}개 획득",
-  "Listen": "듣기",
   "Choose my sound…": "내 소리 선택…",
   "Choose the sound of a trophy": "트로피 소리 선택",
   "Sounds": "소리",

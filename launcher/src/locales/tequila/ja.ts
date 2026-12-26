@@ -464,7 +464,6 @@ export default {
   "Record trophies": "トロフィーを記録",
   "Keeps the game's trophies on this PC and tells you when you unlock one, in the classic and the native version. From the next start.": "ゲームのトロフィーをこのPCに保存し、獲得したときにお知らせします（クラシック版とネイティブ版の両方）。次回の起動から有効です。",
   "{0} of {1} unlocked": "{1}個中{0}個を獲得",
-  "Listen": "聴く",
   "Choose my sound…": "自分の音を選ぶ…",
   "Choose the sound of a trophy": "トロフィーの音を選ぶ",
   "Sounds": "サウンド",
