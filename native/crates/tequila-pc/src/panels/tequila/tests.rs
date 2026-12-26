@@ -258,6 +258,83 @@ fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
 }
 
 #[test]
+fn native_visual_controls_preview_cancel_and_save_independently() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("native-visuals");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nunchanged = 7\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut m = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut m, f1::TOGGLE);
+    press(&mut m, menu::LEFT);
+    let page = menu::NATIVE_PAGE;
+    assert_eq!(m.page, page);
+    let rows = m.rows();
+    let at = |key| rows.iter().position(|&k| k == key).unwrap();
+    let select = |m: &mut menu::Menu, key| {
+        m.cursor[page] = at(key);
+        m.scroll();
+        m.show();
+        press(m, menu::CONFIRM);
+    };
+    select(&mut m, "color_temperature");
+    press(&mut m, menu::LEFT);
+    assert_eq!(pick("color_temperature"), settings::named("color_temperature", "-1%").unwrap());
+    press(&mut m, menu::BACK);
+    assert_eq!(pick("color_temperature"), None);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+    for (key, direction, value) in [
+        ("color_temperature", menu::RIGHT, "+1%"),
+        ("darkening_strength", menu::RIGHT, "0%"),
+        ("nr_color_tone", menu::LEFT, "95%"),
+        ("nr_passes", menu::RIGHT, "2"),
+        ("sharper_textures", menu::RIGHT, "on"),
+    ] {
+        select(&mut m, key);
+        press(&mut m, direction);
+        press(&mut m, menu::CONFIRM);
+        assert_eq!(pick(key), settings::named(key, value).unwrap(), "{key}");
+        assert!(std::fs::read_to_string(&file).unwrap().contains(&format!("{key} = {value}")));
+    }
+    // All three sliders are visible at once. The pointer must move only the one it hit.
+    let size = [1920, 1080];
+    let _ = seen("f10-native-visuals", size);
+    let hit = |target| {
+        (0..180).flat_map(|y| (0..320).map(move |x| [x as f32 / 320.0, y as f32 / 180.0]))
+            .find(|&point| overlay::menu_hit((size[0], size[1]), point) == Some(target)).expect("visible slider")
+    };
+    for (key, lo, hi) in [("darkening_strength", "0%", "100%"), ("nr_color_tone", "0%", "100%"), ("color_temperature", "-100%", "+100%")] {
+        let slot = at(key) - m.top[page];
+        let start = hit(overlay::MenuHit::SliderTrack(slot));
+        m.click(size, start, false);
+        assert!(m.drags());
+        m.dragged(size, Some([0.0, start[1]]), true);
+        assert_eq!(pick(key), settings::named(key, lo).unwrap());
+        m.dragged(size, Some([1.0, start[1]]), false);
+        assert_eq!(pick(key), settings::named(key, hi).unwrap());
+        assert!(!m.drags());
+    }
+    let reset = hit(overlay::MenuHit::SliderReset(at("darkening_strength") - m.top[page]));
+    m.click(size, reset, false);
+    assert_eq!(pick("darkening_strength"), None);
+    press(&mut m, f1::TOGGLE);
+    settings::load(file.clone());
+    assert_eq!(pick("color_temperature"), settings::named("color_temperature", "+100%").unwrap());
+    assert_eq!(pick("darkening_strength"), None);
+    assert_eq!(pick("nr_color_tone"), settings::named("nr_color_tone", "100%").unwrap());
+    assert!(std::fs::read_to_string(&file).unwrap().contains("unchanged = 7"));
+    std::fs::write(&file, original).unwrap();
+    settings::load(file);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn the_mouse_turns_pages_and_changes_rows() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let folder = folder("own-mouse");

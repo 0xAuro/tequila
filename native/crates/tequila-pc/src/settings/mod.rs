@@ -114,7 +114,15 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
         return tequila_input::pad_camera::Bind::parse(text).map(|bind| Some(usize::from(bind.choice())));
     }
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
-    let by_number = || text.parse::<f64>().ok().and_then(|n| of.choices.iter().position(|c| (c.value - n).abs() < 1e-4));
+    let by_number = || {
+        let n = match of.target {
+            Target::Warmth => part(text, -1.0, 1.0)?,
+            Target::Darkening if text.parse() == Ok(-1.0) => -1.0,
+            Target::Darkening | Target::NrColorTone => part(text, 0.0, 1.0)?,
+            _ => text.parse::<f64>().ok()?,
+        };
+        of.choices.iter().position(|c| (c.value - n).abs() < 1e-4)
+    };
     by_text.or_else(by_number).map(Some)
 }
 
@@ -162,6 +170,9 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             _ => part(text, 0.75, 2.0),
         },
         Target::PanelOpacity => part(text, 0.2, 1.0),
+        Target::Warmth => part(text, -1.0, 1.0),
+        Target::Darkening if word == "custom" || text.parse() == Ok(-1.0) => Some(-1.0),
+        Target::Darkening if text.ends_with('%') || text.parse::<f64>().is_ok() => part(text, 0.0, 1.0),
         Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
         Target::Sharpening if word != "off" => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
         // (Only its own words: `raw` names another mode, which is not here.)
@@ -433,6 +444,10 @@ fn tell(o: &Opt) {
         Target::DisplayMode => crate::system::window::covers(value != Some(0.0)),
         Target::HudPlacement => crate::render::laid::set_radar_at_edge(value == Some(1.0)),
         Target::HudScale => crate::render::laid::set_radar_scale(value.unwrap_or(1.0) as f32),
+        Target::Warmth => crate::render::laid::set_warmth(value.unwrap_or(0.0) as f32),
+        Target::SharperTextures => engine::finer::want(value == Some(1.0)),
+        Target::NrPasses => crate::render::neural::ask_passes(value.unwrap_or(1.0) as u32),
+        Target::NrColorTone => crate::render::neural::ask_color(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
         Target::NeuralRendering => crate::render::neural::ask(value == Some(1.0)),
         Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
@@ -935,6 +950,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
 /// The engine asks once a frame whether its settings want something done. What the player changed meanwhile goes to it then, the way its own menus
 /// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
 extern "system" fn asked(manager: usize) -> u64 {
+    engine::finer::frame();
     if late::step_is() != late::Step::Done
         && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
     {
@@ -1125,6 +1141,31 @@ mod tests {
     }
 
     #[test]
+    fn native_picture_controls_round_trip_through_settings_ini() {
+        let text = file::default_text();
+        for (key, default) in [
+            ("color_temperature", "0%"), ("darkening_strength", "custom"), ("nr_passes", "1"),
+            ("nr_color_tone", "100%"), ("sharper_textures", "off"),
+        ] {
+            let def = setting(key);
+            assert!(text.contains(&format!("{key} = default")));
+            assert_eq!(def.target.layer_default(), Some(default));
+            assert_eq!(when_of(def), When::Now);
+            assert_eq!(named(key, "default"), Ok(None));
+            for (i, c) in def.choices.iter().enumerate() {
+                assert_eq!(named(key, c.text), Ok(Some(i)), "{key} = {}", c.text);
+            }
+        }
+        let mut all = opts("color_temperature = 46%\ndarkening_strength = 0.13\nnr_passes = 10\nnr_passes = 11\nnr_color_tone = 55%\nsharper_textures = on");
+        for (key, expected) in [("color_temperature", 0.46), ("darkening_strength", 0.13), ("nr_passes", 10.0), ("nr_color_tone", 0.55), ("sharper_textures", 1.0)] {
+            assert_eq!(opt(&mut all, key).value(), Some(expected), "{key}");
+        }
+        for (key, invalid) in [("color_temperature", "-101%"), ("darkening_strength", "nan"), ("nr_passes", "0"), ("nr_color_tone", "120%")] {
+            assert!(named(key, invalid).is_err());
+        }
+    }
+
+    #[test]
     fn mip_offsets_are_not_limited_to_menu_steps() {
         let bias = |text| meant(setting("mip_bias"), text);
         assert_eq!(["-99", " -0.125 ", "1.75", "99"].map(bias), [-16.0, -0.125, 1.75, 16.0].map(Some));
@@ -1283,6 +1324,13 @@ mod tests {
             ("exposure", "+0.5", Some(0.5)),
             ("exposure", "off", Some(0.0)),
             ("exposure", "3", None),
+            ("color_temperature", "-100%", Some(-1.0)),
+            ("color_temperature", "+37%", Some(0.37)),
+            ("color_temperature", "1.1", None),
+            ("darkening_strength", "custom", Some(-1.0)),
+            ("darkening_strength", "0.35", Some(0.35)),
+            ("darkening_strength", "62%", Some(0.62)),
+            ("darkening_strength", "101%", None),
             ("hud_scale", "75%", Some(0.75)),
             ("hud_scale", "2", None),
             ("hud_placement", "Screen Edges", Some(1.0)),

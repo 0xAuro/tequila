@@ -35,6 +35,8 @@ use crate::title::get;
 #[path = "screen_generated.rs"]
 mod generated;
 use generated::{Engines, Generated};
+#[path = "screen_over.rs"]
+mod over;
 #[path = "screen_streamline.rs"]
 mod through;
 use through::{Record, Through, Turn};
@@ -60,6 +62,7 @@ fn buffers_asked(said: Option<&str>) -> u32 {
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
+const TEXEL_WORDS: usize = 20;
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
 
@@ -398,8 +401,12 @@ impl State {
             self.catch_up()?;
             let _its = lock(&turn);
             self.settle()?;
-            if self.chain.take().is_some_and(|c| c.intel.is_some() && !intel || c.streamline.is_some() && !proxied) {
-                generate::let_go();
+            if let Some(chain) = self.chain.take() {
+                let leaving = chain.intel.is_some() && !intel || chain.streamline.is_some() && !proxied;
+                chain.retire();
+                if leaving {
+                    generate::let_go();
+                }
             }
         }
         let window = match &self.chain {
@@ -969,6 +976,8 @@ struct Chain {
     views: ID3D12DescriptorHeap,
     /// The buffers are those of NVIDIA's Streamline.
     streamline: Option<Through>,
+    /// Keeps the desktop visual attached while another program holds the old HWND swap chain.
+    composition: Option<over::Over>,
     swap: IDXGISwapChain3,
     /// How many buffers there are.
     count: u32,
@@ -990,6 +999,20 @@ struct Intel {
 }
 
 impl Chain {
+    /// Darner 4c86811 (GPL-3.0-or-later). After all queues settle, give overlays a resize
+    /// notification so they can release their buffer references before the next chain is made.
+    fn retire(mut self) {
+        self.targets.clear();
+        // Dropping Through notifies Streamline of the resize and releases its views.
+        drop(self.streamline.take());
+        if self.composition.is_none() {
+            // SAFETY: the present turn is locked and no list of ours still uses a back buffer.
+            if let Err(e) = unsafe { self.swap.ResizeBuffers(self.count, 8, 8, self.format, flags(self.tears)) } {
+                tracing::warn!("PC renderer: could not shrink the retiring swap chain: {e}");
+            }
+        }
+    }
+
     fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, hands: Hands) -> Result<Chain, String> {
         let hwnd = HWND(window as *mut _);
         let count = if hands == Hands::Streamlines { streamline::buffers() } else { buffers() };
@@ -998,7 +1021,7 @@ impl Chain {
             let factory: IDXGIFactory5 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err("a window's buffers"))?;
             let mut can = BOOL(0);
             let asked = factory.CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, (&raw mut can).cast(), size_of::<BOOL>() as u32);
-            let tears = asked.is_ok() && can.as_bool() && !on("LARP_NO_TEARING");
+            let mut tears = asked.is_ok() && can.as_bool() && !on("LARP_NO_TEARING");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: size[0],
                 Height: size[1],
@@ -1011,6 +1034,7 @@ impl Chain {
                 ..Default::default()
             };
             // (The buffers are named last, to go first if this comes to nothing.)
+            let mut composition = None;
             let (proxy, swap) = if let Hands::Intels(many) = hands {
                 let (swap, proxy) = xefg::Proxy::new(device, queue, hwnd, &desc, &factory, many)?;
                 (Some(proxy), swap)
@@ -1018,7 +1042,22 @@ impl Chain {
                 // (What the display can do was asked of Windows' own; Streamline's makes the buffers, with that one behind it.)
                 let its = if hands == Hands::Streamlines { Some(streamline::upgrade_factory(&factory).ok_or("Streamline takes no window")?) } else { None };
                 let maker: &IDXGIFactory2 = its.as_ref().unwrap_or(&factory);
-                let swap = maker.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?;
+                let swap = match maker.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None) {
+                    Ok(swap) => swap,
+                    // The generator paths fall back through Hands::Windows first. Composition
+                    // has no tearing flag and bypasses only the unavailable HWND attachment.
+                    Err(why) if hands == Hands::Windows => {
+                        tears = false;
+                        let desc = DXGI_SWAP_CHAIN_DESC1 { Flags: flags(false).0 as u32, ..desc };
+                        let swap = factory.CreateSwapChainForComposition(queue, &desc, None)
+                            .map_err(|e| format!("window buffers failed ({why}), composition buffers failed ({e})"))?;
+                        composition = Some(over::Over::new(window, &swap)
+                            .map_err(|e| format!("window buffers failed ({why}), DirectComposition failed ({e})"))?);
+                        tracing::warn!("PC renderer: HWND swap chain unavailable ({why}), presenting through DirectComposition");
+                        swap
+                    }
+                    Err(e) => return Err(err("a window's buffers")(e)),
+                };
                 (None, swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?)
             };
             // (Alt+Enter is the window's own affair: what DXGI makes of it shows nothing of a chain like this.)
@@ -1039,7 +1078,7 @@ impl Chain {
                 }
             };
             let streamline = (hands == Hands::Streamlines).then(|| Through::new(view));
-            Chain { targets: Vec::new(), views, streamline, swap, count, window, size, format, tears, bright: false, intel }
+            Chain { targets: Vec::new(), views, streamline, composition, swap, count, window, size, format, tears, bright: false, intel }
         };
         chain.take(device)?;
         tracing::info!(
@@ -1248,7 +1287,7 @@ impl Pass {
         let parameters = [
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 17, ..Default::default() } },
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: TEXEL_WORDS as u32, ..Default::default() } },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
             // A panel's texels.
@@ -1465,8 +1504,11 @@ impl Pass {
             let by = picture[0] as f32 / size[0] as f32;
             let [width, height] = size.map(|n| (n as f32).to_bits());
             let times = wanted.times() * if bright { hdr::brightness() } else { 1.0 };
-            let constants =
-                [slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top, by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits()];
+            let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
+            let constants: [u32; TEXEL_WORDS] = [
+                slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top,
+                by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits(), red, green, blue,
+            ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);

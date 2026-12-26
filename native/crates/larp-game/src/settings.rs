@@ -46,6 +46,13 @@ pub enum Target {
     Sharpening,
     /// How much brighter or darker the finished picture is under the interface, in EV: -2 to 2.
     Exposure,
+    /// Temperature of the scene beneath the interface, from -1 (cool) to 1 (warm).
+    Warmth,
+    /// Request finer streaming levels under upscaling and at high speed.
+    SharperTextures,
+    /// Independent DLSS 5 histories and the fraction of the model's colour change to keep.
+    NrPasses,
+    NrColorTone,
     /// Where the radar lies on a picture wider than the interface: 0 in the interface's corner, 1 in the picture's.
     HudPlacement,
     /// How large the radar is: 0.5 to 1.5 of its usual size.
@@ -181,6 +188,10 @@ impl Target {
             Target::UpscalerScale => None,
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
+            Target::Warmth => Some("0%"),
+            Target::SharperTextures => Some("off"),
+            Target::NrPasses => Some("1"),
+            Target::NrColorTone => Some("100%"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
@@ -228,6 +239,10 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::Warmth
+            | Target::SharperTextures
+            | Target::NrPasses
+            | Target::NrColorTone
             | Target::HudPlacement
             | Target::HudScale
             | Target::NvapiCvv
@@ -516,6 +531,27 @@ macro_rules! numbers {
         &[$(c(stringify!($angle), $angle as f64)),+]
     };
 }
+
+// The two scene controls use whole percentages. Keep the signed labels and numeric values in sync.
+macro_rules! scene_levels {
+    ($($n:literal),+) => {
+        pub const DARKENING: &[Choice] = &[c("custom", -1.0), c("0%", 0.0), $(c(concat!($n, "%"), $n as f64 / 100.0)),+];
+        const TEMPERATURE: [Choice; 201] = {
+            let mut choices = [c("0%", 0.0); 201];
+            $(
+                choices[100 - $n] = c(concat!("-", $n, "%"), -($n as f64) / 100.0);
+                choices[100 + $n] = c(concat!("+", $n, "%"), $n as f64 / 100.0);
+            )+
+            choices
+        };
+    };
+}
+scene_levels!(
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+    51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
+    76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100
+);
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
@@ -1528,6 +1564,41 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_MIRROR_AMBIENT"),
     },
+    // Darner 91a50d0 (GPL-3.0-or-later).
+    Setting {
+        key: "nr_passes",
+        page: Page::Picture,
+        label: "NR Passes",
+        about: "Run DLSS 5 on its own result up to ten times. Each pass costs GPU time and memory. Changing the count reloads the model.",
+        target: Target::NrPasses,
+        choices: numbers!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_color_tone",
+        page: Page::Picture,
+        label: "NR Color Tone",
+        about: "Blend in DLSS 5 colors. At 0% only light and detail change. Below 100% this adds a color pass and may reload the model.",
+        target: Target::NrColorTone,
+        choices: &[
+            c("0%", 0.0), c("5%", 0.05), c("10%", 0.1), c("15%", 0.15), c("20%", 0.2), c("25%", 0.25), c("30%", 0.3),
+            c("35%", 0.35), c("40%", 0.4), c("45%", 0.45), c("50%", 0.5), c("55%", 0.55), c("60%", 0.6), c("65%", 0.65),
+            c("70%", 0.7), c("75%", 0.75), c("80%", 0.8), c("85%", 0.85), c("90%", 0.9), c("95%", 0.95), c("100%", 1.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "sharper_textures",
+        page: Page::Picture,
+        label: "Sharper textures",
+        about: "Load up to one finer texture level when upscaling and keep loading detail at high speed. Uses more video memory. Off by default.",
+        target: Target::SharperTextures,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
     Setting {
         key: "mip_bias",
         page: Page::Picture,
@@ -1538,13 +1609,24 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Start("the title makes its samplers when it starts"),
         env: Some("LARP_MIP_BIAS"),
     },
+    // Darner b71ed85 (GPL-3.0-or-later), kept in the Native section after the shared settings.
+    Setting {
+        key: "color_temperature",
+        page: Page::Picture,
+        label: "Color temperature",
+        about: "Cool the scene toward blue or warm it toward yellow. At 0% the colors are unchanged. The separate interface keeps its own colors.",
+        target: Target::Warmth,
+        choices: &TEMPERATURE,
+        when: When::Now,
+        env: Some("LARP_COLOR_TEMPERATURE"),
+    },
     Setting {
         key: "darkening_strength",
         page: Page::Picture,
         label: "Screen darkening strength",
-        about: "How much of the dark screen edges and of the overlay there is. Custom: as their own options say.",
+        about: "Scale dark edges and the screen overlay together. Reset to custom to follow their individual switches.",
         target: Target::Darkening,
-        choices: &[c("custom", -1.0), c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        choices: DARKENING,
         when: When::Now,
         env: Some("LARP_DARKENING_STRENGTH"),
     },

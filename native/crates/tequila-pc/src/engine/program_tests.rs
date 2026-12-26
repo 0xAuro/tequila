@@ -83,6 +83,8 @@ impl tracing::Subscriber for Print {
 
 /// Places whose changes only warn if they do not fit: each must be another than the program's own.
 const CHANGED: &[(usize, &str)] = &[
+    (0x00B1_8F8C, "texture streaming scale"),
+    (0x04FC_AB68, "texture streaming at speed"),
     (0xDA_B0EE, "a child that is gone"),
     (0xDA_B157, "a child that is gone, the second place"),
     (0x04A9_D780, "repairs"),

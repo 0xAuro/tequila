@@ -603,7 +603,17 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "darkening_strength",
         store: Store::Menu,
-        values: &[("custom", "look.start.darkening_strength.custom"), ("0", "0%"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%")],
+        // Follow the exact percentage saved by the F10 slider while retaining the translated reset label.
+        values: &const {
+            let choices = larp_game::settings::DARKENING;
+            let mut values = [("custom", "look.start.darkening_strength.custom"); larp_game::settings::DARKENING.len()];
+            let mut i = 1;
+            while i < choices.len() {
+                values[i] = (choices[i].text, choices[i].text);
+                i += 1;
+            }
+            values
+        },
         first: Some("LARP_DARKENING_STRENGTH"),
     },
     Start { key: "screen_gradient", store: Store::Menu, values: EFFECT, first: Some("LARP_NO_SCREEN_GRADIENT") },

@@ -16,6 +16,7 @@ pub mod crowds;
 pub mod cutscene_bars;
 pub mod draw_distance;
 pub mod effects;
+pub(crate) mod finer;
 pub mod first_person;
 mod futex;
 mod guards;
@@ -148,6 +149,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             order::install(base, hooks)?;
         }
         effects::install(base)?;
+        finer::install(base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
