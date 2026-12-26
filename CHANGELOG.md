@@ -8,7 +8,7 @@
 - **The game's 54 trophies, on your PC.** A new **Trophies** page in the launcher shows the ones you have and how far you are with the others. Those worth 50 G or more have a golden cup and a sound of their own.
 - **A notice in the game** when you unlock one, in the colours of your theme with a soft sound. **Choose my sound…** on the page plays yours.
 - **Classic and native** share the same list. What your save already has is taken over at the first start, without a row of notices.
-- **Off by default:** turn on **Record trophies** on that page. It stays on your PC and has no link to an Xbox account.
+- **On by default;** **Record trophies** on that page turns it off. It stays on your PC and has no link to an Xbox account.
 
 ### Fixed in the native version
 - **Series S: pitch-black shadows** (#55, by ssobii2 in #57, with pictures before and after). In that mode a program of the game wrote past the end of its list and wiped the settings of the light probes behind it. This may help with the white glare too, but that is not confirmed.

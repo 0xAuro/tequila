@@ -230,7 +230,7 @@ impl Default for LaunchOptions {
             lazy_pipelines: false,
             perf_overlay: false,
             hide_pipeline_banner: false,
-            trophies: false,
+            trophies: true,
             keyboard_mouse: true,
             ultrawide: false,
             allow_tearing: true,
