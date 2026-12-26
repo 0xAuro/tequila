@@ -1636,7 +1636,6 @@ mod copy {
         let menu = shown(Place::Middle);
         let mut room = Room { reserve_alert: !menu && shown(Place::Alert), ..Room::default() };
         let mut buffers = Vec::new();
-        let mut alert_bottom = 0;
         LAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // All visible panels share one snapshot, even during a live adjustment.
         let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
@@ -1657,22 +1656,20 @@ mod copy {
             match place {
                 Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
                 Place::Top => room.top_bottom = y + h,
-                Place::Alert => alert_bottom = y + h,
-                Place::Middle => {}
+                Place::Alert | Place::Middle => {}
             }
             buffers.extend(kept);
         }
-        // The trophy's notice is at the top too, below what is there already.
+        // The trophy's notice, next to what is at its place already.
         if !menu
             && super::TROPHY.load(Ordering::Acquire)
             && blend::ready(host, format)
             && let Some(notice) = TROPHY.lock().unwrap_or_else(|e| e.into_inner()).clone()
         {
             let f = notice.footprint.Footprint;
-            let y = room.top_bottom.max(alert_bottom);
-            if f.Width <= width
-                && y + f.Height <= height
-                && let Some((kept, _)) = record_blended(host, list, back, format, [width, height], [(width - f.Width) / 2, y], &notice)
+            let others: Vec<_> = LAID.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|laid| laid.at).collect();
+            if let Some(at) = super::trophy::Look::chosen().at([width, height], [f.Width, f.Height], &others)
+                && let Some((kept, _)) = record_blended(host, list, back, format, [width, height], at, &notice)
             {
                 buffers.extend(kept);
             }

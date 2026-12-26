@@ -477,6 +477,9 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_ACHIEVEMENTS",
+    "LARP_ACHIEVEMENT_SIZE",
+    "LARP_ACHIEVEMENT_PLACE",
+    "LARP_ACHIEVEMENT_VOLUME",
     "LARP_ULTRAWIDE",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
@@ -762,6 +765,16 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     // Both engines read it. Off is not "0": the native menu's own switch keeps its say.
     if launch.trophies {
         child.env("LARP_ACHIEVEMENTS", "1");
+        // Unset, both engines take the first of each.
+        if launch.trophy_size != config::TROPHY_SIZES[0] {
+            child.env("LARP_ACHIEVEMENT_SIZE", &launch.trophy_size);
+        }
+        if launch.trophy_place != config::TROPHY_PLACES[0] {
+            child.env("LARP_ACHIEVEMENT_PLACE", &launch.trophy_place);
+        }
+        if let Some(volume) = config::trophy_volume(&launch.trophy_volume).filter(|&volume| volume != 50) {
+            child.env("LARP_ACHIEVEMENT_VOLUME", volume.to_string());
+        }
     }
     // Both engines read it. On is not "1": bindings.ini and the native F1 menu keep their say.
     if !launch.keyboard_mouse {
@@ -2477,6 +2490,7 @@ mod tests {
         launch.allow_tearing = false;
         launch.hide_pipeline_banner = true;
         launch.trophies = true;
+        (launch.trophy_size, launch.trophy_place, launch.trophy_volume) = ("small".into(), "top-right".into(), "low".into());
         launch.keyboard_mouse = false;
         launch.ds_triggers = false;
         launch.ds_haptics = false;
@@ -2502,7 +2516,7 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_ACHIEVEMENTS", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_ACHIEVEMENTS", "LARP_ACHIEVEMENT_SIZE", "LARP_ACHIEVEMENT_PLACE", "LARP_ACHIEVEMENT_VOLUME", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {

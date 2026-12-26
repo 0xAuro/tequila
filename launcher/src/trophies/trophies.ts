@@ -32,9 +32,12 @@ export interface TrophiesHost {
   redraw(): void
   notice(text?: unknown, error?: boolean): void
   esc(value: unknown): string
-  /** The row with the switch. */
-  row(): string
-  icons: Record<'info' | 'play' | 'folder' | 'revert', string>
+  /** The row of one of the launcher's options. */
+  row(key: string): string
+  /** The notice as the player wants it. */
+  look(): { trophySize: string; trophyPlace: string; trophyVolume: string }
+  places: [string, string][]
+  icons: Record<'info' | 'play' | 'folder' | 'revert' | 'chevron', string>
 }
 
 export interface TrophiesPage {
@@ -44,6 +47,8 @@ export interface TrophiesPage {
   /** False when the action is not one of this page's. */
   action(name: string): Promise<boolean>
   click(button: HTMLElement): void
+  /** One of the options shown here has another value now. */
+  changed(key: string): void
 }
 
 type Filter = 'all' | 'unlocked' | 'locked'
@@ -51,8 +56,8 @@ type Filter = 'all' | 'unlocked' | 'locked'
 /** The game does not say how these are come by. */
 const SECRET = [46, 47, 48, 49]
 const PICKED = ['wav', 'mp3', 'ogg', 'flac', 'm4a', 'aac']
-/** How loud the game plays it (`LARP_ACHIEVEMENT_VOLUME`, 50 of 100). */
-const AS_IN_GAME = 0.5
+/** How loud the game plays it (`LARP_ACHIEVEMENT_VOLUME`; as in src-tauri/src/config.rs). */
+const VOLUMES: Record<string, number> = { off: 0, low: 0.25, normal: 0.5, high: 0.85 }
 /** Seconds of the player's own sound that are kept. */
 const LONGEST = 6
 
@@ -106,9 +111,13 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
   let filter: Filter = 'all'
   let request = 0
   let busy = false
+  /** The part to customize the notice is unfolded. */
+  let unfolded = false
   let player: AudioContext | undefined
   let ours: HTMLAudioElement | undefined
+  let theirs: AudioBufferSourceNode | undefined
 
+  const volume = () => VOLUMES[host.look().trophyVolume] ?? VOLUMES.normal
   const redraw = () => {
     if (host.visible()) host.redraw()
   }
@@ -137,6 +146,43 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
         </div>
         <span class="trophy-points">${points}<small>G</small></span>
       </article>`
+  }
+
+  /** A screen with the notice on it, as large as in the game, that takes the click for another place. */
+  function look(): string {
+    const { trophySize, trophyPlace } = host.look()
+    const spots = host.places.map(([place, label]) =>
+      `<button type="button" class="trophies-spot" data-place="${place}" data-seg-kind="option" data-seg-key="trophyPlace" data-seg-value="${place}" aria-pressed="${place === trophyPlace}" aria-label="${label}" title="${label}"></button>`)
+    return `
+        <div class="trophies-fold${unfolded ? ' is-open' : ''}" id="trophies-look"${unfolded ? '' : ' inert'}><div class="trophies-look">
+          <div class="trophies-screen" data-size="${esc(trophySize)}" role="group" aria-label="${strings.place}">
+            ${spots.join('')}
+            <span class="trophies-mini" data-place="${esc(trophyPlace)}"><img src="${trophyArt}" alt="" draggable="false"><i></i></span>
+          </div>
+          <div class="trophies-looks">
+            <p class="setting-desc">${strings.placeHint}</p>
+            <div class="flat-rows">
+              ${host.row('trophySize')}
+              ${host.row('trophyVolume')}
+              <div class="setting-row">
+                <div class="setting-info"><span class="setting-label">${strings.mine}</span><p class="setting-desc">${strings.mineText}</p></div>
+                <div class="setting-control-cell">
+                  ${state?.ownSound ? `<button type="button" class="btn sm ghost" data-action="trophies-ours">${icons.revert}<span>${strings.ours}</span></button>` : ''}
+                  <button type="button" class="btn sm" data-action="trophies-pick" ${state ? '' : 'disabled'}>${icons.folder}<span>${strings.pick}</span></button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div></div>`
+  }
+
+  /** The notice on the little screen comes as it does in the game. */
+  function play(): void {
+    const mini = document.querySelector<HTMLElement>('.trophies-mini')
+    if (!mini) return
+    mini.classList.remove('is-coming')
+    void mini.offsetWidth
+    mini.classList.add('is-coming')
   }
 
   function note(): [string, string] | undefined {
@@ -171,11 +217,11 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
           <div class="trophies-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${ids.length}" aria-valuenow="${got.length}" aria-label="${esc(fill(t(strings.count), got.length, ids.length))}"><i style="width:${(points / total) * 100}%"></i></div>
         </div>
         <div class="trophies-sound">
-          <button type="button" class="btn sm" data-action="trophies-listen">${icons.play}<span>${strings.listen}</span></button>
-          <button type="button" class="btn sm" data-action="trophies-pick" ${state ? '' : 'disabled'}>${icons.folder}<span>${strings.pick}</span></button>
-          ${state?.ownSound ? `<button type="button" class="btn sm ghost" data-action="trophies-ours">${icons.revert}<span>${strings.ours}</span></button>` : ''}
+          <button type="button" class="btn sm" data-action="trophies-listen"${volume() ? '' : ' disabled'}>${icons.play}<span>${strings.listen}</span></button>
+          ${host.recording() ? `<button type="button" class="btn sm trophies-more" data-action="trophies-more" aria-expanded="${unfolded}" aria-controls="trophies-look"><span>${strings.customize}</span>${icons.chevron}</button>` : ''}
         </div>
-        <div class="flat-rows trophies-switch">${host.row()}</div>
+        <div class="flat-rows trophies-switch">${host.row('trophies')}</div>
+        ${host.recording() ? look() : ''}
       </section>
       ${said ? `<div class="callout" role="note"><div class="callout-body"><span class="callout-icon">${icons.info}</span><p class="callout-text"><strong>${esc(said[0])}</strong> <span>${esc(said[1])}</span></p></div></div>` : ''}
       <div class="trophies-filter"><div class="segmented" role="group" aria-label="${strings.filter}">
@@ -201,28 +247,35 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
     redraw()
   }
 
-  async function listen(): Promise<void> {
+  /** `both`: ours for the golden ones after the other. */
+  async function listen(both: boolean): Promise<void> {
+    ours?.pause()
+    ours = undefined
+    theirs?.stop()
+    theirs = undefined
+    if (!volume()) return
     if (!state?.ownSound) {
-      // Both of ours, one after the other.
-      ours?.pause()
       const first = ours = new Audio(trophySound)
-      first.volume = AS_IN_GAME
-      first.addEventListener('ended', () => {
-        if (ours !== first) return
-        ours = new Audio(goldSound)
-        ours.volume = AS_IN_GAME
-        void ours.play()
-      })
+      first.volume = volume()
+      if (both) {
+        first.addEventListener('ended', () => {
+          if (ours !== first) return
+          ours = new Audio(goldSound)
+          ours.volume = volume()
+          play()
+          void ours.play()
+        })
+      }
       await first.play()
       return
     }
     player ??= new AudioContext()
-    const source = player.createBufferSource()
+    const source = theirs = player.createBufferSource()
     source.buffer = await player.decodeAudioData(await invoke<ArrayBuffer>('trophy_sound', { config: host.config() }))
     const level = player.createGain()
-    level.gain.value = AS_IN_GAME
+    level.gain.value = volume()
     source.connect(level).connect(player.destination)
-    source.start()
+    if (theirs === source) source.start()
   }
 
   async function keep(wav: number[] | null, done: string): Promise<void> {
@@ -249,7 +302,8 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
       return
     }
     await keep(Array.from(toWav(sound)), strings.soundIn)
-    await listen()
+    play()
+    await listen(false)
   }
 
   return {
@@ -268,8 +322,17 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
       if (busy) return true
       busy = true
       try {
-        if (name === 'trophies-listen') await listen()
-        else if (name === 'trophies-pick') await pick()
+        if (name === 'trophies-listen') {
+          play()
+          await listen(true)
+        } else if (name === 'trophies-more') {
+          // (Not painted anew: it unfolds.)
+          unfolded = !unfolded
+          document.querySelector('.trophies-more')?.setAttribute('aria-expanded', String(unfolded))
+          const fold = document.querySelector<HTMLElement>('.trophies-fold')
+          fold?.classList.toggle('is-open', unfolded)
+          fold?.toggleAttribute('inert', !unfolded)
+        } else if (name === 'trophies-pick') await pick()
         else if (name === 'trophies-ours') await keep(null, strings.soundOut)
       } catch (error) {
         host.notice(error, true)
@@ -281,6 +344,15 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
     click(button) {
       filter = button.dataset.trophyFilter as Filter
       redraw()
+    },
+    changed(key) {
+      const held = document.activeElement instanceof HTMLElement ? document.activeElement.dataset : undefined
+      const again = held?.segKey && `[data-seg-key="${held.segKey}"][data-seg-value="${held.segValue}"]`
+      redraw()
+      if (again) document.querySelector<HTMLElement>(again)?.focus({ preventScroll: true })
+      if (key === 'trophies') return
+      play()
+      if (key === 'trophyVolume') void listen(false).catch(error => host.notice(error, true))
     },
   }
 }

@@ -6,7 +6,8 @@
 
 ### Trophies
 - **The game's 54 trophies, on your PC.** A new **Trophies** page in the launcher shows the ones you have and how far you are with the others. Those worth 50 G or more have a golden cup and a sound of their own.
-- **A notice in the game** when you unlock one, in the colours of your theme with a soft sound. **Choose my sound…** on the page plays yours.
+- **A notice in the game** when you unlock one, in the colours of your theme with a soft sound.
+- **Make it yours:** **Customize** on that page has three sizes, six places on the screen, how loud it is, and your own sound.
 - **Classic and native** share the same list. What your save already has is taken over at the first start, without a row of notices.
 - **On by default;** **Record trophies** on that page turns it off. It stays on your PC and has no link to an Xbox account.
 

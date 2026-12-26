@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tequila_overlay::overlay::trophy::{self, Show};
+use tequila_overlay::overlay::trophy::{self, Look, Show};
 pub(crate) use trophy::Notice;
 
 use super::{Event, Pane, lock, tell};
@@ -90,23 +90,16 @@ impl Trophies {
         seen.stands = still;
         let (size, pixels) = seen.show.paint(seen.t);
         let texels = pixels.iter().map(|&[r, g, b, a]| u32::from_le_bytes([b, g, r, a])).collect();
-        self.pane = (size[0] <= picture[0] && size[1] <= picture[1])
-            .then(|| Arc::new(Pane { at: [(picture[0] - size[0]) / 2, 0], size, texels }));
+        self.pane = Look::chosen().at(picture, size, &[]).map(|at| Arc::new(Pane { at, size, texels }));
         true
     }
 
-    /// Where it lies: at the middle of the top, below what is there already.
+    /// It where the player wants it, next to what is there already.
     pub(super) fn pane(&self, others: &[Arc<Pane>], picture: [u32; 2]) -> Option<Arc<Pane>> {
         let pane = self.pane.as_ref()?;
-        let [left, right] = [pane.at[0], pane.at[0] + pane.size[0]];
-        let below = |other: &&Arc<Pane>| {
-            other.at[0] < right && other.at[0] + other.size[0] > left && other.at[1] < pane.size[1] && other.size[1] < picture[1] / 3
-        };
-        let down = others.iter().filter(below).map(|o| o.at[1] + o.size[1]).max().unwrap_or(0).min(picture[1].saturating_sub(pane.size[1]));
-        if down == 0 {
-            return Some(pane.clone());
-        }
-        Some(Arc::new(Pane { at: [pane.at[0], down], size: pane.size, texels: pane.texels.clone() }))
+        let others: Vec<_> = others.iter().map(|o| [o.at[0], o.at[1], o.size[0], o.size[1]]).collect();
+        let at = Look::chosen().at(picture, pane.size, &others)?;
+        Some(if at == pane.at { pane.clone() } else { Arc::new(Pane { at, size: pane.size, texels: pane.texels.clone() }) })
     }
 }
 

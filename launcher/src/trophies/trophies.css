@@ -88,6 +88,182 @@
   margin: 8px -22px 0;
 }
 
+/* The notice: a small screen to click on, beside its size and its sound. */
+.trophies-fold {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-rows: 0fr;
+  margin-right: -22px;
+  transition: grid-template-rows 0.28s var(--ease-out);
+}
+
+.trophies-fold.is-open {
+  grid-template-rows: 1fr;
+}
+
+.trophies-look {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  min-height: 0;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+.is-open > .trophies-look {
+  padding: 14px 0 8px;
+  border-top: 1px solid var(--line);
+  opacity: 1;
+}
+
+.trophies-more svg {
+  width: 12px;
+  height: 12px;
+  transition: transform 0.2s var(--ease-out);
+}
+
+.trophies-more[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.trophies-looks {
+  flex: 1;
+  min-width: 0;
+}
+
+.trophies-looks > .setting-desc {
+  margin: 0;
+  padding: 2px 20px 4px;
+}
+
+.trophies-screen {
+  --s: 0.85;
+  position: relative;
+  display: grid;
+  flex: none;
+  grid-template: repeat(2, 1fr) / repeat(3, 1fr);
+  overflow: hidden;
+  width: 336px;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: linear-gradient(rgb(6 8 26 / 0.15), rgb(6 8 26 / 0.45)), url("../assets/hero-banner.jpg") center / cover;
+  container-type: size;
+}
+
+.trophies-screen[data-size="small"] {
+  --s: 0.72;
+}
+
+.trophies-screen[data-size="large"] {
+  --s: 1.05;
+}
+
+.trophies-spot {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+/* As large as in the game: 92 of 1080 high, and a common width. */
+.trophies-mini,
+.trophies-spot::after {
+  position: absolute;
+  height: calc(8.6cqh * var(--s));
+  width: calc(41cqh * var(--s));
+  border-radius: calc(2.1cqh * var(--s));
+}
+
+.trophies-spot::after {
+  content: "";
+  border: 1px dashed rgb(255 255 255 / 0.75);
+  background: rgb(255 255 255 / 0.12);
+  opacity: 0;
+  transition: opacity 0.14s;
+}
+
+.trophies-spot:is(:hover, :focus-visible):not([aria-pressed="true"])::after {
+  opacity: 1;
+}
+
+.trophies-mini[data-place^="top"],
+.trophies-spot[data-place^="top"]::after {
+  top: calc(2.4cqh * var(--s));
+}
+
+.trophies-mini[data-place^="bottom"],
+.trophies-spot[data-place^="bottom"]::after {
+  bottom: calc(2.6cqh * var(--s));
+}
+
+.trophies-mini[data-place$="left"],
+.trophies-spot[data-place$="left"]::after {
+  left: calc(2.8cqh * var(--s));
+}
+
+.trophies-mini[data-place$="right"],
+.trophies-spot[data-place$="right"]::after {
+  right: calc(2.8cqh * var(--s));
+}
+
+.trophies-mini:is([data-place="top"], [data-place="bottom"]),
+.trophies-spot:is([data-place="top"], [data-place="bottom"])::after {
+  left: calc(50cqw - 20.5cqh * var(--s));
+}
+
+.trophies-mini {
+  overflow: hidden;
+  border: 0.5px solid rgb(255 255 255 / 0.3);
+  background: linear-gradient(150deg, #0c1235, #1c1038 55%, #3b1538);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.55), 0 0 10px rgb(255 116 190 / 0.35);
+  pointer-events: none;
+}
+
+.trophies-mini img {
+  position: absolute;
+  top: 50%;
+  left: calc(1cqh * var(--s));
+  height: calc(7cqh * var(--s));
+  transform: translateY(-50%);
+}
+
+/* Its two lines of text */
+.trophies-mini i {
+  position: absolute;
+  inset: 28% 24% 26% calc(9.4cqh * var(--s));
+  background:
+    linear-gradient(#fff, #fff) 0 0 / 74% 40% no-repeat,
+    linear-gradient(#9aa6cc, #9aa6cc) 0 100% / 100% 26% no-repeat;
+}
+
+.trophies-mini.is-coming {
+  animation: trophyComes 0.62s var(--ease-out);
+}
+
+.trophies-mini.is-coming[data-place^="bottom"] {
+  --from: 9cqh;
+}
+
+@keyframes trophyComes {
+  from {
+    clip-path: inset(0 40% round 2px);
+    opacity: 0;
+    transform: translateY(var(--from, -9cqh));
+  }
+
+  45% {
+    clip-path: inset(0 40% round 2px);
+    opacity: 1;
+    transform: none;
+  }
+
+  to {
+    clip-path: inset(0 round 2px);
+  }
+}
+
 .trophies-filter {
   display: flex;
 }
@@ -268,10 +444,29 @@
     justify-content: flex-start;
     margin-top: 8px;
   }
+
+  .trophies-look {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .trophies-looks {
+    margin: 0 -20px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .trophy.is-got {
+    transition: none;
+  }
+
+  .trophies-mini.is-coming {
+    animation: none;
+  }
+
+  .trophies-fold,
+  .trophies-look,
+  .trophies-more svg {
     transition: none;
   }
 }

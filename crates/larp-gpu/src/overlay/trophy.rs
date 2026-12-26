@@ -1,8 +1,9 @@
 //! The notice of an unlocked trophy, in the look of the F9 panel, the F10 menu
 //! and the launcher: a chrome cup drops in at the middle of the top, a glass
 //! card opens out of it, and both go up again. [`Show`] paints it at any
-//! moment of its [`LASTS`] seconds; when to paint is its user's affair
-//! (`overlay.rs` here, `panels/trophy.rs` in the native version).
+//! moment of its [`LASTS`] seconds, as large and for the place the player chose
+//! ([`Look`]); when to paint is its user's affair (`overlay.rs` here,
+//! `panels/trophy.rs` in the native version).
 
 use std::sync::OnceLock;
 
@@ -27,8 +28,9 @@ const CLOSED_W: f32 = 92.0;
 const LEAST_W: f32 = 380.0;
 const MOST_W: f32 = 640.0;
 const RADIUS: f32 = 22.0;
-/// From the picture's top, and room for the shadow around.
+/// From the picture's top or bottom, and room for the shadow around.
 const TOP: f32 = 26.0;
+const BOTTOM: f32 = 28.0;
 const PAD_X: f32 = 30.0;
 const PAD_BOTTOM: f32 = 40.0;
 /// The cup's picture, which has a margin of its own; the golden one is wider
@@ -64,8 +66,79 @@ fn cup(rich: bool) -> &'static [[u8; 4]] {
 }
 
 /// Pixels per length for a picture `height` pixels high.
-pub fn scale_for(height: u32) -> f32 {
+fn scale_for(height: u32) -> f32 {
     (height as f32 / 1080.0).clamp(0.75, 1.75)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Across {
+    Left,
+    Middle,
+    Right,
+}
+
+/// How large the player wants the notice, and where.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    size: f32,
+    across: Across,
+    bottom: bool,
+}
+
+impl Look {
+    /// `LARP_ACHIEVEMENT_SIZE`: `small`, `large`, else in between.
+    /// `LARP_ACHIEVEMENT_PLACE`: `top-left`, `top-right`, `bottom-left`,
+    /// `bottom`, `bottom-right`, else the middle of the top.
+    pub fn chosen() -> Look {
+        static LOOK: OnceLock<Look> = OnceLock::new();
+        *LOOK.get_or_init(|| {
+            let of = |name| std::env::var(name).unwrap_or_default();
+            Look::of(&of("LARP_ACHIEVEMENT_SIZE"), &of("LARP_ACHIEVEMENT_PLACE"))
+        })
+    }
+
+    fn of(size: &str, place: &str) -> Look {
+        let (across, bottom) = match place {
+            "top-left" => (Across::Left, false),
+            "top-right" => (Across::Right, false),
+            "bottom-left" => (Across::Left, true),
+            "bottom" => (Across::Middle, true),
+            "bottom-right" => (Across::Right, true),
+            _ => (Across::Middle, false),
+        };
+        let size = match size {
+            "small" => 0.72,
+            "large" => 1.05,
+            _ => 0.85,
+        };
+        Look { size, across, bottom }
+    }
+
+    /// Where a painted notice of this size lies in the picture: at its edge, or
+    /// next to the panels that are there already (`others`: left, top, width,
+    /// height), unless those reach too far in. `None`: it does not fit.
+    pub fn at(self, picture: [u32; 2], [w, h]: [u32; 2], others: &[[u32; 4]]) -> Option<[u32; 2]> {
+        let left = picture[0].checked_sub(w)?;
+        let lowest = picture[1].checked_sub(h)?;
+        let x = match self.across {
+            Across::Left => 0,
+            Across::Middle => left / 2,
+            Across::Right => left,
+        };
+        let at_edge = if self.bottom { lowest } else { 0 };
+        let mut y = at_edge;
+        for _ in 0..=others.len() {
+            let meets = |&&[ox, oy, ow, oh]: &&[u32; 4]| ox < x + w && ox + ow > x && oy < y + h && oy + oh > y;
+            let Some(&[_, oy, _, oh]) = others.iter().find(meets) else { return Some([x, y]) };
+            let next = if self.bottom { oy.checked_sub(h) } else { Some(oy + oh) };
+            // (Past two thirds of the picture it would lie in the middle of the game.)
+            match next.filter(|&next| if self.bottom { 3 * next >= picture[1] } else { 3 * (next + h) <= 2 * picture[1] }) {
+                Some(next) => y = next,
+                None => break,
+            }
+        }
+        Some([x, at_edge])
+    }
 }
 
 /// From 0 to 1 while `t` goes from `a` to `b`.
@@ -91,9 +164,10 @@ fn ease_back(x: f32) -> f32 {
 struct Pose {
     /// Of the whole notice.
     opacity: f32,
-    /// The card's width and its distance from the picture's top, before scaling.
+    /// The card's width, and how far it is from its place towards the edge of
+    /// the picture, before scaling.
     width: f32,
-    top: f32,
+    away: f32,
     text: f32,
     text_right: f32,
     chip: f32,
@@ -118,7 +192,7 @@ impl Pose {
         Pose {
             opacity: ease_out(part(t, 0.0, 0.22)) * (1.0 - up),
             width: CLOSED_W + (full_w - CLOSED_W) * open,
-            top: TOP - (1.0 - drop) * 74.0 - up * up * 84.0,
+            away: (1.0 - drop) * 74.0 + up * up * 84.0,
             text: comes.min(1.0 - part(t, end, end + 0.16)),
             text_right: (1.0 - comes) * 18.0,
             chip: (chip * 1.4).clamp(0.0, 1.0),
@@ -138,6 +212,7 @@ impl Pose {
 /// One notice, its texts and its cup painted once for the size of the picture.
 pub struct Show {
     s: f32,
+    look: Look,
     theme: &'static GlassTheme,
     rich: bool,
     full_w: f32,
@@ -150,10 +225,11 @@ pub struct Show {
 impl Show {
     /// For a picture `height` pixels high.
     pub fn new(notice: &Notice, height: u32) -> Show {
-        Show::themed(notice, scale_for(height), glass_theme())
+        let look = Look::chosen();
+        Show::themed(notice, scale_for(height) * look.size, look, glass_theme())
     }
 
-    fn themed(notice: &Notice, s: f32, theme: &'static GlassTheme) -> Show {
+    fn themed(notice: &Notice, s: f32, look: Look, theme: &'static GlassTheme) -> Show {
         let chip = chip(notice, s, theme);
         let chip_w = chip.width as f32 / s;
         // The card is as wide as its longest line asks for.
@@ -174,7 +250,7 @@ impl Show {
         cup_at_size.draw_premul_rgba_bilinear(Rect::new(0.0, 0.0, side as f32, side as f32), CUP_SIDE, CUP_SIDE, cup(notice.rich));
         let light = if notice.rich { theme.accent_warm } else { theme.accent_primary };
         let glow = glow_of(&cup_at_size, light, (6.0 * s).round().max(1.0) as usize);
-        Show { s, theme, rich: notice.rich, full_w, text, chip, cup: cup_at_size, glow }
+        Show { s, look, theme, rich: notice.rich, full_w, text, chip, cup: cup_at_size, glow }
     }
 
     /// Whether the picture of moment `t` stays as it is for a while: until when.
@@ -183,13 +259,20 @@ impl Show {
     }
 
     /// The notice `t` seconds after it began: its size and its pixels, row by
-    /// row, premultiplied RGBA. It belongs at the middle of the picture's top.
+    /// row, premultiplied RGBA. [`Look::at`] says where it belongs.
     pub fn paint(&self, t: f32) -> ([u32; 2], Vec<[u8; 4]>) {
         let s = self.s;
         let pose = Pose::at(t, self.full_w);
         let width = ((self.full_w + 2.0 * PAD_X) * s).ceil();
-        let mut c = Canvas::new(width as u32, ((TOP + CARD_H + PAD_BOTTOM) * s).ceil() as u32);
-        let card = Rect::new((width - pose.width * s) * 0.5, pose.top * s, pose.width * s, CARD_H * s);
+        let (below, top) = if self.look.bottom { (BOTTOM, TOP + pose.away) } else { (PAD_BOTTOM, TOP - pose.away) };
+        let mut c = Canvas::new(width as u32, ((TOP + CARD_H + below) * s).ceil() as u32);
+        // It opens away from the side it is at.
+        let left = match self.look.across {
+            Across::Left => PAD_X * s,
+            Across::Middle => (width - pose.width * s) * 0.5,
+            Across::Right => width - (PAD_X + pose.width) * s,
+        };
+        let card = Rect::new(left, top * s, pose.width * s, CARD_H * s);
 
         c.drop_shadow_rounded_rect(card, RADIUS * s, 26.0 * s, 10.0 * s, self.theme.shadow_rgb, 0.8 * self.theme.shadow_alpha);
         self.glass(&mut c, card, &pose);
@@ -498,7 +581,7 @@ mod tests {
 
     #[test]
     fn it_drops_in_opens_stands_still_and_goes() {
-        let show = Show::themed(&notice(), 1.0, themed("sunset"));
+        let show = Show::themed(&notice(), 1.0, Look::of("", ""), themed("sunset"));
         let (size, first) = show.paint(0.0);
         assert!(first.iter().all(|p| *p == [0; 4]), "nothing yet");
         let (_, cup) = show.paint(0.33);
@@ -517,7 +600,7 @@ mod tests {
 
     #[test]
     fn the_card_fits_its_words_and_no_more() {
-        let width = |n: &Notice| Show::themed(n, 1.0, themed("sunset")).full_w;
+        let width = |n: &Notice| Show::themed(n, 1.0, Look::of("", ""), themed("sunset")).full_w;
         let mut long = notice();
         long.about = "Rob 3 stores in a row with your partner without losing your wanted level, and then some more.".into();
         assert!(width(&notice()) < width(&long) && width(&long) <= MOST_W);
@@ -525,11 +608,52 @@ mod tests {
         (wordless.about, wordless.unit) = (String::new(), String::new());
         assert!(width(&wordless) >= LEAST_W);
         for scale in [0.75, 1.0, 4.0 / 3.0, 1.75] {
-            let show = Show::themed(&long, scale, themed("sunset"));
+            let show = Show::themed(&long, scale, Look::of("", ""), themed("sunset"));
             let ([w, h], pixels) = show.paint(2.0);
             assert_eq!(pixels.len(), (w * h) as usize);
             assert!(w as f32 <= 1280.0 * scale);
         }
+    }
+
+    #[test]
+    fn it_lies_and_opens_where_the_player_wants_it() {
+        let (picture, size) = ([1920, 1080], [600, 134]);
+        let at = |place, others: &[[u32; 4]]| Look::of("", place).at(picture, size, others).unwrap();
+        for (place, x, y) in [
+            ("", 660, 0),
+            ("top", 660, 0),
+            ("top-left", 0, 0),
+            ("top-right", 1320, 0),
+            ("bottom-left", 0, 946),
+            ("bottom", 660, 946),
+            ("bottom-right", 1320, 946),
+        ] {
+            assert_eq!(at(place, &[]), [x, y], "{place}");
+        }
+        // Next to what is there, one after the other; over what is too large for that.
+        let (bar, alert) = ([800, 16, 320, 60], [700, 90, 500, 50]);
+        assert_eq!(at("", &[alert, bar]), [660, 140]);
+        assert_eq!(at("top-left", &[bar, alert, [16, 16, 420, 300]]), [0, 316]);
+        assert_eq!(at("top-left", &[[16, 16, 420, 700]]), [0, 0]);
+        assert_eq!(at("bottom", &[bar, [800, 1000, 320, 60]]), [660, 866]);
+        assert_eq!(Look::of("", "").at([500, 1080], size, &[]), None);
+
+        // The closed card stands at its side, and the open one fits as it does elsewhere.
+        let edges = |place, t| {
+            let show = Show::themed(&notice(), 1.0, Look::of("", place), themed("sunset"));
+            let ([w, h], pixels) = show.paint(t);
+            let seen = |x: u32| (0..h).any(|y| pixels[(y * w + x) as usize][3] > 230);
+            let (first, last) = ((0..w).find(|&x| seen(x)).unwrap(), (0..w).rfind(|&x| seen(x)).unwrap());
+            (first, w - 1 - last)
+        };
+        for place in ["top-left", "", "top-right", "bottom-left", "bottom", "bottom-right"] {
+            let (left, right) = edges(place, 2.0);
+            assert!((25..35).contains(&left) && (25..35).contains(&right), "{place}: {left} {right}");
+            let (left, right) = edges(place, 0.3);
+            assert_eq!((left < 40, right < 40), (place.ends_with("left"), place.ends_with("right")), "{place}: {left} {right}");
+        }
+        let sizes = ["small", "", "large"].map(|size| Look::of(size, "").size);
+        assert!(sizes[0] < sizes[1] && sizes[1] < sizes[2]);
     }
 
     /// `TROPHY_FRAMES=<folder>` writes the notice as it is painted, in every
@@ -549,7 +673,7 @@ mod tests {
             ("paper", "paper", notice(), 0),
         ] {
             let began = std::time::Instant::now();
-            let show = Show::themed(&notice, 4.0 / 3.0, themed(preset));
+            let show = Show::themed(&notice, 4.0 / 3.0 * Look::of("", "").size, Look::of("", ""), themed(preset));
             println!("{name}: made ready in {:?}", began.elapsed());
             let frames = if every == 0 { vec![120] } else { (0..=(LASTS * 60.0) as u32).collect() };
             let began = std::time::Instant::now();

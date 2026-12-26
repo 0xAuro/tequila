@@ -3578,7 +3578,9 @@ const trophiesPage = createTrophiesPage({
   redraw: () => renderPane(),
   notice: setNotice,
   esc,
-  row: () => renderFieldByKey('trophies'),
+  row: renderFieldByKey,
+  look: () => config.launch,
+  places: launchFields.find(field => field.key === 'trophyPlace')?.choices ?? [],
   icons,
 })
 
@@ -3996,11 +3998,11 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   const label = key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
   const on = field?.words ? value === field.words[1] : value
-  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : key === 'cpuProfile' && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
   if (key === 'engine') void refreshMfgStatus()
-  if (key === 'trophies' && tab === 'Trophies') renderPane()
+  if (key.startsWith('troph') && tab === 'Trophies') trophiesPage.changed(key)
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions | 'aspectRatio'): void {

@@ -174,6 +174,28 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Keeps the game\'s trophies on this PC and tells you when you unlock one, in the classic and the native version. From the next start.',
     control: 'toggle',
   },
+  // The notice of an unlocked one. (The place is a click on the little screen of the Trophies page.)
+  {
+    key: 'trophySize',
+    label: 'Notice size',
+    description: 'How large the notice is in the game, as on the little screen.',
+    control: 'segmented',
+    choices: [['small', 'Small'], ['normal', 'Medium'], ['large', 'Large']],
+  },
+  {
+    key: 'trophyPlace',
+    label: 'Notice position',
+    description: 'Click where the notice should appear. From the next start.',
+    control: 'segmented',
+    choices: [['top-left', 'Top left'], ['top', 'Top'], ['top-right', 'Top right'], ['bottom-left', 'Bottom left'], ['bottom', 'Bottom'], ['bottom-right', 'Bottom right']],
+  },
+  {
+    key: 'trophyVolume',
+    label: 'Notice sound',
+    description: 'How loud it is. Off shows the notice without a sound.',
+    control: 'segmented',
+    choices: [['off', 'Off'], ['low', 'Low'], ['normal', 'Normal'], ['high', 'High']],
+  },
   {
     key: 'keyboardMouse',
     label: 'Keyboard and mouse',

@@ -13,7 +13,7 @@
 //! for chime volume (0-100, default 50), and LARP_ACHIEVEMENT_PROGRESS=1 for
 //! silent 25%, 50% and 75% milestones. XGameUi summaries use the same opt-in.
 
-// Coordinator: add LARP_ACHIEVEMENTS and LARP_ACHIEVEMENT_{TOASTS,VOLUME,PROGRESS} to pipeline/manifest.rs RUNTIME_ONLY.
+// Coordinator: add LARP_ACHIEVEMENTS and LARP_ACHIEVEMENT_{TOASTS,SIZE,PLACE,VOLUME,PROGRESS} to pipeline/manifest.rs RUNTIME_ONLY.
 /// Resolve once, before touching any guest request data or starting the worker.
 pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {

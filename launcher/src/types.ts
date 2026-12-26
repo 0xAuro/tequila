@@ -42,6 +42,9 @@ export interface LaunchOptions {
   perfOverlay: boolean
   hidePipelineBanner: boolean
   trophies: boolean
+  trophySize: string
+  trophyPlace: string
+  trophyVolume: string
   keyboardMouse: boolean
   ultrawide: boolean
   allowTearing: boolean
