@@ -4,7 +4,7 @@
 
 **Tequila v0.8.0** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
-> **GPU support: NVIDIA RTX only.** AMD Radeon and Intel Arc GPUs are **not supported**.
+> **GPU support: NVIDIA RTX recommended.** AMD Radeon and Intel Arc have **early support** since v0.8, not confirmed on every card yet.
 
 > **Free and open-source, GPL-3.0-or-later** ([LICENSE](LICENSE)). Tequila builds on earlier open-source projects: where the code comes from and who made what is in [ATTRIBUTION.md](ATTRIBUTION.md).  
 > **No game files, copyrighted assets, or proprietary NVIDIA/AMD/Intel runtime DLLs are distributed in this repository or its releases.**
@@ -22,7 +22,13 @@
 - **Marketplace:** add your own mod sources, then browse, install and update mods in the launcher. It comes without any source.
 - **Search settings** over all tabs with Ctrl+K, and a **Sound** page for the native version.
 - **Sharp Sun & Night Shadows** by Peacerabbit, off by default.
+- **RenoDX HDR** next to HDR10, a **Yellow filter** for the game's warm tint, and four levels for DLSS 5 neural rendering.
+- **Steadier indirect light** and **ray-traced reflections that reach farther** in the native version.
+- **Ray Reconstruction: Off, On or Force on,** in the launcher and in the game.
+- **TrueKeys** and **GameInput mods** in the native version.
+- **Report a problem:** one click makes an anonymized .zip for a bug report. Nothing is sent on its own.
 - **A start that fails says why,** and a new folder plays without a visit to Runtimes.
+- **Coming from v0.7?** Your prepared shaders are used again.
 
 ## What's New in v0.7
 

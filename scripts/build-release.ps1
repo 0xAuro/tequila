@@ -465,7 +465,7 @@ $makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 $rootFiles = @('tequila.exe', 'tequila-launcher.exe', 'LICENSE', 'ATTRIBUTION.md', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(D3D12|libdeflate|opus)-LICENSE)\.txt$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(D3D12|libdeflate|opus|RenoDX)-LICENSE)\.txt$'
     'native' = '^(tequila_native\.dll|tequila-native\.exe)$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 }
@@ -480,6 +480,7 @@ $copies = [ordered]@{
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
     'licenses/libdeflate-LICENSE.txt' = 'native\third-party\libdeflate-1.27\COPYING'
     'licenses/opus-LICENSE.txt' = 'native\third-party\opus-1.5.2\COPYING'
+    'licenses/RenoDX-LICENSE.txt' = 'third-party\renodx\LICENSE'
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
