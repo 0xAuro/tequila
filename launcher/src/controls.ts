@@ -599,6 +599,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 export const graphicsTabFields: string[] = [
   'console',
   'beer_rr',
+  'path_tracing',
   'sharpShadows',
   'display_mode',
   'hdr',
@@ -609,6 +610,7 @@ export const graphicsTabFields: string[] = [
   'vsync',
   'frame_rate',
   'texture_detail',
+  'sharper_textures',
   'steadyLight',
   'gamma',
   'perfOverlay',
@@ -686,7 +688,6 @@ export const upscalingTabFields: string[] = [
   'dlssPreset',
   'ray_reconstruction',
   'rrPreset',
-  'path_tracing',
   'standalone_rtao',
   'neural_rendering',
   'neural_rendering_scale',
@@ -756,6 +757,8 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_warp_reach: 'Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.',
   ray_reconstruction: 'DLSS Ray Reconstruction cleans up ray tracing instead of the game\'s own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card\'s memory and cause stutter.',
   beer_rr: 'Beer RR reflections: sharper and cleaner on water, wet roads, glass and cars. Needs a GeForce RTX card, best with 12 GB or more. Turning it on also turns on DLSS and Ray Reconstruction (applies on next launch).',
+  path_tracing: 'Experimental path tracing. Lite traces contact shadows and fills reflection guides; Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.',
+  sharper_textures: 'Loads textures based on screen resolution rather than the smaller DLSS/FSR render resolution, and keeps loading texture detail above ~100 km/h. Great for blurry roads at lower upscaling modes or high-speed driving. Uses more VRAM — keep off when video memory is almost full. Requires Native (takes effect immediately).',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR). If fabric or fine patterns show moiré or shimmer, set this to 0 (Off) and Texture Mip Bias (Advanced) to Off.',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
@@ -840,6 +843,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'full', label: 'Full' },
   ],
   standalone_rtao: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  sharper_textures: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
   ],

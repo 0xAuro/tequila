@@ -436,6 +436,9 @@ function getFieldDimState(key: string): DimState {
   if ((key === 'path_tracing' || key === 'standalone_rtao') && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use this DXR 1.1 feature.' }
   }
+  if (key === 'sharper_textures' && config.launch.engine !== 'native') {
+    return { disabled: true, offHint: 'Select Native to use Sharper Textures.' }
+  }
   if (key === 'fogFilter' && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use this filter.' }
   }
@@ -1954,6 +1957,7 @@ function renderTitleSettingRow(def: Definition): string {
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(def.label)}</label>
+          ${def.key === 'path_tracing' ? '<span class="exp-badge">Experimental Path Tracing</span>' : ''}
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">${esc(desc)}</p>
@@ -2173,7 +2177,7 @@ function presetActive(presetValues: Values | null): boolean {
   // A PS5 Pro file from before Beer RR has no line for it: that is off.
   return preset.length > 0 && preset.every(([key, value]) =>
     values[key] === value || (key === 'ray_reconstruction' && value === 'on' && isRayReconstructionOn(values[key])) ||
-    (['beer_rr', 'path_tracing', 'standalone_rtao'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
+    (['beer_rr', 'path_tracing', 'standalone_rtao', 'sharper_textures'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
 }
 
 function renderPs5ProPill(): string {

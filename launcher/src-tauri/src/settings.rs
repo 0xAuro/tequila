@@ -68,6 +68,12 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
+        FileSetting {
+            key: "sharper_textures", page: Page::Picture, label: "Sharper Textures",
+            about: "Loads textures based on screen resolution rather than the smaller upscaler render resolution, and keeps loading detail above ~100 km/h. Uses more VRAM; keep off when video memory is almost full. Requires Native.",
+            choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
+            default_detail: Some("off"), at_launch: false, free: None,
+        },
     ]).chain(sound())
 }
 
@@ -150,6 +156,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("ray_reconstruction", "on"),
     ("path_tracing", "off"),
     ("standalone_rtao", "off"),
+    ("sharper_textures", "off"),
     // Max Ray Tracing goes with Ray Reconstruction (`ps5_pro_values_for`): without it the
     // edges of car windows fray and reflections smear while the camera turns.
     ("beer_rr", "on"),
@@ -523,6 +530,7 @@ const PICTURE_QUALITY: &[&str] = &[
     "neural_rendering",
     "neural_rendering_scale",
     "texture_detail",
+    "sharper_textures",
     "scaling_mode",
     "taa",
 ];
@@ -623,6 +631,7 @@ fn console_values(console: &str) -> Values {
         .collect();
     values.insert("path_tracing".into(), "off".into());
     values.insert("standalone_rtao".into(), "off".into());
+    values.insert("sharper_textures".into(), "off".into());
     if console == "series-x" {
         values.insert("upscaler_mode".into(), "quality".into());
         values.extend(SERIES_X_TEXTURES.iter().map(|&(key, value)| (key.into(), value.into())));
@@ -838,6 +847,11 @@ mod tests {
         for preset in [ps5_pro_values(), console_values("series-s"), console_values("series-x")] {
             assert_eq!(preset["path_tracing"], "off");
             assert_eq!(preset["standalone_rtao"], "off");
+            assert_eq!(preset["sharper_textures"], "off");
+        }
+        for mode in ["off", "on"] {
+            let changes = Values::from([("sharper_textures".into(), mode.into())]);
+            assert_eq!(parse(&rewrite("[picture]\nsharper_textures = on # keep\n", &changes).unwrap()), changes);
         }
     }
 
