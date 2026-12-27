@@ -165,17 +165,25 @@ struct Lanes {
     /// How often in a row something went before the oldest; nothing: it never does.
     before: Option<u32>,
     rebase: bool,
+    /// So many threads at the most do what is wanted sometime while something else keeps coming (`None`: all of them may).
+    most: Option<usize>,
+    /// How many do.
+    sometime: usize,
+    /// When something more urgent came last.
+    pressed: Option<Instant>,
 }
 
 impl Default for Lanes {
     fn default() -> Lanes {
-        Lanes { waiting: Default::default(), paid: [0; 3], before: Some(0), rebase: true }
+        Lanes { waiting: Default::default(), paid: [0; 3], before: Some(0), rebase: true, most: None, sometime: 0, pressed: None }
     }
 }
 
 impl Lanes {
     const PRICE: [u64; 3] = [1, 4, 16];
     const BEFORE: u32 = 3;
+    /// So long after the last of the more urgent reads one thread stays free for the next.
+    const PRESSED: Duration = Duration::from_millis(250);
 
     fn add(&mut self, lane: usize, reads: impl Iterator<Item = Underway>) {
         // (One that had nothing to do cannot save up for later.)
@@ -190,6 +198,9 @@ impl Lanes {
             }
         }
         let queued = Instant::now();
+        if lane != SOMETIME {
+            self.pressed = Some(queued);
+        }
         self.waiting[lane].extend(reads.map(|read| Underway { lane, queued, ..read }));
     }
 
@@ -216,14 +227,31 @@ impl Lanes {
         (best.1 != usize::MAX).then_some(best.1)
     }
 
+    /// Whether one more thread may do what is wanted sometime. If all of them did, a texture the player is about to see would wait until one is
+    /// through with it.
+    fn may(&self) -> bool {
+        self.most.is_none_or(|most| self.sometime < most || self.pressed.is_none_or(|at| at.elapsed() >= Self::PRESSED))
+    }
+
+    /// A thread is through with what it took from this lane.
+    fn over(&mut self, lane: usize) {
+        self.sometime -= usize::from(lane == SOMETIME);
+    }
+
+    /// Somebody who sleeps could do something: he may have found only what he was not to begin.
+    fn spare(&self) -> bool {
+        self.most.is_some() && !self.waiting[SOMETIME].is_empty() && self.may()
+    }
+
     fn next(&mut self) -> Option<Underway> {
-        let lane = (0..3).filter(|&lane| !self.waiting[lane].is_empty()).min_by_key(|&lane| self.paid[lane])?;
+        let lane = (0..3).filter(|&lane| !self.waiting[lane].is_empty() && (lane != SOMETIME || self.may())).min_by_key(|&lane| self.paid[lane])?;
         let first = if lane == URGENT { self.awaited() } else { None };
         if lane == URGENT {
             self.before = self.before.map(|n| if first.is_some() { n + 1 } else { 0 });
         }
         let next = self.waiting[lane].remove(first.unwrap_or(0))?;
         self.paid[lane] += next.cost() * Self::PRICE[lane];
+        self.sometime += usize::from(lane == SOMETIME);
         Some(next)
     }
 
@@ -410,6 +438,12 @@ fn workers(base: usize, logical: usize, scale: bool, asked: Option<&str>) -> usi
     if scale && logical != 0 { count.min((logical / 2).max(1)) } else { count }
 }
 
+/// How many of the threads may do what is wanted sometime while the rest keeps coming. (With fewer than three, one is too many to go without.)
+/// `LARP_PC_FILES_OPT2=0`: all of them.
+fn background(workers: usize, on: bool) -> Option<usize> {
+    (on && workers >= 3).then(|| workers - 1)
+}
+
 #[derive(Clone, Copy)]
 enum ReaderShield {
     Late { large: bool },
@@ -493,17 +527,25 @@ impl Reads {
     /// What each thread does; the first ones are lifted ([`shield`]).
     fn work(&self, reader: usize) {
         let mut room = Room::default();
+        let mut done = None;
         loop {
-            let (next, behind) = {
+            let (next, behind, spare) = {
                 let mut lanes = lock(&self.lanes);
+                if let Some(lane) = done.take() {
+                    lanes.over(lane);
+                }
                 loop {
                     if let Some(next) = lanes.next() {
                         let behind = lanes.behind(next.lane, self.guard);
-                        break (next, behind);
+                        break (next, behind, lanes.spare());
                     }
                     lanes = self.more.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            done = Some(next.lane);
+            if spare {
+                self.more.notify_one();
+            }
             let now = Instant::now();
             let waited = now.duration_since(next.since);
             self.counts.started[next.lane].fetch_add(1, Relaxed);
@@ -825,8 +867,10 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
     }
     let workers = workers(threads, logical, scale, std::env::var("LARP_PC_READ_WORKERS").ok().as_deref());
     let config = reads();
+    let background = background(workers, enabled("LARP_PC_FILES_OPT2"));
+    lock(&config.lanes).most = background;
     tracing::info!(
-        workers, logical, base = threads, frame_threads, scale,
+        workers, logical, base = threads, frame_threads, scale, background,
         batch = config.group, rebase = lock(&config.lanes).rebase, lazy_places = config.lazy_places, prefetch_guard = config.guard, unpin = config.unpin,
         shield = !matches!(shield, ReaderShield::Late { .. }), "files: the threads that read for a waiting frame are {}",
         match shield {
@@ -998,6 +1042,73 @@ mod burst_tests {
             assert!(lanes.behind(SOMETIME, true).is_none());
             assert!(lanes.behind(SOMETIME, false).is_some());
             assert_eq!(lanes.next().unwrap().lane, if rebase { URGENT } else { SOMETIME });
+        }
+    }
+
+    /// While urgent reads keep coming one thread stays free for the next of them; else all of them do what is wanted sometime.
+    #[test]
+    fn background_reads_leave_a_thread_free_while_urgent_ones_come() {
+        assert_eq!([1, 2, 3, 6].map(|n| background(n, true)), [None, None, Some(2), Some(5)]);
+        assert_eq!(background(6, false), None);
+        let left = Arc::new(Left::default());
+        let lane = |lanes: &mut Lanes| lanes.next().map(|n| n.lane);
+        let mut lanes = Lanes { most: Some(2), ..Default::default() };
+        // Nothing urgent came yet, as while the game loads.
+        lanes.add(SOMETIME, (0..12).map(|i| piece(&left, i)));
+        for _ in 0..4 {
+            assert_eq!(lane(&mut lanes), Some(SOMETIME));
+            assert!(lanes.spare());
+        }
+        for urgent in [URGENT, SOON] {
+            lanes.add(urgent, std::iter::once(piece(&left, 20)));
+            assert!(!lanes.spare());
+            assert_eq!(lane(&mut lanes), Some(urgent));
+            assert_eq!(lane(&mut lanes), None);
+            // The next one finds a thread.
+            lanes.add(urgent, std::iter::once(piece(&left, 21)));
+            assert_eq!(lane(&mut lanes), Some(urgent));
+        }
+        lanes.over(URGENT);
+        assert_eq!((lane(&mut lanes), lanes.sometime), (None, 4));
+        for _ in 0..3 {
+            lanes.over(SOMETIME);
+        }
+        assert!(lanes.spare());
+        assert_eq!((lane(&mut lanes), lanes.spare(), lane(&mut lanes)), (Some(SOMETIME), false, None));
+        // None of the urgent ones for a while: whoever comes back wakes the one that sleeps.
+        lanes.pressed = Instant::now().checked_sub(Lanes::PRESSED);
+        assert!(lanes.spare());
+        assert_eq!(lane(&mut lanes), Some(SOMETIME));
+        // Without a limit nothing is held back or counted against anybody.
+        let mut lanes = Lanes::default();
+        lanes.add(SOMETIME, (0..4).map(|i| piece(&left, i)));
+        lanes.add(URGENT, std::iter::once(piece(&left, 9)));
+        assert_eq!(std::iter::from_fn(|| lane(&mut lanes)).count(), 5);
+        assert!(!lanes.spare());
+    }
+
+    /// Threads that found nothing they may begin are not forgotten: all that is asked for lands, whatever comes in between.
+    #[test]
+    fn everything_lands_with_a_thread_kept_free() {
+        let mut reads = Reads::new(None, ReaderShield::Late { large: false });
+        reads.lanes.get_mut().unwrap().most = Some(2);
+        let reads: &'static Reads = Box::leak(Box::new(reads));
+        for i in 0..3 {
+            std::thread::spawn(move || reads.work(i));
+        }
+        let from = vec![7u8; 64 << 10];
+        for round in 0..200 {
+            let mut out = vec![0u8; 24 * from.len()];
+            let left = Arc::new(Left::default());
+            left.add(24);
+            for (n, to) in out.chunks_mut(from.len()).enumerate() {
+                let bytes = from.len() as u32;
+                let read = Read { from: Source::Memory(from.as_ptr() as usize), stored: bytes, packing: Packing::None, to: to.as_mut_ptr() as usize, bytes };
+                let lane = if n % 8 == round % 8 { URGENT } else { SOMETIME };
+                reads.start(lane, vec![Underway::new(read, left.clone())]);
+            }
+            left.wait();
+            assert!(out.iter().all(|&b| b == 7), "round {round}");
         }
     }
 

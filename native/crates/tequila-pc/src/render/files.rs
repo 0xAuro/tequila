@@ -16,7 +16,7 @@
 //! The few textures the title fills itself lie in memory of its own, at an address. Their handles are ours alone ([`Files::plain`]); every time the
 //! title says that it wrote one, what lies there becomes a new texture, which takes the place of the one before ([`Plain`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -330,7 +330,7 @@ struct Stored {
 /// Every whole texture of a name.
 #[derive(Default)]
 struct Store {
-    named: HashMap<Name, Stored>,
+    named: Map<Name, Stored>,
     /// Those nobody has, the one that was let go first in front.
     kept: BTreeMap<u64, Name>,
     kept_bytes: u64,
@@ -681,7 +681,7 @@ pub(crate) struct Files {
     buffers: RwLock<BTreeMap<usize, Arc<Buffer>>>,
     reading: AtomicUsize,
     blocks: Arc<Blocks>,
-    layouts: Mutex<HashMap<(Key, u32), Option<Arc<Layout>>>>,
+    layouts: Mutex<Map<(Key, u32), Option<Arc<Layout>>>>,
     tell: OnceLock<Weak<dyn Shows>>,
     /// Goes up with every texture the card is through with.
     done: (Mutex<u64>, Condvar),
@@ -1151,6 +1151,8 @@ impl Files {
         let who = self.tell.get().and_then(Weak::upgrade);
         let now = self.frame.load(Relaxed);
         let mut looks = Vec::new();
+        // (What they had may take the driver a while to let go: not while the handles are locked.)
+        let mut gone = Vec::new();
         {
             let mut round = lock(&self.round);
             let mut books = self.books();
@@ -1166,7 +1168,7 @@ impl Files {
                 if r.slots.is_empty() {
                     if now >= *p.alone.get_or_insert(now) + ALONE && r.flying == 0 {
                         self.counts.alone.fetch_add(1, Relaxed);
-                        books.remove(handle, now);
+                        gone.extend(books.remove(handle, now));
                     }
                     continue;
                 }
@@ -1179,6 +1181,7 @@ impl Files {
             }
             round.0 = Instant::now();
         }
+        drop(gone);
         for (handle, address, bytes) in looks {
             let Some(sum) = with_copy(address, bytes, |copy| copy.map(|c| c.0)) else { continue };
             let mut books = self.books();
@@ -1505,13 +1508,15 @@ impl Files {
         }
     }
 
-    /// A loaded texture nothing of the title's names any more goes.
-    fn unnamed(&self, books: &mut Books, handle: u64) {
+    /// A loaded texture nothing of the title's names any more goes. What it had is given back, for the caller to let go of without the lock.
+    #[must_use]
+    fn unnamed(&self, books: &mut Books, handle: u64) -> Option<Box<Record>> {
         let over = books.get(handle).and_then(|r| r.loaded.as_ref()).is_some_and(|l| l.told && !l.named && l.objects == 0);
-        if over {
-            self.counts.released.fetch_add(1, Relaxed);
-            books.remove(handle, self.frame.load(Relaxed));
+        if !over {
+            return None;
         }
+        self.counts.released.fetch_add(1, Relaxed);
+        books.remove(handle, self.frame.load(Relaxed))
     }
 
     pub(crate) fn line(&self) -> String {
@@ -1721,7 +1726,9 @@ impl Files {
         let mut books = self.books();
         if let Some(l) = books.get(handle).and_then(|r| r.loaded.as_mut()) {
             (l.named, l.told) = (names, true);
-            self.unnamed(&mut books, handle);
+            let gone = self.unnamed(&mut books, handle);
+            drop(books);
+            drop(gone);
         }
     }
 
@@ -1777,7 +1784,9 @@ impl Files {
         let mut books = self.books();
         if let Some(l) = books.get(handle).and_then(|r| r.loaded.as_mut()) {
             l.objects = l.objects.saturating_sub(1);
-            self.unnamed(&mut books, handle);
+            let gone = self.unnamed(&mut books, handle);
+            drop(books);
+            drop(gone);
         }
     }
 

@@ -67,6 +67,8 @@ const PITCH: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 /// How long the worker sleeps when there is nothing to do, and how often it tidies up.
 const NAP: Duration = Duration::from_millis(100);
 const TIDY: Duration = Duration::from_millis(250);
+/// Textures nobody sees yet get a list of their own when finer levels with at least so many bytes are ahead of them ([`Card::ahead`]).
+const AHEAD: u64 = 4 << 20;
 /// Places given back to the heaps under one lock.
 const GIVEN: usize = 32;
 
@@ -556,6 +558,8 @@ pub(super) struct Counts {
     lists: AtomicU64,
     skipped_lists: AtomicU64,
     batched: AtomicU64,
+    /// Lists that went before finer levels which had been asked for earlier.
+    ahead: AtomicU64,
     uploaded: AtomicU64,
     parts: AtomicU64,
     parts_kept: AtomicU64,
@@ -1079,14 +1083,8 @@ impl Card {
         let _ = unsafe { SetEvent(self.woken[0].0) };
     }
 
-    /// Jobs for one list, those `pace` lets go.
-    fn next(&self, pace: &mut Pace) -> Vec<Job> {
-        let mut pending = lock(&self.pending);
-        pending.notified = false;
-        let jobs = &mut pending.jobs;
-        if jobs.is_empty() {
-            return Vec::new();
-        }
+    /// Brings `pace` up to date: the frame, and whose jobs somebody waits for.
+    fn look(&self, pace: &mut Pace, jobs: &VecDeque<Job>) {
         pace.turn(self.frames.load(Relaxed), Instant::now());
         pace.hurried.clone_from(&lock(&self.hurried));
         if self.options.skip_empty && !pace.hurried.is_empty() {
@@ -1101,6 +1099,74 @@ impl Card {
                 }
             }
         }
+    }
+
+    /// Jobs for a list that goes before the next one: textures nobody sees yet, and what somebody waits for. In one list with finer levels asked for
+    /// earlier they would be shown only when the card has made room for all of those and copied them. None: nothing is gained by it.
+    ///
+    /// Every handle's jobs stay in their order, and a hit behind the job that fills its texture. (A finer level's older texture was filled for the
+    /// same handle.) Whoever calls this lets [`Card::next`] have its turn in between, so finer levels wait for one such list at the most.
+    fn ahead(&self, pace: &mut Pace) -> Vec<Job> {
+        if !(self.options.opt2 && self.options.queue && self.options.skip_empty) {
+            return Vec::new();
+        }
+        let mut pending = lock(&self.pending);
+        let jobs = &mut pending.jobs;
+        // (Mostly there is no such thing.)
+        if jobs.len() < 2 || jobs.iter().filter(|j| j.kept.is_some()).map(Job::bytes).sum::<u64>() < AHEAD {
+            return Vec::new();
+        }
+        self.look(pace, jobs);
+        let (mut waiting, mut unfilled) = (HashSet::default(), HashSet::default());
+        let (mut bytes, mut before, mut gains) = (0, 0, false);
+        let mut goes = Vec::with_capacity(jobs.len());
+        for j in &*jobs {
+            if bytes >= AT_ONCE {
+                break;
+            }
+            let hit = j.cache_hit();
+            let go = (j.kept.is_none() || pace.hurried.contains(&j.handle)) && !waiting.contains(&j.handle) && !(hit && unfilled.contains(&Arc::as_ptr(&j.into)));
+            if go {
+                bytes += j.bytes();
+                gains |= !hit && before >= AHEAD;
+            } else {
+                before += j.bytes();
+                waiting.insert(j.handle);
+                if !hit {
+                    unfilled.insert(Arc::as_ptr(&j.into));
+                }
+            }
+            goes.push(go);
+        }
+        if !gains {
+            return Vec::new();
+        }
+        let mut list = Vec::new();
+        let mut left = 0;
+        for go in goes {
+            let j = jobs.pop_front().expect("one of those just seen");
+            if go {
+                pace.spent += if j.kept.is_some() { j.bytes() } else { 0 };
+                list.push(j);
+            } else {
+                left += 1;
+                jobs.push_back(j);
+            }
+        }
+        jobs.rotate_right(left);
+        self.counts.ahead.fetch_add(1, Relaxed);
+        list
+    }
+
+    /// Jobs for one list, those `pace` lets go.
+    fn next(&self, pace: &mut Pace) -> Vec<Job> {
+        let mut pending = lock(&self.pending);
+        pending.notified = false;
+        let jobs = &mut pending.jobs;
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        self.look(pace, jobs);
         let mut batch = Batch::default();
         let mut deferred = HashSet::default();
         let pick = |j: &Job| {
@@ -1269,7 +1335,7 @@ impl Card {
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card; \
-             VRAM {:?}, {} burst checks, {} empty lists avoided, {} extra jobs batched, {} allocation queries reused",
+             VRAM {:?}, {} burst checks, {} empty lists avoided, {} extra jobs batched, {} allocation queries reused, {} lists ahead of finer levels",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1293,6 +1359,7 @@ impl Card {
             n(&c.skipped_lists),
             n(&c.batched),
             n(&self.sizes.hits),
+            n(&c.ahead),
         )
     }
 }
@@ -1464,8 +1531,13 @@ impl Worker {
         if card.options.trim && card.budget_bytes.load(Relaxed) != 0 {
             self.trimmed.get_or_insert_with(Instant::now);
         }
+        let mut ahead = true;
         loop {
-            let jobs = card.next(&mut self.pace);
+            let mut jobs = if ahead { card.ahead(&mut self.pace) } else { Vec::new() };
+            ahead = jobs.is_empty();
+            if ahead {
+                jobs = card.next(&mut self.pace);
+            }
             if jobs.is_empty() {
                 break;
             }
@@ -2224,6 +2296,101 @@ mod tests {
             assert!(runs[0] == runs[1], "seed {seed}");
         }
         assert!(full > 20, "{full} full lists");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Lists that go ahead of finer levels: nothing is lost or done twice, every handle's jobs keep their order, a hit stays behind what fills its
+    /// texture, and what is left keeps its order. Without the option there are none.
+    #[test]
+    fn what_goes_ahead_never_overtakes_what_it_needs() {
+        let Some(gpu) = Gpu::get() else { return };
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let (mut lists, mut hastened) = (0, 0);
+        for (seed, opt2) in (1..80u64).flat_map(|seed| [(seed, false), (seed, true)]) {
+            let card = card_with(&gpu, opt2);
+            let chunk = card.room(16, true).unwrap().0;
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut dice = |n: u64| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            // (As the books send them: a hit only of a texture that some job before it fills, and none is filled twice.)
+            let mut filled: Vec<Arc<Tex>> = Vec::new();
+            let mut sent = Vec::new();
+            for n in 0..60u32 {
+                let (handle, kind) = (dice(30), dice(4));
+                let hit = kind == 0 && !filled.is_empty();
+                let into = if hit { filled[dice(filled.len() as u64) as usize].clone() } else { Tex::new(&card, &key, &layout, 0) };
+                let uploads = if hit { Vec::new() } else { vec![Upload { chunk: chunk.clone(), parts: vec![(n, Default::default())], bytes: (1 + dice(12)) << 20 }] };
+                let kept = (!hit && kind > 1).then(|| (into.clone(), Vec::new()));
+                if !hit {
+                    filled.push(into.clone());
+                }
+                // (The number of a job is the moment it began.)
+                let since = Instant::now() + Duration::from_secs(n.into());
+                sent.push((handle, Arc::as_ptr(&into), hit, kept.is_none(), since));
+                card.send(Job { handle, into, uploads, kept, since });
+            }
+            let hurried = (seed % 3 == 0).then(|| seed % 30);
+            let _hurry = hurried.map(|h| card.hurry(h));
+            let of = |j: &Job| sent.iter().position(|s| s.4 == j.since).unwrap();
+            let mut order = Vec::new();
+            let mut pace = Pace::default();
+            while !lock(&card.pending).jobs.is_empty() {
+                let list = card.ahead(&mut pace);
+                assert!(opt2 || list.is_empty());
+                lists += usize::from(!list.is_empty());
+                for j in &list {
+                    // (Whoever fills what a waited for hit shows is waited for as well.)
+                    let asked = sent[of(j)].3 || pace.hurried.contains(&j.handle);
+                    assert!(asked, "seed {seed}: finer levels nobody waits for go ahead");
+                    hastened += usize::from(!sent[of(j)].3);
+                }
+                assert!(list.iter().map(Job::bytes).sum::<u64>() < AT_ONCE + (13 << 20));
+                order.extend(list.iter().map(of));
+                assert!(lock(&card.pending).jobs.iter().map(of).is_sorted(), "seed {seed}");
+                order.extend(card.next(&mut pace).iter().map(of));
+                assert!(lock(&card.pending).jobs.iter().map(of).is_sorted(), "seed {seed}");
+                card.frames.fetch_add(1, Relaxed);
+            }
+            let mut place = vec![usize::MAX; sent.len()];
+            for (at, &n) in order.iter().enumerate() {
+                assert_eq!(std::mem::replace(&mut place[n], at), usize::MAX, "seed {seed}: twice");
+            }
+            assert_eq!(order.len(), sent.len(), "seed {seed}");
+            for (n, job) in sent.iter().enumerate() {
+                for (before, other) in sent[..n].iter().enumerate() {
+                    let needs = other.0 == job.0 || job.2 && !other.2 && other.1 == job.1;
+                    assert!(!needs || place[before] < place[n], "seed {seed}: {n} overtook {before}");
+                }
+            }
+        }
+        assert!(lists > 50 && hastened > 0, "{lists} lists, {hastened} waited for");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// The worker sends such a list first, and then the finer levels in the same turn; a little that is ahead is not worth a list.
+    #[test]
+    fn a_first_view_has_its_own_list_only_ahead_of_much() {
+        let Some(gpu) = Gpu::get() else { return };
+        // (A MiB each.)
+        let key = described(3, 512, 512, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        for (opt2, finer, want) in [(true, 5u64, &[&[9][..], &[1, 2, 3, 4, 5]][..]), (true, 3, &[&[1, 2, 3, 9]]), (false, 5, &[&[1, 2, 3, 4, 5, 9]])] {
+            let card = card_with(&gpu, opt2);
+            let mut worker = Worker::default();
+            let job = |handle, kept| {
+                let into = Tex::new(&card, &key, &layout, 0);
+                let uploads = vec![card.blank(&into, &layout, &[(0, 0)]).unwrap()];
+                Job { handle, into, uploads, kept, since: Instant::now() }
+            };
+            let old = Tex::new(&card, &key, &layout, 0);
+            (1..=finer).for_each(|n| card.send(job(n, Some((old.clone(), Vec::new())))));
+            card.send(job(9, None));
+            assert_eq!(settle(&card, &mut worker), want.concat());
+            assert_eq!(card.counts.lists.load(Relaxed), want.len() as u64);
+        }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

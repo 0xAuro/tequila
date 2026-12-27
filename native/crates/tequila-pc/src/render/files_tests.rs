@@ -1,5 +1,6 @@
 //! What the engine, the storage queue and the slots see of the files' textures, with the card's own bytes read back.
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -649,6 +650,59 @@ fn the_processors_image_is_there_when_the_reads_are_over() {
         b.holds(handle, &file, 0);
         p.release(handle);
     }
+    b.quiet();
+}
+
+/// A texture nobody sees yet is shown before megabytes of finer levels that were asked for earlier; both have every byte.
+#[test]
+fn a_first_view_is_shown_before_finer_levels_asked_for_earlier() {
+    let Some(b) = Bench::new() else { return };
+    let (p, f) = (&b.port, &b.port);
+    let (road, building) = (File::new(described(3, 2048, 2048, 1, 12, 98), 60), File::new(described(3, 256, 256, 1, 9, 98), 61));
+    let finer = p.hand_out(&road.range(Kind::InPlace, 1, Some(60)));
+    b.read(finer, 0, &road.tiled[..road.layout.bytes_from(1) as usize], true);
+    p.issued(finer);
+    f.settle();
+    f.view(finer, 1, 1, None);
+    b.said();
+
+    let (from, to) = road.levels(0, 1, 0);
+    p.set_levels(finer, 0);
+    b.read(finer, from, &road.tiled[from as usize..to as usize], true);
+    p.issued(finer);
+    let first = p.hand_out(&building.range(Kind::Whole, 0, Some(61)));
+    f.view(first, 2, 1, None);
+    b.read(first, 0, &building.tiled, true);
+    p.issued(first);
+    f.settle();
+    let told: Vec<u32> = lock(&b.slots.said).iter().map(|s| s.0).collect();
+    assert_eq!(told, if files_opt2() { [2, 1] } else { [1, 2] });
+    b.holds(finer, &road, 0);
+    b.holds(first, &building, 0);
+    b.quiet();
+}
+
+/// What a handle had comes out of the books whole, so that nobody lets go of it while they are locked.
+#[test]
+fn a_texture_nothing_names_is_let_go_of_outside_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 128, 128, 1, 8, 98), 62);
+    let l = Loaded { desc: file.key, memory: file.tiled.as_ptr() as usize, size: file.tiled.len() as u64, row_prefix_len: 64 };
+    let handle = f.hand_out_loaded(&l);
+    f.settle();
+    let tex = b.texture(handle).expect("a texture");
+    let mut books = f.books();
+    assert!(f.unnamed(&mut books, handle).is_none(), "nobody has said anything of it yet");
+    books.get(handle).and_then(|r| r.loaded.as_mut()).expect("a loaded one").told = true;
+    let gone = f.unnamed(&mut books, handle).expect("what it had");
+    assert!(books.get(handle).is_none());
+    drop(books);
+    assert!(gone.shown.as_ref().is_some_and(|t| Arc::ptr_eq(t, &tex)));
+    let held = Arc::strong_count(&tex);
+    drop(gone);
+    assert!(Arc::strong_count(&tex) < held);
+    assert!(f.unnamed(&mut f.books(), handle).is_none());
     b.quiet();
 }
 
