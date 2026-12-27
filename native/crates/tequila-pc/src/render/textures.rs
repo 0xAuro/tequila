@@ -740,7 +740,7 @@ impl std::hash::Hash for AllocationKey {
 
 #[derive(Default)]
 pub(super) struct AllocationSizes {
-    known: Mutex<Map<AllocationKey, D3D12_RESOURCE_ALLOCATION_INFO>>,
+    known: std::sync::RwLock<Map<AllocationKey, D3D12_RESOURCE_ALLOCATION_INFO>>,
     pub(super) hits: AtomicU64,
 }
 
@@ -748,14 +748,14 @@ impl AllocationSizes {
     pub(super) fn of(&self, device: &ID3D12Device10, desc: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_ALLOCATION_INFO {
         let key = AllocationKey(*desc);
         let enabled = super::files::stream_opt();
-        if enabled && let Some(info) = self.known.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
+        if enabled && let Some(info) = self.known.read().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
             self.hits.fetch_add(1, Relaxed);
             return info;
         }
         // SAFETY: one live description. No cache or heap lock spans the call to the driver.
         let info = unsafe { device.GetResourceAllocationInfo2(0, 1, desc, None) };
         if enabled && info.SizeInBytes != u64::MAX && info.SizeInBytes != 0 {
-            let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
             if known.len() < 4096 {
                 known.insert(key, info);
             }

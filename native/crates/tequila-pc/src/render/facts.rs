@@ -1,7 +1,7 @@
 //! What the panels say of the renderer ([`crate::panels`]), in the words `tequila-overlay` has for it.
 use tequila_overlay::Now;
 
-use super::{card, dlss, frames, generate, hdr, hooks, limit, neural, reflex, upscaler, warp};
+use super::{card, cvv, dlss, frames, generate, hdr, hooks, limit, neural, reflex, upscaler, warp};
 
 /// How things stand, for a picture of this size in a window with so many dots an inch, so high inside.
 pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
@@ -40,7 +40,13 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         free: kept.free,
         memory_target: memory.and_then(|[[budget, _], _]| limit::target(budget, limit::of(budget), limit::beside())),
         card_memory: super::card_memory(),
-        card: super::card_name().unwrap_or_default(),
+        card: {
+            let mut name = super::card_name().unwrap_or_default();
+            if cvv::using_shared_fallback() && !name.is_empty() {
+                name.push_str(" (ReBAR OFF / L0)");
+            }
+            name
+        },
         pipelines: hooks::pipelines(),
         starting: false,
         world_for: frames::world_for(),
