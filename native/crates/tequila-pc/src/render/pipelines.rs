@@ -885,8 +885,25 @@ impl Pipelines {
         let over = (count - self.most + self.most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|&(last, _)| last <= until && (last == 0 || !self.drawn)).collect();
-        let (mut went, states): (Vec<usize>, Vec<_>) = oldest(&mut idle, over).iter().filter_map(|&(_, i)| Some((i, there[i].take(until)?))).unzip();
+        let mut idle: Vec<(u32, usize)> = there
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let last = m.last.load(Ordering::Relaxed);
+                // Speculative preloads are appended after drawn.bin/often.bin; evict the
+                // highest-index unused entries first so startup-named gameplay PSOs stay resident.
+                let key = if last == 0 { usize::MAX - i } else { i };
+                (last, key)
+            })
+            .filter(|&(last, _)| last <= until && (last == 0 || !self.drawn))
+            .collect();
+        let (mut went, states): (Vec<usize>, Vec<_>) = oldest(&mut idle, over)
+            .iter()
+            .filter_map(|&(last, key)| {
+                let i = if last == 0 { usize::MAX - key } else { key };
+                Some((i, there[i].take(until)?))
+            })
+            .unzip();
         went.sort_unstable();
         went.iter().rev().for_each(|&i| drop(there.swap_remove(i)));
         lock(&s.there).append(&mut there);

@@ -31,6 +31,8 @@ const GAME: u64 = 14 << 30;
 const GAME_COMMIT: u64 = 18 << 30;
 /// With less than this left nothing more is made, whatever was counted at the start.
 const LEAST: Headroom = Headroom { commit: 6 << 30, ram: 4 << 30 };
+/// Free slots kept below `most` in `Auto` so active play does not trigger immediate eviction sweeps.
+const ROOM: usize = 2048;
 /// So many are in the queue at a time: what is asked for meanwhile does not stand behind thousands, and memory is looked at in between.
 const BATCH: usize = 256;
 /// With a number of the player's own, this goes on in play: one after the other, with a pause between them.
@@ -82,7 +84,7 @@ impl How {
             How::Names => 0,
             // (The smallest kind of PC stays as it is: its few places are for what it draws with.)
             How::Auto if kept_with(total) == KEPT => 0,
-            How::Auto => room.min(most),
+            How::Auto => room.min(most.saturating_sub(ROOM)),
             How::Most(n) => room.min(n),
         }
     }
@@ -275,9 +277,9 @@ mod tests {
         assert_eq!(How::Most(usize::MAX).limit(16 * GIB, free(11, 40), 4096), 0);
         // 32 GB with little free, with much, and without a page file.
         assert_eq!(How::Auto.limit(32 * GIB, free(15, 60), 8192), 2048);
-        assert_eq!(How::Auto.limit(32 * GIB, free(24, 60), 8192), 8192);
+        assert_eq!(How::Auto.limit(32 * GIB, free(24, 60), 8192), 8192 - ROOM);
         assert_eq!(How::Auto.limit(32 * GIB, free(24, 19), 8192), 2048);
-        assert_eq!(How::Auto.limit(64 * GIB, free(44, 100), 16_384), 16_384);
+        assert_eq!(How::Auto.limit(64 * GIB, free(44, 100), 16_384), 16_384 - ROOM);
         let all = How::Most(usize::MAX).limit(64 * GIB, free(44, 100), 16_384);
         assert_eq!(all, 30 * 2048);
         assert_eq!(How::Most(20_000).limit(64 * GIB, free(44, 100), 16_384), 20_000);
