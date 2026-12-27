@@ -663,8 +663,13 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "fog_filter", store: Store::Menu, values: OFF_ON, first: Some("LARP_FOG_FILTER") },
     Start { key: "path_tracing", store: Store::Menu, values: &[("off", "menu.choice.off"), ("lite", "Lite"), ("full", "Full")], first: Some("LARP_PT_LITE") },
     Start { key: "standalone_rtao", store: Store::Menu, values: OFF_ON, first: Some("LARP_STANDALONE_RTAO") },
-    // DLSS Ray Reconstruction (`LARP_RR=1`): off by default, at the next start.
-    Start { key: "ray_reconstruction", store: Store::Menu, values: OFF_ON, first: Some("LARP_RR") },
+    // DLSS Ray Reconstruction (`LARP_RR=1`): off by default. Forced, it also stays where memory is short.
+    Start {
+        key: "ray_reconstruction",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("1", "menu.choice.on"), (larp_game::settings::RR_FORCE, "look.start.ray_reconstruction.force")],
+        first: Some("LARP_RR"),
+    },
     // Native accepts the Classic LARP_RR_PRESET when its own override is absent.
     Start {
         key: "rr_preset",

@@ -81,11 +81,21 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 const MOST: u32 = 120;
 static BACKOFF: rr::Backoff = rr::Backoff::new(MOST);
 static REFUSED: AtomicBool = AtomicBool::new(false);
+/// It is refused for want of a program in the pack.
+static NOT_MADE: AtomicBool = AtomicBool::new(false);
 
 /// The title is changed for it.
 #[inline]
 pub(crate) fn armed() -> bool {
     ARMED.load(Relaxed)
+}
+
+/// Whether the pack has every program it takes, or what of them is not there.
+fn in_pack(pack: &Pack) -> Result<(), String> {
+    forms().into_iter().try_for_each(|(hash, form)| match pack.second(hash, Stage::Compute, form) {
+        Some(there) => there.map(drop),
+        None => Err(format!("the pack has no form {form} of program {hash:016x}")),
+    })
 }
 
 /// Changes the title for it, if it is wanted and all it needs is there; else the log says what is not, and everything is as without it. An error: the
@@ -118,23 +128,20 @@ pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) ->
         let room = super::card::memory_used().map_or(0, |[_, budget]| budget);
         if !rr::enough_card_for_raw(room, rr::force_enabled()) {
             return Err(format!(
-                "the {} MiB budget can force Ray Reconstruction to step aside, leaving raw rays undenoised (LARP_RR_FORCE=1 overrides)",
+                "the {} MiB budget can force Ray Reconstruction to step aside, leaving raw rays undenoised (Ray Reconstruction on \"force on\" overrides)",
                 room >> 20
             ));
         }
-        for (hash, form) in forms() {
-            match pack.second(hash, Stage::Compute, form) {
-                Some(Ok(_)) => {}
-                Some(Err(why)) => return Err(why),
-                None => return Err(format!("the pack has no form {form} of program {hash:016x}")),
-            }
-        }
+        in_pack(pack).inspect_err(|_| NOT_MADE.store(true, Relaxed))?;
         make_passes(device)
     };
     // SAFETY: the caller's.
     let done = there().map_err(Refused::AsItWas).and_then(|()| unsafe { raw_title::change(base) });
     match done {
         Ok(()) => {
+            if !rr::enough_card_for_raw(super::card::memory_used().map_or(0, |[_, budget]| budget), false) {
+                rr::hold_force();
+            }
             ARMED.store(true, Relaxed);
             tracing::info!("Max Ray Tracing: the engine is changed for it: Ray Reconstruction gets every ray of what is mirrored as it came");
             super::dlss::log_state("raw_install");
@@ -175,7 +182,7 @@ pub(super) fn held_by(wish: Who) -> Who {
     Who::Dlss
 }
 
-pub(crate) const LOW_VRAM: &str = "Paused: low VRAM for Ray Reconstruction (lower texture detail, disable Frame Generation, or set LARP_RR_FORCE=1).";
+pub(crate) const LOW_VRAM: &str = "Paused: low VRAM for Ray Reconstruction (lower texture detail, disable Frame Generation, or set it to force on).";
 
 /// RR can be paused without Max Ray Tracing having been requested at all.
 pub(crate) fn rr_paused() -> bool {
@@ -184,7 +191,9 @@ pub(crate) fn rr_paused() -> bool {
 
 /// How it stands, for the menu.
 pub(crate) fn status() -> &'static str {
-    if REFUSED.load(Relaxed) || BACKOFF.permanent() {
+    if NOT_MADE.load(Relaxed) {
+        "Not active: a shader it needs is missing. Delete native\\render.pack, then press Prepare Shaders."
+    } else if REFUSED.load(Relaxed) || BACKOFF.permanent() {
         "Not active: turn on DLSS and Ray Reconstruction, then restart the game. The log says what was missing."
     } else if !armed() {
         if wanted() { "Counts from the next start of the game." } else { "Off." }

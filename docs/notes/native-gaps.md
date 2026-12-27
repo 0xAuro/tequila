@@ -108,7 +108,7 @@ of cores, small cards.
 | `LARP_RR_WATER`, `LARP_RR_CAMERA`, `LARP_RR_GBUFFER`, `LARP_RR_HIT`, `LARP_RR_TRANSLATION`, `LARP_RR_CUT_GUIDES`, `LARP_RR_FOLD_CLEAN`, `LARP_RR_HIT_ONE`, `LARP_RR_HIT_SHARED` | leave one part of Ray Reconstruction's inputs out | own way | the inputs are made by native's own passes; single parts cannot be left out | `render/rr.rs`, `rr_hit.rs` |
 | `LARP_RR_RAW_SURFACES`, `LARP_RR_RAW_GLASS_ALBEDO`, `LARP_RR_RAW_FAULT`, `LARP_RR_RAW_STAMP_VERDICT`, `LARP_RR_RAW_STOCK_ONLY`, `LARP_RR_RAW_WORDS` | trials of "Max Ray Tracing" | own way | `beer_rr` itself is the same row | `render/raw.rs`, `raw_title.rs` |
 | `LARP_RR_HOLD_FRAMES`, `LARP_RR_PREWARM_SR`, `LARP_DLSS_KEEP_SR` | what stands in for a picture Ray Reconstruction has no inputs for | same | the last clean picture for up to eight, then DLSS alone | `render/dlss.rs`, `rr.rs` |
-| `LARP_LOW_MEMORY`, `LARP_DLSS_SR_IDLE_RELEASE`, `LARP_RR_PLAIN_AHEAD` | which of DLSS's two models stay in memory | own way | `KEEPS_BOTH` and `UNWANTED`; `LARP_RR_FORCE` is the same | `render/dlss.rs`, `rr.rs` |
+| `LARP_LOW_MEMORY`, `LARP_DLSS_SR_IDLE_RELEASE`, `LARP_RR_PLAIN_AHEAD` | which of DLSS's two models stay in memory | own way | `KEEPS_BOTH` and `UNWANTED`; `LARP_RR_FORCE` is the same, as is `ray_reconstruction = force on` | `render/dlss.rs`, `rr.rs` |
 | `LARP_FRAME_WARP_BACKEND`, `_EDGE_PAD`, `_FG_FIELD`, `_INPUT_DELAY_MS`, `_ORBIT`, `_PITCH`, `_TRACE`, `_WITH_FG` | Frame Warp | same | the same programs by default | `render/warp.rs` |
 
 ### Pace, latency, generated pictures

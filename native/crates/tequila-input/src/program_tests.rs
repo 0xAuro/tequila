@@ -62,6 +62,10 @@ const CHANGED_TOO: [(usize, usize, &str); 24] = [
     (0x223_4860, 12, "a pad's shaking of tracked vehicles"),
 ];
 
+/// With the police radio alone on the speaker: in the place of the choice of the speaker's group, and one more.
+const RADIO_ALONE: [(usize, usize, &str); 2] =
+    [(0x4DE_6BBD, 9, "the choice of the police radio's group"), (0x148_1833, 7, "no echo of the place for the police radio")];
+
 struct Program {
     file: Vec<u8>,
     info: ImageInfo,
@@ -220,7 +224,12 @@ fn changed(program: &Program, base: usize) -> Vec<(usize, usize)> {
 fn everything_finds_its_place_in_the_program() {
     let ini = std::env::temp_dir().join(format!("tequila-program-{}.ini", std::process::id()));
     let this = concat!(module_path!(), "::everything_finds_its_place_in_the_program");
-    if !alone(this, &[("LARP_MNK", &"1"), ("LARP_MNK_BINDINGS", &ini), ("LARP_DS_TRIGGERS", &"1"), ("LARP_DS_PS5_FEEL", &"1")]) {
+    let ours = |speaker: &str| {
+        let asked: [(&str, &dyn AsRef<std::ffi::OsStr>); 5] =
+            [("LARP_MNK", &"1"), ("LARP_MNK_BINDINGS", &ini), ("LARP_DS_TRIGGERS", &"1"), ("LARP_DS_PS5_FEEL", &"1"), ("LARP_DS_SPEAKER", &speaker)];
+        alone(this, &asked)
+    };
+    if !["1", "police"].into_iter().any(ours) {
         std::fs::remove_file(ini).unwrap();
         return;
     }
@@ -245,6 +254,10 @@ fn everything_finds_its_place_in_the_program() {
     assert!(vehicle::auto_center_hook_active() && native_actions::installed());
     let replaced = engine::replaced().into_iter().map(|function| (function.rva, function.entry.len(), "the engine's own function"));
     let mut wanted: Vec<_> = replaced.chain([(engine::UNUSED_CALL.0, 5, "the unused call")]).chain(CHANGED_TOO).collect();
+    if std::env::var("LARP_DS_SPEAKER").unwrap() == "police" {
+        wanted.retain(|&(rva, ..)| rva != 0x4DE_6BC0);
+        wanted.extend(RADIO_ALONE);
+    }
     wanted.sort_unstable();
     let changed = changed(&program, base);
     assert_eq!(changed.len(), wanted.len(), "{changed:x?}");

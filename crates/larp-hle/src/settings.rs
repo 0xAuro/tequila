@@ -374,6 +374,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         },
         // Off, HDR10 or RenoDX HDR, by the words `larp_gpu::hdr` reads too.
         Target::Hdr => larp_gpu::hdr::parse_mode(text).map(|mode| f64::from(mode as u8)),
+        Target::RayReconstruction if matches!(text.trim().to_ascii_lowercase().as_str(), "2" | "force" | "force on") => Some(2.0),
         Target::RayReconstruction | Target::ScreenEffect(_) => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
@@ -441,7 +442,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
-        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
+        Target::RayReconstruction => {
+            larp_gpu::rr::ask_force(value == Some(2.0));
+            larp_gpu::rr::ask(value.map(|v| v != 0.0));
+        }
         // Read once, before the replacement shaders open ([`prepare_beer`]).
         Target::BeerRr => larp_gpu::rrraw::ask_beer(value == Some(1.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
@@ -2836,11 +2840,21 @@ mod tests {
         press(CONFIRM);
         assert!(larp_gpu::rr::asked());
         assert_eq!(state().as_ref().unwrap().opts[0].running, on);
+        assert!(!larp_gpu::rr::force_asked());
         assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = on"));
 
         press(CONFIRM);
+        press(RIGHT);
+        press(CONFIRM);
+        assert!(larp_gpu::rr::asked() && larp_gpu::rr::force_asked());
+        assert_eq!(state().as_ref().unwrap().opts[0].running, parse(def, "force on").unwrap());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = force on"));
+
+        press(CONFIRM);
+        press(LEFT);
         press(LEFT);
         press(CONFIRM);
+        assert!(!larp_gpu::rr::force_asked());
         assert!(!larp_gpu::rr::asked());
         assert_eq!(state().as_ref().unwrap().opts[0].running, off);
         assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = off"));
@@ -2849,6 +2863,14 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_variable_of_ray_reconstruction_can_force_it() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::RayReconstruction).unwrap();
+        for (text, value) in [("0", Some(0.0)), ("1", Some(1.0)), ("on", Some(1.0)), ("force", Some(2.0)), (" Force on ", Some(2.0)), ("maybe", None)] {
+            assert_eq!(env_value(def, text), value, "{text}");
+        }
     }
 
     #[test]

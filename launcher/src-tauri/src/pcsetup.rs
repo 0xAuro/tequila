@@ -560,6 +560,46 @@ fn check_native(config: &Config) -> Option<Check> {
     })
 }
 
+/// The size of the window onto the card's memory in `nvidia-smi -q -d MEMORY`, in MiB.
+fn bar1(text: &str) -> Option<u64> {
+    let (_, after) = text.split_once("BAR1 Memory Usage")?;
+    let line = after.lines().find(|line| line.trim_start().starts_with("Total"))?;
+    line.split_once(':')?.1.split_whitespace().next()?.parse().ok()
+}
+
+/// With Resizable BAR the window is as large as the memory; without it, 256 MiB.
+fn is_rebar(bar1_mib: u64, vram_mib: Option<u64>) -> bool {
+    vram_mib.map_or(bar1_mib > 256, |vram| bar1_mib > 256 && bar1_mib + 1024 >= vram)
+}
+
+/// Whether the processor sees all of an NVIDIA card's memory, as its driver says. `None`: another maker's, or not known.
+fn nvidia_rebar(vendor: u32, vram_mib: Option<u64>) -> Option<bool> {
+    // (Asked for memory alone: the full list has the card's serial number.)
+    let said = (vendor == 0x10de).then(|| run("nvidia-smi.exe", &["-q", "-d", "MEMORY"])).flatten()?;
+    Some(is_rebar(bar1(&said)?, vram_mib))
+}
+
+/// The native version does not start without Resizable BAR.
+fn check_rebar(facts: &Facts, native: bool) -> Option<Check> {
+    let vram_mib = (facts.vram_gb > 0.0).then_some((facts.vram_gb * 1024.0) as u64);
+    native.then(|| nvidia_rebar(facts.vendor, vram_mib)).flatten().map(told_rebar)
+}
+
+fn told_rebar(on: bool) -> Check {
+    let title = "Resizable BAR";
+    if on {
+        return Check::new("rebar", title, Status::Ok, "On (the Native version needs it).");
+    }
+    Check::new(
+        "rebar",
+        title,
+        Status::Bad,
+        "Off: the Native version cannot start, the game runs in Classic. Turn it on in the BIOS: Resizable BAR and Above 4G Decoding on, CSM off. \
+         NVIDIA Control Panel, Help, System Information then says \"Resizable BAR: Yes\". If it is on in the BIOS and does not work, update the BIOS. \
+         RTX 30 cards may need NVIDIA's firmware update as well; RTX 20 cards and older do not have it.",
+    )
+}
+
 fn check_gpu_preference(facts: &Facts, exes: &[PathBuf]) -> Option<Check> {
     if facts.adapters < 2 || !exes.first()?.is_file() {
         return None;
@@ -1561,6 +1601,7 @@ pub fn run_checks(
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
     checks.extend(check_native(config));
+    checks.extend(check_rebar(&facts, crate::native::chosen(config)));
     checks
 }
 
@@ -2210,6 +2251,25 @@ mod tests {
             check_shader_replace(&custom, &root.path().join("elsewhere")).status,
             Status::Ok
         );
+    }
+
+    #[test]
+    fn resizable_bar_is_read_from_the_size_of_the_window() {
+        let text = "    FB Memory Usage\n        Total                     : 8188 MiB\n    BAR1 Memory Usage\n        Total                     : 8192 MiB\n        Used                      : 8135 MiB\n";
+        assert_eq!(bar1(text), Some(8192));
+        assert_eq!(bar1("nothing"), None);
+        assert!(is_rebar(8192, Some(7956)) && is_rebar(16384, Some(15900)));
+        assert!(!is_rebar(256, Some(7956)) && !is_rebar(256, None));
+    }
+
+    #[test]
+    fn missing_resizable_bar_is_told_before_the_native_version_is_tried() {
+        let (on, off) = (told_rebar(true), told_rebar(false));
+        assert_eq!((on.status, off.status, off.id), (Status::Ok, Status::Bad, "rebar"));
+        assert!(["BIOS", "Above 4G Decoding", "Classic"].iter().all(|part| off.detail.contains(part)) && off.fix.is_none());
+        // Whoever plays the classic version does not need it, and of another maker's card nothing is known here.
+        assert!(check_rebar(&Facts { vendor: 0x10de, ..Facts::default() }, false).is_none());
+        assert!(check_rebar(&Facts { vendor: 0x1002, ..Facts::default() }, true).is_none());
     }
 
     #[test]

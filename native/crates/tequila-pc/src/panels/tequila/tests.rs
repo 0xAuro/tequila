@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use tequila_overlay::Now;
@@ -10,9 +9,6 @@ use crate::settings;
 
 /// The tests of the imported menu want its keys.
 pub(in crate::panels) static OTHERS: AtomicBool = AtomicBool::new(false);
-/// (The panels are there once in a program.)
-static ONE: Mutex<()> = Mutex::new(());
-
 pub(in crate::panels) struct Theirs;
 
 impl Theirs {
@@ -92,7 +88,8 @@ fn max_rt_panel(state: &str, value: &str, badge: &str) {
 
 #[test]
 fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // (The panels and the settings are there once in a program.)
+    let _one = settings::alone();
     let folder = folder("max-rt");
     let file = folder.join("settings.ini");
     let original = "[picture]\nbeer_rr = on\nray_reconstruction = on\n";
@@ -122,7 +119,7 @@ fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
 
 #[test]
 fn exit_game_needs_a_second_press_and_never_writes_a_setting() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("exit-game");
     let file = folder.join("settings.ini");
     let original = "[picture]\nsomebodys_own = 7\n";
@@ -171,7 +168,7 @@ fn exit_game_needs_a_second_press_and_never_writes_a_setting() {
 
 #[test]
 fn max_rt_only_marks_effective_changes_until_reverted_or_reloaded() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("max-rt-change");
     let file = folder.join("settings.ini");
     std::fs::write(&file, "[picture]\nbeer_rr = off\nray_reconstruction = on\n").unwrap();
@@ -197,7 +194,7 @@ fn max_rt_only_marks_effective_changes_until_reverted_or_reloaded() {
 #[test]
 fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
     use tequila_input::pad_camera::{Bind, binding};
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("pad-camera");
     let file = folder.join("settings.ini");
     std::fs::write(&file, "[controls]\npad_first_person = off\nfirst_person = off\n").unwrap();
@@ -253,7 +250,7 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
 
 #[test]
 fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("own-menu");
     let file = folder.join("settings.ini");
     std::fs::write(&file, "[picture]\nsomebodys_own = 7\n").unwrap();
@@ -317,7 +314,7 @@ fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
 
 #[test]
 fn tracing_cycles_from_off_without_duplicate_defaults() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("tracing");
     let file = folder.join("settings.ini");
     let original = "[picture]\nunchanged = 7\n";
@@ -361,7 +358,7 @@ fn tracing_cycles_from_off_without_duplicate_defaults() {
 
 #[test]
 fn native_visual_controls_preview_cancel_and_save_independently() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("native-visuals");
     let file = folder.join("settings.ini");
     let original = "[picture]\nunchanged = 7\n";
@@ -438,7 +435,7 @@ fn native_visual_controls_preview_cancel_and_save_independently() {
 
 #[test]
 fn the_mouse_turns_pages_and_changes_rows() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let folder = folder("own-mouse");
     settings::load(folder.join("settings.ini"));
     let output = [2560, 1440];
@@ -482,8 +479,8 @@ fn the_mouse_turns_pages_and_changes_rows() {
 }
 
 #[test]
-fn f9_shows_a_little_then_all_then_nothing() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+fn f9_shows_a_strip_then_a_little_then_all_then_nothing() {
+    let _one = settings::alone();
     let output = [3840, 2160];
     const GB: u64 = 1 << 30;
     tequila_overlay::tell(Now {
@@ -519,6 +516,9 @@ fn f9_shows_a_little_then_all_then_nothing() {
     run(700);
     overlay::lay(output);
     run(4000);
+    assert_eq!(seen("f9-strip", output).len(), off + 1);
+    more_figures();
+    run(1500);
     assert_eq!(seen("f9-small", output).len(), off + 1);
     more_figures();
     run(1500);
@@ -541,7 +541,7 @@ fn f9_shows_a_little_then_all_then_nothing() {
 
 #[test]
 fn the_start_shows_how_many_pipelines_there_are() {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = settings::alone();
     let mut starts = Starts::default();
     assert!(!starts.look(100, 5, false, true), "a few come all the time");
     assert!(starts.look(100, 900, false, true) && starts.look(400, 600, false, true));

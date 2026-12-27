@@ -19,7 +19,7 @@
 
 ### In the game
 - **No mouse arrow over the game with Keyboard and mouse off.** It still shows in our own menus and while another program is in front.
-- **F9** starts as a thin strip in the corner. Press it again for the full panel.
+- **F9** starts as a thin strip in the corner. Press it again for a small card, and once more for the full panel.
 - **F3** switches DLSS 5 neural rendering on and off while you play.
 - **5.1 and 7.1 outputs** get surround sound and not headphone stereo (#103).
 - **The game's own pause menu is back as it was**, without entries for Trophies and the Tequila menu. **F1** still opens the Tequila menu.
