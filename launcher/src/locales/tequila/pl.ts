@@ -630,4 +630,11 @@ export default {
   "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is.": "HDR10 (BT.2020 PQ) z percepcyjną korekcją sceny: łagodnie wygaszane światła, zachowane odcienie i chroniony kontrast cieni bez zlewania czerni. Interfejs pozostaje bez zmian.",
   "HDR10": "HDR10",
   "RenoDX HDR": "RenoDX HDR",
+  "Report a problem": "Zgłoś problem",
+  "Creating report…": "Tworzenie raportu…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "Utwórz archiwum zip raportu z dziennikami i zapisami awarii i skopiuj je do schowka",
+  "Report copied. Paste it in the chat with Ctrl+V.": "Raport skopiowany. Wklej go na czacie za pomocą Ctrl+V.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "Raport zapisany, ale nie udało się go skopiować do schowka. Otwórz jego folder i przeciągnij go na czat.",
+  "Could not create report: {0}": "Nie udało się utworzyć raportu: {0}",
+  "Show in folder": "Pokaż w folderze",
 } satisfies Record<string, string>

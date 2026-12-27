@@ -630,4 +630,11 @@ export default {
   "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is.": "HDR10(BT.2020 PQ)에 지각 기반 장면 보정을 더합니다. 하이라이트를 부드럽게 줄이고 색조를 유지하며, 검은색 뭉개짐 없이 어두운 부분의 대비를 보호합니다. 인터페이스는 그대로입니다.",
   "HDR10": "HDR10",
   "RenoDX HDR": "RenoDX HDR",
+  "Report a problem": "문제 신고",
+  "Creating report…": "리포트 생성 중…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "로그와 충돌 기록이 포함된 리포트 zip 파일을 만들어 클립보드에 복사합니다",
+  "Report copied. Paste it in the chat with Ctrl+V.": "리포트가 복사되었습니다. Ctrl+V로 채팅에 붙여넣으세요.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "리포트가 저장되었지만 클립보드에 복사하지 못했습니다. 폴더를 열어 채팅으로 끌어다 놓으세요.",
+  "Could not create report: {0}": "리포트를 만들 수 없습니다: {0}",
+  "Show in folder": "폴더에서 보기",
 } satisfies Record<string, string>

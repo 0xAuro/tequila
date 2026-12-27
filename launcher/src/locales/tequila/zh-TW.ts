@@ -630,4 +630,11 @@ export default {
   "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is.": "在 HDR10（BT.2020 PQ）上對場景進行感知調校：亮部柔和過渡，保留色相，保護暗部對比且不遺失黑色細節。介面維持不變。",
   "HDR10": "HDR10",
   "RenoDX HDR": "RenoDX HDR",
+  "Report a problem": "回報問題",
+  "Creating report…": "正在建立報告…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "建立包含日誌與當機紀錄的報告壓縮檔並複製到剪貼簿",
+  "Report copied. Paste it in the chat with Ctrl+V.": "報告已複製。請使用 Ctrl+V 貼到聊天中。",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "報告已儲存，但無法複製到剪貼簿。請開啟其資料夾並拖曳到聊天中。",
+  "Could not create report: {0}": "無法建立報告：{0}",
+  "Show in folder": "在資料夾中顯示",
 } satisfies Record<string, string>
