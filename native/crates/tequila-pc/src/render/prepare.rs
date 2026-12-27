@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
@@ -59,10 +59,15 @@ const SHARED: &str = "TEQUILA_SHARED";
 /// Only the standalone compiler owns the extra tables and write buffers. In
 /// particular, the game can be compiling beside play with the same environment.
 const FAST: &str = "LARP_PC_PREPARE_FAST";
+const LPT: &str = "LARP_PC_PREPARE_LPT";
 
 pub(super) fn fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| super::dlss_inputs::says(FAST) && only_compiles().is_some())
+}
+
+fn lpt() -> bool {
+    fast() && super::dlss_inputs::says(LPT)
 }
 
 /// Keep the original mutex in the game and for cold-compile comparisons.
@@ -156,12 +161,10 @@ impl Ready {
     fn check(&self) -> ReadyState {
         let have = std::fs::read(&self.file).unwrap_or_default();
         let have = have.strip_prefix(Self::TAG).and_then(|have| have.strip_prefix(&self.of.to_le_bytes()));
-        let Some(([len, made, bytes], name)) = have.and_then(|have| have.split_first_chunk::<24>()).map(|(numbers, name)| {
-            let [len, made, bytes] = [0, 8, 16].map(|at| u64::from_le_bytes(numbers[at..at + 8].try_into().expect("eight bytes")));
-            ([len, made, bytes], String::from_utf8_lossy(name).into_owned())
-        }) else {
-            return ReadyState::Missing;
-        };
+        let Some((numbers, name)) = have.and_then(|have| have.split_first_chunk::<24>()) else { return ReadyState::Missing };
+        let [len, made, bytes] = numbers.as_chunks::<8>().0 else { return ReadyState::Missing };
+        let [len, made, bytes] = [*len, *made, *bytes].map(u64::from_le_bytes);
+        let name = String::from_utf8_lossy(name).into_owned();
         if len == 0 || self.kept() < len {
             return ReadyState::Missing;
         }
@@ -757,14 +760,24 @@ impl ByGame {
     }
 }
 
+fn compiler_caches(
+    device: &ID3D12Device, graphics: &ID3D12CommandQueue, folder: &Path,
+) -> Result<(compiled::Compiled, Option<Finished>, Vec<Wanted>), String> {
+    // kept configures cache control before creating the sampler PSO. Only the
+    // independent probe may compile before that point, even on rollback.
+    let windows_cache = driver::probe_cache(device);
+    let (compiled, _, drawn) = kept(device, graphics, Some(folder), windows_cache);
+    let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
+    // Track the file actually used by this device, including on older drivers
+    // without independent devices and with either explicit cache policy.
+    Ok((compiled, finished(device, Some(folder)), drawn))
+}
+
 /// Compiles everything that is missing. This is all such a process does; behind [`super::card`].
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
-    // Wake the driver and look for Windows' file before deciding whether to turn the driver's cache off.
-    let folder = folder(places);
-    let finished = finished(device, folder.as_deref());
-    let (compiled, _, mut drawn) = kept(device, graphics, folder.as_deref(), finished.is_some());
-    let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
+    let folder = folder(places).ok_or("PC renderer: pipelines cannot be kept")?;
+    let (compiled, finished, mut drawn) = compiler_caches(device, graphics, &folder)?;
     let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
     pack.read_ahead();
     let pack = Arc::new(pack);
@@ -787,7 +800,6 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
         return None;
     };
     let opened = compiled::card(device).and_then(|head| {
-        // On the first run Compiled::open has not created this folder yet.
         std::fs::create_dir_all(folder).and_then(|()| Finished::open(folder, &head, &place)).map_err(|e| e.to_string())
     });
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
@@ -920,7 +932,16 @@ fn all(
     // Only the missing states survive the scan. In the fast path these stay
     // in input order, with the scheduler referring to them by compact index.
     let (turn, pairs): (Vec<(Wanted, u32)>, _) = if fast {
-        let (costs, gate) = PairGate::new(&wanted, &missing, threads, &|of| pipelines.work(of));
+        let bytes = |k: usize| {
+            if let Some(ticket) = checked.get(k) && let Some(job) = lock(ticket).as_ref() {
+                return job.shader_bytes();
+            }
+            // Swap folders and duplicate drawn requests use the ordinary lookup.
+            let (of, quad) = &wanted[missing[k].0].1;
+            super::pipelines::shader_bytes(pack, of, *quad)
+        };
+        let lpt = lpt().then_some(&bytes as &dyn Fn(usize) -> usize);
+        let (costs, gate) = PairGate::new(&wanted, &missing, threads, &|of| pipelines.work(of), lpt);
         let mut jobs = missing.into_iter().zip(costs).peekable();
         // Filter the large descriptions in place instead of building a second
         // full vector for the cold start.
@@ -932,7 +953,11 @@ fn all(
     } else {
         let turn = in_turn(&wanted, &missing, &|of| pipelines.work(of));
         let mut wanted: Vec<_> = wanted.into_iter().map(|(_, of)| Some(of)).collect();
-        (turn.into_iter().map(|(i, work)| (wanted[i].take().expect("each stands there once"), work)).collect(), None)
+        let jobs = turn.into_iter().map(|(i, work)| {
+            let of = wanted.get_mut(i).and_then(Option::take).ok_or_else(|| format!("invalid or repeated pipeline index {i}"))?;
+            Ok((of, work))
+        }).collect::<Result<_, String>>()?;
+        (jobs, None)
     };
     let work: u32 = turn.iter().map(|(_, work)| work).sum();
     let leads = || turn.iter().filter(|(of, _)| first(&of.0));
@@ -1043,7 +1068,10 @@ struct PairQueues {
 }
 
 impl PairGate {
-    fn new(wanted: &[(u8, Wanted)], missing: &[(usize, Missing)], threads: usize, work: &dyn Fn(&Pipeline) -> u32) -> (Vec<u32>, Self) {
+    fn new(
+        wanted: &[(u8, Wanted)], missing: &[(usize, Missing)], threads: usize, work: &dyn Fn(&Pipeline) -> u32,
+        shader_bytes: Option<&dyn Fn(usize) -> usize>,
+    ) -> (Vec<u32>, Self) {
         let mut groups = HashMap::new();
         let mut costs = vec![AGAIN; missing.len()];
         let mut queues = PairQueues::default();
@@ -1073,6 +1101,16 @@ impl PairGate {
             if what == Missing::Rest {
                 *cost = cost.div_ceil(REST);
             }
+        }
+        if let Some(bytes) = shader_bytes {
+            // Sort once per family, independently of progress estimates and
+            // cache hits. The compact index breaks ties across randomized maps.
+            seeds.sort_by_cached_key(|&k| {
+                let siblings = queues.siblings.get(&k).map_or(0, |(_, others)| others.len());
+                (Reverse(bytes(k)), Reverse(siblings), k)
+            });
+            (queues.compute_seeds, queues.seeds) = seeds.into_iter().partition(|&k| first(&of(k).1.0));
+            return (costs, Self(Mutex::new(queues)));
         }
         seeds.sort_unstable_by_key(|&k| (Reverse(costs[k]), of(k).0, k));
 
@@ -1238,7 +1276,10 @@ fn batch(n: usize, threads: usize, when: When, pairs: Option<&PairGate>, look: &
 /// Fixed budget used by the scheduling tests and measurements.
 #[cfg(test)]
 fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(dyn Fn(usize) + Sync)) -> bool {
-    dispatch(n, threads.max(1), None, look, does, || Ok(threads.max(1))).expect("fixed worker count")
+    dispatch(n, threads.max(1), None, look, does, || Ok(threads.max(1))).unwrap_or_else(|why| {
+        tracing::warn!(why, "preparation: fixed worker batch failed");
+        false
+    })
 }
 
 /// Run every index once. On cancellation, finish only jobs already in flight.

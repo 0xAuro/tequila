@@ -16,14 +16,16 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessAffinityMask, GetThreadTimes, OpenThread, SetThreadAffinityMask, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
     THREAD_SET_INFORMATION,
 };
-use windows::core::Interface;
+use windows::core::{IUnknown, Interface};
 
 use crate::d3d::err;
 
@@ -68,8 +70,58 @@ pub(super) fn should_forget(policy: CachePolicy, has_place: bool) -> bool {
     should_disable(policy, has_place)
 }
 
+/// D3D12CreateDevice returns the process singleton for this LUID. Waking that
+/// device would open the driver's file before the compiler could disable it.
+fn probe_device(compiler: &ID3D12Device) -> Result<ID3D12Device, String> {
+    let mut factory: Option<ID3D12DeviceFactory> = None;
+    let mut probe: Option<ID3D12Device> = None;
+    // SAFETY: live compiler and adapter, local COM out parameters. Inherit the
+    // debug layer and other global settings without changing the singleton.
+    unsafe {
+        let luid = compiler.GetAdapterLuid();
+        let dxgi: IDXGIFactory4 = CreateDXGIFactory1().map_err(err("listing adapters for the cache probe"))?;
+        let adapter: IDXGIAdapter1 = dxgi.EnumAdapterByLuid(luid).map_err(err("the compiler's adapter"))?;
+        D3D12GetInterface(&CLSID_D3D12DeviceFactory, &mut factory).map_err(err("a device factory for the cache probe"))?;
+        let factory = factory.ok_or("no device factory for the cache probe")?;
+        factory.InitializeFromGlobalState().map_err(err("the compiler's device settings"))?;
+        factory.SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON).map_err(err("an independent cache probe"))?;
+        factory.CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut probe).map_err(err("a device for the cache probe"))?;
+        let probe = probe.ok_or("no device for the cache probe")?;
+        let identity = |d: &ID3D12Device| d.cast::<IUnknown>().map_err(err("cache probe device identity"));
+        if probe.GetAdapterLuid() != luid || identity(&probe)? == identity(compiler)? {
+            return Err("the cache probe requires a separate device on the compiler's adapter".into());
+        }
+        Ok(probe)
+    }
+}
+
+/// Only auto needs evidence before the first sampler PSO. Without a separate
+/// device (including rollback), keep the driver's cache to protect #116.
+pub(super) fn probe_cache(compiler: &ID3D12Device) -> bool {
+    probe_if(cache_policy(), super::dlss_inputs::says("LARP_PC_PREPARE_PROBE_DEV"), || {
+        let probe = probe_device(compiler)?;
+        wake(&probe)?;
+        Ok(Place::among(&files()).is_some())
+    })
+}
+
+fn probe_if(policy: CachePolicy, enabled: bool, probe: impl FnOnce() -> Result<bool, String>) -> bool {
+    policy == CachePolicy::Auto && enabled && probe().unwrap_or_else(|why| {
+        tracing::warn!(why, "PC renderer: cannot probe Windows' shader cache, keeping the driver's cache");
+        false
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    // Record identities without extending either device's lifetime.
+    pub(super) static CACHE_EVENTS: std::cell::RefCell<Vec<(&'static str, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(super) fn configure_cache(device: &ID3D12Device, windows_cache: bool) -> &'static str {
     let policy = cache_policy();
+    #[cfg(test)]
+    CACHE_EVENTS.with_borrow_mut(|events| events.push((if should_disable(policy, windows_cache) { "disable" } else { "keep" }, device.as_raw() as usize)));
     if should_disable(policy, windows_cache) {
         without_its_own(device)
     } else if policy == CachePolicy::Keep {
@@ -135,6 +187,8 @@ fn now() -> u32 {
 
 /// Has the driver compile something it never saw, and says how long that took.
 pub(super) fn wake(device: &ID3D12Device) -> Result<Duration, String> {
+    #[cfg(test)]
+    CACHE_EVENTS.with_borrow_mut(|events| events.push(("wake", device.as_raw() as usize)));
     compile(device, now())
 }
 
@@ -447,6 +501,46 @@ mod tests {
             assert_eq!(should_disable(policy, windows), expected, "{policy:?}, windows={windows}");
             assert_eq!(should_forget(policy, windows), expected, "{policy:?}, windows={windows}");
         }
+    }
+
+    #[test]
+    fn auto_needs_a_positive_probe_and_overrides_never_wake_the_driver() {
+        use CachePolicy::{Auto, Disable, Keep};
+        for result in [Ok(true), Ok(false), Err("independent devices unavailable".into())] {
+            let confirmed = result == Ok(true);
+            let windows = probe_if(Auto, true, || result);
+            assert_eq!(should_disable(Auto, windows), confirmed);
+            assert_eq!(should_forget(Auto, windows), confirmed);
+        }
+        for (policy, enabled) in [(Auto, false), (Keep, false), (Keep, true), (Disable, false), (Disable, true)] {
+            let windows = probe_if(policy, enabled, || panic!("unexpected probe for {policy:?}"));
+            assert_eq!(should_disable(policy, windows), policy == Disable);
+        }
+    }
+
+    #[test]
+    fn cache_probe_is_independent_on_the_compilers_adapter_with_the_same_debug_layer() {
+        // InitializeFromGlobalState must not race another test enabling the
+        // debug layer on the process singleton. Production also probes alone.
+        const CHILD: &str = "TEQUILA_TEST_PROBE_DEVICE";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "render::driver::tests::cache_probe_is_independent_on_the_compilers_adapter_with_the_same_debug_layer";
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=2"]).env(CHILD, "1").output().unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{result:?}");
+            return;
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let probe = probe_device(&gpu.device).expect("independent D3D12 device");
+        // SAFETY: plain queries on two live devices.
+        assert_eq!(unsafe { probe.GetAdapterLuid() }, unsafe { gpu.device.GetAdapterLuid() });
+        assert_ne!(probe.cast::<IUnknown>().unwrap(), gpu.device.cast::<IUnknown>().unwrap());
+        assert_eq!(probe.cast::<ID3D12InfoQueue>().is_ok(), gpu.device.cast::<ID3D12InfoQueue>().is_ok());
+        wake(&probe).unwrap();
+        let _ = Place::among(&files());
+        assert_eq!(crate::d3d::tests::complaints(&probe), Vec::<String>::new());
+        drop(probe);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

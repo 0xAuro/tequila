@@ -452,16 +452,29 @@ impl Stats {
 
 type Retired = (Instant, Vec<Box<State>>);
 
-/// Receives only batches whose last possible GPU use is already complete.
+/// Retired batches have passed their fences. Standalone compiler states
+/// never reach a command list, so a single COM handle is enough.
+enum PsoDrop {
+    Retired(Vec<Retired>),
+    Temporary(ID3D12PipelineState),
+}
+
 struct PsoDrops {
-    send: SyncSender<Vec<Retired>>,
+    send: SyncSender<PsoDrop>,
     worker: JoinHandle<()>,
 }
 
 impl PsoDrops {
-    fn new() -> Option<Self> {
-        let (send, receive) = sync_channel(4);
-        let work = move || receive.into_iter().for_each(drop);
+    fn new(capacity: usize) -> Option<Self> {
+        let (send, receive) = sync_channel(capacity);
+        let work = move || {
+            for state in receive {
+                match state {
+                    PsoDrop::Retired(batch) => drop(batch),
+                    PsoDrop::Temporary(pso) => drop(pso),
+                }
+            }
+        };
         match std::thread::Builder::new().name("pc-pso-drop".into()).spawn(work) {
             Ok(worker) => Some(Self { send, worker }),
             Err(why) => {
@@ -471,7 +484,7 @@ impl PsoDrops {
         }
     }
 
-    fn release(&self, free: Vec<Retired>) {
+    fn release(&self, free: PsoDrop) {
         match self.send.try_send(free) {
             Ok(()) => {}
             Err(TrySendError::Full(free)) => drop(free),
@@ -672,16 +685,27 @@ impl Pipelines {
         };
         let threads = (0..threads).map(start).collect::<Result<Vec<_>, _>>()?;
         // The standalone compiler never installs a state in the live set.
-        let drops = if !threads.is_empty() && super::dlss_inputs::says("LARP_PC_PSO_ASYNC_DROP") { PsoDrops::new() } else { None };
+        let drops = if !threads.is_empty() && super::dlss_inputs::says("LARP_PC_PSO_ASYNC_DROP") { PsoDrops::new(4) } else { None };
         Ok(Self { drops, shared, threads, drawn: false, most: KEPT })
     }
 
     /// From now on what counts as kept ([`Self::keep`]) has its other half with Windows, too; what `finished` does not know is made for that.
-    pub(super) fn finishing(self, finished: Option<Finished>) -> Self {
+    pub(super) fn finishing(mut self, finished: Option<Finished>) -> Self {
+        // One burst from the maximum guarded worker pool. Never block a
+        // compiler on the queue, or share capacity with fenced game states.
+        if self.threads.is_empty() && self.drops.is_none() && super::dlss_inputs::says("LARP_PC_PSO_ASYNC_DROP") {
+            self.drops = PsoDrops::new(64);
+        }
         if let Some(finished) = finished {
             let _ = self.shared.finished.set(finished);
         }
         self
+    }
+
+    fn release_temporary(&self, state: ID3D12PipelineState) {
+        if self.threads.is_empty() && let Some(drops) = &self.drops {
+            drops.release(PsoDrop::Temporary(state));
+        }
     }
 
     /// The same, once they are in use. (Whoever draws does not look at it.)
@@ -757,7 +781,7 @@ impl Pipelines {
     pub(crate) fn keep(&self, of: &Pipeline, quad: bool) -> Result<bool, String> {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
-        s.recipe(of, quad)?.1.keep(&s.device, &s.pack, compiled, s.finished.get())
+        s.recipe(of, quad)?.1.keep(self, compiled)
     }
 
     /// What [`Self::keep`] has to do for a pipeline.
@@ -840,7 +864,7 @@ impl Pipelines {
             going.drain(..count).collect()
         };
         if let Some(drops) = &self.drops && !free.is_empty() {
-            drops.release(free);
+            drops.release(PsoDrop::Retired(free));
         } else {
             drop(free);
         }
@@ -1104,7 +1128,7 @@ impl Shared {
             shared.object = Some(made);
             self.roots.fetch_add(1, Ordering::Relaxed);
         }
-        let signature = shared.object.as_ref().expect("made above").clone();
+        let signature = shared.object.clone().ok_or("missing pipeline root signature")?;
         let plan = shared.plans.iter().find(|p| ***p == plan).cloned().unwrap_or_else(|| {
             let plan = Arc::new(plan);
             shared.plans.push(plan.clone());
@@ -1479,6 +1503,15 @@ impl Scan {
 }
 
 impl Prepared {
+    /// Use the selected pack entries, including joined, packed and alternate
+    /// forms, without running the lazy mesh rewrite or looking up the pair again.
+    pub(super) fn shader_bytes(&self) -> usize {
+        if self.alternate && let Some(code) = &self.pair.alternate {
+            return code.len();
+        }
+        self.pair.first.len() + self.pair.pixel.as_deref().map_or(0, <[u8]>::len)
+    }
+
     pub(super) fn keep(&self, pipelines: &Pipelines, of: &Pipeline, quad: bool) -> Result<bool, String> {
         let s = &*pipelines.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
@@ -1488,12 +1521,12 @@ impl Prepared {
             graphics: of.graphics.as_ref().map(|g| s.state_of(g, quad)),
             name: self.name, lasting: true, reserve_stream: s.options.stream,
         };
-        let make = |codes: Codes<'_>, name, missing| recipe.keep_selected(&s.device, compiled, s.finished.get(), codes, name, missing);
+        let make = |codes: Codes<'_>, name, missing| recipe.keep_selected(pipelines, compiled, codes, name, missing);
         let alternate = |code: &Code, key, missing| {
             make(Codes::Direct { first: code, pixel: None, trim: Some(false) }, key, missing)
         };
         if self.alternate {
-            let code = pair.alternate.as_ref().expect("selected alternate");
+            let code = pair.alternate.as_ref().ok_or_else(|| format!("{}: missing selected alternate", pair.programs))?;
             return alternate(code, self.name, self.missing).map_err(|why| format!("{}: alternate: {why}", pair.programs));
         }
         let made = make(Codes::Scanned(pair), self.name, self.missing);
@@ -1545,6 +1578,17 @@ struct Programs {
     pixel: Pixel,
     /// Whether they are asked for as they run as a rule: only then may they be packed.
     usual: bool,
+}
+
+/// The scheduling estimate for a seed without a scan ticket. A changed swap
+/// file can invalidate the estimate. The ordinary keep still reports errors.
+pub(super) fn shader_bytes(pack: &Pack, of: &Pipeline, quad: bool) -> usize {
+    let Ok(programs) = Programs::of(pack, of, quad) else { return 0 };
+    programs.first.code.len() + match programs.pixel {
+        Pixel::None => 0,
+        Pixel::Of(p) => p.code.len(),
+        Pixel::MaskAlone => QUAD_MASK_SHADER.len(),
+    }
 }
 
 /// By name, for a message.
@@ -1757,35 +1801,37 @@ impl Recipe {
     }
 
     /// Has the driver do what is missing. `Ok(false)`: nothing was.
-    fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, String> {
-        self.with_code(device, pack, Some(compiled), |first, pixel, name, _| {
-            let missing = self.missing(name, compiled, finished);
-            self.keep_selected(device, compiled, finished, Codes::Direct { first, pixel, trim: None }, name, missing)
+    fn keep(&self, pipelines: &Pipelines, compiled: &Compiled) -> Result<bool, String> {
+        let s = &pipelines.shared;
+        self.with_code(&s.device, &s.pack, Some(compiled), |first, pixel, name, _| {
+            let missing = self.missing(name, compiled, s.finished.get());
+            self.keep_selected(pipelines, compiled, Codes::Direct { first, pixel, trim: None }, name, missing)
         })
     }
 
-    fn keep_selected(&self, device: &ID3D12Device2, compiled: &Compiled, finished: Option<&Finished>, codes: Codes<'_>,
-        name: Name, missing: Missing) -> Result<bool, String> {
+    fn keep_selected(&self, pipelines: &Pipelines, compiled: &Compiled, codes: Codes<'_>, name: Name, missing: Missing) -> Result<bool, String> {
         if missing == Missing::Nothing {
             return Ok(false);
         }
         let make = |before: Option<&[u8]>| {
             // SAFETY: described keeps the selected programs and the blob live through the call.
-            self.described(codes, before, |desc| unsafe { super::guard::pipeline(device, desc, &self.programs) })
+            self.described(codes, before, |desc| unsafe { super::guard::pipeline(pipelines.device(), desc, &self.programs) })
         };
         // (One that waits to be written cannot be read yet: it has only just been compiled.)
         let half = if missing == Missing::Rest { compiled.get(name) } else { None };
-        if half.as_deref().is_none_or(|half| make(Some(half)).is_err()) {
+        if let Some(state) = half.as_deref().and_then(|bytes| make(Some(bytes)).ok()) {
+            pipelines.release_temporary(state);
+        } else {
             drop(half);
-            // Release the driver's object before a full bounded writer queue can block this worker.
+            // Copy the blob before handing off the last COM reference, and do
+            // both before a full bounded writer queue can block this worker.
             let state = make(None)?;
-            let bytes = blob(&state);
-            drop(state);
-            if let Some(bytes) = bytes {
+            if let Some(bytes) = blob(&state) {
+                pipelines.release_temporary(state);
                 compiled.put(name, bytes);
             }
         }
-        finished.inspect(|f| f.add(name));
+        pipelines.shared.finished.get().inspect(|f| f.add(name));
         Ok(true)
     }
 
@@ -2958,6 +3004,55 @@ pub(crate) mod tests {
             assert_eq!(Rectangles::No.stage(&pair.first, Some(&pair)), Ok(None));
         }
         assert_eq!(pair.stage_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cold_keep_hands_off_only_temporary_states_after_copying_their_blobs() {
+        use super::super::compiled::{card, tests::folder};
+        let (Some(device), Some(pack)) = (device(), small_pack("cold-drops")) else { return };
+        let dir = folder("cold-drops");
+        let head = card(&device).unwrap();
+        let mut pipelines = Pipelines::with(&device, pack, 0, Some(Compiled::open(&dir, head).unwrap())).unwrap();
+        assert!(pipelines.drops.is_none());
+        // Hold the states in a bounded channel so both paths can be checked
+        // before release. A third compile must still finish with a full queue.
+        let (send, receive) = sync_channel(2);
+        let (resume, paused) = std::sync::mpsc::channel();
+        let (released, observed) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            if paused.recv_timeout(Duration::from_secs(20)).is_err() {
+                return;
+            }
+            for item in receive {
+                let PsoDrop::Temporary(state) = item else { panic!("live batch") };
+                let bytes = blob(&state).unwrap();
+                drop(state);
+                released.send(bytes).unwrap();
+            }
+        });
+        pipelines.drops = Some(PsoDrops { send, worker });
+        let scan = Scan::default();
+        let of = |mask| described(V_TRIANGLE, None, Graphics { sample_mask: mask, ..depth_alone() });
+        let mut job = scan.check(&pipelines, &of(1), false).unwrap().unwrap();
+        assert_eq!(job.shader_bytes(), job.pair.first.len());
+        job.alternate = true;
+        assert!(job.keep(&pipelines, &of(1), false).unwrap_err().contains("missing selected alternate"));
+        job.alternate = false;
+        assert!(job.keep(&pipelines, &of(1), false).unwrap());
+        assert!(pipelines.keep(&of(2), false).unwrap());
+        assert!(pipelines.keep(&of(3), false).unwrap());
+        assert!(!pipelines.keep(&of(3), false).unwrap());
+        assert!(pipelines.finish_writes());
+        let expected = [1, 2].map(|mask| {
+            let recipe = pipelines.shared.recipe(&of(mask), false).unwrap().1;
+            let name = recipe.name_with(&job.pair.first, None);
+            pipelines.shared.compiled.as_ref().unwrap().get(name).unwrap()
+        });
+        resume.send(()).unwrap();
+        drop(pipelines);
+        assert_eq!(observed.try_iter().collect::<Vec<_>>(), expected);
+        assert_eq!(complaints(&device), Vec::<String>::new());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -107,34 +107,60 @@ fn ready_requires_the_windows_cache_it_recorded() {
 
 #[test]
 fn compiler_and_game_share_the_sampler_probe_with_either_cache() {
+    use windows::core::Interface;
     const CHILD: &str = "TEQUILA_TEST_CACHE_FOLDER";
     const WINDOWS: &str = "TEQUILA_TEST_WINDOWS_CACHE";
+    const PROBE: &str = "LARP_PC_PREPARE_PROBE_DEV";
     let Some(gpu) = Gpu::get() else { return };
     if let Some(folder) = std::env::var_os(CHILD).map(PathBuf::from) {
-        // As in card setup, reserve the game's sampler slots before the compiler wakes the driver.
+        // As in card setup, reserve the game's sampler slots before cache control.
         let _samplers = crate::render::sampler_places::take(&gpu.device).unwrap();
+        let mode = std::env::var(WINDOWS).unwrap();
         if only_compiles().is_some() {
-            let finished = finished(&gpu.device, Some(&folder));
+            let (_compiled, finished, _) = compiler_caches(&gpu.device, &gpu.queue, &folder).unwrap();
             assert_eq!(finished.is_some(), Place::among(&driver::files()).is_some());
+            let compiler = gpu.device.as_raw() as usize;
+            let events = driver::CACHE_EVENTS.take();
+            let on_compiler: Vec<_> = events.iter().filter(|(_, id)| *id == compiler).map(|&(op, _)| op).collect();
+            assert_eq!(on_compiler.len(), 2, "{events:?}");
+            assert_eq!(on_compiler[1], "wake", "cache policy must precede the first compiler wake");
+            match mode.as_str() {
+                "auto" => {
+                    assert_eq!(events[0].0, "wake");
+                    assert_ne!(events[0].1, compiler);
+                    assert_eq!(events.len(), 3);
+                    assert_eq!(on_compiler[0], if finished.is_some() { "disable" } else { "keep" });
+                }
+                "rollback" | "keep" => assert_eq!(events, [("keep", compiler), ("wake", compiler)]),
+                "disable" => assert_eq!(events, [("disable", compiler), ("wake", compiler)]),
+                _ => unreachable!(),
+            }
+        } else {
+            // Exercise both decisions even on a machine that only uses one of the two caches.
+            let (compiled, _, _) = kept(&gpu.device, &gpu.queue, Some(&folder), mode == "disable");
+            assert!(compiled.is_some(), "the sampler probe must pass");
         }
-        // Exercise both decisions even on a machine that only uses one of the two caches.
-        let windows_cache = std::env::var(WINDOWS).unwrap() == "1";
-        let (compiled, _, _) = kept(&gpu.device, &gpu.queue, Some(&folder), windows_cache);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
-        assert!(compiled.is_some(), "the sampler probe must pass");
         return;
     }
     // Cache control and the driver's sampler table both outlive an individual pipeline.
-    for windows_cache in ["0", "1"] {
+    for mode in ["auto", "rollback", "keep", "disable"] {
         let folder = test_folder("cache-probe");
         let run = |compile: &str| {
-            let result = Command::new(std::env::current_exe().unwrap())
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
                 .args(["--exact", "render::prepare::tests::compiler_and_game_share_the_sampler_probe_with_either_cache"])
                 .env(CHILD, &folder)
-                .env(WINDOWS, windows_cache)
+                .env(WINDOWS, mode)
                 .env(COMPILES, compile)
-                .env_remove("LARP_PC_DRIVER_CACHE")
-                .output().unwrap();
+                .env_remove(PROBE)
+                .env_remove("LARP_PC_DRIVER_CACHE");
+            if mode == "rollback" {
+                command.env(PROBE, "0");
+            } else if compile == "one" && mode != "auto" {
+                command.env("LARP_PC_DRIVER_CACHE", if mode == "disable" { "0" } else { "1" });
+            }
+            let result = command.output().unwrap();
             assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{result:?}");
             std::fs::read(folder.join("places.bin")).unwrap()
         };
@@ -267,21 +293,31 @@ fn what_is_wanted_most_goes_first_and_the_same_programs_not_at_once() {
 fn fast_is_default_only_in_the_compiler_and_zero_restores_the_original_path() {
     const CHILD: &str = "TEQUILA_TEST_PREPARE_FAST";
     if let Ok(expected) = std::env::var(CHILD) {
-        assert_eq!(fast(), expected == "1");
+        assert_eq!(fast(), expected != "stock");
+        assert_eq!(lpt(), expected == "lpt");
         // Exercise the selected scheduler, pack, writer and scan together.
         without_a_list_the_compute_programs_are_compiled();
         mixed_compiler_jobs();
         return;
     }
-    for (compiler, setting, expected) in [(true, None, "1"), (true, Some("1"), "1"), (true, Some("0"), "0"), (false, Some("1"), "0")] {
+    for (compiler, setting, order, expected) in [
+        (true, None, None, "lpt"),
+        (true, Some("1"), Some("1"), "lpt"),
+        (true, None, Some("0"), "spread"),
+        (true, Some("0"), Some("1"), "stock"),
+        (false, Some("1"), Some("1"), "stock"),
+    ] {
         let mut run = Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", "render::prepare::tests::fast_is_default_only_in_the_compiler_and_zero_restores_the_original_path", "--nocapture"])
-            .env(CHILD, expected).env_remove(FAST).env_remove(COMPILES);
+            .env(CHILD, expected).env_remove(FAST).env_remove(LPT).env_remove(COMPILES);
         if compiler {
             run.env(COMPILES, "one");
         }
         if let Some(setting) = setting {
             run.env(FAST, setting);
+        }
+        if let Some(order) = order {
+            run.env(LPT, order);
         }
         let child = run.output().unwrap();
         let output = String::from_utf8_lossy(&child.stdout);
@@ -315,7 +351,7 @@ fn mixed_compiler_jobs() {
     }).collect();
     let folder = test_folder("mixed-compile");
     let kept = Compiled::open(&folder, compiled::card(&gpu.device).unwrap()).unwrap();
-    let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(kept)).unwrap();
+    let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(kept)).unwrap().finishing(None);
     for expected in [9, 0] {
         let last = std::cell::Cell::new(Far::default());
         all(&pipelines, &pack, &[], drawn.clone(), 4, When::Before, &|far| { last.set(far); true }).unwrap();
@@ -332,6 +368,61 @@ fn mixed_compiler_jobs() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+#[test]
+fn longest_seeds_use_stage_bytes_then_sibling_count_then_input_order() {
+    use crate::render::bindings::tests::{MESH, VERTEX};
+    use crate::render::pipelines::shader_bytes;
+    let pack = pack_of("lpt", &[
+        (1, 3, 0, Data::of(COMPUTE).written(), vec![0; 50]),
+        (1, 3, 80, Data::of(COMPUTE).written(), vec![0; 350]),
+        (2, 3, 0, Data::of(COMPUTE).written(), vec![0; 200]),
+        (3, 3, 0, Data::of(COMPUTE).written(), vec![0; 200]),
+        (4, 3, 0, Data::of(COMPUTE).written(), vec![0; 200]),
+        (10, 1, 0, Data::of(VERTEX).written(), vec![0; 60]),
+        (11, 2, 0, Data::of(PIXEL).written(), vec![0; 40]),
+        (11, 0, 0, Data::of(PIXEL).written(), vec![0; 340]),
+        (12, 4, 0, Data::of(MESH).written(), vec![0; 160]),
+        (13, 2, 0, Data::of(PIXEL).written(), vec![0; 140]),
+    ]);
+    let compute = |h, form| (0, (Pipeline::compute(h, form), false));
+    let draw = |h, pixel, quad| (0, (Pipeline {
+        mesh: (h == 12).then_some(h), vertex: (h == 10).then_some(h), pixel: Some(pixel), compute: None,
+        graphics: Some(created::plain()), form: 0,
+    }, quad));
+    let wanted = [
+        compute(1, 0), draw(10, 11, false), compute(2, 0), compute(2, 0), compute(2, 0),
+        draw(12, 11, false), draw(12, 11, false), draw(10, 13, false), compute(3, 0), compute(4, 0),
+        draw(10, 11, true), compute(1, 80), draw(10, 13, false), draw(12, 11, false),
+    ];
+    let mut missing: Vec<_> = (0..wanted.len()).map(|i| (i, Missing::Whole)).collect();
+    missing[2].1 = Missing::Rest; // 3 becomes the seed of 2 and 4.
+    missing[10].1 = Missing::Rest; // The biggest graphics seed has discounted work.
+    let bytes = |k: usize| {
+        let (of, quad) = &wanted[missing[k].0].1;
+        shader_bytes(&pack, of, *quad)
+    };
+    assert_eq!([0, 1, 3, 5, 7, 10, 11].map(bytes), [50, 100, 200, 200, 200, 400, 350]);
+    let (stock, spread) = PairGate::new(&wanted, &missing, 22, &|_| 120, None);
+    assert_eq!(spread.take(), Some((0, true)));
+    for _ in 0..16 {
+        let (costs, gate) = PairGate::new(&wanted, &missing, 22, &|_| 120, Some(&bytes));
+        assert_eq!(costs, stock);
+        // Model nine concurrent starts. No sibling can run until its own seed finishes.
+        let seeds = [11, 3, 8, 9, 0, 10, 5, 7, 1];
+        for k in seeds {
+            assert_eq!(gate.take(), Some((k, true)));
+        }
+        assert_eq!(gate.take(), None);
+        for k in seeds {
+            gate.finished(k);
+        }
+        for k in [4, 2, 12, 13, 6] {
+            assert_eq!(gate.take(), Some((k, false)));
+        }
+        assert_eq!(gate.take(), None);
+    }
+}
+
 fn paired_jobs(groups: usize, count: usize) -> (PairGate, Vec<(u8, Wanted)>) {
     let mut wanted = Vec::with_capacity(count);
     for i in 0..count {
@@ -345,7 +436,7 @@ fn paired_jobs(groups: usize, count: usize) -> (PairGate, Vec<(u8, Wanted)>) {
         wanted.push(((g % 5) as u8, (p, g % 4 >= 2)));
     }
     let missing: Vec<_> = (0..wanted.len()).map(|i| (i, if i % 7 == 0 { Missing::Rest } else { Missing::Whole })).collect();
-    (PairGate::new(&wanted, &missing, 22, &|_| 900).1, wanted)
+    (PairGate::new(&wanted, &missing, 22, &|_| 900, Some(&|i| i % groups)).1, wanted)
 }
 
 #[test]
@@ -387,7 +478,7 @@ fn newest_siblings_preempt_seeds_and_late_compute_preempts_graphics() {
         draw(1), draw(2), draw(2), compute(4), compute(5), compute(6), compute(6),
     ];
     let missing: Vec<_> = (0..wanted.len()).map(|i| (i, Missing::Whole)).collect();
-    let (_, gate) = PairGate::new(&wanted, &missing, 4, &|_| 100);
+    let (_, gate) = PairGate::new(&wanted, &missing, 4, &|_| 100, None);
     assert_eq!(gate.take(), Some((3, true)));
     gate.finished(3);
     assert_eq!(gate.take(), Some((9, false)));
@@ -438,7 +529,7 @@ fn seeds_spread_both_stages_and_unrelated_siblings_are_ready_at_once() {
     let draw = |m, p| (0, (Pipeline { mesh: Some(m), pixel: Some(p), compute: None, vertex: None, graphics: None, form: 0 }, false));
     let wanted = [draw(9, 9), draw(9, 8), draw(8, 9), draw(4, 4), draw(3, 3), draw(9, 9), draw(4, 4)];
     let missing: Vec<_> = (0..wanted.len()).map(|i| (i, Missing::Whole)).collect();
-    let (costs, gate) = PairGate::new(&wanted, &missing, 3, &|p| (p.mesh.unwrap() + p.pixel.unwrap()) as u32);
+    let (costs, gate) = PairGate::new(&wanted, &missing, 3, &|p| (p.mesh.unwrap() + p.pixel.unwrap()) as u32, None);
     assert_eq!(costs, [18, 17, 17, 8, 6, AGAIN, AGAIN]);
     assert_eq!(gate.take(), Some((0, true)));
     assert_eq!(gate.take(), Some((3, true)));
