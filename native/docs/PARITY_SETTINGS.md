@@ -228,7 +228,7 @@ The six presentation rows below are **not** classic settings.ini keys. H/setting
 
 ## F9, F11 and pause
 
-F9 is read-only apart from cycling Off → Simple → Full → Off. Native imports the classic sampler, layout, alert rules and theme by path (N/tequila-overlay/src/overlay.rs:6–21). A shared layout does not guarantee the same counters. P/render/facts.rs feeds N/tequila-overlay/src/lib.rs. Some additional figures only appear in the legacy grid.
+F9 is read-only apart from cycling Off → Mini strip → Simple → Full → Off. Native imports the classic sampler, layout, alert rules and theme by path (N/tequila-overlay/src/overlay.rs:6–21). A shared layout does not guarantee the same counters. P/render/facts.rs feeds N/tequila-overlay/src/lib.rs. Some additional figures only appear in the legacy grid.
 
 | Name | Where | Classic | Native | State |
 |---|---|---|---|---|
