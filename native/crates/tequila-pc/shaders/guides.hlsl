@@ -12,6 +12,7 @@
 #define LARP_DEPTH_EDGE_MIN 0.08
 #define SKIP_HIT (1u << 6)
 #define ROUGH_IN_NORMAL (1u << 7)
+#define FIREFLY_BIAS_FIX (1u << 8)
 
 float larp_valid(float value, float fallback)
 {
@@ -131,7 +132,7 @@ cbuffer Constants : register(b0) {
     float scale_y;
     float3 back;
     // bit 0: how far mirrored light went is bound; 1: the mask is made; 2: depth; 3: depth inverted; 4: the engine's mask; 5: its mask of what is
-    // seen through; 6: raw rays supply the distance; 7: t1 and t2 are identical; 10: half-size hit input
+    // seen through; 6: raw rays supply the distance; 7: t1 and t2 are identical; 8: protect rough reflections; 10: half-size hit input
     uint flags;
     uint hit_width;
     uint hit_height;
@@ -198,26 +199,30 @@ float view_angle(uint2 pixel, float3 n) {
     return n_dot_v;
 }
 
-// Return roughness for the hit filter. A value of 2 excludes sky and out-of-bounds lanes.
+void write_bias(uint2 pixel, float roughness) {
+    float bias;
+    if ((flags & 16u) != 0u) {
+        bias = saturate(reactive_in[pixel]);
+    } else {
+        float3 c = color_in[pixel].rgb;
+        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+        bias = saturate((luma - 4.0) / 12.0) * 0.85;
+        // A bright single ray is weak evidence of a changing pixel. Fade
+        // out that guess by the hit filter's rough cutoff. Sky has no surface.
+        if ((flags & FIREFLY_BIAS_FIX) != 0u && roughness <= 1.0) {
+            bias *= 1.0 - smoothstep(0.0, LARP_ROUGH_CUTOFF, roughness);
+        }
+    }
+    // Real particle, glass and reactive weights always take precedence.
+    if ((flags & 32u) != 0u) {
+        bias = max(bias, saturate(transparency_in[pixel]));
+    }
+    reactive_out[pixel] = bias;
+}
+
+// Return linear roughness for the hit filter and bias mask. Sky returns 2.
 float convert(uint3 id) {
-    if (id.x >= width || id.y >= height) {
-        return 2.0;
-    }
-    if ((flags & 2u) != 0u) {
-        float bias;
-        if ((flags & 16u) != 0u) {
-            bias = saturate(reactive_in[id.xy]);
-        } else {
-            float3 c = color_in[id.xy].rgb;
-            float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-            float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-            bias = saturate((luma - 4.0) / 12.0) * 0.85;
-        }
-        if ((flags & 32u) != 0u) {
-            bias = max(bias, saturate(transparency_in[id.xy]));
-        }
-        reactive_out[id.xy] = bias;
-    }
     float4 normal_texel = normals_in[id.xy];
     float4 albedo_texel = albedo_in[id.xy];
     float3 albedo = albedo_texel.rgb;
@@ -248,6 +253,7 @@ float convert(uint3 id) {
     roughness = 1.0 - roughness;
     // A texel with a broken normal or roughness is guided as a rough one.
     roughness = normal_ok && isfinite(rough_texel) ? roughness : 1.0;
+    // Decode the title's packed F0 before integrating the specular albedo.
     float3 x2 = saturate(specular) * saturate(specular);
     specular = x2 * (2.0 - x2);
     // Wave 12B (NEAT `0b50429`): the material id in the albedo target's alpha (low 5 bits) says
@@ -272,7 +278,12 @@ float convert(uint3 id) {
 // two texels each way lie over one of the snapshot.
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint index : SV_GroupIndex) {
-    float rough = convert(id);
+    float rough = 2.0;
+    if (id.x < width && id.y < height) {
+        rough = convert(id);
+        if ((flags & 2u) != 0u)
+            write_bias(id.xy, rough);
+    }
     // Uniform across the dispatch, including every lane of partial groups.
     [branch] if ((flags & SKIP_HIT) != 0u)
         return;

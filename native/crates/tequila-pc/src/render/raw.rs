@@ -137,11 +137,13 @@ pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) ->
         Ok(()) => {
             ARMED.store(true, Relaxed);
             tracing::info!("Max Ray Tracing: the engine is changed for it: Ray Reconstruction gets every ray of what is mirrored as it came");
+            super::dlss::log_state("raw_install");
             Ok(())
         }
         Err(Refused::AsItWas(why)) => {
             REFUSED.store(true, Relaxed);
             tracing::warn!("Max Ray Tracing: not in this run, Ray Reconstruction works as without it: {why}");
+            super::dlss::log_state("raw_install");
             Ok(())
         }
         Err(Refused::InPart(why)) => Err(format!("Max Ray Tracing left the engine changed in part: {why}")),
@@ -219,6 +221,10 @@ fn backing_off() -> bool {
     BACKOFF.waiting(rr::now_ms)
 }
 
+pub(super) fn paused() -> bool {
+    BACKOFF.paused()
+}
+
 pub(super) fn reset_backoff() {
     BACKOFF.reset();
     LAST_FAIL_FRAME.store(u64::MAX, Relaxed);
@@ -261,6 +267,20 @@ pub(super) fn form(hash: u64, programs: &Programs) -> u8 {
 
 /// Of the last picture Ray Reconstruction made: 1 its rays were smoothed, 2 raw; nought: it made none.
 static PICTURE: AtomicU8 = AtomicU8::new(0);
+static WARNED_WITHOUT_RR: AtomicBool = AtomicBool::new(false);
+
+/// A permanent title patch can outlive an RR evaluation, a VRAM pause or
+/// even the setting itself. Warn once until RR actually makes another picture.
+pub(super) fn without_rr(reason: &str) {
+    if armed() && !WARNED_WITHOUT_RR.swap(true, Relaxed) {
+        tracing::warn!(
+            target: "dlss_state",
+            reason,
+            "Max Ray Tracing disabled the game's reflection denoisers. Ray Reconstruction is inactive, so reflections may look noisy. \
+             Enable Ray Reconstruction or disable Max Ray Tracing and restart."
+        );
+    }
+}
 
 /// Whether what it knows of the frames before is of the other kind of rays.
 pub(super) fn begins() -> bool {
@@ -270,6 +290,11 @@ pub(super) fn begins() -> bool {
 /// It made a picture, or did not.
 pub(super) fn made(it: bool) {
     PICTURE.store(if it { 1 + u8::from(goes()) } else { 0 }, Relaxed);
+    if it {
+        WARNED_WITHOUT_RR.store(false, Relaxed);
+    } else {
+        without_rr("sr_fallback");
+    }
 }
 
 /// Multiple passes and even late reports from a parallel list count at most once per frame.
@@ -294,6 +319,7 @@ fn fails(now: u64, why: &str) {
         } else {
             tracing::warn!("Max Ray Tracing: given up until the game ends; Ray Reconstruction goes on with the engine's own reflections");
         }
+        super::dlss::log_state("raw_refused");
     }
 }
 
@@ -664,6 +690,7 @@ impl Recorder {
                 (Some(RESOLVE), ..) => self.raw_solid(pipe, counted).inspect(|()| {
                     if BACKOFF.reset() {
                         tracing::info!("Max Ray Tracing: active again");
+                        super::dlss::log_state("raw_resumed");
                     }
                 }),
                 (Some(c), ..) if LAYERS.contains(&c) => self.raw_layer(pipe, counted),

@@ -6,7 +6,7 @@
 //! driver and is called through its exports (`nvsdk_ngx.h`); nothing of it is in this program. From Darner's `dlss.rs` (GPL-3.0-or-later).
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -207,6 +207,7 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     rr::offered(rays[0] == Some(1), &format!("another driver wanted: {:?}, the library's answer: {:x?}", rays[1], rays[2]));
     let _ = NGX.set(ngx);
     super::generate::offered(generates);
+    log_state("init");
     Ok(path)
 }
 
@@ -252,6 +253,8 @@ struct Feature {
     model: Option<u32>,
     /// The preset actually accepted, including any fallback.
     accepted: u32,
+    /// A preset letter alone does not distinguish RR from SR.
+    rays: bool,
     /// What the library was told for a part of the output's size ([`quality`]).
     quality: i32,
 }
@@ -534,6 +537,7 @@ fn asked_model() -> Option<u32> {
 }
 
 static LAST_MODEL: AtomicU32 = AtomicU32::new(0);
+static LAST_WAS_RAYS: AtomicBool = AtomicBool::new(false);
 
 /// The preset of the last successful evaluation, SR or Ray Reconstruction.
 pub(super) fn model_letter() -> Option<String> {
@@ -541,9 +545,54 @@ pub(super) fn model_letter() -> Option<String> {
     (1..=26).contains(&model).then(|| char::from(b'A' + model as u8 - 1).to_string())
 }
 
+/// Which feature last made a picture, independent of requests and prewarming.
+pub(super) fn last_was_rays() -> bool {
+    LAST_WAS_RAYS.load(Relaxed)
+}
+
+fn evaluation_result(said: u32, accepted: u32, rays: bool) -> Result<(), String> {
+    if !well(said) {
+        return Err(format!("the library refuses a picture ({said:#x})"));
+    }
+    let previous = (LAST_MODEL.swap(accepted, Relaxed), LAST_WAS_RAYS.swap(rays, Relaxed));
+    if previous != (accepted, rays) {
+        log_state("eval_switch");
+    }
+    Ok(())
+}
+
+pub(super) fn log_state(reason: &str) {
+    let rr_backoff = rr::paused();
+    let rr_on = rr::enabled() && !rr::no_room_active() && !rr_backoff;
+    if !rr_on {
+        raw::without_rr(reason);
+    }
+    tracing::info!(
+        target: "dlss_state",
+        reason,
+        rr_asked = rr::asked(),
+        rr_offered = rr::is_offered(),
+        rr_on,
+        rr_no_room = rr::no_room_active(),
+        rr_forced = rr::force_enabled(),
+        rr_backoff,
+        raw_armed = raw::armed(),
+        raw_backoff = raw::paused(),
+        firefly_bias_fix = rr::firefly_fix(),
+        sr_asked_preset = %asked_model().map_or_else(|| "auto".to_owned(), letter),
+        rr_asked_preset = %match rr::model() { 0 => "auto".to_owned(), model => letter(model) },
+        active_preset = %model_letter().unwrap_or_else(|| "none".to_owned()),
+        active_rr = last_was_rays(),
+        "dlss/rr state"
+    );
+}
+
 /// The model the player wants, by the library's number.
 pub(crate) fn ask_model(model: Option<u32>) {
-    MODEL.store(model.map_or(u64::MAX, u64::from), Relaxed);
+    let next = model.map_or(u64::MAX, u64::from);
+    if MODEL.swap(next, Relaxed) != next {
+        log_state("dlss_ask_model");
+    }
 }
 
 /// Whether a card of this name reckons model M without numbers of eight bits: RTX 20 and 30, and the workstation cards of their time.
@@ -687,7 +736,7 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
         return Err(format!("{render:?} to {output:?} is refused ({said:#x})"));
     }
     tracing::info!("{}: made for {render:?} to {output:?}, mode {quality}, model {}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, letter(model), MADE.fetch_add(1, Relaxed) + 1);
-    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model: asked, accepted: model, quality })
+    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model: asked, accepted: model, rays, quality })
 }
 
 /// A model for people.
@@ -993,11 +1042,7 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
     map.u32(c"DLSS.Render.Subrect.Dimensions.Height", told.render[1]);
     // SAFETY: an open list of ours; the feature and the textures stay for as long as the card needs them.
     let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
-    if !well(said) {
-        return Err(format!("the library refuses a picture ({said:#x})"));
-    }
-    LAST_MODEL.store(f.accepted, Relaxed);
-    Ok(())
+    evaluation_result(said, f.accepted, f.rays)
 }
 
 /// What Ray Reconstruction is told on top of that.
@@ -1357,6 +1402,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                         if !asked.start_return(&renderer.device, request) {
                             asked.steady = 0;
                         }
+                    } else {
+                        raw::without_rr("plain_upscale");
                     }
                     return Ok(());
                 }
@@ -1407,6 +1454,20 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_successful_evaluations_change_the_active_model_and_denoiser() {
+        let saved = (LAST_MODEL.load(Relaxed), last_was_rays());
+        evaluation_result(1, PRESET_M, false).unwrap();
+        assert_eq!((model_letter().as_deref(), last_was_rays()), (Some("M"), false));
+        evaluation_result(1, RAYS_E, true).unwrap();
+        assert!(evaluation_result(0xBAD0_0001, PRESET_K, false).is_err());
+        assert_eq!((model_letter().as_deref(), last_was_rays()), (Some("E"), true));
+        evaluation_result(1, RAYS_E, false).unwrap();
+        assert_eq!((model_letter().as_deref(), last_was_rays()), (Some("E"), false));
+        LAST_MODEL.store(saved.0, Relaxed);
+        LAST_WAS_RAYS.store(saved.1, Relaxed);
+    }
 
     #[test]
     fn pressure_releases_only_inactive_rr_without_waiting_for_idle() {
@@ -1481,7 +1542,7 @@ mod tests {
     fn sr_return_transfers_the_completed_handle_once() {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut asked = Asked { steady: 599, returning: Some(rx), ..Asked::default() };
-        let feature = Feature { handle: 42, params: 0, render: [1280, 720], output: [1920, 1080], auto_exposure: false, model: None, accepted: 0, quality: 2 };
+        let feature = Feature { handle: 42, params: 0, render: [1280, 720], output: [1920, 1080], auto_exposure: false, model: None, accepted: 0, rays: false, quality: 2 };
         assert!(tx.send(Ahead { feature: Some(feature), rays: None }).is_ok());
         asked.poll_return();
         asked.poll_return();

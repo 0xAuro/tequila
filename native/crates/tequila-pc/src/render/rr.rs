@@ -65,6 +65,12 @@ impl Backoff {
         self.until.load(Relaxed) == u64::MAX
     }
 
+    /// Diagnostics must never consume a retry deadline.
+    pub(super) fn paused(&self) -> bool {
+        let until = self.until.load(Acquire);
+        until != 0 && (until == u64::MAX || now_ms() < until)
+    }
+
     #[inline]
     pub(super) fn waiting(&self, clock: impl FnOnce() -> u64) -> bool {
         let until = self.until.load(Acquire);
@@ -126,9 +132,13 @@ pub(super) fn backing_off() -> bool {
     BACKOFF.waiting(now_ms)
 }
 
+pub(super) fn paused() -> bool {
+    BACKOFF.paused()
+}
+
 /// The player wants it, or not any more.
 pub(crate) fn ask(on: bool) {
-    ASKED.store(on, Relaxed);
+    let changed = ASKED.swap(on, Relaxed) != on;
     if recover() {
         BACKOFF.reset();
         if on {
@@ -138,13 +148,18 @@ pub(crate) fn ask(on: bool) {
     if !on {
         held(&PRESSURE).short_since = None;
     }
+    if changed {
+        super::dlss::log_state("rr_ask");
+    }
 }
 
 static MODEL: AtomicU32 = AtomicU32::new(0);
 
 /// The model the player wants, by the library's number (0: its own choice).
 pub(crate) fn ask_model(model: u32) {
-    MODEL.store(model, Relaxed);
+    if MODEL.swap(model, Relaxed) != model {
+        super::dlss::log_state("rr_ask_model");
+    }
 }
 
 pub(super) fn model() -> u32 {
@@ -166,9 +181,13 @@ pub(super) fn asked() -> bool {
     ASKED.load(Relaxed)
 }
 
+pub(super) fn is_offered() -> bool {
+    THERE.load(Relaxed)
+}
+
 /// Whether to prepare it at startup. A temporary budget pause is reversible.
 pub(super) fn enabled() -> bool {
-    asked() && THERE.load(Relaxed) && !BACKOFF.permanent()
+    asked() && is_offered() && !BACKOFF.permanent()
 }
 
 #[inline]
@@ -196,9 +215,17 @@ fn forced(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
+fn forced_from(rr_force: Option<&str>, force_rt: Option<&str>) -> bool {
+    rr_force.is_some_and(forced) || force_rt.is_some_and(forced)
+}
+
 pub(super) fn force_enabled() -> bool {
     static FORCED: OnceLock<bool> = OnceLock::new();
-    *FORCED.get_or_init(|| std::env::var("LARP_RR_FORCE").is_ok_and(|v| forced(&v)))
+    *FORCED.get_or_init(|| {
+        let rr = std::env::var("LARP_RR_FORCE").ok();
+        let rt = std::env::var("LARP_FORCE_RT").ok();
+        forced_from(rr.as_deref(), rt.as_deref())
+    })
 }
 
 // Ememas07/tequila (GPL-3.0-or-later). A one-shot raw title patch must not outlive its denoiser.
@@ -272,6 +299,9 @@ pub(super) fn has_room(room: u64, short: bool) {
         ),
         (true, false) => tracing::info!("Ray Reconstruction: there is room for it again"),
         _ => {}
+    }
+    if was != is {
+        super::dlss::log_state(if is { "rr_no_room" } else { "rr_room_ok" });
     }
 }
 
@@ -597,6 +627,7 @@ fn without(why: &str) {
 pub(super) fn made() {
     if BACKOFF.reset() {
         tracing::info!("Ray Reconstruction: active again");
+        super::dlss::log_state("rr_resumed");
     }
     if USED.fetch_add(1, Relaxed) == 0 {
         tracing::info!("Ray Reconstruction: makes the pictures now");
@@ -612,6 +643,7 @@ pub(super) fn refused(why: &str) {
         } else {
             tracing::warn!("Ray Reconstruction: given up until the game ends");
         }
+        super::dlss::log_state("rr_refused");
     }
 }
 
@@ -758,8 +790,16 @@ const HAS_LIGHT: u32 = 1 << 4;
 const HAS_THROUGH: u32 = 1 << 5;
 const SKIP_HIT: u32 = 1 << 6;
 const ROUGH_IN_NORMAL: u32 = 1 << 7;
+/// Attenuate luminance-only bias on rough surfaces. Explicit fallback
+/// diagnostics keep the original curve, as does LARP_RR_FIREFLY_BIAS_FIX=0.
+const FIREFLY_BIAS_FIX: u32 = 1 << 8;
 /// Two pixels each way lie over one of how far mirrored light went.
 const HALF: u32 = 1 << 10;
+
+pub(super) fn firefly_fix() -> bool {
+    static FIX: OnceLock<bool> = OnceLock::new();
+    *FIX.get_or_init(|| dlss_inputs::says("LARP_RR_FIREFLY_BIAS_FIX"))
+}
 
 /// The two distances the engine gives in either order, the nearer one first, if depth can be made a distance by them.
 fn near_and_far(planes: [f32; 2]) -> Option<[f32; 2]> {
@@ -829,6 +869,7 @@ pub(super) fn guides_in<'a>(
         (light.is_some(), HAS_LIGHT),
         (through.is_some(), HAS_THROUGH),
         (raw.is_some(), SKIP_HIT),
+        (policy == Masks::Auto && light.is_none() && firefly_fix(), FIREFLY_BIAS_FIX),
         (distance.is_some() && size.map(|s| 2 * s) == render, HALF),
     ];
     let mut flags: u32 = flags.into_iter().filter(|(on, _)| *on).map(|(_, bit)| bit).sum();
@@ -909,6 +950,66 @@ fn refusals_retry_after_a_pause_or_immediately_on_request() {
 }
 
 #[test]
+fn firefly_bias_fades_only_luminance_and_preserves_the_title_masks() {
+    use super::testgpu::{Gpu, committed};
+    use windows::core::Interface;
+
+    let debug = std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1");
+    let Some(gpu) = Gpu::get() else {
+        assert!(!debug, "D3D12 validation requested but no device is available");
+        return;
+    };
+    let device = &gpu.device;
+    if debug {
+        device.cast::<ID3D12InfoQueue>().expect("D3D12 debug layer requested");
+    }
+    let size = [6, 1];
+    let buffer = committed(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+    let input = |format, data: &[u8]| {
+        let t = texture(device, size, format).unwrap();
+        gpu.write_buffer(&buffer, 0, data);
+        gpu.copy_rows(&t, &buffer, format, size, 256, true);
+        t
+    };
+    // Sky, mirror, halfway through the fade, rough, rough with glass, dim.
+    let normals = input(DXGI_FORMAT_R8G8B8A8_UNORM, &[
+        0, 0, 0, 0, 255, 255, 15, 128, 194, 255, 15, 128, 64, 255, 15, 128, 64, 255, 15, 128, 255, 255, 15, 128,
+    ]);
+    let hdr: Vec<_> = [128.0f32, 128.0, 128.0, 128.0, 128.0, 1.0].into_iter()
+        .flat_map(|red| [red, 0.0, 0.0, 1.0]).flat_map(f32::to_le_bytes).collect();
+    let color = input(DXGI_FORMAT_R32G32B32A32_FLOAT, &hdr);
+    let light = input(DXGI_FORMAT_R8_UNORM, &[0, 12, 34, 78, 90, 255]);
+    let through = input(DXGI_FORMAT_R8_UNORM, &[0, 0, 0, 0, 153, 0]);
+    let outputs = FORMATS.map(|format| texture(device, size, format).unwrap());
+    let writes = [0, 1, 2, 3, 4].map(|i| (&outputs[i], FORMATS[i]));
+    let mut pass = Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32).unwrap();
+    let mut mask = |flags| {
+        let mut reads = [None; READS as usize];
+        reads[1] = Some((&normals, DXGI_FORMAT_R8G8B8A8_UNORM));
+        reads[2] = reads[1];
+        reads[5] = Some((&color, DXGI_FORMAT_R32G32B32A32_FLOAT));
+        reads[7] = (flags & HAS_LIGHT != 0).then_some((&light, DXGI_FORMAT_R8_UNORM));
+        reads[8] = (flags & HAS_THROUGH != 0).then_some((&through, DXGI_FORMAT_R8_UNORM));
+        gpu.run(|list| {
+            turn_batch(list, &outputs.each_ref().map(|t| (t, Is::Home, Is::Written)));
+            let constants = words(size, None, flags | HAS_MASK | ROUGH_IN_NORMAL, [0; 2], [0.1, 100.0]);
+            pass.run(device, list, &constants, &reads, &writes, [1, 1]);
+            turn_batch(list, &outputs.each_ref().map(|t| (t, Is::Written, Is::Home)));
+        });
+        gpu.copy_rows(&outputs[4], &buffer, FORMATS[4], size, 256, false);
+        gpu.read_buffer(&buffer, 0, size[0].into())
+    };
+    assert_eq!(mask(0), [217, 217, 217, 217, 217, 0]);
+    let fixed = mask(FIREFLY_BIAS_FIX);
+    assert!((108..=110).contains(&fixed[2]), "{fixed:?}");
+    assert_eq!(fixed, [217, 217, fixed[2], 0, 0, 0]);
+    assert_eq!(mask(FIREFLY_BIAS_FIX | HAS_THROUGH | SKIP_HIT), [217, 217, fixed[2], 0, 153, 0]);
+    assert_eq!(mask(FIREFLY_BIAS_FIX | HAS_LIGHT | HAS_THROUGH), [0, 12, 34, 78, 153, 255]);
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{complaints:?}");
+}
+
+#[test]
 fn raw_hit_skip_preserves_sky_and_surface_texels_and_independent_roughness() {
     use super::testgpu::{Gpu, committed};
 
@@ -964,6 +1065,12 @@ mod pressure_tests {
     fn bypassing_the_budget_guard_requires_an_explicit_opt_in() {
         assert!(["1", " On ", "TRUE", "yes"].into_iter().all(forced));
         assert!(!["", "0", "off", "no", "auto"].into_iter().any(forced));
+        assert!(!forced_from(None, None));
+        assert!(!forced_from(Some("off"), Some("false")));
+        for value in ["1", " On ", "TRUE", "yes"] {
+            assert!(forced_from(Some(value), Some("0")));
+            assert!(forced_from(Some("0"), Some(value)));
+        }
     }
 
     #[test]
