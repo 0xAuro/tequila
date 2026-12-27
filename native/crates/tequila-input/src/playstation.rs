@@ -394,11 +394,18 @@ pub(super) fn triggers() -> Triggers {
         TriggerSetting::Demo => return title_demo_effect(),
         _ => {}
     }
-    let raw = lock_triggers(&HOOKED);
+    let raw = off_the_map(lock_triggers(&HOOKED), crate::mouselook::map_active());
     Triggers {
         left: crate::ps5_trigger::scale_encoded(raw.left, side_intensity(TriggerRow::L2)),
         right: crate::ps5_trigger::scale_encoded(raw.right, side_intensity(TriggerRow::R2)),
     }
+}
+
+/// No trigger effect while the title's map is open: the triggers zoom it, and the
+/// title leaves the last gun's or pedal's effect on them. The effect is kept, so
+/// it is back when the map closes.
+fn off_the_map(effects: Triggers, map_open: bool) -> Triggers {
+    if map_open { Triggers::default() } else { effects }
 }
 
 /// Resolves the hardware report triggers from the previous sent state and the
@@ -2546,6 +2553,15 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_open_map_releases_the_last_trigger_effect_and_gives_it_back() {
+        let gun = Triggers { left: [0; 11], right: zone_effect(0x26, 5, 40) };
+        let on_map = off_the_map(gun, true);
+        assert_eq!(on_map, Triggers::default());
+        assert_eq!(resolve_trigger_transition(gun, on_map).right, effect_off());
+        assert_eq!(off_the_map(gun, false), gun);
+    }
+
     #[test]
     fn a_playstation_pad_is_found_by_its_device_path() {
         use super::{Sony, in_path};
