@@ -1038,6 +1038,7 @@ impl Recorder {
             clock.close(&mut open);
         }
         work::ends(&open);
+        trail::ends(&open);
         // SAFETY: a list of ours, recorded on this thread.
         if let Err(e) = unsafe { open.list.Close() } {
             r.why(&format!("a list of builds that does not close: {e}"));

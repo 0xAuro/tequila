@@ -975,6 +975,42 @@ fn signature_reset_invalidates_every_root_slot_without_a_sentinel_value() {
     }
 }
 
+/// What the engine draws and computes is named in front of it with its program, once where the same follows itself, whichever way it is recorded
+/// ([`trail`]).
+#[test]
+fn draws_and_dispatches_are_named_for_the_end_of_the_log() {
+    use super::super::smooth::tests::available;
+    let Some((mut d, graphics, compute)) = available(state_fixture()) else { return };
+    trail::start(&d.gpu.device);
+    d.rec.dedup = true;
+    for opt2 in [true, false] {
+        d.rec.opt2 = opt2;
+        let told = trail::tests::pieces(|| {
+            draw_state(&mut d);
+            draw_state(&mut d);
+            dispatch_state(&mut d);
+            dispatch_state(&mut d);
+            d.set(at::PROGRAM, compute[1]);
+            dispatch_state(&mut d);
+            // (The same pipeline as before is still set: named all the same.)
+            draw_state(&mut d);
+            d.set(at::PIPELINE, graphics[2]);
+            draw_state(&mut d);
+            d.rec.end();
+        });
+        let work: Vec<&str> = told.iter().map(String::as_str).filter(|p| p.starts_with("draw") || p.starts_with("dispatch")).collect();
+        assert_eq!(
+            work,
+            ["draw 0000000000000052", "dispatch 0000000000000054", "dispatch 0000000000000055", "draw 0000000000000052", "draw 0000000000000053"],
+            "{told:?}"
+        );
+        assert_eq!(told.last().map(String::as_str), Some("back to the layouts between lists"));
+        d.set(at::PROGRAM, compute[0]);
+        d.set(at::PIPELINE, graphics[0]);
+    }
+    d.quiet();
+}
+
 #[test]
 fn state_dedup_tracks_live_values_signatures_and_list_boundaries() {
     use super::super::smooth::tests::{available, clean};

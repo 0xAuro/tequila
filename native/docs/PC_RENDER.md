@@ -1032,6 +1032,11 @@ may make the same one at once; the first in stays), and each of the engine's sha
   The word `rays` among the hashes keeps all that rays can hit: each list of instances (`-top-<address>.bin`, 64 bytes an instance), every
   structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), the corners of every triangle (`-corners.bin`) and
   where each structure's are (`-places.bin`).
+* When the card is lost, the log and `crashes.log` say what it was at, for everybody (`trail.rs`): how many of our lists were under way and how many not
+  begun, and of each under way the piece it came to with those before it, as `[<number> dispatch <hash>]`, `draw <hash>` or work of ours by its place in
+  the source. In front of each piece (the same program again is none) the list writes its number into memory that outlives the device, without
+  waiting, so the work that hangs is the last piece named or one shortly before it. "none of our lists was under way" means generated pictures, the
+  window's own lists or the driver. 4000 pieces cost 0.2 ms of the processor and 0.1 ms of the card (RTX 4060). `LARP_PC_RENDER_TRAIL=0`: none of it. `TEQUILA_TRAIL=1`: the tests have it too.
 * `LARP_D3D12_DRED=1`: when the card is lost, the host's failure line says which command of which of our lists it was at, by name (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
   lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
@@ -1202,6 +1207,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LARP_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
+| `LARP_PC_RENDER_TRAIL=0` | when the card is lost nobody knows what it was at |
 | `LARP_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name; every instance of a ray list is looked at (slow). `hw`: without the names and the look; `faults`: only the address it could not read |
 | `LARP_STARTUP_STALL_S=<s>` | before play: so long without one more finished pipeline (240), and the game begins without the rest; 0: it waits |
 | `LARP_COMMIT_GIVE_BACK=0` | card memory that was refused is not asked for once more |

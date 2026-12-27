@@ -935,3 +935,37 @@ fn a_late_list_runs_behind_the_word_and_belongs_to_its_batch() {
     assert!(lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
     b.quiet();
 }
+
+/// A list that is through is none the card was at, one that waits on its queue was not begun ([`crate::render::trail`]).
+#[test]
+#[ignore = "by itself: what the card was at is asked once in a process"]
+fn a_list_that_waits_was_not_begun_when_the_card_stopped() {
+    use crate::render::{clock, trail};
+    let Some(b) = Bench::new() else { return };
+    trail::start(&b.gpu.device);
+    let list = |compute: bool| {
+        let o = b.s.open(compute).unwrap();
+        trail::kind(&o, clock::CLEARS);
+        trail::ends(&o);
+        // SAFETY: a fresh list of ours.
+        unsafe { o.list.Close() }.unwrap();
+        Order::Run(o)
+    };
+    let done = Arc::new(Word::default());
+    b.s.go(0, vec![list(false), list(false)]);
+    b.s.signal(0, &done, 1);
+    b.until("two lists", || done.now() == 1);
+    // SAFETY: a fence of our own that is said at the end.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: as above.
+    unsafe { b.s.queue(1).Wait(&gate, 1) }.unwrap();
+    b.s.go(1, vec![list(true)]);
+    b.s.signal(1, &done, 2);
+    b.s.land();
+    let says = trail::stopped();
+    // SAFETY: as above.
+    unsafe { gate.Signal(1) }.unwrap();
+    b.until("the other", || done.now() == 2);
+    assert!(says.starts_with("; none of our lists was under way, 1 were not begun"), "{says}");
+    b.quiet();
+}
