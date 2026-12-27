@@ -6403,10 +6403,18 @@ async function main(): Promise<void> {
   initPicker()
   await setLanguage(readLanguagePreference()).catch(() => setLanguage('en'))
   mountShell()
+  // The film is the first thing seen: it covers the page before its first
+  // picture, and everything below gets ready behind it.
+  const frameEl = el('app-frame')
+  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
   watchHeader()
   const [started, running, benchmark] = await Promise.all([
     invoke<Bootstrap>('bootstrap'),
-    invoke<boolean>('game_running').catch(() => false),
+    invoke<boolean>('game_running').then(found => {
+      // A game has the graphics card to itself: this ends the film at once.
+      if (found === true) document.documentElement.dataset.gameRunning = 'true'
+      return found
+    }).catch(() => false),
     invoke<boolean>('benchmark_available').catch(() => false),
   ])
   boot = started
@@ -6527,8 +6535,6 @@ async function main(): Promise<void> {
   whenIdle('marketplace', () => void marketPage.start().catch(error => console.warn('Marketplace updates', error)))
   drawUpdateUi()
   initLiquidGlass()
-  const frameEl = el('app-frame')
-  if (frameEl && !gameRuns()) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
   window.setTimeout(() => {
     whenIdle('update', () => void checkForUpdates(false))
   }, 1200)

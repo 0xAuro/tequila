@@ -66,6 +66,7 @@
 - **`--play`** starts the game with your saved settings and without the launcher's window (#97).
 - **The fog filter** can be set in the launcher and is kept from the start of the game.
 - **Moving saves** waits for an antivirus or OneDrive that has one open.
+- **The opening film** is the first thing you see. The page no longer shows before it.
 - **Taskbar icons** of the launcher and the native window are right again (by Marc Mas).
 - **Linux:** the scripts start `tequila.exe` (#25).
 - **Discord Rich Presence is off by default.** You turn it on in the launcher under Settings.
