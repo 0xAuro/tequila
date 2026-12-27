@@ -30,7 +30,7 @@
 - **Native version:** a texture could show the wrong picture when the engine wrote a new view at the same moment (by albiiced, brought by Ememas07).
 
 ### AMD Radeon and Intel Arc: early support
-- NVIDIA RTX stays the recommended choice. This is a first step for the other cards and **not confirmed on every model yet**: please report what you see.
+- **Tequila now supports AMD Radeon and Intel Arc cards, as early support.** It does not work on every card yet, and some cards can show picture faults: please report what you see. NVIDIA RTX stays the recommended choice.
 - **AMD Foliage Fix (RX 6000)**, a new option for Classic, off by default: made for the dark, stair-stepped outlines around trees on the Radeon RX 6000 series. It applies to Play and to Prepare Shaders.
 - **Native version:** the light estimate looks for the depth texture where AMD cards keep it.
 - **Shader pack:** the changes for AMD apply only to the cards that need them. NVIDIA and Intel cards keep the shaders they had.
