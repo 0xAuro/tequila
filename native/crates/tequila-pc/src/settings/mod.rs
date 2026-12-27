@@ -417,6 +417,8 @@ pub(crate) fn home() -> Option<PathBuf> {
 }
 
 /// What the player should know of the file.
+// (For a menu to show: a notice and the log say it so far.)
+#[allow(dead_code)]
 pub(crate) fn trouble() -> Option<String> {
     let guard = state();
     let s = guard.as_ref()?;
@@ -623,11 +625,6 @@ pub(crate) fn panel_left() -> bool {
 
 pub(crate) fn panel_scale() -> f32 {
     wanted(Target::PanelScale).map_or(1.0, |v| v.clamp(0.75, 2.0) as f32)
-}
-
-/// How dense their background is.
-pub(crate) fn panel_opacity() -> f32 {
-    wanted(Target::PanelOpacity).map_or(0.8, |v| v.clamp(0.2, 1.0) as f32)
 }
 
 /// An option as a menu shows it.
