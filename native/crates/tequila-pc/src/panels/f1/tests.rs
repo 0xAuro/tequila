@@ -115,21 +115,58 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
 }
 
 /// A choice of the menu goes to the settings; a list that differs would write another value than the one picked.
+/// (Of the menu's live list: `DARNERS` keeps choices this program has nothing for.)
 #[test]
 fn every_shared_setting_offers_the_same_choices() {
-    use super::base::game::settings::DARNERS;
     let mut shared = 0;
-    // (`SETTINGS` takes the choices over when it is made, so what stands in the source is looked at as well.)
-    for (list, settings) in [("DARNERS", DARNERS), ("SETTINGS", SETTINGS.as_slice())] {
-        for of in settings {
-            let Some(ours) = larp_game::settings::SETTINGS.iter().find(|o| o.key == of.key) else { continue };
-            shared += 1;
-            assert_eq!(of.choices.len(), ours.choices.len(), "{list}: {}", of.key);
-            let choices: Vec<_> = of.choices.iter().map(|c| (c.text, c.value)).collect();
-            assert_eq!(choices, ours.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), "{list}: {}", of.key);
-        }
+    for of in SETTINGS.iter() {
+        let Some(ours) = larp_game::settings::SETTINGS.iter().find(|o| o.key == of.key) else { continue };
+        shared += 1;
+        let choices: Vec<_> = of.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, ours.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), "{}", of.key);
     }
-    assert!(shared > larp_game::settings::SETTINGS.len(), "{shared}");
+    assert!(shared > larp_game::settings::SETTINGS.len() / 2, "{shared}");
+    // This program's own rows are in the menu too, among its start rows, and off or automatic unless chosen.
+    for (key, usual) in [("fog_filter", None), ("path_tracing", Some("off")), ("standalone_rtao", Some("off")), ("rr_preset", Some("auto"))] {
+        assert!(extra::STARTS.iter().any(|row| row.key == key), "{key}");
+        let ours = larp_game::settings::SETTINGS.iter().find(|s| s.key == key);
+        assert_eq!(ours.and_then(|s| s.target.layer_default()), usual, "{key}");
+    }
+    let rate = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+    assert!(rate.choices.windows(2).any(|pair| [pair[0].text, pair[1].text] == ["25", "30"]));
+}
+
+/// Darner's own table as v0.7.2 has it, with what only Darner's program can do.
+#[test]
+fn darners_table_keeps_all_of_its_choices() {
+    use super::base::game::settings::DARNERS;
+    let size = larp_game::settings::size;
+    let expected: [(&str, &[(&str, f64)]); 6] = [
+        (
+            "resolution",
+            &[
+                ("3840x2160", size(3840, 2160)),
+                ("5120x1440", size(5120, 1440)),
+                ("3440x1440", size(3440, 1440)),
+                ("2560x1440", size(2560, 1440)),
+                ("1920x1080", size(1920, 1080)),
+                ("1664x936", size(1664, 936)),
+                ("1280x720", size(1280, 720)),
+            ],
+        ),
+        (
+            "frame_rate",
+            &[("30", 30.0), ("40", 40.0), ("60", 60.0), ("80", 80.0), ("100", 100.0), ("120", 120.0), ("144", 144.0), ("240", 240.0), ("unlimited", 1000.0)],
+        ),
+        ("upscaler", &[("off", 0.0), ("dlss", 1.0), ("fsr", 2.0), ("dittosr", 3.0)]),
+        ("frame_generation", &[("off", 0.0), ("2x", 1.0), ("3x", 2.0), ("4x", 3.0), ("5x", 4.0), ("6x", 5.0)]),
+        ("frame_generator", &[("dlss", 1.0), ("fsr", 2.0), ("mvfg", 3.0), ("ditto", 4.0)]),
+        ("frame_warp_reach", &[("1.0°", 1.0), ("1.5°", 1.5), ("1.9°", 1.9), ("2.5°", 2.5), ("3.0°", 3.0), ("4.0°", 4.0)]),
+    ];
+    for (key, choices) in expected {
+        let row = DARNERS.iter().find(|s| s.key == key).unwrap();
+        assert_eq!(row.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), choices, "{key}");
+    }
 }
 
 #[test]
@@ -150,14 +187,28 @@ fn a_choice_is_found_by_its_text_and_not_by_its_place() {
     }
 }
 
-/// (A pair whose value the setting does not have is left out without a word.)
+/// The goals that want no cap get the highest one there is, under a name the settings know. (A pair whose value the setting does not have is left
+/// out without a word, and the player's own cap would stay.)
 #[test]
-fn the_advisors_rates_are_choices_of_the_cap() {
-    let source = include_str!("studio.rs");
-    let rates: Vec<_> = source.split("(\"frame_rate\", \"").skip(1).map(|rest| rest.split('"').next().unwrap()).collect();
-    assert!(rates.contains(&"240"));
-    for rate in rates {
-        assert!(settings::named("frame_rate", rate).is_ok(), "{rate}");
+fn a_goal_without_a_cap_takes_the_highest_there_is() {
+    use super::look::studio;
+    let opts = SETTINGS.iter().map(|def| Opt { def, wanted: None, running: None, title: None, env: None, ready: true }).collect();
+    let path = std::env::temp_dir().join(format!("tequila-goals-{}", std::process::id())).join("settings.ini");
+    let s = State { path, file: file::File::parse(""), opts, menu: menu::Menu::default(), live: true };
+    let rates = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap().choices;
+    let (_, at) = studio::option(&s, "frame_rate", "unlimited").unwrap();
+    assert_eq!(rates[menu::pick(at).unwrap()].text, "240");
+    assert!(studio::option(&s, "frame_rate", "45").is_none());
+    assert!(studio::option(&s, "upscaler", "unlimited").is_none());
+    for goal in 0..=6 {
+        let job = studio::bench_job(&s, goal, false, &studio::Choices::default(), "");
+        let rate = |pairs: &[(String, String)]| pairs.iter().find(|(key, _)| key == "frame_rate").map(|(_, value)| value.clone());
+        assert_eq!(rate(&job.fixed).as_deref(), Some("240"), "{goal}");
+        let kept = [Some("30"), Some("240"), None, None, None, Some("240"), Some("60")][goal];
+        assert_eq!(rate(&job.keep).as_deref(), kept, "{goal}");
+        for (key, value) in job.fixed.iter().chain(&job.keep).filter(|(key, _)| !key.starts_with('+')) {
+            assert!(settings::named(key, value).is_ok(), "{key} = {value}");
+        }
     }
 }
 

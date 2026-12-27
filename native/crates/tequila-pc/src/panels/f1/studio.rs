@@ -261,9 +261,18 @@ pub(in crate::panels::f1) fn option(s: &State, k: &str, val: &str) -> Option<(It
     let n = if val == "default" {
         0
     } else {
-        1 + s.opts[i].def.choices.iter().position(|c| c.text == val)?
+        1 + offered(s.opts[i].def, val)?
     };
     Some((Item::Opt(i), n))
+}
+/// Which choice of `of` a value is. No cap at all is the highest one where the setting has no
+/// `unlimited`, or the goals that want it would leave the player's own cap in place.
+fn offered(of: &crate::panels::f1::base::game::settings::Setting, val: &str) -> Option<usize> {
+    let all = of.choices;
+    all.iter().position(|c| c.text == val).or_else(|| {
+        let uncapped = of.key == "frame_rate" && val == "unlimited";
+        (0..all.len()).filter(|_| uncapped).max_by(|&a, &b| all[a].value.total_cmp(&all[b].value))
+    })
 }
 /// A goal's settings as the settings file's keys and values, with `mode` (of [`MODES`]) as the
 /// upscaler mode for the 30 FPS goal.
@@ -275,7 +284,7 @@ fn plan_pairs(s: &State, goal: usize, mode: usize) -> Vec<(&'static str, &'stati
             ("upscaler_mode", MODES[mode]),
         ],
         1 => vec![
-            ("frame_rate", "240"),
+            ("frame_rate", "unlimited"),
             ("upscaler_mode", "performance"),
             ("texture_detail", "1 level down"),
         ],
@@ -301,7 +310,7 @@ fn plan_pairs(s: &State, goal: usize, mode: usize) -> Vec<(&'static str, &'stati
         ],
         _ => vec![
             ("frame_generation", "off"),
-            ("frame_rate", "240"),
+            ("frame_rate", "unlimited"),
             ("reflex", "on"),
         ],
     };
@@ -436,7 +445,7 @@ pub(in crate::panels::f1) fn bench_steps(s: &State, goal: usize) -> Vec<crate::p
 /// at the full render size; the others with an upscaler for the upscaler step. Ray tracing
 /// and the plan's other choices (`c`) as the player made them, for every flight.
 fn bench_fixed(s: &State, goal: usize, c: &Choices) -> Vec<(String, String)> {
-    let mut pairs = vec![("frame_rate", "240"), ("frame_generation", "off")];
+    let mut pairs = vec![("frame_rate", "unlimited"), ("frame_generation", "off")];
     if goal == 5 {
         pairs.push(("reflex", "on"));
     }
@@ -481,9 +490,9 @@ fn bench_keep(s: &State, goal: usize, c: &Choices) -> Vec<(String, String)> {
     let mut pairs = match goal {
         0 => vec![("frame_rate", "30"), ("frame_generation", "off")],
         6 => vec![("frame_rate", "60"), ("frame_generation", "off")],
-        1 => vec![("frame_rate", "240")],
+        1 => vec![("frame_rate", "unlimited")],
         3 | 4 => vec![("frame_generation", "off")],
-        5 => vec![("frame_generation", "off"), ("frame_rate", "240"), ("reflex", "on")],
+        5 => vec![("frame_generation", "off"), ("frame_rate", "unlimited"), ("reflex", "on")],
         _ => vec![],
     };
     pairs.extend(upscaler_pairs(s, goal, c));
@@ -495,8 +504,12 @@ fn bench_keep(s: &State, goal: usize, c: &Choices) -> Vec<(String, String)> {
 fn known(s: &State, pairs: Vec<(&str, &str)>) -> Vec<(String, String)> {
     pairs
         .into_iter()
-        .filter(|(k, v)| option(s, k, v).is_some())
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .filter_map(|(k, v)| {
+            let (Item::Opt(i), n) = option(s, k, v)? else { return None };
+            // (The choice's own text: what `v` means here may have another.)
+            let text = menu::pick(n).map_or(v, |c| s.opts[i].def.choices[c].text);
+            Some((k.to_owned(), text.to_owned()))
+        })
         .collect()
 }
 /// The benchmark job for `goal` on a console profile with the plan's other choices (`c`; each
