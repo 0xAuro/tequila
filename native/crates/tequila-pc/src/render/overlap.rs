@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use super::submit::TwinLists;
 use super::textures::{Tex, Textures, as_desc};
 use crate::d3d::err;
 
@@ -193,10 +194,10 @@ pub(super) fn is_ready(on: bool) {
 }
 
 /// The queue the end runs on, which is the window's.
-static QUEUE: Mutex<Option<(usize, ID3D12CommandQueue)>> = Mutex::new(None);
+static QUEUE: Mutex<Option<(usize, ID3D12CommandQueue, TwinLists)>> = Mutex::new(None);
 
-pub(super) fn has_queue(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
-    *held(&QUEUE) = Some((device.as_raw() as usize, queue.clone()));
+pub(super) fn has_queue(device: &ID3D12Device, queue: &ID3D12CommandQueue, lists: TwinLists) {
+    *held(&QUEUE) = Some((device.as_raw() as usize, queue.clone(), lists));
 }
 
 pub(super) fn queue(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
@@ -383,8 +384,9 @@ pub(super) struct End {
     /// Something in it is at the engine's frame heaps, or hands the processor an answer.
     heaps: bool,
     hands_over: bool,
-    /// Copies that were made for it, by their places in memory.
-    copied: HashSet<usize>,
+    /// Keep the allocation's identity until begin(), even if the compute
+    /// fence has already landed and a new copy replaces the old one.
+    copied: HashMap<usize, Weak<Twin>>,
     /// What was written since it was over.
     since: HashSet<u32>,
 }
@@ -436,15 +438,17 @@ impl End {
     }
 
     pub(super) fn copied(&mut self, twins: &[Arc<Twin>]) {
-        self.copied.extend(twins.iter().map(|t| Arc::as_ptr(t) as usize));
+        self.copied.extend(twins.iter().map(|t| (Arc::as_ptr(t) as usize, Arc::downgrade(t))));
     }
 
-    /// Views of copies that are not what the list is to read show the texture itself from now on; and the list says so. How many.
-    pub(super) fn sorts_out(&self, device: &ID3D12Device, touch: &mut Touch, side: Side) -> u64 {
+    /// Restore stale views and return all their owners to the submitting pair.
+    /// D3D12 does not keep either resource alive for a recorded descriptor.
+    pub(super) fn sorts_out(&self, device: &ID3D12Device, touch: &mut Touch, side: Side) -> (u64, Vec<Instead>) {
         let mut anew = 0;
-        for i in std::mem::take(&mut touch.instead) {
+        let views = std::mem::take(&mut touch.instead);
+        for i in &views {
             let id = i.tex.id;
-            let of_now = self.copied.contains(&(Arc::as_ptr(&i.twin) as usize))
+            let of_now = self.copied.contains_key(&(Arc::as_ptr(&i.twin) as usize))
                 && !touch.writes.contains(&id)
                 && match side {
                     Side::End => !i.twin.late && !self.writes.contains(&id),
@@ -457,7 +461,7 @@ impl End {
                 anew += 1;
             }
         }
-        anew
+        (anew, views)
     }
 
     /// A list behind the end wrote these.
@@ -779,25 +783,47 @@ pub(super) struct Twin {
     pub(super) late: bool,
 }
 
+/// Shared by all snapshots that can still hand this copy to a recorder.
+/// Pruning, replacing or dropping a snapshot retires the copy exactly once,
+/// after the last possible lookup, even if the recorder kept an old generation.
+struct Published {
+    copy: Arc<Twin>,
+    lists: TwinLists,
+}
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        self.lists.retire(&self.copy);
+    }
+}
+
 /// The copies there are, and who reads them. Made anew when something is added.
 #[derive(Clone, Default)]
 pub(super) struct Known {
-    pub(super) twins: HashMap<u32, Arc<Twin>>,
+    twins: HashMap<u32, Arc<Published>>,
     readers: HashSet<(u32, u64)>,
 }
 
 impl Known {
+    #[cfg(test)]
+    pub(super) fn for_test(device: &ID3D12Device, tex: &Arc<Tex>, lists: TwinLists) -> Self {
+        let copy = Arc::new(Twin { of: Arc::downgrade(tex), twin: like(device, tex).unwrap(), bytes: tex.bytes, late: false });
+        Self { twins: HashMap::from([(tex.id, Arc::new(Published { copy, lists }))]), readers: HashSet::from([(tex.id, RAYS)]) }
+    }
+
     fn has_orphans(&self) -> bool {
-        self.twins.values().any(|t| t.of.strong_count() == 0)
+        self.twins.values().any(|t| t.copy.of.strong_count() == 0)
     }
 
     fn discard_orphans(&mut self) {
-        self.twins.retain(|_, t| t.of.strong_count() > 0);
+        // Remove the lookup immediately. Published::drop hands the resource
+        // to the outstanding lists, whose fences can complete in any order.
+        self.twins.retain(|_, t| t.copy.of.strong_count() > 0);
         self.readers.retain(|r| self.twins.contains_key(&r.0));
     }
 
     pub(super) fn twin(&self, texture: u32, program: u64) -> Option<&Arc<Twin>> {
-        self.twins.get(&texture).filter(|_| self.readers.contains(&(texture, program)))
+        self.twins.get(&texture).filter(|_| self.readers.contains(&(texture, program))).map(|t| &t.copy)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -816,7 +842,7 @@ impl Known {
 
     /// Those whose textures there are.
     pub(super) fn all(&self) -> Vec<(Arc<Tex>, Arc<Twin>)> {
-        self.twins.values().filter_map(|t| Some((t.of.upgrade()?, t.clone()))).collect()
+        self.twins.values().filter_map(|t| Some((t.copy.of.upgrade()?, t.copy.clone()))).collect()
     }
 }
 
@@ -837,7 +863,7 @@ pub(crate) fn prune() {
     prune_known(&KNOWN, &VERSION);
 }
 
-fn prune_known(known: &RwLock<Option<Arc<Known>>>, version: &AtomicU64) {
+pub(super) fn prune_known(known: &RwLock<Option<Arc<Known>>>, version: &AtomicU64) {
     if !known.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.has_orphans()) {
         return;
     }
@@ -901,19 +927,19 @@ fn add(device: &ID3D12Device, textures: &Textures) {
         return;
     }
     let mut now = known.take().map(Arc::unwrap_or_clone).unwrap_or_default();
-    // (Those of textures that are gone go with them.)
     now.discard_orphans();
     for (texture, program, late) in met {
         match one(device, textures, &now, texture, late) {
-            Ok(twin) => {
+            Ok(published) => {
                 now.twins.entry(texture).or_insert_with(|| {
+                    let twin = &published.copy;
                     tracing::info!(
                         "PC renderer: {} is copied for the end of the frame ({} bytes, read by {program:016x}{})",
                         twin.of.upgrade().map_or_else(String::new, |t| format!("texture {} of {}x{}", t.id, t.title.width, t.title.height)),
                         twin.bytes,
                         if late { " in the next frame" } else { "" }
                     );
-                    twin
+                    published
                 });
                 now.readers.insert((texture, program));
             }
@@ -927,9 +953,9 @@ fn add(device: &ID3D12Device, textures: &Textures) {
     VERSION.fetch_add(1, AcqRel);
 }
 
-fn one(device: &ID3D12Device, textures: &Textures, now: &Known, texture: u32, late: bool) -> Result<Arc<Twin>, String> {
+fn one(device: &ID3D12Device, textures: &Textures, now: &Known, texture: u32, late: bool) -> Result<Arc<Published>, String> {
     if let Some(there) = now.twins.get(&texture) {
-        return if there.late == late { Ok(there.clone()) } else { Err("both ends read it".into()) };
+        return if there.copy.late == late { Ok(there.clone()) } else { Err("both ends read it".into()) };
     }
     let tex = textures.numbered(texture).ok_or("it is gone")?;
     // SAFETY: plain queries.
@@ -944,10 +970,12 @@ fn one(device: &ID3D12Device, textures: &Textures, now: &Known, texture: u32, la
         return Err("of its kind there are no copies".into());
     }
     let bytes = info.SizeInBytes;
-    if now.twins.len() >= MANY || now.twins.values().map(|t| t.bytes).sum::<u64>() + bytes > ROOM {
+    if now.twins.len() >= MANY || now.twins.values().map(|t| t.copy.bytes).sum::<u64>() + bytes > ROOM {
         return Err(format!("no room for {bytes} bytes more"));
     }
-    Ok(Arc::new(Twin { of: Arc::downgrade(&tex), twin: like(device, &tex)?, bytes, late }))
+    let lists = held(&QUEUE).as_ref().filter(|q| q.0 == device.as_raw() as usize).ok_or("no overlap queue on this device")?.2.clone();
+    let copy = Arc::new(Twin { of: Arc::downgrade(&tex), twin: like(device, &tex)?, bytes, late });
+    Ok(Arc::new(Published { copy, lists }))
 }
 
 /// A texture like the other, at home.
@@ -981,7 +1009,10 @@ fn like(device: &ID3D12Device, other: &Tex) -> Result<ID3D12Resource, String> {
 }
 
 /// Copies what is read of a texture into its twin; both are at home.
-pub(super) fn copy(list: &ID3D12GraphicsCommandList7, known: &Known, tex: &Tex, twin: &ID3D12Resource) {
+pub(super) fn copy(list: &ID3D12GraphicsCommandList7, known: &Known, tex: &Arc<Tex>, twin: &ID3D12Resource) {
+    let published = &known.twins[&tex.id];
+    debug_assert_eq!(&published.copy.twin, twin);
+    published.lists.copied(list, tex, &published.copy);
     // SAFETY: a plain query.
     let desc = unsafe { twin.GetDesc() };
     let layers = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
@@ -1245,13 +1276,16 @@ mod tests {
         let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
         let textures = Textures::new(&gpu.device).unwrap();
         let live = textures.of(0x100, &[3, 0, 0, 0, 16, 0, 16, 1 | 1 << 16, 10, 1, 0, 0, 5, 0]).unwrap();
-        let twin = |of| Arc::new(Twin { of, twin: like(&gpu.device, &live).unwrap(), bytes: live.bytes, late: false });
+        let twin = |of| Arc::new(Published {
+            copy: Arc::new(Twin { of, twin: like(&gpu.device, &live).unwrap(), bytes: live.bytes, late: false }),
+            lists: TwinLists::default(),
+        });
         let snapshot = Arc::new(Known {
             twins: HashMap::from([(1, twin(Arc::downgrade(&live))), (2, twin(Weak::new()))]),
             readers: HashSet::from([(1, RAYS), (2, RAYS), (2, 7)]),
         });
         let state = RwLock::new(Some(snapshot.clone()));
-        let orphan = Arc::downgrade(&snapshot.twins[&2]);
+        let orphan = Arc::downgrade(&snapshot.twins[&2].copy);
         let version = AtomicU64::new(4);
         prune_known(&state, &version);
         let current = state.read().unwrap().clone().unwrap();

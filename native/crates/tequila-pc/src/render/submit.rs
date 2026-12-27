@@ -17,7 +17,7 @@
 //! them anew takes the driver up to half a millisecond after a long list, so a thread of its own does it ahead ([`Submission::make_ready`]).
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -261,6 +261,38 @@ struct Pair {
     ending: Option<Box<Split>>,
     /// Whatever else it needs until then ([`Open::holds`]).
     holds: Vec<super::shelf::Room>,
+    /// Overlap copies and views are borrowed by D3D12 until this list's landing.
+    twins: Vec<Arc<overlap::Twin>>,
+    textures: Vec<Arc<super::textures::Tex>>,
+}
+
+/// A published copy can outlive the snapshot that introduced it. Keep its
+/// retirement tied to the submission that owns the lists, even across a resize.
+#[derive(Clone, Default)]
+pub(super) struct TwinLists(Weak<Mutex<Vec<Pair>>>);
+
+impl TwinLists {
+    /// Recorder::aside passes only the D3D12 list into the DLSS callback.
+    /// Pin both sides on that list, even if setup fails before send_alone.
+    pub(super) fn copied(&self, list: &ID3D12GraphicsCommandList7, tex: &Arc<super::textures::Tex>, twin: &Arc<overlap::Twin>) {
+        let pairs = self.0.upgrade().expect("a recording submission");
+        let mut pairs = lock(&pairs);
+        // Open holds a clone of this exact interface. COM equality would
+        // QueryInterface twice for every other list under the pairs lock.
+        let pair = pairs.iter_mut().find(|p| p.begun && p.list.as_raw() == list.as_raw()).expect("the recording pair");
+        pair.textures.push(tex.clone());
+        pair.twins.push(twin.clone());
+    }
+
+    /// The last snapshot has gone. Any list that borrowed from it has already
+    /// begun, including closed lists still waiting for a batch or a queue signal.
+    /// Each pair's own landing releases its share of the retired copy.
+    pub(super) fn retire(&self, twin: &Arc<overlap::Twin>) {
+        let Some(pairs) = self.0.upgrade() else { return };
+        for pair in lock(&pairs).iter_mut().filter(|p| p.begun) {
+            pair.twins.push(twin.clone());
+        }
+    }
 }
 
 /// What goes out with the next call, and what is told of with the next signal.
@@ -373,7 +405,7 @@ pub(crate) struct Submission {
     device: ID3D12Device1,
     /// Who puts memory behind addresses our lists use: the queues wait for it.
     mapper: Arc<Mapper>,
-    pairs: Mutex<Vec<Pair>>,
+    pairs: Arc<Mutex<Vec<Pair>>>,
     /// Pairs nobody uses, by kind: as the card left them, and begun anew.
     free: [Mutex<Vec<usize>>; 2],
     ready: [Mutex<Vec<usize>>; 2],
@@ -425,7 +457,8 @@ impl Submission {
         let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
         // SAFETY: a plain creation.
         let last = card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for the end of a frame"))?, 0)?;
-        overlap::has_queue(device, &last.queue);
+        let pairs = Arc::default();
+        overlap::has_queue(device, &last.queue, TwinLists(Arc::downgrade(&pairs)));
         let signals = Signals::new(device, last.done.clone())?;
         Ok(Submission {
             cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?, compute()?, compute()?, last],
@@ -436,7 +469,7 @@ impl Submission {
             dispatch_type,
             device: device.cast().map_err(err("a device that waits for several fences"))?,
             mapper,
-            pairs: Mutex::default(),
+            pairs,
             free: Default::default(),
             ready: Default::default(),
             more: Default::default(),
@@ -638,7 +671,7 @@ impl Submission {
 
     /// The end of a frame begins: Ray Reconstruction runs on a queue of its own, behind all the engine's queue was given so far, and what comes behind it
     /// up to the present on the window's. If that is not to be, the engine's queue waits for it and goes on.
-    fn alone(&self, g: &mut Going, open: Open) {
+    fn alone(&self, g: &mut Going, mut open: Open) {
         if g.end {
             // (Two pictures in one frame.)
             self.rejoin(g);
@@ -651,7 +684,6 @@ impl Submission {
             tracing::error!("PC renderer: could not end a split: {why}");
             return self.lost(open, &self.counts.torn);
         }
-        lock(&self.pairs)[open.number].sent = true;
         let at = Instant::now();
         self.flush(0, g);
         let mut end = lock(&self.end);
@@ -688,6 +720,15 @@ impl Submission {
             }
             overlap::notes(self.overlaps.ends.load(Relaxed) + 1, open.name, true, open.touch.as_deref());
             end.of.add(open.touch.as_deref());
+        }
+        // The compute list uses the copies even if overlap was turned off
+        // between recording and submission. Transfer before publishing the list.
+        {
+            let pair = &mut lock(&self.pairs)[open.number];
+            pair.sent = true;
+            if let Some(touch) = &mut open.touch {
+                pair.twins.append(&mut touch.copied);
+            }
         }
         labels::went("alone", ALONE, open.name, n);
         a.group.push(Some(list.take(open.list)));
@@ -816,7 +857,13 @@ impl Submission {
                 0 if end.n != 0 => Side::After,
                 _ => Side::Neither,
             };
-            self.overlaps.shown_anew.fetch_add(end.of.sorts_out(&self.device, touch, side), Relaxed);
+            let (anew, views) = end.of.sorts_out(&self.device, touch, side);
+            self.overlaps.shown_anew.fetch_add(anew, Relaxed);
+            let pair = &mut lock(&self.pairs)[open.number];
+            for view in views {
+                pair.twins.push(view.twin);
+                pair.textures.push(view.tex);
+            }
         }
         if let Some(touch) = open.touch.as_deref_mut()
             && let Some(later) = touch.later.take()
@@ -1054,6 +1101,11 @@ impl Submission {
         let done = std::array::from_fn(|which| {
             self.cards[which].snapshot(self.options.idle_fences && which != 0, self.options.fences && matches!(which, BESIDE | LAST))
         });
+        // Device removal is not completion. Leave the pairs intact for work()'s
+        // device-loss path instead of recycling lists and their resources.
+        if done.contains(&u64::MAX) {
+            return done;
+        }
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look(self.options.fences.then_some(done[LAST]));
         let (beside, last) = (done[BESIDE], done[LAST]);
@@ -1161,6 +1213,8 @@ impl Submission {
         (pair.begun, pair.sent) = (false, false);
         pair.ending = None;
         pair.holds.clear();
+        pair.twins.clear();
+        pair.textures.clear();
         pair.since
     }
 
@@ -1313,7 +1367,10 @@ impl Lists for Submission {
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
         let mut pairs = lock(&self.pairs);
-        pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now(), ending: None, holds: Vec::new() });
+        pairs.push(Pair {
+            allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now(), ending: None,
+            holds: Vec::new(), twins: Vec::new(), textures: Vec::new(),
+        });
         Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() })
     }
 
@@ -1736,6 +1793,253 @@ mod tests {
     // Resolve the suite's super::super::testgpu through the exclusive fixture above.
     mod queues {
         include!("submit_tests.rs");
+
+        mod twins {
+            use super::*;
+            use crate::render::textures::{Shape, TARGET, Tex, Textures, as_desc};
+            use std::sync::{RwLock, mpsc};
+            use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+
+            fn bench() -> Option<Bench> {
+                let b = Bench::new();
+                if std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1") {
+                    b.as_ref().expect("D3D12 test device").gpu.device.cast::<ID3D12InfoQueue>().expect("D3D12 debug layer");
+                }
+                b
+            }
+
+            fn movie(b: &Bench) -> (Arc<Tex>, overlap::Known, Tex) {
+                let textures = Textures::new(&b.gpu.device).unwrap();
+                let shape = Shape { dimension: 3, width: 1088, height: 1088, depth: 1, mips: 1, format: 28, samples: 1, flags: TARGET };
+                let tex = Arc::new(textures.make(shape).unwrap());
+                let known = overlap::Known::for_test(&b.gpu.device, &tex, TwinLists(Arc::downgrade(&b.s.pairs)));
+                (tex, known, textures.make(shape).unwrap())
+            }
+
+            // Observe the real COM lifetime as well as the Rust owner. The
+            // callback owns the sender and holds no reference to the resource.
+            fn destruction(resource: &ID3D12Resource) -> mpsc::Receiver<()> {
+                unsafe extern "system" fn destroyed(data: *mut std::ffi::c_void) {
+                    // SAFETY: D3D invokes this once with the registered box.
+                    let sender = unsafe { Box::from_raw(data.cast::<mpsc::Sender<()>>()) };
+                    let _ = sender.send(());
+                }
+                let (tx, rx) = mpsc::channel();
+                let notifier = resource.cast::<ID3DDestructionNotifier>().unwrap();
+                let data = Box::into_raw(Box::new(tx));
+                // SAFETY: on success ownership passes to destroyed.
+                if let Err(e) = unsafe { notifier.RegisterDestructionCallback(Some(destroyed), data.cast()) } {
+                    drop(unsafe { Box::from_raw(data) });
+                    panic!("watching the texture: {e}");
+                }
+                rx
+            }
+
+            struct Gate(ID3D12Fence);
+
+            impl Gate {
+                fn new(b: &Bench, waits: &[(usize, u64)]) -> Self {
+                    // SAFETY: these queues and the fence belong to the same device.
+                    let gate = Self(unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap());
+                    for &(queue, n) in waits {
+                        unsafe { b.s.cards[queue].queue.Wait(&gate.0, n) }.unwrap();
+                    }
+                    gate
+                }
+
+                fn pass(&self, n: u64) {
+                    // SAFETY: the test is the only writer.
+                    unsafe { self.0.Signal(n) }.unwrap();
+                }
+            }
+
+            impl Drop for Gate {
+                fn drop(&mut self) {
+                    // Release queued waits even on an assertion failure.
+                    let _ = unsafe { self.0.Signal(3) };
+                    overlap::is_ready(false);
+                }
+            }
+
+            fn read(b: &Bench, compute: bool, from: &ID3D12Resource, to: &Tex) -> Open {
+                let open = b.s.open(compute).unwrap();
+                // SAFETY: matching textures in COMMON, held through the landing.
+                unsafe {
+                    open.list.CopyResource(&to.resource, from);
+                    open.list.Close().unwrap();
+                }
+                open
+            }
+
+            #[test]
+            fn pruning_an_orphan_waits_for_both_graphics_and_last() {
+                let Some(b) = bench() else { return };
+                let (tex, known, out) = movie(&b);
+                let snapshot = Arc::new(known);
+                let state = RwLock::new(Some(snapshot.clone()));
+                let twin = snapshot.twin(tex.id, overlap::RAYS).unwrap();
+                let weak = Arc::downgrade(twin);
+                let gone = destruction(&twin.twin);
+                let gate = Gate::new(&b, &[(0, 1), (LAST, 2)]);
+                overlap::is_ready(true);
+                let done = Arc::<Word>::default();
+                // Deliberately give neither list an explicit owner. A cache
+                // lookup followed by a raw D3D12 borrow must suffice.
+                b.s.go(0, vec![Order::Run(read(&b, false, &twin.twin, &out))]);
+                b.s.signal(0, &done, 1);
+                let mut first = b.s.open(true).unwrap();
+                first.touch = Some(Box::default());
+                unsafe { first.list.Close() }.unwrap();
+                b.s.go(0, vec![Order::Alone(first), Order::Run(read(&b, false, &twin.twin, &out))]);
+                b.s.signal(0, &done, 2);
+                assert!(b.s.at_the_end());
+                b.s.is_over(&[]);
+                drop(tex);
+                overlap::prune_known(&state, &AtomicU64::new(1));
+                assert!(state.read().unwrap().as_ref().unwrap().is_empty());
+                drop(snapshot);
+                b.s.land();
+                assert!(weak.upgrade().is_some() && gone.try_recv().is_err());
+                gate.pass(1);
+                b.until("graphics", || done.now() == 1 && !lock(&b.s.pairs).iter().any(|p| p.kind == 1 && p.begun));
+                assert!(weak.upgrade().is_some() && gone.try_recv().is_err());
+                gate.pass(2);
+                b.until("LAST", || done.now() == 2);
+                assert!(weak.upgrade().is_none());
+                gone.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+            }
+
+            #[test]
+            fn aside_keeps_both_copy_locations_without_a_following_alone() {
+                let Some(b) = bench() else { return };
+                let (tex, known, _out) = movie(&b);
+                let source = Arc::downgrade(&tex);
+                let twin = known.twin(tex.id, overlap::RAYS).unwrap();
+                let weak = Arc::downgrade(twin);
+                let gone = [destruction(&tex.resource), destruction(&twin.twin)];
+                let gate = Gate::new(&b, &[(0, 1)]);
+                let mut open = b.s.open(false).unwrap();
+                open.touch = Some(Box::new(overlap::Touch { ours: true, ..Default::default() }));
+                overlap::copy(&open.list, &known, &tex, &twin.twin);
+                unsafe { open.list.Close() }.unwrap();
+                drop((tex, known));
+                assert!(source.upgrade().is_some() && weak.upgrade().is_some());
+                let done = Arc::<Word>::default();
+                b.s.go(0, vec![Order::Run(open)]);
+                b.s.signal(0, &done, 1);
+                b.s.land();
+                assert!(gone.iter().all(|rx| rx.try_recv().is_err()));
+                gate.pass(1);
+                b.until("the isolated graphics copy", || done.now() == 1);
+                assert!(source.upgrade().is_none() && weak.upgrade().is_none());
+                for rx in gone {
+                    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+            }
+
+            #[test]
+            fn an_abandoned_copy_releases_its_owners_before_pair_reuse() {
+                let Some(b) = bench() else { return };
+                let (tex, known, _out) = movie(&b);
+                let twin = known.twin(tex.id, overlap::RAYS).unwrap();
+                let gone = [destruction(&tex.resource), destruction(&twin.twin)];
+                let open = b.s.open(false).unwrap();
+                let number = open.number;
+                overlap::copy(&open.list, &known, &tex, &twin.twin);
+                unsafe { open.list.Close() }.unwrap();
+                drop((tex, known));
+                assert!(gone.iter().all(|rx| rx.try_recv().is_err()));
+                b.s.forgotten(vec![Order::Run(open)]);
+                for rx in gone {
+                    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                let next = b.s.open(false).unwrap();
+                assert_eq!(next.number, number);
+                {
+                    let pair = &lock(&b.s.pairs)[number];
+                    assert!(pair.twins.is_empty() && pair.textures.is_empty());
+                    assert!(pair.twins.capacity() > 0 && pair.textures.capacity() > 0);
+                }
+                unsafe { next.list.Close() }.unwrap();
+                b.s.waste(next);
+                assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+            }
+
+            #[test]
+            fn alone_owns_copies_until_its_compute_fence_even_without_overlap() {
+                let Some(b) = bench() else { return };
+                for ready in [false, true] {
+                    let (tex, known, out) = movie(&b);
+                    let twin = known.twin(tex.id, overlap::RAYS).unwrap().clone();
+                    // No cache or retired snapshot can mask a missing transfer.
+                    drop((tex, known));
+                    let gate = Gate::new(&b, &[(ALONE, 1)]);
+                    overlap::is_ready(ready);
+                    let weak = Arc::downgrade(&twin);
+                    let gone = destruction(&twin.twin);
+                    let mut open = read(&b, true, &twin.twin, &out);
+                    open.touch = Some(Box::new(overlap::Touch { copied: vec![twin], ..Default::default() }));
+                    let done = Arc::<Word>::default();
+                    b.s.go(0, vec![Order::Alone(open)]);
+                    b.s.signal(0, &done, 1);
+                    assert_eq!(b.s.at_the_end(), ready);
+                    b.s.is_over(&[]);
+                    b.s.land();
+                    assert!(weak.upgrade().is_some() && gone.try_recv().is_err());
+                    gate.pass(1);
+                    b.until("the compute landing", || done.now() == 1 && weak.upgrade().is_none());
+                    gone.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+                }
+            }
+
+            #[test]
+            fn sorted_views_keep_the_original_and_copy_past_the_compute_landing() {
+                let Some(b) = bench() else { return };
+                for restore in [false, true] {
+                    let (tex, known, out) = movie(&b);
+                    let twin = known.twin(tex.id, overlap::RAYS).unwrap().clone();
+                    drop(known);
+                    let gate = Gate::new(&b, &[(LAST, 1)]);
+                    overlap::is_ready(true);
+                    let owners = (Arc::downgrade(&tex), Arc::downgrade(&twin));
+                    let gone = [destruction(&tex.resource), destruction(&twin.twin)];
+                    let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() };
+                    let words = [28, D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 0, 1, 0, 0, 0, 0];
+                    // SAFETY: a private slot and a matching RGBA8 texture.
+                    let heap: ID3D12DescriptorHeap = unsafe { b.gpu.device.CreateDescriptorHeap(&desc) }.unwrap();
+                    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+                    unsafe { b.gpu.device.CreateShaderResourceView(&twin.twin, Some(&as_desc(&words)), at) };
+                    let mut first = b.s.open(true).unwrap();
+                    let compute = first.number;
+                    first.touch = Some(Box::new(overlap::Touch { copied: vec![twin.clone()], ..Default::default() }));
+                    unsafe { first.list.Close() }.unwrap();
+                    let mut open = read(&b, false, if restore { &tex.resource } else { &twin.twin }, &out);
+                    let writes = if restore { vec![tex.id] } else { Vec::new() };
+                    let instead = vec![overlap::Instead { tex, twin, program: 7, at, words }];
+                    open.touch = Some(Box::new(overlap::Touch { instead, writes, ..Default::default() }));
+                    let before = b.s.overlaps.shown_anew.load(Relaxed);
+                    b.s.go(0, vec![Order::Alone(first), Order::Run(open)]);
+                    let done = Arc::<Word>::default();
+                    b.s.signal(0, &done, 1);
+                    b.s.is_over(&[]);
+                    b.until("ALONE before LAST", || !lock(&b.s.pairs)[compute].begun);
+                    assert_eq!(done.now(), 0);
+                    assert_eq!(b.s.overlaps.shown_anew.load(Relaxed) - before, u64::from(restore));
+                    assert!(owners.0.upgrade().is_some() && owners.1.upgrade().is_some());
+                    assert!(gone.iter().all(|rx| rx.try_recv().is_err()));
+                    gate.pass(1);
+                    b.until("the view's list", || done.now() == 1);
+                    assert!(owners.0.upgrade().is_none() && owners.1.upgrade().is_none());
+                    for rx in gone {
+                        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    }
+                    assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+                }
+            }
+        }
 
         #[test]
         fn graphics_wait_keeps_the_chain_but_a_write_repairs_a_missing_tail() {
