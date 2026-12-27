@@ -26,26 +26,35 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[path = "panel.rs"]
 mod panel_tests;
 
-/// The panel's size: off, simple (the thin [`super::minibar`], or the small card
-/// with `LARP_PERF_MINI=0`), or full.
+/// The panel's size: off, mini (the thin [`super::minibar`]), simple (the small card), or full.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
-    Simple = 1,
-    Full = 2,
+    Mini = 1,
+    Simple = 2,
+    Full = 3,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
-            1 => Size::Simple,
-            2 => Size::Full,
-            _ => Size::Off,
+        if super::minibar::wanted() && !super::legacy_menu_forced() {
+            match n % 4 {
+                1 => Size::Mini,
+                2 => Size::Simple,
+                3 => Size::Full,
+                _ => Size::Off,
+            }
+        } else {
+            match n % 3 {
+                1 => Size::Simple,
+                2 => Size::Full,
+                _ => Size::Off,
+            }
         }
     }
 }
 
-/// Presses of F9 so far (`Size::of(TOGGLES)` cycles Off -> Simple -> Full -> Off);
+/// Presses of F9 so far (`Size::of(TOGGLES)` cycles Off -> Mini -> Simple -> Full -> Off);
 /// [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
@@ -56,21 +65,23 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => Size::Off,
-        "mini" | "small" | "simple" => Size::Simple,
-        _ => Size::Full,
+    let has_mini = super::minibar::wanted() && !super::legacy_menu_forced();
+    let start: u32 = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => 0,
+        "mini" => 1,
+        "small" | "simple" => if has_mini { 2 } else { 1 },
+        _ => if has_mini { 3 } else { 2 },
     };
-    let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
+    let _ = TOGGLES.compare_exchange(UNREAD, start, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
 /// Whether what shows at `size` is the thin strip.
 fn is_mini(size: Size) -> bool {
-    size == Size::Simple && super::minibar::wanted() && !super::legacy_menu_forced()
+    size == Size::Mini && super::minibar::wanted() && !super::legacy_menu_forced()
 }
 
-/// Whether the panel shows (simple or full).
+/// Whether the panel shows (mini, simple or full).
 pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
 }
@@ -79,14 +90,13 @@ pub(super) fn panel_open() -> bool {
 /// those of memory. The strip has no room for words: the advisor's own alert says them.
 pub(super) fn names(d: &super::advisor::Diagnosis) -> bool {
     match Size::of(toggles()) {
-        Size::Off => false,
-        size if is_mini(size) => false,
+        Size::Off | Size::Mini => false,
         Size::Simple => d.is_memory(),
         Size::Full => d.is_problem(),
     }
 }
 
-/// Cycles the performance overlay: Off -> mini bar -> Full -> Off.
+/// Cycles the performance overlay: Off -> mini bar -> small card -> Full -> Off.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
@@ -101,8 +111,8 @@ pub fn toggle() {
             LATEST_RATE.store(0, Ordering::Relaxed);
             super::hide_corner();
         }
-        Size::Simple | Size::Full => {
-            // Preserve collected frame history when switching Simple -> Full
+        Size::Mini | Size::Simple | Size::Full => {
+            // Preserve collected frame history when switching Mini -> Simple -> Full
             // and force an immediate redraw on the next frame.
             if let Some(s) = held.as_mut() {
                 s.switch_session(next);
@@ -1222,7 +1232,7 @@ mod sampler {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
             let limiter = super::super::advisor::panel_diagnosis();
-            if Size::of(self.toggles) == Size::Simple {
+            if matches!(Size::of(self.toggles), Size::Mini | Size::Simple) {
                 if let Some([one, _, _]) = super::frame_lows(self.lows.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 } else {
@@ -1823,11 +1833,11 @@ mod sampler {
         }
 
         #[test]
-        fn f9_goes_from_nothing_to_the_strip_to_all_and_back() {
-            let cycle: Vec<_> = (0..7).map(Size::of).collect();
-            use Size::{Full, Off, Simple};
-            assert_eq!(cycle, [Off, Simple, Full, Off, Simple, Full, Off]);
-            assert_eq!([Off, Simple, Full].map(super::super::is_mini), [false, true, false]);
+        fn f9_goes_from_nothing_to_the_strip_to_small_to_all_and_back() {
+            let cycle: Vec<_> = (0..9).map(Size::of).collect();
+            use Size::{Full, Mini, Off, Simple};
+            assert_eq!(cycle, [Off, Mini, Simple, Full, Off, Mini, Simple, Full, Off]);
+            assert_eq!([Off, Mini, Simple, Full].map(super::super::is_mini), [false, true, false, false]);
         }
 
         #[test]
@@ -1852,11 +1862,16 @@ mod sampler {
             assert!(snap.low_1pct_ms.unwrap() >= 20.0);
             assert_eq!(snap.frame_times_ms.len(), 150);
 
+            s.switch_session(Size::Mini as u32);
+            let mini = s.snapshot();
+            assert_eq!(mini.mode, HudMode::Mini);
+            assert!(mini.framewarp.is_none());
+            assert!(mini.ram_used_gb.is_some());
+
             s.switch_session(Size::Simple as u32);
             let simple = s.snapshot();
-            assert_eq!(simple.mode, HudMode::Mini);
+            assert_eq!(simple.mode, HudMode::Simple);
             assert!(simple.framewarp.is_none());
-            assert!(simple.ram_used_gb.is_some());
         }
     }
 }
