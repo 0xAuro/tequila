@@ -644,4 +644,11 @@ export default {
   "Steady Indirect Light": "Lumière indirecte stable",
   "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "Stabilise la lumière renvoyée par les murs et les sols, pour que les taches douces ne clignotent pas avec le DLSS ou quand la caméra tourne. Désactivez-la si la lumière ou l'ombre laisse des traînées derrière les véhicules (s'applique au prochain lancement).",
   "Only with the native engine.": "Uniquement avec le moteur natif.",
+  "Report a problem": "Signaler un problème",
+  "Creating report…": "Création du rapport…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "Crée une archive zip avec les journaux et les rapports de plantage et la copie dans le presse-papiers",
+  "Report copied. Paste it in the chat with Ctrl+V.": "Rapport copié. Collez-le dans le chat avec Ctrl+V.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "Rapport enregistré, mais impossible de le copier dans le presse-papiers. Ouvrez son dossier et glissez-le dans le chat.",
+  "Could not create report: {0}": "Impossible de créer le rapport : {0}",
+  "Show in folder": "Afficher dans le dossier",
 } satisfies Record<string, string>

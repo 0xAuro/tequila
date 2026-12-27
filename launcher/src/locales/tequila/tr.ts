@@ -644,4 +644,11 @@ export default {
   "Steady Indirect Light": "Sabit dolaylı ışık",
   "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "Duvarlardan ve zeminlerden yansıyan ışığı sabit tutar; böylece yumuşak lekeler DLSS ile veya kamera dönerken yanıp sönmez. Araçların arkasında ışık veya gölge izi kalıyorsa kapatın (sonraki başlatmada uygulanır).",
   "Only with the native engine.": "Yalnızca yerel motorla.",
+  "Report a problem": "Sorun bildir",
+  "Creating report…": "Rapor oluşturuluyor…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "Günlükleri ve çökme kayıtlarını içeren bir rapor zip dosyası oluşturur ve panoya kopyalar",
+  "Report copied. Paste it in the chat with Ctrl+V.": "Rapor kopyalandı. Ctrl+V ile sohbete yapıştırın.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "Rapor kaydedildi ancak panoya kopyalanamadı. Klasörünü açıp sohbete sürükleyin.",
+  "Could not create report: {0}": "Rapor oluşturulamadı: {0}",
+  "Show in folder": "Klasörde göster",
 } satisfies Record<string, string>

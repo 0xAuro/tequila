@@ -644,4 +644,11 @@ export default {
   "Steady Indirect Light": "間接光の安定化",
   "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "壁や床から反射する光を安定させ、DLSS使用時やカメラの回転中にぼんやりした斑点がちらつくのを防ぎます。車両の後ろに光や影の尾が残る場合はオフにしてください (次回起動時に適用)。",
   "Only with the native engine.": "ネイティブエンジンでのみ有効です。",
+  "Report a problem": "問題を報告",
+  "Creating report…": "レポートを作成中…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "ログとクラッシュ記録を含むレポート ZIP を作成してクリップボードにコピーします",
+  "Report copied. Paste it in the chat with Ctrl+V.": "レポートをコピーしました。Ctrl+V でチャットに貼り付けてください。",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "レポートは保存されましたが、クリップボードにコピーできませんでした。フォルダーを開いてチャットにドラッグしてください。",
+  "Could not create report: {0}": "レポートを作成できませんでした: {0}",
+  "Show in folder": "フォルダーに表示",
 } satisfies Record<string, string>

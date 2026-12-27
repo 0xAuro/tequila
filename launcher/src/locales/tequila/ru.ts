@@ -644,4 +644,11 @@ export default {
   "Steady Indirect Light": "Стабильный отражённый свет",
   "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "Делает свет, отражённый от стен и пола, ровным, чтобы мягкие пятна не мерцали с DLSS или при повороте камеры. Отключите, если за машинами тянется след света или тени (применяется при следующем запуске).",
   "Only with the native engine.": "Только с нативным движком.",
+  "Report a problem": "Сообщить о проблеме",
+  "Creating report…": "Создание отчёта…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "Создаёт zip-отчёт с журналами и записями о сбоях и копирует его в буфер обмена",
+  "Report copied. Paste it in the chat with Ctrl+V.": "Отчёт скопирован. Вставьте его в чат с помощью Ctrl+V.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "Отчёт сохранён, но не удалось скопировать его в буфер обмена. Откройте папку и перетащите его в чат.",
+  "Could not create report: {0}": "Не удалось создать отчёт: {0}",
+  "Show in folder": "Показать в папке",
 } satisfies Record<string, string>

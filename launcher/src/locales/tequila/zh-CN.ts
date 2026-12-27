@@ -644,4 +644,11 @@ export default {
   "Steady Indirect Light": "稳定间接光照",
   "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "使墙面和地面反射的光保持稳定，避免使用 DLSS 或转动镜头时柔和光斑闪烁。如果车辆后方出现光影拖尾，请关闭此项（下次启动时生效）。",
   "Only with the native engine.": "仅适用于原生引擎。",
+  "Report a problem": "报告问题",
+  "Creating report…": "正在生成报告…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "创建包含日志和崩溃记录的报告压缩包并复制到剪贴板",
+  "Report copied. Paste it in the chat with Ctrl+V.": "报告已复制。请使用 Ctrl+V 粘贴到聊天中。",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "报告已保存，但无法复制到剪贴板。请打开其文件夹并拖入聊天中。",
+  "Could not create report: {0}": "无法创建报告：{0}",
+  "Show in folder": "在文件夹中显示",
 } satisfies Record<string, string>

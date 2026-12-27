@@ -3864,6 +3864,7 @@ dependencies = [
  "ego-tree",
  "feed-rs",
  "larp-modman",
+ "regex",
  "reqwest 0.12.28",
  "same-file",
  "scraper",

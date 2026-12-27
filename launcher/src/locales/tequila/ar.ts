@@ -644,4 +644,11 @@ export default {
   "Steady Indirect Light": "إضاءة غير مباشرة ثابتة",
   "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "يحافظ على ثبات الضوء المنعكس عن الجدران والأرضيات، فلا تومض البقع الخافتة مع DLSS أو أثناء دوران الكاميرا. أوقفه إذا ترك الضوء أو الظل أثرًا خلف المركبات (يُطبَّق عند التشغيل التالي).",
   "Only with the native engine.": "فقط مع المحرك الأصلي.",
+  "Report a problem": "الإبلاغ عن مشكلة",
+  "Creating report…": "جارٍ إنشاء التقرير…",
+  "Create a report zip with logs and crash records and copy it to the clipboard": "إنشاء ملف zip للتقرير يحتوي على السجلات وسجلات الأعطال ونسخه إلى الحافظة",
+  "Report copied. Paste it in the chat with Ctrl+V.": "تم نسخ التقرير. الصقه في الدردشة باستخدام Ctrl+V.",
+  "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "تم حفظ التقرير، لكن تعذر نسخه إلى الحافظة. افتح مجلده واسحبه إلى الدردشة.",
+  "Could not create report: {0}": "تعذر إنشاء التقرير: {0}",
+  "Show in folder": "إظهار في المجلد",
 } satisfies Record<string, string>
