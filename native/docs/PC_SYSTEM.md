@@ -429,7 +429,15 @@ swims in a river heard of no current.) The four questions it was never seen to a
 `system/movies.rs`. A library that comes with the game plays them. It is the processor's code alone. It is mapped beside the program and gets what it
 asks for from Windows, its memory from the engine's heap, and its threads from us.
 
-`skip_intro` has those before the world end as they begin (`system/skip.rs`); `skip_start` presses A until the world is there.
+`skip_intro` has the first film of a run, the one before the menu, end as it begins, and with `all` the menu's moving pictures too
+(`system/skip.rs`); `skip_start` presses A until the world is there. No other film is left out: the televisions of a saved game open theirs before the
+world is drawn, and the beginning of a new game does. Up to 0.7.2 those that play once were left out as well, and since the engine shows a film's
+pictures whether the library unpacked anything into them or not, they were green: the engine makes them of noughts, and nought for the colours is no
+gray but as far from it as it goes. `LARP_PC_SKIP_FIRST_FILM=0` has it so again.
+
+As the library is told of a film's pictures they are made black (`LARP_FILM_BLACK=0`: they are not), so that one that cannot be unpacked is dark.
+The classic version does the same (`crates/larp-hle/src/modules/bink.rs`). It leaves out the film before the menu by the game's own
+`-skipToIIS`, which touches no other.
 
 ## Input
 
