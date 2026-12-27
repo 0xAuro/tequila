@@ -183,6 +183,8 @@ let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
 let updateInfo: UpdateInfo | undefined
 let updateChecking = false
+/** "Allow dev updates" was switched during a check: its answer is dropped, and asked for again. */
+let updateOutdated = false
 let updateInstalling = false
 let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
@@ -4299,6 +4301,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
   if (key === 'engine') void refreshMfgStatus()
+  if (key === 'allowDevUpdates') recheckUpdates()
   if (key.startsWith('troph') && tab === 'Trophies') trophiesPage.changed(key)
   if (key === 'resolution' || key === 'console') scheduleSetupRefresh()
 }
@@ -5730,7 +5733,10 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   updateChecking = true
   drawUpdateUi()
   try {
+    // (The check reads "Allow dev updates" from the saved file.)
+    await configQueue
     const info = await invoke<UpdateInfo>('check_update')
+    if (updateOutdated) return
     updateInfo = info
     if (info.updateAvailable) {
       updateDismissed = false
@@ -5738,11 +5744,24 @@ async function checkForUpdates(manual: boolean): Promise<void> {
       setNotice(`TEQUILA v${info.currentVersion} is up to date.`)
     }
   } catch (error) {
-    if (manual) setNotice(error, true)
+    if (manual && !updateOutdated) setNotice(error, true)
   } finally {
     updateChecking = false
     drawUpdateUi()
+    if (updateOutdated) {
+      updateOutdated = false
+      void checkForUpdates(manual)
+    }
   }
+}
+
+/** Another choice of where updates come from: what was found with the one before is no longer on offer. */
+function recheckUpdates(): void {
+  updateInfo = undefined
+  updateDismissed = false
+  updateOutdated = updateChecking
+  drawUpdateUi()
+  void checkForUpdates(false)
 }
 
 async function installUpdate(): Promise<void> {
@@ -5760,6 +5779,7 @@ async function installUpdate(): Promise<void> {
   updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
   updateChrome()
   try {
+    await configQueue
     await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
   } catch (error) {
     updateInstalling = false

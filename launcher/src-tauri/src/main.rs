@@ -350,9 +350,19 @@ async fn import_runtime(
     .map_err(|error| error.to_string())?
 }
 
+/// "Allow dev updates" as it is saved now. A file that does not read allows nothing.
+fn allow_dev_updates(state: &Launcher) -> bool {
+    let _lock = state.settings_io.lock().unwrap();
+    fs::read(state.base.join("launcher-config.json"))
+        .ok()
+        .and_then(|bytes| Config::parse_saved(&bytes).ok())
+        .is_some_and(|config| config.launch.allow_dev_updates)
+}
+
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
+async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(updater::check(allow_dev_updates(&state))))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -378,7 +388,7 @@ async fn install_update(
             if let Some(folder) = native::folder(&larp_exe) {
                 native::stop_later(&folder)?;
             }
-            updater::install_and_restart(&app, &state.base, &larp_exe)
+            updater::install_and_restart(&app, &state.base, &larp_exe, allow_dev_updates(&state))
         })())
     })
     .await

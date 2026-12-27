@@ -665,4 +665,6 @@ export default {
   "Not together with DLSS INT8. Choose XeSS as its frame generation engine instead.": "DLSS INT8 ile birlikte kullanılamaz. Bunun yerine onun kare oluşturma motoru olarak XeSS'i seçin.",
   "Turn off FSR or XeSS Frame Generation to use XeMFG.": "XeMFG'yi kullanmak için FSR veya XeSS Kare Oluşturma'yı kapatın.",
   "Turn on Built-in MFG-Unlocker above to use XeMFG.": "XeMFG'yi kullanmak için yukarıdaki yerleşik MFG-Unlocker'ı açın.",
+  "Allow dev updates": "Geliştirme güncellemelerine izin ver",
+  "Off by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "Varsayılan olarak kapalı. Ememas07/tequila kaynağındaki ön sürüm ve sürüm adayı test derlemelerini de sunar; bunlar daha az kararlı olabilir. recompdev/tequila resmî sürümleri her zaman önce gelir.",
 } satisfies Record<string, string>

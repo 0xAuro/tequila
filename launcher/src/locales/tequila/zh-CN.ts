@@ -665,4 +665,6 @@ export default {
   "Not together with DLSS INT8. Choose XeSS as its frame generation engine instead.": "不能与 DLSS INT8 同时使用。请改为将其帧生成引擎设为 XeSS。",
   "Turn off FSR or XeSS Frame Generation to use XeMFG.": "关闭 FSR 或 XeSS 帧生成后，即可使用 XeMFG。",
   "Turn on Built-in MFG-Unlocker above to use XeMFG.": "开启上方的内置 MFG-Unlocker 后，即可使用 XeMFG。",
+  "Allow dev updates": "允许开发版更新",
+  "Off by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "默认关闭。还会提供来自 Ememas07/tequila 的预发布版和候选发布测试版，稳定性可能较低。recompdev/tequila 的官方版本始终优先。",
 } satisfies Record<string, string>

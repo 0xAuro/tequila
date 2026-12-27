@@ -175,6 +175,9 @@ pub struct LaunchOptions {
     pub xemfg_standalone: bool,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
+    /// Updates may also be the dev and release-candidate builds of [`crate::updater::DEV_REPO`]. Off by default:
+    /// that repository is not asked at all then.
+    pub allow_dev_updates: bool,
 }
 
 fn deserialize_mip_bias<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
@@ -303,6 +306,7 @@ impl Default for LaunchOptions {
             mfg_unlocker: PathBuf::new(),
             xemfg_standalone: false,
             fg_camera: FG_CAMERA_REAL.into(),
+            allow_dev_updates: false,
         }
     }
 }
@@ -1642,5 +1646,24 @@ mod tests {
         assert!(json.contains(r#""amdFoliageFix":true"#), "{json}");
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(back.launch.amd_foliage_fix);
+    }
+
+    #[test]
+    fn dev_updates_default_off_and_round_trip() {
+        assert!(!Config::default().launch.allow_dev_updates);
+        // Files from before the option, and from the old fork, whose switch does not carry over.
+        for old in [
+            r#"{}"#,
+            r#"{"launch":{}}"#,
+            r#"{"launch":{"includeMarcUpdates":true}}"#,
+            r#"{"includeMarcUpdates":true,"launch":{"vsync":true}}"#,
+        ] {
+            assert!(!Config::parse_saved(old.as_bytes()).unwrap().launch.allow_dev_updates, "{old}");
+        }
+        let mut config = Config::default();
+        config.launch.allow_dev_updates = true;
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""allowDevUpdates":true"#), "{json}");
+        assert_eq!(Config::parse_saved(json.as_bytes()).unwrap(), config);
     }
 }

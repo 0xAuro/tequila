@@ -18,7 +18,8 @@ const MAX_FILE_BYTES: u64 = 1 << 20;
 const MAX_SETTINGS: usize = 1000;
 
 /// Launch options that describe this PC rather than a taste: the display,
-/// what the player owns, a local path and one-time migration flags.
+/// what the player owns, a local path, where updates come from and one-time
+/// migration flags.
 const LOCAL_LAUNCH: &[&str] = &[
     "engine",
     "resolution",
@@ -29,6 +30,7 @@ const LOCAL_LAUNCH: &[&str] = &[
     "mfgUnlocker",
     "xemfgStandalone",
     "dlssInt8FgEngine",
+    "allowDevUpdates",
     "prewarmReviewed",
     "workersReviewed",
     "weatherFixReviewed",
@@ -308,6 +310,7 @@ mod tests {
         incoming.insert("nope".into(), Value::Bool(true));
         incoming.insert("vsync".into(), Value::String("yes".into()));
         incoming.insert("mfgUnlocker".into(), Value::String("C:\\evil.dll".into()));
+        incoming.insert("allowDevUpdates".into(), Value::Bool(true));
         let (merged, taken) = merge_launch(&mine, &incoming).unwrap();
         assert_eq!(taken, 0);
         assert_eq!(merged, mine);
