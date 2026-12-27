@@ -665,4 +665,6 @@ export default {
   "Not together with DLSS INT8. Choose XeSS as its frame generation engine instead.": "Не работает вместе с DLSS INT8. Вместо этого выберите XeSS как его движок генерации кадров.",
   "Turn off FSR or XeSS Frame Generation to use XeMFG.": "Выключите генерацию кадров FSR или XeSS, чтобы использовать XeMFG.",
   "Turn on Built-in MFG-Unlocker above to use XeMFG.": "Включите встроенный MFG-Unlocker выше, чтобы использовать XeMFG.",
+  "Allow dev updates": "Разрешить обновления для разработчиков",
+  "Off by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "По умолчанию выключено. Также предлагает тестовые предварительные сборки и релиз-кандидаты из Ememas07/tequila, которые могут быть менее стабильными. Официальные выпуски из recompdev/tequila всегда имеют приоритет.",
 } satisfies Record<string, string>

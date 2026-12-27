@@ -534,9 +534,10 @@ pub fn import_from_vk(
 
         // Merge launch options with TEQUILA's safety invariants
         let mut launch = vcfg.launch;
-        // (VK's file knows neither: what Tequila had stays.)
+        // (VK's file knows none of these: what Tequila had stays.)
         launch.engine = current_config.launch.engine.clone();
         launch.fg_camera = current_config.launch.fg_camera.clone();
+        launch.allow_dev_updates = current_config.launch.allow_dev_updates;
         launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
         if launch.rt != "hardware" {
             launch.rt = "hardware".into();
@@ -1378,6 +1379,8 @@ pub fn import_from_tequila(
             current_config.paths.data_dir = teq_data_dir.clone();
         }
         let mut launch = tcfg.launch;
+        // Where this install's updates come from is its own choice.
+        launch.allow_dev_updates = current_config.launch.allow_dev_updates;
         if launch.subrender_workers != 0 {
             launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
         }
@@ -1515,6 +1518,7 @@ mod tests {
             launch: LaunchOptions {
                 engine: crate::config::ENGINE_NATIVE.into(),
                 fg_camera: crate::config::FG_CAMERA_PROJECTION.into(),
+                allow_dev_updates: true,
                 ..LaunchOptions::default()
             },
             theme: Theme::default(), // sunset (default theme)
@@ -1576,6 +1580,7 @@ mod tests {
         assert_eq!(report.config.theme.preset, "sunset");
         assert_eq!(report.config.launch.engine, crate::config::ENGINE_NATIVE);
         assert_eq!(report.config.launch.fg_camera, crate::config::FG_CAMERA_PROJECTION);
+        assert!(report.config.launch.allow_dev_updates);
 
         // Verify VK paths & options were imported
         assert_eq!(report.config.paths.game_dir, vk_game);
@@ -1746,6 +1751,7 @@ mod tests {
             launch: LaunchOptions {
                 console: "series-x".into(),
                 subrender_workers: 7,
+                allow_dev_updates: true,
                 ..LaunchOptions::default()
             },
             theme: Theme { preset: "obsidian".into(), colors: Default::default() },
@@ -1827,6 +1833,7 @@ mod tests {
         assert_eq!(report.config.theme.preset, "sunset");
         assert_eq!(report.config.paths.game_dir, old_game);
         assert_eq!(report.config.launch.console, "series-x");
+        assert!(!report.config.launch.allow_dev_updates);
         // Mods & VISE copied!
         assert_eq!(fs::read(new_teq.join("mods").join("trainer.asi")).unwrap(), b"TRAINER");
         assert_eq!(fs::read(new_teq.join("native").join("mods").join("extra.dll")).unwrap(), b"EXTRA");
