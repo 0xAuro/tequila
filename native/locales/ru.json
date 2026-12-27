@@ -2282,6 +2282,10 @@
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
         "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
         "look.start.fog_filter.about": "Вкл.: сглаживает мелкий узор, который игра оставляет в тумане и дыме там, где в них движется свет. В каждом кадре игра рассчитывает одну из четырёх точек тумана, а остальные берёт из прошлых кадров. Почти не влияет на FPS. По умолчанию выкл. Действует сразу.",
-        "look.start.fog_filter.label": "Фильтр тумана и дыма"
+        "look.start.fog_filter.label": "Фильтр тумана и дыма",
+        "look.start.path_tracing.label": "Трассировка пути",
+        "look.start.path_tracing.about": "Требуются DLSS Ray Reconstruction и DXR 1.1. Lite добавляет контактные тени и вспомогательные данные для отражений. Full добавляет тени солнца и рассеянный отражённый свет. После первого включения трассировки перезапустите игру. Последующие изменения действуют при сбросе кадра.",
+        "look.start.standalone_rtao.label": "Отдельное RTAO",
+        "look.start.standalone_rtao.about": "Рассчитывает фоновое затенение трассировкой лучей, пока трассировка пути выключена. Требуются DXR 1.1 и DLSS, FSR или XeSS. После первого включения трассировки перезапустите игру. Последующие изменения действуют при сбросе кадра."
     }
 }

@@ -2279,6 +2279,10 @@
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
         "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
         "look.start.fog_filter.about": "Ligado: suaviza o padrão fino que o jogo deixa na névoa e na fumaça onde a luz se move nelas. Em cada quadro, o jogo calcula um em cada quatro pontos da névoa e pega os outros de quadros anteriores. Custa muito pouco. Desligado por padrão. Vale na hora.",
-        "look.start.fog_filter.label": "Filtro de névoa e fumaça"
+        "look.start.fog_filter.label": "Filtro de névoa e fumaça",
+        "look.start.path_tracing.label": "Path tracing",
+        "look.start.path_tracing.about": "Requer DLSS Ray Reconstruction e DXR 1.1. Lite adiciona sombras de contato e dados de guia para os reflexos. Full adiciona sombras do sol e rebatimento de luz difusa. Reinicie após ativar o traçado pela primeira vez. Mudanças posteriores valem na reinicialização de quadros.",
+        "look.start.standalone_rtao.label": "RTAO independente",
+        "look.start.standalone_rtao.about": "Calcula a oclusão de ambiente com ray tracing enquanto o path tracing está desligado. Requer DXR 1.1 e DLSS, FSR ou XeSS. Reinicie após ativar o traçado pela primeira vez. Mudanças posteriores valem na reinicialização de quadros."
     }
 }

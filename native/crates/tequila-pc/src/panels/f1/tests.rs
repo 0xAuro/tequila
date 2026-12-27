@@ -160,3 +160,131 @@ fn the_advisors_rates_are_choices_of_the_cap() {
         assert!(settings::named("frame_rate", rate).is_ok(), "{rate}");
     }
 }
+
+/// The leaves of a JSON file, as the path to each. (A list is one leaf: `aliases` has as many tags as the language needs.)
+/// The locales hold only objects, lists and strings; anything else, and a key that is there twice, is an error.
+struct Leaves<'a> {
+    rest: &'a str,
+    found: std::collections::BTreeSet<String>,
+}
+
+impl<'a> Leaves<'a> {
+    fn of(text: &'a str) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut json = Leaves { rest: text, found: Default::default() };
+        json.value("")?;
+        json.space();
+        if json.rest.is_empty() { Ok(json.found) } else { Err(json.wrong("the end")) }
+    }
+
+    fn wrong(&self, wanted: &str) -> String {
+        format!("{wanted} expected at {:?}", self.rest.chars().take(40).collect::<String>())
+    }
+
+    fn space(&mut self) {
+        self.rest = self.rest.trim_start_matches([' ', '\t', '\r', '\n']);
+    }
+
+    fn take(&mut self, sign: char) -> bool {
+        self.space();
+        let rest = self.rest.strip_prefix(sign);
+        self.rest = rest.unwrap_or(self.rest);
+        rest.is_some()
+    }
+
+    fn need(&mut self, sign: char) -> Result<(), String> {
+        if self.take(sign) { Ok(()) } else { Err(self.wrong(&format!("{sign:?}"))) }
+    }
+
+    fn string(&mut self) -> Result<&'a str, String> {
+        self.need('"')?;
+        let text = self.rest;
+        let mut letters = text.char_indices();
+        while let Some((at, c)) = letters.next() {
+            match c {
+                '"' => {
+                    self.rest = &text[at + 1..];
+                    return Ok(&text[..at]);
+                }
+                '\\' => match letters.next() {
+                    Some((_, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't')) => {}
+                    Some((_, 'u')) if letters.by_ref().take(4).filter(|(_, c)| c.is_ascii_hexdigit()).count() == 4 => {}
+                    _ => return Err(self.wrong("a string with proper escapes")),
+                },
+                '\0'..='\x1f' => return Err(self.wrong("a string on one line")),
+                _ => {}
+            }
+        }
+        Err(self.wrong("the end of a string"))
+    }
+
+    /// What stands between two brackets, with commas between and none at the end.
+    fn each(&mut self, end: char, mut one: impl FnMut(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        if self.take(end) {
+            return Ok(());
+        }
+        loop {
+            one(self)?;
+            if !self.take(',') {
+                return self.need(end);
+            }
+        }
+    }
+
+    fn value(&mut self, path: &str) -> Result<(), String> {
+        if self.take('{') {
+            let mut keys = std::collections::BTreeSet::new();
+            return self.each('}', |json| {
+                let key = json.string()?;
+                if !keys.insert(key) {
+                    return Err(format!("{path}/{key} is there twice"));
+                }
+                json.need(':')?;
+                json.value(&format!("{path}/{key}"))
+            });
+        }
+        if self.take('[') {
+            self.each(']', |json| json.string().map(drop))?;
+        } else {
+            self.string()?;
+        }
+        self.found.insert(path.to_owned());
+        Ok(())
+    }
+}
+
+/// A text a language lacks is shown in English without a word, so a missing one is seen here only.
+#[test]
+fn every_language_has_exactly_the_texts_of_the_english_one() {
+    for (text, leaves) in [
+        (r#"{"a": {"b.c": "\u00e9 \"", "d": ""}, "e": ["x", "y"]}"#, Some(&["/a/b.c", "/a/d", "/e"][..])),
+        (r#"{"a": "", "a": ""}"#, None),
+        (r#"{"a": "",}"#, None),
+        (r#"{"a": "\x"}"#, None),
+        (r#"{"a": ""} {"#, None),
+    ] {
+        assert_eq!(Leaves::of(text).ok(), leaves.map(|all| all.iter().map(|&leaf| leaf.to_owned()).collect()), "{text}");
+    }
+
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+    let mut languages = std::collections::BTreeMap::new();
+    for file in std::fs::read_dir(folder).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|e| e == "json") {
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let leaves = Leaves::of(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            languages.insert(name, leaves);
+        }
+    }
+    let english = languages.remove("en").unwrap();
+    assert!(english.len() > 2000 && languages.len() >= 11, "{} texts, {} other languages", english.len(), languages.len());
+    let mut differ = String::new();
+    for (name, leaves) in &languages {
+        let missing: Vec<_> = english.difference(leaves).collect();
+        let extra: Vec<_> = leaves.difference(&english).collect();
+        if !missing.is_empty() || !extra.is_empty() {
+            differ += &format!("\n{name}: missing {missing:?}, extra {extra:?}");
+        }
+    }
+    assert!(differ.is_empty(), "{differ}");
+}

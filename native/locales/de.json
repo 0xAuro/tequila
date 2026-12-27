@@ -2283,6 +2283,10 @@
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
         "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
         "look.start.fog_filter.about": "An: glättet das feine Muster, das das Spiel in Nebel und Rauch hinterlässt, wo sich Licht darin bewegt. Das Spiel berechnet in jedem Bild nur einen von vier Punkten seines Nebels und nimmt die anderen aus früheren Bildern. Kostet sehr wenig. Standard aus. Wirkt sofort.",
-        "look.start.fog_filter.label": "Filter für Nebel und Rauch"
+        "look.start.fog_filter.label": "Filter für Nebel und Rauch",
+        "look.start.path_tracing.label": "Path Tracing",
+        "look.start.path_tracing.about": "Benötigt DLSS Ray Reconstruction und DXR 1.1. Lite ergänzt Kontaktschatten und Hilfsdaten für Spiegelungen. Full ergänzt Sonnenschatten und diffuses indirektes Licht. Nach dem ersten Einschalten von Tracing neu starten. Spätere Änderungen wirken beim Frame-Reset.",
+        "look.start.standalone_rtao.label": "Eigenständiges RTAO",
+        "look.start.standalone_rtao.about": "Berechnet Umgebungsverdeckung per Raytracing, solange Path Tracing aus ist. Benötigt DXR 1.1 und DLSS, FSR oder XeSS. Nach dem ersten Einschalten von Tracing neu starten. Spätere Änderungen wirken beim Frame-Reset."
     }
 }

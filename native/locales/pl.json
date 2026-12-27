@@ -2279,6 +2279,10 @@
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
         "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
         "look.start.fog_filter.about": "Wł.: wygładza drobny wzór, który gra zostawia w mgle i dymie tam, gdzie porusza się w nich światło. W każdej klatce gra oblicza jeden na cztery punkty mgły, a pozostałe bierze z wcześniejszych klatek. Kosztuje bardzo mało. Domyślnie wył. Działa od razu.",
-        "look.start.fog_filter.label": "Filtr mgły i dymu"
+        "look.start.fog_filter.label": "Filtr mgły i dymu",
+        "look.start.path_tracing.label": "Path tracing",
+        "look.start.path_tracing.about": "Wymaga DLSS Ray Reconstruction i DXR 1.1. Lite dodaje cienie kontaktowe i dane pomocnicze dla odbić. Full dodaje cienie słońca i odbite światło rozproszone. Po pierwszym włączeniu śledzenia uruchom grę ponownie. Późniejsze zmiany działają od resetu klatki.",
+        "look.start.standalone_rtao.label": "Samodzielne RTAO",
+        "look.start.standalone_rtao.about": "Oblicza okluzję otoczenia ray tracingiem, gdy path tracing jest wyłączony. Wymaga DXR 1.1 oraz DLSS, FSR lub XeSS. Po pierwszym włączeniu śledzenia uruchom grę ponownie. Późniejsze zmiany działają od resetu klatki."
     }
 }

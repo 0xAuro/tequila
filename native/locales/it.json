@@ -2280,6 +2280,10 @@
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
         "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
         "look.start.fog_filter.about": "Attivo: uniforma il motivo sottile che il gioco lascia nella nebbia e nel fumo dove la luce si muove. In ogni fotogramma il gioco calcola un punto su quattro della nebbia e prende gli altri dai fotogrammi precedenti. Costa pochissimo. Disattivato per impostazione predefinita. Ha effetto subito.",
-        "look.start.fog_filter.label": "Filtro per nebbia e fumo"
+        "look.start.fog_filter.label": "Filtro per nebbia e fumo",
+        "look.start.path_tracing.label": "Path tracing",
+        "look.start.path_tracing.about": "Richiede DLSS Ray Reconstruction e DXR 1.1. Lite aggiunge ombre di contatto e dati guida per i riflessi. Full aggiunge ombre del sole e rimbalzo della luce diffusa. Riavvia dopo aver attivato il tracing per la prima volta. Le modifiche successive hanno effetto al reset dei frame.",
+        "look.start.standalone_rtao.label": "RTAO indipendente",
+        "look.start.standalone_rtao.about": "Calcola l'occlusione ambientale in ray tracing mentre il path tracing è disattivato. Richiede DXR 1.1 e DLSS, FSR o XeSS. Riavvia dopo aver attivato il tracing per la prima volta. Le modifiche successive hanno effetto al reset dei frame."
     }
 }

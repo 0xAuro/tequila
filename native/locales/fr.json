@@ -2283,6 +2283,10 @@
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
         "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
         "look.start.fog_filter.about": "Activé : lisse le motif fin que le jeu laisse dans le brouillard et la fumée quand la lumière y bouge. À chaque image, le jeu calcule un point sur quatre de son brouillard et prend les autres dans les images précédentes. Coûte très peu. Désactivé par défaut. Effet immédiat.",
-        "look.start.fog_filter.label": "Filtre du brouillard et de la fumée"
+        "look.start.fog_filter.label": "Filtre du brouillard et de la fumée",
+        "look.start.path_tracing.label": "Path tracing",
+        "look.start.path_tracing.about": "Nécessite DLSS Ray Reconstruction et DXR 1.1. Lite ajoute les ombres de contact et des données de guidage pour les reflets. Full ajoute les ombres du soleil et le rebond de lumière diffuse. Redémarrez après la première activation du tracé. Les changements suivants prennent effet à la réinitialisation d'image.",
+        "look.start.standalone_rtao.label": "RTAO autonome",
+        "look.start.standalone_rtao.about": "Calcule l'occlusion ambiante en ray tracing tant que le path tracing est désactivé. Nécessite DXR 1.1 et DLSS, FSR ou XeSS. Redémarrez après la première activation du tracé. Les changements suivants prennent effet à la réinitialisation d'image."
     }
 }

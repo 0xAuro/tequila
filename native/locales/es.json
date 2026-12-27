@@ -2281,6 +2281,10 @@
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
         "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
         "look.start.fog_filter.about": "Activado: suaviza el patrón fino que el juego deja en la niebla y el humo cuando la luz se mueve en ellos. En cada fotograma el juego calcula uno de cada cuatro puntos de su niebla y toma los demás de fotogramas anteriores. Cuesta muy poco. Desactivado por defecto. Se aplica al momento.",
-        "look.start.fog_filter.label": "Filtro de niebla y humo"
+        "look.start.fog_filter.label": "Filtro de niebla y humo",
+        "look.start.path_tracing.label": "Trazado de trayectorias",
+        "look.start.path_tracing.about": "Requiere DLSS Ray Reconstruction y DXR 1.1. Lite añade sombras de contacto y datos guía para los reflejos. Full añade sombras del sol y rebote de luz difusa. Reinicia tras activar el trazado por primera vez. Los cambios posteriores se aplican al reiniciarse el fotograma.",
+        "look.start.standalone_rtao.label": "RTAO independiente",
+        "look.start.standalone_rtao.about": "Calcula la oclusión ambiental con trazado de rayos mientras el trazado de trayectorias está desactivado. Requiere DXR 1.1 y DLSS, FSR o XeSS. Reinicia tras activar el trazado por primera vez. Los cambios posteriores se aplican al reiniciarse el fotograma."
     }
 }

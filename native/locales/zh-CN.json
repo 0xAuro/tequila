@@ -2283,6 +2283,10 @@
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
         "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
         "look.start.fog_filter.about": "开启：消除光线在雾和烟中移动时游戏留下的细小图案。游戏每帧只计算雾中四分之一的点，其余取自之前的帧。开销很小。默认关闭。立即生效。",
-        "look.start.fog_filter.label": "雾与烟过滤"
+        "look.start.fog_filter.label": "雾与烟过滤",
+        "look.start.path_tracing.label": "路径追踪",
+        "look.start.path_tracing.about": "需要 DLSS 光线重建和 DXR 1.1。Lite 增加接触阴影和反射引导数据。Full 增加太阳阴影和漫反射反弹光照。首次开启追踪后需重启。之后的更改在帧重置时生效。",
+        "look.start.standalone_rtao.label": "独立 RTAO",
+        "look.start.standalone_rtao.about": "路径追踪关闭时，用光线追踪计算环境光遮蔽。需要 DXR 1.1，以及 DLSS、FSR 或 XeSS。首次开启追踪后需重启。之后的更改在帧重置时生效。"
     }
 }

@@ -2280,6 +2280,10 @@
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
         "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
         "look.start.fog_filter.about": "Açık: ışığın hareket ettiği yerlerde oyunun sis ve dumanda bıraktığı ince deseni düzeltir. Oyun her karede sisin dört noktasından birini hesaplar, diğerlerini önceki karelerden alır. Maliyeti çok düşüktür. Varsayılan olarak kapalı. Hemen etkili olur.",
-        "look.start.fog_filter.label": "Sis ve duman filtresi"
+        "look.start.fog_filter.label": "Sis ve duman filtresi",
+        "look.start.path_tracing.label": "Yol izleme",
+        "look.start.path_tracing.about": "DLSS Ray Reconstruction ve DXR 1.1 gerekir. Lite, temas gölgelerini ve yansımalar için kılavuz verileri ekler. Full, güneş gölgelerini ve dağınık ışık sekmesini ekler. İzlemeyi ilk kez açtıktan sonra yeniden başlat. Sonraki değişiklikler kare sıfırlamasında etkili olur.",
+        "look.start.standalone_rtao.label": "Bağımsız RTAO",
+        "look.start.standalone_rtao.about": "Yol izleme kapalıyken ortam oklüzyonunu ışın izlemeyle hesaplar. DXR 1.1 ile DLSS, FSR veya XeSS gerekir. İzlemeyi ilk kez açtıktan sonra yeniden başlat. Sonraki değişiklikler kare sıfırlamasında etkili olur."
     }
 }

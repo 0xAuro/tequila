@@ -2279,6 +2279,10 @@
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
         "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
         "look.start.fog_filter.about": "Zapnuto: vyhladí jemný vzor, který hra nechává v mlze a kouři tam, kde se v nich pohybuje světlo. V každém snímku hra vypočítá jeden ze čtyř bodů mlhy a ostatní bere z dřívějších snímků. Stojí velmi málo. Ve výchozím stavu vypnuto. Platí hned.",
-        "look.start.fog_filter.label": "Filtr mlhy a kouře"
+        "look.start.fog_filter.label": "Filtr mlhy a kouře",
+        "look.start.path_tracing.label": "Path tracing",
+        "look.start.path_tracing.about": "Vyžaduje DLSS Ray Reconstruction a DXR 1.1. Lite přidá kontaktní stíny a pomocná data pro odrazy. Full přidá stíny od slunce a odražené difuzní světlo. Po prvním zapnutí trasování restartujte hru. Další změny se projeví při resetu snímku.",
+        "look.start.standalone_rtao.label": "Samostatné RTAO",
+        "look.start.standalone_rtao.about": "Při vypnutém path tracingu počítá ambientní okluzi sledováním paprsků. Vyžaduje DXR 1.1 a DLSS, FSR nebo XeSS. Po prvním zapnutí trasování restartujte hru. Další změny se projeví při resetu snímku."
     }
 }
