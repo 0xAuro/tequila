@@ -310,6 +310,10 @@ function isNvidiaGpu(): boolean {
   return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
 }
 
+function isAmdGpu(): boolean {
+  return Boolean(hardware?.gpu && /\bamd\b|\bradeon\b/i.test(hardware.gpu))
+}
+
 function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
@@ -443,6 +447,9 @@ function getFieldDimState(key: string): DimState {
   }
   if (key === 'beer_rr' && !isNvidiaGpu()) {
     return { disabled: true, offHint: 'Needs a GeForce RTX card: it runs on DLSS Ray Reconstruction.' }
+  }
+  if (key === 'amdFoliageFix' && hardware?.gpu && !isAmdGpu()) {
+    return { disabled: true, offHint: 'Only for AMD Radeon GPUs.' }
   }
   if (key === 'upscaler_sharpener') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {

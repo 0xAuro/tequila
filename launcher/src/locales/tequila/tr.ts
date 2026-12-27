@@ -651,4 +651,7 @@ export default {
   "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "Rapor kaydedildi ancak panoya kopyalanamadı. Klasörünü açıp sohbete sürükleyin.",
   "Could not create report: {0}": "Rapor oluşturulamadı: {0}",
   "Show in folder": "Klasörde göster",
+  "AMD Foliage Fix (RX 6000)": "AMD Bitki Örtüsü Düzeltmesi (RX 6000)",
+  "Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.": "Yalnızca Classic. AMD Radeon RX 6000 (RDNA 2) GPU'larda ağaç taçlarının çevresindeki koyu, basamaklı kenarları düzeltir (diğer AMD kartlarda varsayılan olarak açıktır). Etkinleştirmek gölgelendiricileri yeniden hazırlayabilir; sürücü zaman aşımı olursa kapatın.",
+  "Only for AMD Radeon GPUs.": "Yalnızca AMD Radeon GPU'lar için.",
 } satisfies Record<string, string>

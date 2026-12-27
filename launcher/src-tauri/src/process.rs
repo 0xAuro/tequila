@@ -548,6 +548,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_TEXTURE_POLICY",
     "LARP_QUAD_PREWARM",
     "LARP_RAIN_BARRIERS",
+    "LARP_KILLS_GO_ON",
     "LARP_DSTORAGE_CACHE_GB",
 ];
 
@@ -579,6 +580,19 @@ fn shader_args(config: &Config) -> &'static [&'static str] {
 // This diagnostic override is inherited, never written by the launcher.
 fn software_preparation() -> bool {
     std::env::var_os("LARP_WARP").is_some_and(|v| v == "1")
+}
+
+/// Applies the Classic AMD RX 6000 foliage outline fix (`LARP_KILLS_GO_ON=all`).
+/// Adapted from zadyma / mati Classic (GPL-3.0-or-later).
+/// When off, `LARP_KILLS_GO_ON` is left unset (not `"0"`) so non-RX-6000 AMD cards keep
+/// 0.8's built-in `ByHost` default. `LARP_NO_LIVE_QUADS` is intentionally never set here
+/// so non-AMD hosts keep their own live-quads path.
+fn configure_amd_foliage(child: &mut Command, enabled: bool) {
+    if enabled {
+        child.env("LARP_KILLS_GO_ON", "all");
+    } else {
+        child.env_remove("LARP_KILLS_GO_ON");
+    }
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -634,6 +648,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+    // Apply before the Shaders early return so Classic Play and Prepare Shaders (fast, balanced, full) match.
+    configure_amd_foliage(&mut child, !native::chosen(config) && launch.amd_foliage_fix);
     if kind == Kind::Shaders {
         if launch.prepare_mode != "balanced" || software_preparation() {
             return Ok(child);
@@ -2098,6 +2114,7 @@ mod tests {
             ("texturePolicy", "LARP_TEXTURE_POLICY"),
             ("quadPrewarm", "LARP_QUAD_PREWARM"),
             ("rainBarriers", "LARP_RAIN_BARRIERS"),
+            ("amdFoliageFix", "LARP_KILLS_GO_ON"),
             ("dlssInt8", "LARP_DLSS_INT8"),
             // (Not `shaderReplace`: the launcher names a folder, which native has no use for; it knows the name for `0` alone.)
         ] {
@@ -2506,6 +2523,72 @@ mod tests {
         config.launch.steady_light = false;
         assert_eq!(told(&config).as_deref(), Some("0"));
         assert!(is_managed_larp_env("LARP_STEADY_INDIRECT_LIGHT"));
+    }
+
+    #[test]
+    fn classic_amd_foliage_fix_sets_kills_go_on_for_play_and_prepare_without_forcing_no_live_quads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let env_val = |cmd: &Command, name: &str| {
+            cmd.get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert!(is_managed_larp_env("LARP_KILLS_GO_ON"));
+        assert!(!config.launch.amd_foliage_fix, "off by default");
+
+        // Stale inherited value is cleared when off.
+        let mut stale = Command::new("fixture");
+        stale.env("LARP_KILLS_GO_ON", "stale");
+        configure_amd_foliage(&mut stale, false);
+        assert_eq!(env_val(&stale, "LARP_KILLS_GO_ON"), None);
+        assert_eq!(env_val(&stale, "LARP_NO_LIVE_QUADS"), None);
+        configure_amd_foliage(&mut stale, true);
+        assert_eq!(env_val(&stale, "LARP_KILLS_GO_ON").as_deref(), Some("all"));
+        assert_eq!(env_val(&stale, "LARP_NO_LIVE_QUADS"), None);
+
+        // Classic Play and Prepare Shaders (all modes) follow the toggle; off leaves it unset.
+        for enabled in [false, true] {
+            config.launch.engine = config::ENGINE_CLASSIC.into();
+            config.launch.amd_foliage_fix = enabled;
+            let expected = enabled.then_some("all");
+            for mode in ["fast", "balanced", "full"] {
+                config.launch.prepare_mode = mode.into();
+                let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
+                assert_eq!(env_val(&shaders, "LARP_KILLS_GO_ON").as_deref(), expected, "classic shaders {mode} enabled={enabled}");
+                assert_eq!(env_val(&shaders, "LARP_NO_LIVE_QUADS"), None, "classic shaders {mode}");
+            }
+            let play = prepare_command(&config, &root, Kind::Play).unwrap();
+            assert_eq!(env_val(&play, "LARP_KILLS_GO_ON").as_deref(), expected, "classic play enabled={enabled}");
+            assert_eq!(env_val(&play, "LARP_NO_LIVE_QUADS"), None, "classic play");
+
+            // Profile never sets it.
+            let profile = prepare_command(&config, &root, Kind::Profile).unwrap();
+            assert_eq!(env_val(&profile, "LARP_KILLS_GO_ON"), None);
+            assert_eq!(env_val(&profile, "LARP_NO_LIVE_QUADS"), None);
+
+            // Native is unaffected even when the switch is enabled.
+            config.launch.engine = config::ENGINE_NATIVE.into();
+            for kind in [Kind::Play, Kind::Shaders] {
+                let cmd = prepare_command(&config, &root, kind).unwrap();
+                assert_eq!(env_val(&cmd, "LARP_KILLS_GO_ON"), None, "native {kind:?} enabled={enabled}");
+                assert_eq!(env_val(&cmd, "LARP_NO_LIVE_QUADS"), None, "native {kind:?}");
+            }
+        }
     }
 
     #[test]

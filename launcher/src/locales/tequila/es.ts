@@ -651,4 +651,7 @@ export default {
   "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "Informe guardado, pero no se pudo copiar al portapapeles. Abre su carpeta y arrástralo al chat.",
   "Could not create report: {0}": "No se pudo crear el informe: {0}",
   "Show in folder": "Mostrar en carpeta",
+  "AMD Foliage Fix (RX 6000)": "Corrección de follaje AMD (RX 6000)",
+  "Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.": "Solo Classic. Corrige los contornos oscuros y escalonados alrededor de las copas de los árboles en GPU AMD Radeon RX 6000 (RDNA 2) (otras tarjetas AMD ya lo traen activado por defecto). Activarlo puede volver a preparar los shaders; desactívalo si hay tiempos de espera del controlador.",
+  "Only for AMD Radeon GPUs.": "Solo para GPU AMD Radeon.",
 } satisfies Record<string, string>

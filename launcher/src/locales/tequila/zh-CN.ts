@@ -651,4 +651,7 @@ export default {
   "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "报告已保存，但无法复制到剪贴板。请打开其文件夹并拖入聊天中。",
   "Could not create report: {0}": "无法创建报告：{0}",
   "Show in folder": "在文件夹中显示",
+  "AMD Foliage Fix (RX 6000)": "AMD 植被修复 (RX 6000)",
+  "Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.": "仅限 Classic。修复 AMD Radeon RX 6000 (RDNA 2) 显卡上树冠周围的深色阶梯状轮廓（其他 AMD 显卡默认已开启）。开启后可能会重新准备着色器；如果发生驱动超时，请关闭此选项。",
+  "Only for AMD Radeon GPUs.": "仅适用于 AMD Radeon 显卡。",
 } satisfies Record<string, string>

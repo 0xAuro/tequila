@@ -651,4 +651,7 @@ export default {
   "Report saved, but could not copy it to the clipboard. Open its folder and drag it into the chat.": "レポートは保存されましたが、クリップボードにコピーできませんでした。フォルダーを開いてチャットにドラッグしてください。",
   "Could not create report: {0}": "レポートを作成できませんでした: {0}",
   "Show in folder": "フォルダーに表示",
+  "AMD Foliage Fix (RX 6000)": "AMD 植生修正 (RX 6000)",
+  "Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.": "Classic のみ。AMD Radeon RX 6000 (RDNA 2) GPU で樹冠の周囲に出る暗い階段状の輪郭を修正します（他の AMD カードでは既定で有効です）。有効にするとシェーダーを再準備する場合があります。ドライバーのタイムアウトが発生する場合はオフにしてください。",
+  "Only for AMD Radeon GPUs.": "AMD Radeon GPU 専用です。",
 } satisfies Record<string, string>

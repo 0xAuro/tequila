@@ -73,6 +73,9 @@ pub struct LaunchOptions {
     #[serde(default)]
     pub prewarm_reviewed: bool,
     pub rain_barriers: Option<String>,
+    /// Classic AMD RX 6000 (RDNA 2) foliage outline fix (`LARP_KILLS_GO_ON=all`, adapted from zadyma / mati Classic).
+    /// Off by default leaves `LARP_KILLS_GO_ON` unset so non-RX-6000 AMD cards keep 0.8's built-in default.
+    pub amd_foliage_fix: bool,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
@@ -234,6 +237,7 @@ impl Default for LaunchOptions {
             quad_prewarm: prewarm_for_ram(host_ram()),
             prewarm_reviewed: true,
             rain_barriers: None,
+            amd_foliage_fix: false,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
@@ -1543,5 +1547,19 @@ mod tests {
 
         config.discord.config_url = "https://example.com/discord-rpc.json".into();
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn amd_foliage_fix_defaults_off_and_round_trips() {
+        let old: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert!(!old.launch.amd_foliage_fix);
+
+        let mut cfg = Config::default();
+        assert!(!cfg.launch.amd_foliage_fix);
+        cfg.launch.amd_foliage_fix = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""amdFoliageFix":true"#), "{json}");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(back.launch.amd_foliage_fix);
     }
 }
