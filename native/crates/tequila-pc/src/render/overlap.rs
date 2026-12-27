@@ -16,16 +16,21 @@
 //! the program is to read is known when its list goes to the card. If not, the view is written anew then and shows the texture itself.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use super::fast::{Map, Sum};
 use super::submit::TwinLists;
 use super::textures::{Tex, Textures, as_desc};
 use crate::d3d::err;
+
+/// Of numbers of our own and addresses, as [`Map`].
+type Set<K> = HashSet<K, BuildHasherDefault<Sum>>;
 
 /// So much memory of the card for copies, and so many.
 const ROOM: u64 = 128 << 20;
@@ -130,7 +135,8 @@ fn is_on(name: &str, by_itself: bool) -> bool {
     std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()).map_or(by_itself, |v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Keep all dependency tests and queue waits. Avoid locking for lists that cannot run ahead and republishing unchanged copies.
+/// Keep all dependency tests and queue waits. Avoid locking for lists that cannot run ahead, republishing unchanged copies, making copies
+/// while recorders wait to look one up, and new memory for what each frame's end says.
 fn optimize() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| is_on("LARP_PC_OVERLAP_OPT", true))
@@ -197,7 +203,9 @@ pub(super) fn is_ready(on: bool) {
 static QUEUE: Mutex<Option<(usize, ID3D12CommandQueue, TwinLists)>> = Mutex::new(None);
 
 pub(super) fn has_queue(device: &ID3D12Device, queue: &ID3D12CommandQueue, lists: TwinLists) {
-    *held(&QUEUE) = Some((device.as_raw() as usize, queue.clone(), lists));
+    // (The queue that was there may go with this, but not under the lock.)
+    let before = held(&QUEUE).replace((device.as_raw() as usize, queue.clone(), lists));
+    drop(before);
 }
 
 pub(super) fn queue(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
@@ -269,7 +277,7 @@ pub(crate) struct Touch {
     /// A program looks views up by numbers of its own.
     pub(super) looks_up: bool,
     /// Tables whose views are noted, each for the programs that asked.
-    pub(super) stamps: HashSet<(u64, usize)>,
+    pub(super) stamps: Set<(u64, usize)>,
     /// The copies made just before it, if it is the one the end begins with.
     pub(super) copied: Vec<Arc<Twin>>,
     /// It writes the light's measure ([`Light`]).
@@ -370,8 +378,8 @@ pub(super) enum Why {
 /// What the end of a frame touches, for those who come behind it.
 #[derive(Default)]
 pub(super) struct End {
-    reads: HashMap<u32, Vec<By>>,
-    writes: HashSet<u32>,
+    reads: Map<u32, Vec<By>>,
+    writes: Set<u32>,
     bytes_read: Vec<Bytes>,
     bytes_written: Vec<Bytes>,
     /// Where the bytes of both, and those written, lie: by far most of what a list is at lies elsewhere, and is known to in no time.
@@ -386,9 +394,12 @@ pub(super) struct End {
     hands_over: bool,
     /// Keep the allocation's identity until begin(), even if the compute
     /// fence has already landed and a new copy replaces the old one.
-    copied: HashMap<usize, Weak<Twin>>,
+    copied: Map<usize, Weak<Twin>>,
     /// What was written since it was over.
-    since: HashSet<u32>,
+    since: Set<u32>,
+    /// Memory of the ends before, for `reads` and for what is told of the next one ([`Self::tells`]).
+    spare: Vec<Vec<By>>,
+    told: Vec<u32>,
 }
 
 /// Which side of the present a list is on.
@@ -426,7 +437,14 @@ impl Spans {
 
 impl End {
     pub(super) fn begin(&mut self) {
-        self.reads.clear();
+        if optimize() {
+            self.spare.extend(self.reads.drain().map(|(_, mut by)| {
+                by.clear();
+                by
+            }));
+        } else {
+            self.reads.clear();
+        }
         self.writes.clear();
         self.bytes_read.clear();
         self.bytes_written.clear();
@@ -476,7 +494,7 @@ impl End {
         };
         // (Work of our own at the end is on textures that nobody else has, or that the present tells of.)
         for &(texture, by) in &t.reads {
-            let of = self.reads.entry(texture).or_default();
+            let of = self.reads.entry(texture).or_insert_with(|| self.spare.pop().unwrap_or_default());
             if !of.contains(&by) {
                 of.push(by);
             }
@@ -527,13 +545,27 @@ impl End {
     }
 
     /// The frame's end is over: what it was at is known to those who record the next ([`at_an_end`]).
-    pub(super) fn tells(&self) {
-        let of_programs = self.reads.iter().filter(|(_, by)| by.iter().any(|by| *by != By::Copy)).map(|(t, _)| *t);
-        *AT_AN_END.write().unwrap_or_else(|e| e.into_inner()) = of_programs.chain(self.writes.iter().copied()).collect();
+    pub(super) fn tells(&mut self) {
+        let mut now = std::mem::take(&mut self.told);
+        self.is_at(&mut now);
+        // (Who records waits for no more than this. The one before it is the memory for the next.)
+        std::mem::swap(&mut *AT_AN_END.write().unwrap_or_else(|e| e.into_inner()), &mut now);
+        if optimize() {
+            self.told = now;
+        }
+    }
+
+    /// Textures it writes, and those it does more with than copy them, in their order.
+    fn is_at(&self, all: &mut Vec<u32>) {
+        all.clear();
+        all.extend(self.reads.iter().filter(|(_, by)| by.iter().any(|by| *by != By::Copy)).map(|(t, _)| *t));
+        all.extend(&self.writes);
+        all.sort_unstable();
+        all.dedup();
     }
 
     pub(super) fn read(&mut self, texture: u32) {
-        self.reads.entry(texture).or_default().push(By::Copy);
+        self.reads.entry(texture).or_insert_with(|| self.spare.pop().unwrap_or_default()).push(By::Copy);
     }
 
     pub(super) fn is_unsaid(&self) -> bool {
@@ -577,14 +609,19 @@ impl End {
     }
 }
 
-/// What the last frame's end was at.
+/// What the last frame's end was at, in order.
 static AT_AN_END: RwLock<Vec<u32>> = RwLock::new(Vec::new());
 
 /// Those of the textures that the end of a frame reads or writes, going by the last one, and the others in front of them.
 pub(super) fn at_an_end(textures: Vec<Arc<Tex>>) -> [Vec<Arc<Tex>>; 2] {
     let at = AT_AN_END.read().unwrap_or_else(|e| e.into_inner());
-    let (at_it, others) = textures.into_iter().partition(|t| at.contains(&t.id));
-    [others, at_it]
+    apart(&at, textures, |t| t.id)
+}
+
+/// Those that are not in `at`, which is in order, and those that are.
+fn apart<T>(at: &[u32], mut all: Vec<T>, id: impl Fn(&T) -> u32) -> [Vec<T>; 2] {
+    let at_it = all.extract_if(.., |t| at.binary_search(&id(t)).is_ok()).collect();
+    [all, at_it]
 }
 
 // ---------------------------------------------------------------------------
@@ -800,26 +837,30 @@ impl Drop for Published {
 /// The copies there are, and who reads them. Made anew when something is added.
 #[derive(Clone, Default)]
 pub(super) struct Known {
-    twins: HashMap<u32, Arc<Published>>,
-    readers: HashSet<(u32, u64)>,
+    twins: Map<u32, Arc<Published>>,
+    readers: Set<(u32, u64)>,
 }
 
 impl Known {
     #[cfg(test)]
     pub(super) fn for_test(device: &ID3D12Device, tex: &Arc<Tex>, lists: TwinLists) -> Self {
         let copy = Arc::new(Twin { of: Arc::downgrade(tex), twin: like(device, tex).unwrap(), bytes: tex.bytes, late: false });
-        Self { twins: HashMap::from([(tex.id, Arc::new(Published { copy, lists }))]), readers: HashSet::from([(tex.id, RAYS)]) }
+        Self { twins: Map::from_iter([(tex.id, Arc::new(Published { copy, lists }))]), readers: Set::from_iter([(tex.id, RAYS)]) }
     }
 
     fn has_orphans(&self) -> bool {
         self.twins.values().any(|t| t.copy.of.strong_count() == 0)
     }
 
-    fn discard_orphans(&mut self) {
-        // Remove the lookup immediately. Published::drop hands the resource
-        // to the outstanding lists, whose fences can complete in any order.
-        self.twins.retain(|_, t| t.copy.of.strong_count() > 0);
-        self.readers.retain(|r| self.twins.contains_key(&r.0));
+    /// Remove the lookups immediately. The caller drops what comes back, but after its locks: Published::drop takes the lists' and hands
+    /// the resource to the outstanding ones, whose fences can complete in any order. (Lists that begin until then keep it too.)
+    #[must_use = "dropped where a lock is held, it takes another"]
+    fn discard_orphans(&mut self) -> Vec<Arc<Published>> {
+        let gone: Vec<_> = self.twins.extract_if(|_, t| t.copy.of.strong_count() == 0).map(|(_, t)| t).collect();
+        if !gone.is_empty() {
+            self.readers.retain(|r| self.twins.contains_key(&r.0));
+        }
+        gone
     }
 
     pub(super) fn twin(&self, texture: u32, program: u64) -> Option<&Arc<Twin>> {
@@ -855,7 +896,13 @@ static ANY: AtomicBool = AtomicBool::new(false);
 static NEVER: Mutex<Option<HashSet<(u32, u64)>>> = Mutex::new(None);
 
 pub(super) fn known() -> Arc<Known> {
-    KNOWN.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+    current(&KNOWN)
+}
+
+fn current(known: &RwLock<Option<Arc<Known>>>) -> Arc<Known> {
+    static NONE: OnceLock<Arc<Known>> = OnceLock::new();
+    let there = known.read().unwrap_or_else(|e| e.into_inner()).clone();
+    there.unwrap_or_else(|| NONE.get_or_init(Arc::default).clone())
 }
 
 /// Resizing need not teach us any new readers. Retire dead copies even then.
@@ -869,10 +916,40 @@ pub(super) fn prune_known(known: &RwLock<Option<Arc<Known>>>, version: &AtomicU6
     }
     // A concurrent add may have already replaced the snapshot. Existing recorders
     // keep their own generation until they next check the version.
-    let mut state = known.write().unwrap_or_else(|e| e.into_inner());
-    let Some(current) = state.as_mut().filter(|k| k.has_orphans()) else { return };
-    Arc::make_mut(current).discard_orphans();
+    let retired = {
+        let mut state = known.write().unwrap_or_else(|e| e.into_inner());
+        let Some(current) = state.as_mut().filter(|k| k.has_orphans()) else { return };
+        let retired = Arc::make_mut(current).discard_orphans();
+        version.fetch_add(1, AcqRel);
+        retired
+    };
+    drop(retired);
+}
+
+/// What a new generation took the place of. It may hold the last share of a copy: to be dropped where no lock is held.
+#[must_use = "dropped where a lock is held, it takes another"]
+struct Retired {
+    _known: [Option<Arc<Known>>; 2],
+    _twins: Vec<Arc<Published>>,
+}
+
+/// The next generation, which `make` makes of the one there is (`None`: that one stays). `beside`: whoever looks a copy up meanwhile finds the one
+/// there is, and need not wait until the card has memory for the next. Only one may be at this at a time; [`prune_known`] may come in between.
+fn renew(known: &RwLock<Option<Arc<Known>>>, version: &AtomicU64, beside: bool, make: impl FnOnce(&Known) -> Option<Known>) -> Retired {
+    let write = || known.write().unwrap_or_else(|e| e.into_inner());
+    let state = (!beside).then(write);
+    let old = match &state {
+        Some(state) => state.as_ref().cloned().unwrap_or_default(),
+        None => current(known),
+    };
+    let Some(mut now) = make(&old) else { return Retired { _known: [Some(old), None], _twins: Vec::new() } };
+    let mut state = state.unwrap_or_else(write);
+    // (Again: a texture may have gone since, and what was pruned meanwhile must not come back.)
+    let gone = now.discard_orphans();
+    let before = state.replace(Arc::new(now));
     version.fetch_add(1, AcqRel);
+    drop(state);
+    Retired { _known: [Some(old), before], _twins: gone }
 }
 
 /// The copies as of now, if they are others than those of `version`.
@@ -913,21 +990,36 @@ pub(super) fn settle(device: &ID3D12Device, textures: &Textures) {
 
 #[cold]
 fn add(device: &ID3D12Device, textures: &Textures) {
-    let mut known = KNOWN.write().unwrap_or_else(|e| e.into_inner());
+    static ADDS: Mutex<()> = Mutex::new(());
+    let one_at_a_time = if optimize() {
+        // Another recorder is at it. What was met since then stays noted, for a list that begins later.
+        match ADDS.try_lock() {
+            Ok(adds) => adds,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        }
+    } else {
+        held(&ADDS)
+    };
     if !ANY.swap(false, AcqRel) {
         return;
     }
     let met = std::mem::take(&mut *held(&MET));
+    let retired = renew(&KNOWN, &VERSION, optimize(), |old| with_met(device, textures, old, met));
+    drop(one_at_a_time);
+    drop(retired);
+}
+
+/// The copies there are and those that were found missing. `None`: they are all there.
+fn with_met(device: &ID3D12Device, textures: &Textures, old: &Known, met: Vec<(u32, u64, bool)>) -> Option<Known> {
     // A wait to settle the light measure can leave no textures to learn. A descriptor restored to its original texture can also
     // report a reader we already know. Keep the version only if every reader and copy still matches, including the side of the present.
-    if optimize() && known.as_ref().is_some_and(|old| {
-        !old.has_orphans()
-            && met.iter().all(|&(texture, program, late)| old.twin(texture, program).is_some_and(|t| t.late == late))
-    }) {
-        return;
+    if optimize() && !old.has_orphans() && met.iter().all(|&(texture, program, late)| old.twin(texture, program).is_some_and(|t| t.late == late)) {
+        return None;
     }
-    let mut now = known.take().map(Arc::unwrap_or_clone).unwrap_or_default();
-    now.discard_orphans();
+    let mut now = old.clone();
+    // (They make room here. The old generation still has them.)
+    drop(now.discard_orphans());
     for (texture, program, late) in met {
         match one(device, textures, &now, texture, late) {
             Ok(published) => {
@@ -949,8 +1041,7 @@ fn add(device: &ID3D12Device, textures: &Textures) {
             }
         }
     }
-    *known = Some(Arc::new(now));
-    VERSION.fetch_add(1, AcqRel);
+    Some(now)
 }
 
 fn one(device: &ID3D12Device, textures: &Textures, now: &Known, texture: u32, late: bool) -> Result<Arc<Published>, String> {
@@ -1048,9 +1139,9 @@ pub(super) struct Counts {
 impl Counts {
     pub(super) fn waits(&self, whys: &[Why]) {
         self.waited.fetch_add(1, Relaxed);
-        let mut all = held(&self.whys);
         if let Some(why) = whys.iter().find(|w| !matches!(w, Why::Writes { .. } | Why::Reads { .. })).or(whys.first()) {
             let why = format!("{why:x?}");
+            let mut all = held(&self.whys);
             if all.len() < 64 || all.contains_key(&why) {
                 *all.entry(why).or_default() += 1;
             }
@@ -1281,8 +1372,8 @@ mod tests {
             lists: TwinLists::default(),
         });
         let snapshot = Arc::new(Known {
-            twins: HashMap::from([(1, twin(Arc::downgrade(&live))), (2, twin(Weak::new()))]),
-            readers: HashSet::from([(1, RAYS), (2, RAYS), (2, 7)]),
+            twins: Map::from_iter([(1, twin(Arc::downgrade(&live))), (2, twin(Weak::new()))]),
+            readers: Set::from_iter([(1, RAYS), (2, RAYS), (2, 7)]),
         });
         let state = RwLock::new(Some(snapshot.clone()));
         let orphan = Arc::downgrade(&snapshot.twins[&2].copy);
@@ -1299,6 +1390,188 @@ mod tests {
         assert_eq!(version.load(Acquire), 5);
         assert!(Arc::ptr_eq(&current, state.read().unwrap().as_ref().unwrap()));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Has `f` run when the card's memory of a copy goes.
+    fn when_it_goes(twin: &Twin, f: impl FnOnce() + Send + 'static) {
+        use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+        type Call = Box<dyn FnOnce() + Send>;
+        unsafe extern "system" fn destroyed(data: *mut std::ffi::c_void) {
+            // SAFETY: D3D invokes this once with the registered box.
+            let call = unsafe { Box::from_raw(data.cast::<Call>()) };
+            call();
+        }
+        let notifier = twin.twin.cast::<ID3DDestructionNotifier>().unwrap();
+        // SAFETY: the box goes to `destroyed`.
+        unsafe { notifier.RegisterDestructionCallback(Some(destroyed), Box::into_raw(Box::new(Box::new(f) as Call)).cast()) }.unwrap();
+    }
+
+    fn picture(textures: &Textures) -> Arc<Tex> {
+        let shape = crate::render::textures::Shape { dimension: 3, width: 16, height: 16, depth: 1, mips: 1, format: 28, samples: 1, flags: 0 };
+        Arc::new(textures.make(shape).unwrap())
+    }
+
+    type State = Arc<RwLock<Option<Arc<Known>>>>;
+
+    /// Tells whether the copies could be looked up and changed when the last copy went.
+    fn tells_of_locks(state: &State, twin: &Twin) -> std::sync::mpsc::Receiver<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = state.clone();
+        when_it_goes(twin, move || _ = tx.send(state.try_write().is_ok()));
+        rx
+    }
+
+    #[test]
+    fn a_retired_twin_goes_when_no_lock_is_held() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let soon = std::time::Duration::from_secs(2);
+        for way in 0..3 {
+            let tex = picture(&textures);
+            let known = Known::for_test(&gpu.device, &tex, TwinLists::default());
+            let weak = Arc::downgrade(known.twin(tex.id, RAYS).unwrap());
+            let state: State = Arc::new(RwLock::new(Some(Arc::new(known))));
+            let free = tells_of_locks(&state, &weak.upgrade().unwrap());
+            let version = AtomicU64::new(1);
+            drop(tex);
+            if way == 0 {
+                prune_known(&state, &version);
+            } else {
+                drop(renew(&state, &version, way == 1, |old| {
+                    let mut now = old.clone();
+                    drop(now.discard_orphans());
+                    Some(now)
+                }));
+            }
+            assert!(weak.upgrade().is_none() && current(&state).is_empty(), "{way}");
+            assert_eq!((free.recv_timeout(soon), version.load(Acquire)), (Ok(true), 2), "{way}");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Copies are made beside the lookups. One whose texture goes meanwhile is pruned, and does not come back with the next generation.
+    #[test]
+    fn copies_can_be_looked_up_and_pruned_while_more_are_made() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let (stays, goes) = (picture(&textures), picture(&textures));
+        let gone = goes.id;
+        let mut both = Known::for_test(&gpu.device, &stays, TwinLists::default());
+        let other = Known::for_test(&gpu.device, &goes, TwinLists::default());
+        both.twins.extend(other.twins);
+        both.readers.extend(other.readers);
+        let weak = Arc::downgrade(both.twin(gone, RAYS).unwrap());
+        let state: State = Arc::new(RwLock::new(Some(Arc::new(both))));
+        let free = tells_of_locks(&state, &weak.upgrade().unwrap());
+        let version = AtomicU64::new(1);
+        let retired = renew(&state, &version, true, |old| {
+            assert!(state.try_read().is_ok_and(|k| k.as_ref().unwrap().twin(stays.id, RAYS).is_some()));
+            let mut now = old.clone();
+            drop(goes);
+            prune_known(&state, &version);
+            assert_eq!((version.load(Acquire), current(&state).twins.len()), (2, 1));
+            assert!(weak.upgrade().is_some(), "the generation this one is made of has it");
+            now.readers.insert((stays.id, 7));
+            Some(now)
+        });
+        let now = current(&state);
+        assert!(now.twin(stays.id, 7).is_some() && now.twin(gone, RAYS).is_none() && !now.readers.contains(&(gone, RAYS)));
+        assert!(version.load(Acquire) == 3 && weak.upgrade().is_some());
+        drop(retired);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(free.recv_timeout(std::time::Duration::from_secs(2)), Ok(true));
+        // Nothing new: the generation stays, and so does its number.
+        drop(renew(&state, &version, true, |_| None));
+        assert!(Arc::ptr_eq(&now, &current(&state)) && version.load(Acquire) == 3);
+        // The other way (`LARP_PC_OVERLAP_OPT=0`) nobody looks one up meanwhile.
+        drop(renew(&state, &version, false, |old| {
+            assert!(state.try_read().is_err());
+            Some(old.clone())
+        }));
+        assert_eq!((version.load(Acquire), current(&state).twins.len()), (4, 1));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// GitHub #109: a list that has begun may name a copy in its views without saying so. The copy outlives every such list, on whichever way it
+    /// was retired and however late that is after its lookup went.
+    #[test]
+    fn a_retired_twin_outlives_the_lists_that_had_begun() {
+        use crate::render::recorder::Lists;
+        use crate::render::submit::{Order, QUEUES, Submission};
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        // (Other tests have queues of their own meanwhile.)
+        let (s, lists) = std::iter::repeat_with(|| {
+            let s = Submission::new(&gpu.device, gpu.queue.clone(), crate::render::mapper::Mapper::new(&gpu.device).unwrap()).unwrap();
+            let lists = held(&QUEUE).as_ref().filter(|q| q.1 == *s.queue(QUEUES + 2)).map(|q| q.2.clone());
+            (s, lists)
+        })
+        .take(100)
+        .find_map(|(s, lists)| Some((s, lists?)))
+        .expect("a submission of our own");
+        let textures = Textures::new(&gpu.device).unwrap();
+        for way in 0..3 {
+            let tex = picture(&textures);
+            let known = Known::for_test(&gpu.device, &tex, lists.clone());
+            let weak = Arc::downgrade(known.twin(tex.id, RAYS).unwrap());
+            let state: State = Arc::new(RwLock::new(Some(Arc::new(known))));
+            let went = tells_of_locks(&state, &weak.upgrade().unwrap());
+            let version = AtomicU64::new(1);
+            let begin = || {
+                let open = s.open(false).unwrap();
+                // SAFETY: a fresh list of ours.
+                unsafe { open.list.Close() }.unwrap();
+                open
+            };
+            let first = begin();
+            drop(tex);
+            let mut second = None;
+            if way == 0 {
+                prune_known(&state, &version);
+            } else {
+                let retired = renew(&state, &version, way == 1, |old| Some(old.clone()));
+                // The lookup is gone, the retirement comes later: a list that begins between the two keeps it as well.
+                assert!(current(&state).is_empty());
+                second = Some(begin());
+                drop(retired);
+            }
+            assert!(current(&state).is_empty() && weak.strong_count() == 1 + usize::from(second.is_some()), "{way}");
+            s.forgotten(vec![Order::Run(first)]);
+            if let Some(second) = second {
+                assert!(weak.upgrade().is_some() && went.try_recv().is_err(), "{way}");
+                s.forgotten(vec![Order::Run(second)]);
+            }
+            went.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert!(weak.upgrade().is_none(), "{way}");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_next_end_has_the_memory_of_the_last_and_nothing_it_said() {
+        let mut end = End::default();
+        end.add(Some(&touch(&[(6, View(1)), (6, View(2)), (9, By::Copy), (3, By::Test)], &[414, 6], &[], &[])));
+        let mut at = vec![77];
+        end.is_at(&mut at);
+        assert_eq!(at, [3, 6, 414], "in order, each once, without what is only copied");
+        end.begin();
+        assert!(end.reads.is_empty() && end.spare.iter().all(Vec::is_empty));
+        if optimize() {
+            assert_eq!(end.spare.len(), 3);
+            assert!(end.spare.iter().all(|v| v.capacity() > 0));
+        }
+        end.add(Some(&touch(&[(6, View(3))], &[], &[], &[])));
+        end.read(8);
+        assert_eq!(end.meets(Some(&touch(&[], &[6, 9, 8, 414], &[], &[]))), [Why::Writes { texture: 6, by: View(3) }, Why::Writes { texture: 8, by: By::Copy }]);
+        end.is_at(&mut at);
+        assert_eq!(at, [6]);
+    }
+
+    #[test]
+    fn textures_at_an_end_go_behind_the_others_in_their_order() {
+        let of = |at: &[u32]| apart(at, vec![5u32, 2, 9, 1, 7], |t| *t);
+        assert_eq!(of(&[1, 5, 8]), [vec![2, 9, 7], vec![5, 1]]);
+        assert_eq!(of(&[]), [vec![5, 2, 9, 1, 7], vec![]]);
+        assert_eq!(of(&[1, 2, 5, 7, 9]), [vec![], vec![5, 2, 9, 1, 7]]);
     }
 
     #[test]
