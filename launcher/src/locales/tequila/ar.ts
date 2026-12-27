@@ -632,4 +632,12 @@ export default {
   "RenoDX HDR": "RenoDX HDR",
   "Force on": "فرض التشغيل",
   "DLSS Ray Reconstruction cleans up ray tracing instead of the game's own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card's memory and cause stutter.": "تنظّف DLSS Ray Reconstruction تتبّع الأشعة بدلًا من مزيلات الضوضاء الخاصة باللعبة. تتطلب nvngx_dlssd.dll في Runtimes. يُبقيها «فرض التشغيل» مع Max Ray Tracing نشطتين على البطاقات الأقل من 10 GB، حيث يوقفهما Frame Generation أو نقص الذاكرة مؤقتًا. قد يملأ ذلك ذاكرة البطاقة ويسبب تقطعًا.",
+  "Max Ray Tracing will stay off": "سيبقى Max Ray Tracing متوقفًا",
+  "You turned Max Ray Tracing on, but the game will start without it: it gets too little graphics memory. More than 10 GB are needed.": "شغّلت Max Ray Tracing، لكن اللعبة ستبدأ من دونه: ذاكرة الرسوميات المتاحة لها قليلة جدًا. يلزم أكثر من 10 GB.",
+  "Max Ray Tracing will be paused": "سيتوقف Max Ray Tracing مؤقتًا",
+  "You turned Max Ray Tracing on, but it is paused while Frame Generation runs: the game gets too little graphics memory for both. More than 10 GB are needed.": "شغّلت Max Ray Tracing، لكنه يتوقف مؤقتًا أثناء عمل Frame Generation: ذاكرة الرسوميات المتاحة للعبة لا تكفي للاثنين. يلزم أكثر من 10 GB.",
+  "You can force it on. That sets Ray Reconstruction to Force on. It can overfill the graphics memory and cause stutter.": "«فرض التشغيل» يُبقيه مفعّلًا. يغيّر إعداد Ray Reconstruction إلى «فرض التشغيل»، وقد يملأ ذاكرة الرسوميات ويسبب تقطعًا.",
+  "Don't show this again": "لا تعرض هذا مرة أخرى",
+  "Play anyway": "العب على أي حال",
+  "Force on and play": "فرض التشغيل واللعب",
 } satisfies Record<string, string>

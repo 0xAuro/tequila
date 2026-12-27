@@ -632,4 +632,12 @@ export default {
   "RenoDX HDR": "RenoDX HDR",
   "Force on": "強制オン",
   "DLSS Ray Reconstruction cleans up ray tracing instead of the game's own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card's memory and cause stutter.": "DLSS Ray Reconstruction が、ゲーム内蔵のデノイザーに代わってレイトレーシングのノイズを除去します。Runtimes の nvngx_dlssd.dll が必要です。「強制オン」にすると、フレーム生成やメモリ不足で一時停止される 10 GB 未満のカードでも、Max Ray Tracing とともに有効のままになります。カードのメモリがあふれ、カクつくことがあります。",
+  "Max Ray Tracing will stay off": "Max Ray Tracing はオフのままになります",
+  "You turned Max Ray Tracing on, but the game will start without it: it gets too little graphics memory. More than 10 GB are needed.": "Max Ray Tracing はオンですが、ゲームはこれなしで起動します。使えるグラフィックメモリが少なすぎます。10 GB を超える容量が必要です。",
+  "Max Ray Tracing will be paused": "Max Ray Tracing は一時停止されます",
+  "You turned Max Ray Tracing on, but it is paused while Frame Generation runs: the game gets too little graphics memory for both. More than 10 GB are needed.": "Max Ray Tracing はオンですが、フレーム生成の動作中は一時停止されます。両方を使うにはグラフィックメモリが少なすぎます。10 GB を超える容量が必要です。",
+  "You can force it on. That sets Ray Reconstruction to Force on. It can overfill the graphics memory and cause stutter.": "強制オンにすると有効のままになります。「レイ再構成」の設定が「強制オン」に変わり、グラフィックメモリがあふれてカクつくことがあります。",
+  "Don't show this again": "今後表示しない",
+  "Play anyway": "このままプレイ",
+  "Force on and play": "強制オンにしてプレイ",
 } satisfies Record<string, string>

@@ -632,4 +632,12 @@ export default {
   "RenoDX HDR": "RenoDX HDR",
   "Force on": "Zorla açık",
   "DLSS Ray Reconstruction cleans up ray tracing instead of the game's own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card's memory and cause stutter.": "DLSS Ray Reconstruction, ışın izlemeyi oyunun kendi gürültü gidericileri yerine temizler. Runtimes içinde nvngx_dlssd.dll gerektirir. Zorla açık, Frame Generation veya az bellek nedeniyle duraklatılacağı 10 GB altındaki kartlarda onu ve Max Ray Tracing'i etkin tutar. Kartın belleğini taşırabilir ve takılmalara yol açabilir.",
+  "Max Ray Tracing will stay off": "Max Ray Tracing kapalı kalacak",
+  "You turned Max Ray Tracing on, but the game will start without it: it gets too little graphics memory. More than 10 GB are needed.": "Max Ray Tracing’i açtın, ancak oyun onsuz başlayacak: oyuna çok az grafik belleği kalıyor. 10 GB’tan fazlası gerekir.",
+  "Max Ray Tracing will be paused": "Max Ray Tracing duraklatılacak",
+  "You turned Max Ray Tracing on, but it is paused while Frame Generation runs: the game gets too little graphics memory for both. More than 10 GB are needed.": "Max Ray Tracing’i açtın, ancak Frame Generation çalışırken duraklatılır: ikisi için oyuna çok az grafik belleği kalıyor. 10 GB’tan fazlası gerekir.",
+  "You can force it on. That sets Ray Reconstruction to Force on. It can overfill the graphics memory and cause stutter.": "Zorlamak onu açık tutar. Işın yeniden yapılandırma ayarını Zorla açık yapar, grafik belleğini taşırabilir ve takılmalara yol açabilir.",
+  "Don't show this again": "Bunu bir daha gösterme",
+  "Play anyway": "Yine de oyna",
+  "Force on and play": "Zorla aç ve oyna",
 } satisfies Record<string, string>
