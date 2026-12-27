@@ -11,7 +11,7 @@ use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host
 use crate::keys::{self, Kept, Keys};
 use crate::chord_gate::Gate;
 use crate::hotkeys::{Hotkeys, OURS};
-use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, with_keys};
+use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, stand_in, with_keys};
 use crate::pad_bindings::Router;
 use crate::pad_camera::{self, Bind, Camera, PadConnection};
 use crate::script::Scripted;
@@ -457,7 +457,11 @@ pub(crate) fn next() -> Keys {
     let typed = mnk::sample(window.filter(|_| !out), keys::was_unfocused(), held, passed.buttons());
     reader.every_press = typed.as_ref().is_some_and(|typed| typed.retain_taps);
     let raw_keyboard = raw.without(keys::MOUSE);
-    let typed = reader.typed(typed.map(|typed| typed.pad), held.without(keys::MOUSE));
+    let typed = if crate::truekeys() {
+        if world || reader.pad_used { PadState::REST } else { stand_in(held.without(keys::MOUSE)) }
+    } else {
+        reader.typed(typed.map(|typed| typed.pad), held.without(keys::MOUSE))
+    };
     let mut given = Given { pad, typed, keyboard: raw_keyboard };
     // A chained factory reads this frame's host state. Put its answers through
     // the same confirmation filter as the built-in devices, only once a frame.

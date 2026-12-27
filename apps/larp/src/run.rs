@@ -273,6 +273,20 @@ pub fn run(
         }
         SleepInhibitGuard
     };
+    // TrueKeys is one of the title's DLLs here, so it is there only if the
+    // loader it stands in for has brought the renamed original along.
+    match larp_modman::truekeys::asked() {
+        Some(true) => larp_hle::modules::gameinput::yield_to_truekeys("LARP_TRUEKEYS=1"),
+        asked if dlls.iter().any(|(name, _)| name == larp_modman::truekeys::ORIGINAL)
+            && larp_modman::truekeys::stand_in(title_dir).is_some() =>
+        {
+            tracing::info!("TrueKeys: found in the game's folder and mapped with the title's DLLs");
+            if asked.is_none() {
+                larp_hle::modules::gameinput::yield_to_truekeys("found in the game's folder");
+            }
+        }
+        _ => {}
+    }
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
     //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
@@ -318,6 +332,8 @@ pub fn run(
                         use larp_hle::modules::gameinput::LastInput;
                         match larp_hle::modules::gameinput::last_input() {
                             None => at_start,
+                            // (TrueKeys puts its own key caps in the title's pictures.)
+                            Some(LastInput::KeyboardMouse) if larp_hle::modules::gameinput::truekeys() => None,
                             Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
                             Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
                             Some(LastInput::Pad) => None,

@@ -223,6 +223,7 @@ fn set_up() -> Result<Option<usize>, String> {
     render::space::reserve_low_addresses_early();
     // (Others' changes go into the program as it is, before ours.)
     mods::load_mods(own.info.size_of_image, own.info.entry_rva);
+    mods::truekeys::begin(&at.game, own.info.size_of_image);
     let image = larp_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
     settings::load(at.data.join("settings.ini"));

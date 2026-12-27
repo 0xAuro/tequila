@@ -233,6 +233,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // still participates in the identity by default.
     "LARP_MOUSE_RAW_RECLAIM",
     "LARP_MOUSE_RAW_THREAD",
+    "LARP_TRUEKEYS",
     "LARP_INPUT_SCRIPT",
     "LARP_KEYS_ON_EVENT",
     "LARP_PROMPTS",

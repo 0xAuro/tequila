@@ -1301,6 +1301,10 @@ fn store() -> Option<&'static LiveStore> {
                 tracing::info!("mouse and keyboard: off (LARP_MNK=0)");
                 return None;
             }
+            if crate::truekeys() {
+                tracing::info!("mouse and keyboard: off (TrueKeys has them)");
+                return None;
+            }
             let (mut path, exists) = configured_path();
             let mut trouble = Vec::new();
             let begun = begin(&mut path, exists);
@@ -3166,6 +3170,9 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
         // SAFETY: a plain Win32 call on the window's thread.
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
         return Some(1);
+    }
+    if crate::truekeys() {
+        crate::mouselook::window_message(hwnd, message, lparam);
     }
     if !enabled() {
         return None;

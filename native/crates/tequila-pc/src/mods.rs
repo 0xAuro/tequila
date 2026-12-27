@@ -39,6 +39,7 @@ use std::sync::OnceLock;
 
 mod homestead;
 mod host_name;
+pub(crate) mod truekeys;
 
 /// What was loaded, by the files' names.
 #[derive(Default)]
@@ -924,7 +925,7 @@ mod tests {
 
     #[test]
     fn external_input_mod_names_match_case_insensitively() {
-        for name in ["native_input.dll", "NATIVE_INPUT.DLL", "TrueKeys.dll", "truekey.dll", "TrueKeys.ASI", "truekey.asi"] {
+        for name in ["native_input.dll", "NATIVE_INPUT.DLL", "TrueKeys.dll", "truekey.dll", "TrueKeys.ASI", "truekey.asi", "Native-TrueKeys.dll", "native_truekeys.dll"] {
             assert!(super::is_external_input_mod_name(name), "expected {name} to match");
         }
         assert!(!super::is_external_input_mod_name("worldsmith.dll"));

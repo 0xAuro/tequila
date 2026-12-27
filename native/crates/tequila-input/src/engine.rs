@@ -372,6 +372,42 @@ unsafe fn has_pad(pad: Object) -> bool {
     }
 }
 
+/// The five calls in the engine's own pad update that TrueKeys turns to itself, one for each function; the other thirteen buttons' are the same.
+mod pad_calls {
+    pub(super) const BUTTON: usize = 0x7A_4339;
+    pub(super) const TRIGGERS: [usize; 2] = [0x7A_4494, 0x7A_44DD];
+    pub(super) const LEFT_STICK: usize = 0x7A_4671;
+    pub(super) const RIGHT_STICK: usize = 0x7A_4689;
+}
+
+/// Where the call (`E8`) `code` at `address` goes; `None` if it is none.
+fn called(address: usize, code: [u8; 5]) -> Option<usize> {
+    let [0xE8, distance @ ..] = code else { return None };
+    Some(address.wrapping_add(5).wrapping_add_signed(i32::from_le_bytes(distance) as isize))
+}
+
+/// `function`, or with TrueKeys whatever the engine's own call of it at `site` goes to now. Our [`update_pad`] stands in for the function those calls
+/// are in, so TrueKeys would never see a pad: neither drop what a host makes of the keys, nor press its own buttons, nor notice a controller.
+///
+/// # Safety
+/// The engine is installed, and `site` is one of [`pad_calls`]: a call of `function`.
+unsafe fn through<F: Copy>(function: Call<F>, site: usize) -> F {
+    const { assert!(size_of::<F>() == size_of::<usize>()) }
+    if crate::truekeys() {
+        // SAFETY: five bytes of the mapped program's code.
+        let code = unsafe { (at(site) as *const [u8; 5]).read_unaligned() };
+        if let Some(target) = called(at(site), code) {
+            static ITS: std::sync::Once = std::sync::Once::new();
+            if target != at(function.rva) {
+                ITS.call_once(|| tracing::info!("pads: TrueKeys gets the pad before the game"));
+            }
+            // SAFETY: a call of that function, or of what a mod put in its place, with the same signature.
+            return unsafe { std::mem::transmute_copy(&target) };
+        }
+    }
+    function.get()
+}
+
 /// A pad object reads its pad, once a frame, and has it shake.
 unsafe extern "system" fn update_pad(pad: Object) {
     // SAFETY: one of the engine's four pad objects, on the engine's thread for them; the fields and calls are those of its own function.
@@ -396,13 +432,14 @@ unsafe extern "system" fn update_pad(pad: Object) {
 
         if there {
             let read = frame::shown().pad;
+            let set_button = through(PAD_SET_BUTTON, pad_calls::BUTTON);
             for (number, button) in BUTTONS {
-                PAD_SET_BUTTON.get()(pad, number, read.buttons & button);
+                set_button(pad, number, read.buttons & button);
             }
             for (number, pull) in [read.left_trigger, read.right_trigger].into_iter().enumerate() {
                 let [rest, rest_over, end, end_over] = field::TRIGGER_PARTS[number].map(level);
                 let (rest, end) = (PAD_SETTING.get()(rest, rest_over), PAD_SETTING.get()(end, end_over));
-                PAD_SET_TRIGGER.get()(pad, number as u32, pull, rest, end);
+                through(PAD_SET_TRIGGER, pad_calls::TRIGGERS[number])(pad, number as u32, pull, rest, end);
             }
             let sticks = [read.left_x, -read.left_y, read.right_x, -read.right_y];
             pad.add(field::STICKS).cast::<[f32; 4]>().write_unaligned(sticks);
@@ -426,8 +463,8 @@ unsafe extern "system" fn update_pad(pad: Object) {
 
         if pad.add(field::THERE).read() == 1 {
             word(field::BUTTONS).write(word(field::PRESSED).read());
-            PAD_SET_LEFT_STICK.get()(pad, level(field::STICKS), level(field::STICKS + 4));
-            PAD_SET_RIGHT_STICK.get()(pad, level(field::STICKS + 8), level(field::STICKS + 12));
+            through(PAD_SET_LEFT_STICK, pad_calls::LEFT_STICK)(pad, level(field::STICKS), level(field::STICKS + 4));
+            through(PAD_SET_RIGHT_STICK, pad_calls::RIGHT_STICK)(pad, level(field::STICKS + 8), level(field::STICKS + 12));
         } else {
             let functions = pad.cast::<usize>().read();
             let rest = *((functions + field::REST) as *const usize);

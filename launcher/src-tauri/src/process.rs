@@ -563,6 +563,19 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
+
+/// TrueKeys reads the mouse itself, and Windows sends its raw movements to one place of a
+/// program only: with TrueKeys in the game folder the engine's own raw-mouse thread stays off.
+/// A value the player gave the variable (`user_value`) is kept. (As in VODKA's launcher.)
+fn apply_truekeys_compat(child: &mut Command, kind: Kind, game_dir: &Path, user_value: Option<&std::ffi::OsStr>) -> bool {
+    if kind != Kind::Play || user_value.is_some() || larp_modman::truekeys::stand_in(game_dir).is_none() {
+        return false;
+    }
+    child.env(RAW_MOUSE_THREAD, "0");
+    true
+}
+
 // Older runtimes accept these Full and Fast spellings too. Balanced needs
 // a newer runtime and must never silently run a different preparation mode.
 fn prepare_args(mode: &str) -> &'static [&'static str] {
@@ -852,6 +865,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     // Both engines read it. On is not "1": bindings.ini and the native F1 menu keep their say.
     if !launch.keyboard_mouse {
         child.env("LARP_MNK", "0");
+    }
+    if apply_truekeys_compat(&mut child, kind, &paths.game_dir, std::env::var_os(RAW_MOUSE_THREAD).as_deref()) {
+        eprintln!("launcher: TrueKeys found in the game folder; Tequila's raw-mouse thread stays off");
     }
     if !launch.allow_tearing {
         child.env("LARP_NO_TEARING", "1");
@@ -2590,6 +2606,34 @@ mod tests {
                 assert_eq!(env_val(&cmd, "LARP_NO_LIVE_QUADS"), None, "native {kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn truekeys_in_the_game_folder_keeps_the_raw_mouse_thread_off() {
+        use larp_modman::truekeys::{LOADER, ORIGINAL};
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path();
+        let raw = |kind, user: Option<&str>| {
+            let mut child = Command::new("tequila.exe");
+            let set = apply_truekeys_compat(&mut child, kind, game, user.map(std::ffi::OsStr::new));
+            let value = child
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new("LARP_MOUSE_RAW_THREAD"))
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+            assert_eq!(set, value.is_some());
+            value
+        };
+        // A game folder as it comes: nothing is set.
+        assert_eq!(raw(Kind::Play, None), None);
+        fs::write(game.join(LOADER), b"stock").unwrap();
+        fs::write(game.join("truekeys.ini"), b"").unwrap();
+        assert_eq!(raw(Kind::Play, None), None);
+        fs::write(game.join(ORIGINAL), b"stock").unwrap();
+        assert_eq!(raw(Kind::Play, None), None);
+        fs::write(game.join(LOADER), b"truekeys stand-in").unwrap();
+        assert_eq!(raw(Kind::Play, None).as_deref(), Some("0"));
+        assert_eq!(raw(Kind::Play, Some("1")), None, "the player's own value is kept");
+        assert_eq!(raw(Kind::Shaders, None), None);
     }
 
     #[test]

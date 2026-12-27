@@ -76,6 +76,8 @@ pub const EXTERNAL_INPUT_MODS: &[&str] = &[
     "truekey.dll",
     "truekeys.asi",
     "truekey.asi",
+    "native-truekeys.dll",
+    "native_truekeys.dll",
 ];
 
 static EXTERNAL_INPUT_MOD: AtomicBool = AtomicBool::new(false);
@@ -90,6 +92,22 @@ pub fn note_external_input_mod(name: &str) {
 /// Returns `true` when an external input mod was recorded via [`note_external_input_mod`].
 fn external_input_mod() -> bool {
     EXTERNAL_INPUT_MOD.load(Ordering::Acquire)
+}
+
+static TRUEKEYS: AtomicBool = AtomicBool::new(false);
+
+/// The keyboard and the mouse are TrueKeys' (`why`: how that is known). Ours are as with `Enabled = 0` in `bindings.ini`, which its own README asks of
+/// a host: no pad made of keys, no actions, no look, no key caps. Before [`install`], and before anything here reads the bindings.
+pub fn yield_to_truekeys(why: &str) {
+    note_external_input_mod("TrueKeys");
+    if !TRUEKEYS.swap(true, Ordering::Release) {
+        tracing::info!("input: Tequila's own mouse and keyboard are off, TrueKeys has them ({why}); LARP_TRUEKEYS=0 gives them back");
+    }
+}
+
+/// Whether [`yield_to_truekeys`] was said.
+pub fn truekeys() -> bool {
+    TRUEKEYS.load(Ordering::Acquire)
 }
 
 /// The one build of the game that this is made for (BLAKE3).
@@ -357,9 +375,24 @@ mod tests {
 
     #[test]
     fn external_input_mod_list_matches_supported_names() {
-        for name in ["native_input.dll", "truekeys.dll", "truekey.dll", "truekeys.asi", "truekey.asi"] {
+        for name in ["native_input.dll", "truekeys.dll", "truekey.dll", "truekeys.asi", "truekey.asi", "native-truekeys.dll", "native_truekeys.dll"] {
             assert!(EXTERNAL_INPUT_MODS.contains(&name), "missing {name}");
         }
+    }
+
+    /// TrueKeys has the keyboard and the mouse: ours are as with `Enabled = 0`, and nothing is written for them.
+    #[test]
+    fn truekeys_turns_ours_off() {
+        let ini = std::env::temp_dir().join(format!("tequila-truekeys-{}.ini", std::process::id()));
+        if !alone(concat!(module_path!(), "::truekeys_turns_ours_off"), &[("LARP_MNK", &"1"), ("LARP_MNK_BINDINGS", &ini)]) {
+            assert!(!ini.exists());
+            return;
+        }
+        assert!(!truekeys() && !external_input_mod());
+        yield_to_truekeys("a test");
+        assert!(truekeys() && external_input_mod());
+        assert!(!mnk::enabled() && !mnk::refused());
+        assert!(mnk::aim_settings().is_none() && mnk::vehicle_settings().is_none() && mnk::native_action_settings().is_none());
     }
 
     #[test]

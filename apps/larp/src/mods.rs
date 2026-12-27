@@ -57,6 +57,8 @@ const EARLY_PROXIES: &[&str] = &[
     "truekey.dll",
     "truekeys.asi",
     "truekey.asi",
+    "native-truekeys.dll",
+    "native_truekeys.dll",
 ];
 
 /// What happened to one mod file during loading.
@@ -925,6 +927,8 @@ mod tests {
                 "m/truekey.dll".into(),
                 "m/truekeys.asi".into(),
                 "m/TrueKey.ASI".into(),
+                "m/Native-TrueKeys.dll".into(),
+                "m/native_truekeys.dll".into(),
                 "m/other.dll".into(),
             ],
         )];
@@ -932,9 +936,11 @@ mod tests {
         assert_eq!(
             early,
             vec![
+                PathBuf::from("m/Native-TrueKeys.dll"),
                 PathBuf::from("m/TrueKey.ASI"),
                 PathBuf::from("m/TrueKeys.dll"),
                 PathBuf::from("m/native_input.dll"),
+                PathBuf::from("m/native_truekeys.dll"),
                 PathBuf::from("m/truekey.dll"),
                 PathBuf::from("m/truekeys.asi"),
             ]
