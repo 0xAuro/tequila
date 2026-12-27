@@ -72,6 +72,25 @@ const CASTS: [(u32, u32); 1] = [(42, 67)];
 /// Formats some cards do not both render to and let shaders write, and what stands in.
 const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
 
+/// The first frames, in which the game makes what it has for good.
+const REST_START: u64 = 600;
+/// A large target nothing used for so many frames is given back ([`Textures::rest`]), and so often that is looked for.
+const REST_IDLE: u64 = 300;
+const REST_LOOK: u64 = 30;
+
+/// `LARP_PC_RENDER_IDLE_TARGETS=0`: large targets nobody uses keep their memory.
+fn asked_to_rest(said: Option<&str>) -> bool {
+    said.is_none_or(|v| v.trim() != "0")
+}
+
+/// The size the engine draws its interface in, and the map with it. (Others as large stay: it fills one of 4096x4096 once and reads it from then on.)
+const INTERFACE: (u64, u32) = (3840, 2160);
+
+/// Whether a texture made in frame `frame` may be given back when it is idle.
+fn may_rest(title: &Shape, in_place: bool, frame: u64) -> bool {
+    frame >= REST_START && (title.width, title.height) == INTERFACE && title.depth <= 1 && title.mips <= 1 && title.drawn() && !in_place
+}
+
 /// The clear describes a concrete view of the allocation, including on a typeless retry.
 fn clear_format(used: u32, flags: u32, casts: &[DXGI_FORMAT]) -> Option<DXGI_FORMAT> {
     let format = if flags & DEPTH != 0 {
@@ -317,6 +336,12 @@ pub(crate) struct Tex {
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    /// A window has shown it: it stays for good.
+    pub(crate) presented: AtomicBool,
+    /// It may be given back when it is idle ([`may_rest`]).
+    pub(crate) rests: bool,
+    /// The last frame something used it.
+    used: AtomicU64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1083,6 +1108,12 @@ pub(crate) struct Textures {
     /// The frame in which it did not come to that. (Held by whoever makes room.)
     in_vain: Mutex<Option<u64>>,
     frame: AtomicU64,
+    /// Not turned off ([`asked_to_rest`]).
+    pub(crate) rest_targets: bool,
+    /// Those that may be given back when idle, by their objects.
+    resting: Mutex<Vec<(usize, Weak<Tex>)>>,
+    /// Is told the objects whose textures were given back so.
+    rested: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the objects of textures just made.
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
@@ -1103,6 +1134,9 @@ pub(crate) struct Counts {
     pub(crate) again: AtomicU64,
     pub(crate) failed: AtomicU64,
     pub(crate) released: AtomicU64,
+    /// Given back because they were idle, and their bytes.
+    pub(crate) rested: AtomicU64,
+    pub(crate) rested_bytes: AtomicU64,
     /// Depth textures that got twins, those of them that got them again, and those that got none for want of memory.
     pub(crate) twins: AtomicU64,
     twins_again: AtomicU64,
@@ -1191,6 +1225,9 @@ impl Textures {
             room: OnceLock::new(),
             in_vain: Mutex::default(),
             frame: AtomicU64::new(0),
+            rest_targets: asked_to_rest(std::env::var("LARP_PC_RENDER_IDLE_TARGETS").ok().as_deref()),
+            resting: Mutex::default(),
+            rested: OnceLock::new(),
             born: OnceLock::new(),
             left: OnceLock::new(),
             thrift: Thrift { lazy: on("LARP_PC_LAZY_DEPTH_TWINS"), evict: on("LARP_PC_IDLE_TEX_EVICT") },
@@ -1201,9 +1238,21 @@ impl Textures {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn with_rest_targets(device: &ID3D12Device, rest_targets: bool) -> Result<Textures, String> {
+        let mut textures = Self::with_async_drop(device, false)?;
+        textures.rest_targets = rest_targets;
+        Ok(textures)
+    }
+
     /// Who is told the object of each texture that is made, on the thread that needed it. (Once.)
     pub(crate) fn on_birth(&self, tell: Box<dyn Fn(usize) + Send + Sync>) {
         let _ = self.born.set(tell);
+    }
+
+    /// Who is told the object of each texture that is given back because it was idle. (Once.)
+    pub(crate) fn on_rest(&self, tell: Box<dyn Fn(usize) + Send + Sync>) {
+        let _ = self.rested.set(tell);
     }
 
     /// Who is told the object of a depth texture when what shaders write in its place came or went, on the thread that did it. (Once.)
@@ -1338,7 +1387,22 @@ impl Textures {
         self.counts.bytes.fetch_add(own_bytes, Relaxed);
         let id = self.next.fetch_add(1, Relaxed);
         super::listing::made(id, title.width, title.height, format);
-        let tex = Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, beside, own_bytes, in_place: None, laid: 0 };
+        let tex = Tex {
+            resource,
+            id,
+            title: Shape { mips, ..title },
+            format: used,
+            casts,
+            flags,
+            planes,
+            beside,
+            own_bytes,
+            in_place: None,
+            laid: 0,
+            presented: AtomicBool::new(false),
+            rests: false,
+            used: AtomicU64::new(0),
+        };
         self.name(&tex, std::iter::once(&tex.resource));
         if let Some(twins) = tex.twins() {
             self.name(&tex, twins.all());
@@ -1604,7 +1668,9 @@ impl Textures {
     /// The texture of the title's object at `object`, if something was done with it already. (One of another object that had the address
     /// before goes.)
     pub(crate) fn fitting(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
-        self.check_fit(object, words, self.get(object)?)
+        // (Writing a view of it is no use of it.)
+        let t = self.live.read().unwrap_or_else(|e| e.into_inner()).by_object.get(&object).cloned()?;
+        self.check_fit(object, words, t)
     }
 
     /// A view that already looked up this object can check the very same Arc.
@@ -1627,6 +1693,8 @@ impl Textures {
         {
             let live = self.live.read().unwrap_or_else(|e| e.into_inner());
             if let Some(t) = live.by_object.get(&object).filter(|t| t.fits(&shape)) {
+                // (Marked under the lock, so that [`Self::rest`] sees it.)
+                self.used(t);
                 return Some(t.clone());
             }
         }
@@ -1645,6 +1713,9 @@ impl Textures {
         match made {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
+                let now = self.frame.load(Relaxed);
+                t.rests = self.rest_targets && may_rest(&t.title, t.in_place.is_some(), now);
+                t.used = AtomicU64::new(now);
                 let t = Arc::new(t);
                 #[cfg(test)]
                 tests::MEANWHILE.take().into_iter().for_each(|f| f());
@@ -1652,6 +1723,7 @@ impl Textures {
                 let before = match published {
                     Published::Already(first) => {
                         // (Nobody has seen this one.)
+                        self.used(&first);
                         self.counts.given_up.fetch_add(t.bytes(), Relaxed);
                         return Some(first);
                     }
@@ -1662,6 +1734,9 @@ impl Textures {
                 if let Some(before) = before {
                     self.counts.again.fetch_add(1, Relaxed);
                     self.retire(before);
+                }
+                if t.rests {
+                    self.resting.lock().unwrap_or_else(|e| e.into_inner()).push((object, Arc::downgrade(&t)));
                 }
                 if let Some(tell) = self.born.get() {
                     tell(object);
@@ -1985,7 +2060,62 @@ impl Textures {
     /// The texture of an object, if it has one.
     #[inline]
     pub(crate) fn get(&self, object: usize) -> Option<Arc<Tex>> {
-        self.live.read().unwrap_or_else(|e| e.into_inner()).by_object.get(&object).cloned()
+        self.live.read().unwrap_or_else(|e| e.into_inner()).by_object.get(&object).inspect(|t| self.used(t)).cloned()
+    }
+
+    /// Something uses it in this frame.
+    #[inline]
+    pub(crate) fn used(&self, t: &Tex) {
+        let now = self.frame.load(Relaxed);
+        // (Written only when it changes: many threads ask for the same ones.)
+        if t.used.load(Relaxed) != now {
+            t.used.store(now, Relaxed);
+        }
+    }
+
+    /// Whether the object's texture is still the one with this number. (No use of it.)
+    pub(crate) fn still(&self, object: usize, id: u32) -> bool {
+        self.live.read().unwrap_or_else(|e| e.into_inner()).by_object.get(&object).is_some_and(|t| t.id == id)
+    }
+
+    /// Gives back the large targets nothing has used for [`REST_IDLE`] frames. Their objects stay the engine's, and [`Self::of`] makes them anew.
+    fn rest(&self, now: u64) {
+        let idle = |t: &Tex| t.used.load(Relaxed) + REST_IDLE <= now;
+        let mut due = Vec::new();
+        self.resting.lock().unwrap_or_else(|e| e.into_inner()).retain(|(object, t)| {
+            let Some(t) = t.upgrade() else { return false };
+            if t.presented.load(Relaxed) {
+                return false;
+            }
+            if !idle(&t) {
+                return true;
+            }
+            let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+            if !live.by_object.get(object).is_some_and(|o| o.id == t.id) {
+                return false;
+            }
+            // (Somebody may have asked for it just now.)
+            if !idle(&t) {
+                return true;
+            }
+            let Some(t) = live.remove(*object, t.id, self.opt2) else { return false };
+            due.push((*object, t));
+            false
+        });
+        if due.is_empty() {
+            return;
+        }
+        let (count, bytes) = (due.len() as u64, due.iter().map(|(_, t)| t.bytes()).sum::<u64>());
+        self.counts.rested.fetch_add(count, Relaxed);
+        self.counts.rested_bytes.fetch_add(bytes, Relaxed);
+        for (object, t) in due {
+            // (The views let go of it first, then it waits for its frames.)
+            if let Some(tell) = self.rested.get() {
+                tell(object);
+            }
+            self.retire(t);
+        }
+        tracing::info!("PC renderer: {count} large targets nothing used for {REST_IDLE} frames are given back, {} MiB", bytes >> 20);
     }
 
     /// Checking identity or existence does not need a temporary strong owner.
@@ -2066,6 +2196,9 @@ impl Textures {
             drops.hand(Release::Twins(idle));
         }
         self.trim(now, limit::pressure());
+        if now % REST_LOOK == 0 {
+            self.rest(now);
+        }
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take
@@ -2130,12 +2263,14 @@ impl Textures {
         let held: Vec<_> = self.held.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|h| h.tex.upgrade()).collect();
         let held_bytes: u64 = held.iter().map(|t| t.bytes()).sum();
         format!(
-            "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB; {} given back as idle with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address; in each of the last {} frames {:.1} with {:.2} MiB, and {:.1} \
              with {:.2} MiB left out); live flags (overlap): {targets} targets, {depth} depth, {unordered} UAV; {twins} extra planes, {in_place} in place; {} MiB retired, {} allocation queries reused{ahead}; \
              twins: {have} of {may} depth ones shaders may write have theirs, twins_mib {} ({} made again, {} refused; {} evicted with {} MiB, {} MiB of them on their way); \
              {} given up are held yet with {} MiB, {} places emptied of such",
             bytes >> 20,
+            c.rested.load(Relaxed),
+            c.rested_bytes.load(Relaxed) >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
             c.released.load(Relaxed),
@@ -3364,6 +3499,22 @@ mod tests {
         assert!(all.to_write(1, &a));
         (0..FRAMES).for_each(|_| all.frame());
         says(&format!("twins_mib {mib} (1 made again, 0 refused; 1 evicted with {mib} MiB, 0 MiB of them on their way)"));
+    }
+
+    #[test]
+    fn only_large_targets_of_a_running_game_may_be_given_back() {
+        let shape = |width, height, depth, flags| Shape::of(&words(3, width, height, depth, 1, 28, 1, flags));
+        let large = shape(3840, 2160, 1, TARGET);
+        for flags in [TARGET, DEPTH, UNORDERED] {
+            assert!(may_rest(&shape(3840, 2160, 1, flags), false, REST_START));
+        }
+        assert!(!may_rest(&large, false, REST_START - 1), "made while the game started");
+        assert!(!may_rest(&large, true, REST_START), "in place");
+        for other in [shape(3839, 2160, 1, TARGET), shape(3840, 2159, 1, TARGET), shape(4096, 4096, 1, TARGET), shape(3840, 2160, 2, TARGET), shape(3840, 2160, 1, 0)] {
+            assert!(!may_rest(&other, false, REST_START), "{other:?}");
+        }
+        assert!(asked_to_rest(None) && asked_to_rest(Some("1")) && asked_to_rest(Some("")));
+        assert!(!asked_to_rest(Some("0")) && !asked_to_rest(Some(" 0 ")));
     }
 
     fn cases_first() -> [u32; 14] {
