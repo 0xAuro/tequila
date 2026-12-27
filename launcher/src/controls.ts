@@ -96,6 +96,9 @@ export const nativeNotes: Record<string, string> = {
   rr_mode: noNativeEffect,
 }
 
+/** Options only the native engine reads: greyed out while the classic one is chosen. */
+export const nativeOnlyFields: string[] = ['steadyLight']
+
 export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'engine',
@@ -337,6 +340,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'vsync',
     label: 'VSync',
     description: 'Locks presents to your display refresh (sync interval 1) to eliminate screen tearing, including with DLSS Frame Generation when supported by your driver.',
+    control: 'toggle',
+  },
+  {
+    key: 'steadyLight',
+    label: 'Steady Indirect Light',
+    description: 'Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).',
     control: 'toggle',
   },
   {
@@ -600,6 +609,7 @@ export const graphicsTabFields: string[] = [
   'vsync',
   'frame_rate',
   'texture_detail',
+  'steadyLight',
   'gamma',
   'perfOverlay',
   'hidePipelineBanner',

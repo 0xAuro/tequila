@@ -630,4 +630,7 @@ export default {
   "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is.": "HDR10 (BT.2020 PQ) con un ajuste perceptual de la escena: altas luces suavizadas, tonos conservados y contraste de las sombras protegido sin negros empastados. La interfaz no cambia.",
   "HDR10": "HDR10",
   "RenoDX HDR": "RenoDX HDR",
+  "Steady Indirect Light": "Luz indirecta estable",
+  "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "Mantiene estable la luz reflejada por paredes y suelos, para que las manchas suaves no parpadeen con DLSS o al girar la cámara. Desactívalo si la luz o la sombra deja estelas detrás de los vehículos (se aplica en el próximo inicio).",
+  "Only with the native engine.": "Solo con el motor nativo.",
 } satisfies Record<string, string>

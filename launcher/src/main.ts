@@ -28,6 +28,7 @@ import {
   keybindGroups,
   launchFields,
   nativeNotes,
+  nativeOnlyFields,
   pathFields,
   postfxFields,
   worldFields,
@@ -402,6 +403,7 @@ type DimState = { disabled: boolean; offHint?: string }
 function getFieldDimState(key: string): DimState {
   // (First: with the native engine nothing else brings such a row to life.)
   if (config.launch.engine === 'native' && nativeNotes[key]) return { disabled: true, offHint: nativeNotes[key] }
+  if (config.launch.engine !== 'native' && nativeOnlyFields.includes(key)) return { disabled: true, offHint: 'Only with the native engine.' }
 
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')

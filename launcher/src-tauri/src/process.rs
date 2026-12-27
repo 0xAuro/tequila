@@ -530,6 +530,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
+    "LARP_STEADY_INDIRECT_LIGHT",
     "LARP_SHADOW_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
@@ -855,6 +856,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     // Set both ways: the engine's weather fix is on when the variable is unset,
     // so turning it off in the launcher must reach the engine as `0`.
     child.env("LARP_WEATHER_FIX", if launch.weather_fix { "1" } else { "0" });
+    // For the native version alone: the classic one would take a variable it does not know for another set of pipelines.
+    if native::chosen(config) {
+        child.env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" });
+    }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
     if !launch.ds_triggers {
@@ -2459,6 +2464,39 @@ mod tests {
         assert_eq!(weather(&config).as_deref(), Some("1"));
         config.launch.weather_fix = false;
         assert_eq!(weather(&config).as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn steady_light_is_told_to_the_native_version_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let told = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            let light = std::ffi::OsStr::new("LARP_STEADY_INDIRECT_LIGHT");
+            child.get_envs().find(|(key, _)| *key == light).and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+
+        config.launch.engine = "classic".into();
+        assert_eq!(told(&config), None);
+        config.launch.engine = "native".into();
+        config.launch.steady_light = true;
+        assert_eq!(told(&config).as_deref(), Some("1"));
+        config.launch.steady_light = false;
+        assert_eq!(told(&config).as_deref(), Some("0"));
+        assert!(is_managed_larp_env("LARP_STEADY_INDIRECT_LIGHT"));
     }
 
     #[test]
