@@ -67,8 +67,7 @@ export interface LaunchOptions {
   dsLightbar: string
   xboxLed: string
   dsHaptics: boolean
-  dsSpeaker: boolean
-  dsPoliceRadio: boolean
+  dsSpeaker: 'off' | 'police' | 'all'
   dsPs5Feel: string
   dsHapticsGainDb: number | null
   dsSpeakerGainDb: number | null

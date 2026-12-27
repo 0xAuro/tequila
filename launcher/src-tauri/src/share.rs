@@ -208,7 +208,10 @@ pub fn import(base: &Path, path: &Path, data_dir: &Path, config: Config) -> Resu
     let mut backup = serde_json::to_vec_pretty(&config)?;
     backup.push(b'\n');
     settings::atomic_write(&base.join("launcher-config-before-import.json"), &backup)?;
-    let values = settings::save_with_backup(data_dir, &changes)?;
+    let mut values = settings::save_with_backup(data_dir, &changes)?;
+    if settings::take_over_rr_force(data_dir, &mut next.launch)? {
+        values = settings::load(data_dir)?;
+    }
     next.save(base)?;
     Ok(Imported {
         config: next,

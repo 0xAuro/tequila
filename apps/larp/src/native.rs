@@ -787,13 +787,31 @@ fn runs(program: &Path) -> bool {
     std::fs::OpenOptions::new().write(true).open(program).is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
+/// The classic version's switch for its own translations. In the environment of a player's Windows it reached the maker of the pack too, which then
+/// left out our own versions of programs without a word, and with them a form Max Ray Tracing cannot do without.
+const CLASSICS_SWITCH: &str = "LARP_PROMOTE_BINDINGS";
+
+/// The pack is made, and named, as if that were not set. (So one that was made with it is made again.)
+fn without_classics_switch() -> bool {
+    let set = std::env::var_os(CLASSICS_SWITCH).is_some();
+    if set {
+        // SAFETY: only this thread runs yet that reads or writes the environment.
+        unsafe { std::env::remove_var(CLASSICS_SWITCH) };
+    }
+    set
+}
+
 /// What a start has done in a process of its own (`tequila native-...`, not for players): its exit code. `None`: this process is something else.
 pub(crate) fn helper() -> Option<i32> {
     let mut given = std::env::args_os().skip(1);
     let what = given.next()?;
     let what = what.to_str().filter(|what| what.starts_with("native-"))?.to_owned();
     let given: Vec<PathBuf> = given.map(PathBuf::from).collect();
+    let dropped = matches!(&*what, "native-by" | "native-make") && without_classics_switch();
     larp_core::logging::init();
+    if dropped {
+        tracing::info!("{CLASSICS_SWITCH} is for the classic version: the native version's shaders are made without it");
+    }
     let came = match (&*what, &given[..]) {
         ("native-card", []) => {
             println!("{}", preflight::look());
