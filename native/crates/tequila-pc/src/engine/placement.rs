@@ -507,6 +507,18 @@ mod tests {
     }
 
     #[test]
+    fn the_newer_intels_go_where_their_kind_does() {
+        // 13900K and 14900K: eight fast with two each, sixteen slower.
+        let at = placed(&[cores(1, 0, 8, 2), cores(0, 16, 16, 1)], &[(36, 0xFFFF_FFFF)]);
+        assert_eq!(at, Placement { bound: Some(0xFFFF), behind: Some(0xFFFF_0000), slower: true, ..Default::default() });
+        // Core Ultra with eight fast of one each and sixteen slower: eight are too few to hold everybody, so those that draw had better be there.
+        // (Windows numbers the two kinds in turns.)
+        let mixed: Vec<_> = (0..24).map(|n| (u8::from(matches!(n, 0 | 1 | 10..=13 | 22 | 23)), 1 << n)).collect();
+        let at = placed(&[mixed], &[(36, 0xFF_FFFF)]);
+        assert_eq!(at, Placement { recording: Some(0xC0_3C03), behind: Some(0x3F_C3FC), slower: true, ..Default::default() });
+    }
+
+    #[test]
     fn slow_ones_away_from_the_cache_take_nothing() {
         // Six fast, eight slower beside them, two far off.
         let at = placed(&[cores(2, 0, 6, 2), cores(1, 12, 8, 1), cores(0, 20, 2, 1)], &[(24, 0xF_FFFF)]);
