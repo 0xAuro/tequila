@@ -286,6 +286,50 @@ fn a_burst_of_builds_is_what_was_asked_for_every_frame() {
     s.d.quiet();
 }
 
+/// The lists a frame's builds are described in serve the next frame, with and without `LARP_PC_STRUCTURES_OPT2`, and rays hit the same.
+#[test]
+fn staging_is_reused_from_frame_to_frame() {
+    use crate::render::recorder::structures::Opt2;
+    for (opt2, name) in [(true, "rays-reuse"), (false, "rays-reuse-off")] {
+        let Some(mut s) = Scene::new(name) else { return };
+        s.d.rec.spare.opt2 = Opt2(opt2);
+        // Of one geometry, of 20, and of 40, which is more than was ever kept. The first of each is the nearest.
+        const COUNTS: [usize; 3] = [1, 20, 40];
+        let place = |i: usize| HIGH + 0x1000 + 48 * i as u64;
+        let mut all = Vec::new();
+        for count in COUNTS {
+            let of: Vec<_> = (0..count).map(|i| s.geometry([0, 6], [0, 3], 0, 0, place(i), 12)).collect();
+            all.push(s.record(ALLOW_UPDATE | 4, &of, 0));
+        }
+        let (records, to): (Vec<usize>, Vec<u64>) = all.into_iter().unzip();
+        let mut before = None;
+        for frame in 0..5u32 {
+            let z = 3.0 + frame as f32;
+            for i in 0..COUNTS[2] {
+                s.d.write(place(i), &corners(0.0, z + i as f32).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+            }
+            // SAFETY: records of the test's.
+            unsafe { s.d.rec.build(&records, &to, &[u8::from(frame != 0); 3]) };
+            // One that has no memory is refused, and is in nobody's way.
+            // SAFETY: as above.
+            unsafe { s.d.rec.build(&records[..1], &[HIGH], &[0]) };
+            s.top(&[(0.0, 1, to[0]), (2.0, 2, to[1]), (4.0, 3, to[2])]);
+            assert_eq!(s.hits()[..4], [hit(10000, z, 1, 0.0), hit(20000, z, 20, 0.0), hit(30000, z, 40, 0.0), MISS]);
+            s.d.rec.end();
+            let now = s.d.rec.spare.kept();
+            if frame > 1 && opt2 {
+                assert_eq!(before.as_ref(), Some(&now), "no list is new, and the driver is not asked again but for the 40");
+            }
+            assert_eq!(now.1.len(), if opt2 { 3 } else { 2 });
+            before = Some(now);
+        }
+        assert_eq!(s.d.r.rays.counts.updated.load(Relaxed), 4 * 3);
+        s.d.r.whys.lock().unwrap().retain(|why, _| !why.contains("without memory of ours"));
+        s.d.rec.segment();
+        s.d.quiet();
+    }
+}
+
 #[test]
 fn rays_hit_what_the_engine_described() {
     rays_hit_what_was_described("rays");

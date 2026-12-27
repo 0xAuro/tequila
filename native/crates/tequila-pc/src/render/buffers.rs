@@ -116,11 +116,16 @@ impl Registry {
         &self.shards[hash & (self.shards.len() - 1)]
     }
 
+    fn drain_into(&self, address: u64, len: u64, gone: &mut Vec<(usize, Record)>) {
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).drain(address, len, gone);
+        }
+    }
+
+    #[cfg(test)]
     fn drain(&self, address: u64, len: u64) -> Vec<(usize, Record)> {
         let mut gone = Vec::new();
-        for shard in &self.shards {
-            shard.lock().unwrap_or_else(|e| e.into_inner()).drain(address, len, &mut gone);
-        }
+        self.drain_into(address, len, &mut gone);
         gone
     }
 }
@@ -188,6 +193,11 @@ struct ShadowIndex {
     writable: Writable,
     // Includes reservations waiting for a second unlock. No full-table sum on a miss.
     bytes: u64,
+    /// Live shadows by power of two of their length, and the most bytes one of them can have by that. The last class has no bound.
+    classes: [u32; 32],
+    longest: u64,
+    /// Scratch for [`Shadows::remove_overlaps`]: at most an address for each shadow there may be.
+    gone: Vec<u64>,
 }
 
 /// Number of live UAVs covering the bytes from each boundary to the next.
@@ -219,15 +229,43 @@ impl Writable {
 }
 
 impl ShadowIndex {
+    fn insert(&mut self, address: u64, len: u64, entry: Arc<Entry>) {
+        self.remove(address);
+        self.by_address.insert(address, (len, entry));
+        self.bytes += len;
+        self.classes[Self::class(len)] += 1;
+        self.longest = self.longest.max(Self::most(Self::class(len)));
+    }
+
     fn remove(&mut self, address: u64) {
         if let Some((len, _)) = self.by_address.remove(&address) {
             self.bytes -= len;
+            let class = Self::class(len);
+            self.classes[class] -= 1;
+            if self.classes[class] == 0 {
+                self.longest = self.classes.iter().rposition(|&n| n != 0).map_or(0, Self::most);
+            }
         }
     }
+
+    fn class(len: u64) -> usize {
+        (len.max(1).ilog2() as usize).min(31)
+    }
+
+    fn most(class: usize) -> u64 {
+        if class == 31 { u64::MAX } else { (2 << class) - 1 }
+    }
+}
+
+/// `LARP_PC_BUFFERS_OPT2=0` looks for overlaps as far back as the longest shadow allowed, and makes new lists for what goes.
+fn buffers_opt2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_BUFFERS_OPT2"))
 }
 
 pub(super) struct Shadows {
     limits: Limits,
+    opt2: bool,
     // The initial empty registry is common during loading. No write lock for unrelated ranges.
     populated: AtomicBool,
     has_writable: AtomicBool,
@@ -242,7 +280,7 @@ impl Shadows {
     }
 
     fn new(limits: Limits) -> Self {
-        Self { limits, populated: AtomicBool::new(false), has_writable: AtomicBool::new(false), index: RwLock::default(), invalidated: AtomicU64::new(0) }
+        Self { limits, opt2: buffers_opt2(), populated: AtomicBool::new(false), has_writable: AtomicBool::new(false), index: RwLock::default(), invalidated: AtomicU64::new(0) }
     }
 
     fn entry(&self, address: u64, len: u64) -> Option<Arc<Entry>> {
@@ -269,14 +307,16 @@ impl Shadows {
             return None;
         }
         let entry = Arc::default();
-        index.by_address.insert(address, (len, Arc::clone(&entry)));
-        index.bytes += len;
+        index.insert(address, len, Arc::clone(&entry));
         self.populated.store(true, Release);
         Some(entry)
     }
 
-    fn candidates(&self, address: u64, len: u64) -> std::ops::Range<u64> {
-        address.saturating_sub(self.limits.max - 1)..address.saturating_add(len.max(1))
+    /// Where a shadow that overlaps these bytes can begin. Every partial unlock, release and recorded GPU write asks, so go back no
+    /// further than the longest shadow there is now, instead of passing by all that begin in the 16 MiB before.
+    fn candidates(&self, index: &ShadowIndex, address: u64, len: u64) -> std::ops::Range<u64> {
+        let longest = if self.opt2 { index.longest.clamp(1, self.limits.max) } else { self.limits.max };
+        address.saturating_sub(longest - 1)..address.saturating_add(len.max(1))
     }
 
     pub(super) fn guarded(&self, address: u64, len: u64) -> bool {
@@ -302,7 +342,7 @@ impl Shadows {
             return;
         }
         let index = self.index.read().unwrap_or_else(|e| e.into_inner());
-        for (&at, (n, entry)) in index.by_address.range(self.candidates(address, len)) {
+        for (&at, (n, entry)) in index.by_address.range(self.candidates(&index, address, len)) {
             if at.saturating_add(*n) > address {
                 entry.stamp.fetch_add(1, Release);
             }
@@ -313,9 +353,12 @@ impl Shadows {
         if !self.populated.load(Acquire) {
             return 0;
         }
-        let range = self.candidates(address, len);
         let overlaps = |base: u64, n: u64| base.saturating_add(n) > address;
-        if !self.index.read().unwrap_or_else(|e| e.into_inner()).by_address.range(range).any(|(&at, (n, _))| overlaps(at, *n)) {
+        let any = {
+            let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+            index.by_address.range(self.candidates(&index, address, len)).any(|(&at, (n, _))| overlaps(at, *n))
+        };
+        if !any {
             return 0;
         }
         let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
@@ -323,11 +366,15 @@ impl Shadows {
     }
 
     fn remove_overlaps(&self, index: &mut ShadowIndex, address: u64, len: u64) -> usize {
-        let gone: Vec<_> = index.by_address.range(self.candidates(address, len))
-            .filter_map(|(&at, (n, _))| (at.saturating_add(*n) > address).then_some(at)).collect();
+        let mut gone = std::mem::take(&mut index.gone);
+        gone.extend(index.by_address.range(self.candidates(index, address, len))
+            .filter_map(|(&at, (n, _))| (at.saturating_add(*n) > address).then_some(at)));
         let count = gone.len();
-        for base in gone {
+        for base in gone.drain(..) {
             index.remove(base);
+        }
+        if self.opt2 {
+            index.gone = gone;
         }
         self.populated.store(!index.by_address.is_empty(), Release);
         if count != 0 {
@@ -507,6 +554,9 @@ pub(crate) struct Buffers {
     in_place: bool,
     arena_parts: bool,
     lean_counts: bool,
+    opt2: bool,
+    /// Lent to one [`Self::streamed_out`] at a time. Another meanwhile makes its own.
+    streamed: Mutex<Vec<(usize, Record)>>,
     profile: Option<Box<Profile>>,
     /// Is told of the view record a buffer of constants was made with (the device wrote it, not the function that says so for the others).
     constants: Box<dyn Fn(usize) + Send + Sync>,
@@ -689,6 +739,8 @@ impl Buffers {
             in_place: says("LARP_PC_BUFFER_IN_PLACE"),
             arena_parts: says("LARP_PC_BUFFER_ARENA_PARTS"),
             lean_counts: says("LARP_PC_BUFFER_COUNTERS"),
+            opt2: buffers_opt2(),
+            streamed: Mutex::default(),
             profile: super::screen::on("LARP_PC_BUFFER_PROFILE").then(Box::default),
             constants,
             moved,
@@ -1163,11 +1215,21 @@ impl Buffers {
 
     /// Streamed memory goes back: the buffers that lie in it are gone, whatever becomes of their objects.
     pub(crate) fn streamed_out(&self, address: u64, len: u64) {
+        /// Objects the list keeps room for.
+        const KEPT: usize = 4096;
         self.invalidate(address, len);
         self.counts.stream_ranges.fetch_add(1, Relaxed);
         let mut held = 0;
-        for (object, record) in self.books.drain(address, len) {
+        let lent = || self.streamed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = if self.opt2 { std::mem::take(&mut *lent()) } else { Vec::new() };
+        self.books.drain_into(address, len, &mut gone);
+        // (Without a lock: see retire.)
+        for (object, record) in gone.drain(..) {
             held += u64::from(self.retire(object, Some(record)));
+        }
+        if self.opt2 && (1..=KEPT).contains(&gone.capacity()) {
+            // A list somebody else gave back meanwhile goes after the lock does.
+            let _other = std::mem::replace(&mut *lent(), gone);
         }
         self.counts.streamed_out.fetch_add(held, Relaxed);
     }
@@ -1506,6 +1568,191 @@ mod tests {
         });
         assert_eq!(failed, Err("failed span".into()));
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn dirty_ranges_merge_when_they_touch_and_stay_apart_when_they_do_not() {
+        const B: usize = CHUNK;
+        type Ranges<'a> = &'a [(usize, usize)];
+        // Bytes written, and the uploads they come to.
+        let cases: [(&str, Ranges, Ranges); 9] = [
+            ("nothing", &[], &[]),
+            ("empty ranges", &[(0, 0), (B, 0), (3 * PAGE, 0)], &[]),
+            ("one byte", &[(B + 7, 1)], &[(B, B)]),
+            ("adjacent", &[(0, B), (B, B)], &[(0, 2 * B)]),
+            ("adjacent across a page", &[(PAGE - B, B), (PAGE, B)], &[(PAGE - B, 2 * B)]),
+            ("overlapping", &[(B, 2 * B), (2 * B, 2 * B)], &[(B, 3 * B)]),
+            ("the same twice", &[(B, B), (B, B)], &[(B, B)]),
+            ("disjoint", &[(0, B), (2 * B, B)], &[(0, B), (2 * B, B)]),
+            ("all", &[(0, 3 * PAGE + 19)], &[(0, 3 * PAGE + 19)]),
+        ];
+        type Upload = fn(&[u8], &mut [u8], &mut Vec<(usize, usize)>);
+        fn sent(runs: &mut Vec<(usize, usize)>) -> impl FnMut(usize, &[u8]) -> Result<(), String> {
+            |at, bytes| {
+                runs.push((at, bytes.len()));
+                Ok(())
+            }
+        }
+        let mut ways: Vec<Upload> = vec![
+            |src, dst, runs| upload_dirty(src, dst, sent(runs)).unwrap(),
+            |src, dst, runs| upload_pages(src, dst, |a, b, _| update_scalar(a, b), sent(runs)).unwrap(),
+        ];
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked just above.
+            ways.push(|src, dst, runs| unsafe { upload_avx2::<true>(src, dst, sent(runs)) }.unwrap());
+            ways.push(|src, dst, runs| unsafe { upload_avx2::<false>(src, dst, sent(runs)) }.unwrap());
+        }
+        for (name, written, want) in cases {
+            for (way, upload) in ways.iter().enumerate() {
+                let mut source = vec![0u8; 3 * PAGE + 19];
+                let mut shadow = source.clone();
+                written.iter().for_each(|&(at, len)| source[at..at + len].fill(1));
+                let mut runs = Vec::new();
+                upload(&source, &mut shadow, &mut runs);
+                assert_eq!(runs, want, "{name}, way {way}");
+                assert_eq!(source, shadow);
+                upload(&source, &mut shadow, &mut runs);
+                assert_eq!(runs.len(), want.len(), "{name}, way {way}: nothing is sent twice");
+            }
+        }
+        for upload in ways {
+            upload(&[], &mut [], &mut Vec::new());
+        }
+    }
+
+    /// Both ways of looking for overlaps find those that a look at every shadow finds.
+    #[test]
+    fn overlapping_shadows_are_the_same_ones_with_and_without_the_short_search() {
+        let both = [true, false].map(|opt2| Shadows { opt2, ..Shadows::new(Limits::WIDE) });
+        let mut random = 0x1234_5678_9abc_def1u64;
+        let mut next = |below: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % below
+        };
+        let mut all: BTreeMap<u64, (u64, [u64; 2])> = BTreeMap::new();
+        let stamps = |s: &Shadows| s.index.read().unwrap().by_address.iter().map(|(&at, (n, e))| (at, *n, e.stamp.load(Relaxed))).collect::<Vec<_>>();
+        for step in 0..6000 {
+            // Seldom a long one: it has to be found from its last byte, and forgotten when it goes.
+            let len = if next(40) == 0 { SHADOW_MAX - next(3) * 4096 } else { SHADOW_MIN << next(5) | next(2) * 16 };
+            let at = 0x1_0000_0000 + next(1 << 14) * 4096;
+            match next(4) {
+                0 | 1 => {
+                    let made = both.each_ref().map(|s| s.entry(at, len).is_some());
+                    assert_eq!(made[0], made[1]);
+                    if made[0] && all.get(&at).is_none_or(|&(n, _)| n != len) {
+                        all.insert(at, (len, [0; 2]));
+                    } else if !made[0] && all.get(&at).is_some_and(|&(n, _)| n != len) {
+                        all.remove(&at); // (Its place was given up before there turned out to be no room.)
+                    }
+                }
+                what => {
+                    // At, just before and just behind the edges of one there is, or anywhere. Also no bytes at all, which count as one.
+                    let (from, bytes) = match all.iter().nth(next(all.len().max(1) as u64) as usize) {
+                        Some((&a, &(n, _))) if next(4) != 0 => [(a, 0), (a - 1, 1), (a + n - 1, 1), (a + n, 1), (a - 1, 2), (a, n)][next(6) as usize],
+                        _ => (at, next(1 << 16)),
+                    };
+                    let meets = |a: u64, n: u64| a < from + bytes.max(1) && a + n > from;
+                    if what == 2 {
+                        both.iter().for_each(|s| s.changed(from, bytes));
+                        if bytes != 0 {
+                            all.iter_mut().filter(|(a, (n, _))| meets(**a, *n)).for_each(|(_, (_, stamp))| stamp[0] += 1);
+                        }
+                    } else {
+                        let before = all.len();
+                        all.retain(|&a, &mut (n, _)| !meets(a, n));
+                        assert_eq!(both.each_ref().map(|s| s.invalidate(from, bytes)), [before - all.len(); 2]);
+                    }
+                }
+            }
+            if step % 16 == 0 {
+                let want: Vec<_> = all.iter().map(|(&at, &(n, stamp))| (at, n, stamp[0])).collect();
+                assert_eq!(stamps(&both[0]), want, "step {step}");
+                assert_eq!(stamps(&both[1]), want, "step {step}");
+                let index = both[0].index.read().unwrap();
+                let longest = all.values().map(|&(n, _)| n).max().unwrap_or(0);
+                assert!(index.longest >= longest && index.longest <= 2 * longest, "{} for {longest}", index.longest);
+                assert_eq!(index.bytes, all.values().map(|v| v.0).sum::<u64>());
+            }
+        }
+        both.iter().for_each(|s| assert_eq!(s.invalidate(0, u64::MAX), all.len()));
+        let [kept, dropped] = both.each_ref().map(|s| s.index.read().unwrap().gone.capacity());
+        assert!((1..=2 * MAX_SHADOWS).contains(&kept) && dropped == 0);
+        let index = both[0].index.read().unwrap();
+        assert!(index.longest == 0 && index.classes == [0; 32]);
+    }
+
+    /// A full table of small shadows, as a frame's inputs make one. Time is never a pass condition.
+    #[test]
+    fn overlap_search_in_a_full_table() {
+        for opt2 in [false, true] {
+            let shadows = Shadows { opt2, ..Shadows::new(Limits::WIDE) };
+            for i in 0..MAX_SHADOWS as u64 {
+                shadows.entry(0x1_0000_0000 + i * 2 * SHADOW_MIN, SHADOW_MIN).unwrap();
+            }
+            let index = shadows.index.read().unwrap();
+            let end = 0x1_0000_0000 + 2 * SHADOW_MIN * MAX_SHADOWS as u64;
+            let looked = index.by_address.range(shadows.candidates(&index, end, 16)).count();
+            drop(index);
+            assert_eq!(looked, if opt2 { 0 } else { MAX_SHADOWS });
+            const TIMES: u32 = 2000;
+            let began = Instant::now();
+            for _ in 0..TIMES {
+                assert_eq!(shadows.invalidate(std::hint::black_box(end), 16), 0);
+            }
+            println!("overlap search, {MAX_SHADOWS} shadows, opt2 {opt2}: {:?} each", began.elapsed() / TIMES);
+        }
+    }
+
+    #[test]
+    fn streaming_reuses_its_list_and_the_card_keeps_the_last_bytes() {
+        let Some(gpu) = checked_gpu() else { return };
+        for (round, opt2) in [true, false].into_iter().enumerate() {
+            let mut space = Space::new(&gpu.device).unwrap();
+            space.shadows = Some(Shadows { opt2, ..Shadows::new(Limits::WIDE) });
+            let space = Arc::new(space);
+            let mut buffers = Buffers::new(space.clone(), Box::new(|_| {}), Box::new(|_, _| {}));
+            buffers.opt2 = opt2;
+            const EACH: usize = 2 * PAGE;
+            const MANY: usize = 24;
+            let from = memory(0x9_5200_0000 + round * 0x100_0000, 4 * GRANULE as usize);
+            let objects: Vec<_> = (0..MANY).map(|i| object(from + i * EACH, EACH as u32, 1, 1, 0)).collect();
+            let ids: Vec<_> = objects.iter().map(|o| o.as_ptr() as usize).collect();
+            let mut lists = Vec::new();
+            for frame in 0..3u8 {
+                // SAFETY: live objects and locks on this test's memory, here and below.
+                ids.iter().for_each(|&id| unsafe { buffers.created(id) });
+                let mut expected = vec![0u8; MANY * EACH];
+                for turn in 0..4u8 {
+                    for (i, &id) in ids.iter().enumerate() {
+                        // Adjacent blocks of neighbours; one run in each.
+                        let at = i * EACH + usize::from(turn) * CHUNK;
+                        expected[at..at + 2 * CHUNK].fill(frame * 16 + turn + 1);
+                        // SAFETY: as above.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(expected[i * EACH..].as_ptr(), (from + i * EACH) as *mut u8, EACH);
+                            buffers.unlocked(lock(from + i * EACH, id, [0, 0], 2).as_ptr() as usize);
+                        }
+                    }
+                }
+                let (window, place) = space.place(from as u64).unwrap();
+                assert_eq!(gpu.read_buffer(window, place, (MANY * EACH) as u64), expected);
+                buffers.streamed_out(from as u64, (MANY * EACH) as u64);
+                buffers.streamed_out(from as u64, (MANY * EACH) as u64);
+                assert_eq!(buffers.counts.streamed_out.load(Relaxed), (usize::from(frame) + 1) as u64 * MANY as u64);
+                assert!(!buffers.has_shadows());
+                let list = buffers.streamed.lock().unwrap();
+                assert!(list.is_empty());
+                lists.push((list.capacity(), list.as_ptr()));
+            }
+            // Two clean blocks turn into one run of two: 512 bytes, for turns 2 and 3 of each frame.
+            assert_eq!(buffers.counts.skipped.load(Relaxed), 3 * 2 * (MANY * (EACH - 2 * CHUNK)) as u64);
+            assert!(lists.iter().all(|&l| l == lists[0]) && (lists[0].0 >= MANY) == opt2, "{lists:?}");
+            assert!(buffers.whys.lock().unwrap().is_empty());
+            assert_eq!(gpu.complaints(), Vec::<String>::new());
+        }
     }
 
     #[test]

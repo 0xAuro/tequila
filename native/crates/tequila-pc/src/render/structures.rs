@@ -22,7 +22,21 @@ fn structures_opt() -> bool {
 // Inputs::sum is already available for update eligibility, but omits instance count, stride
 // and box count. Use it only to choose a slot. Compare the complete ordered shape on hits.
 const SIZE_SLOTS: usize = 256;
+/// Shapes a slot remembers, the last one asked for first. With one each, two of a few hundred structures that are brought up to date every
+/// frame often come to the same slot, and the driver is asked for both every time.
+const SIZE_WAYS: usize = 4;
 const MAX_GEOMETRIES: usize = 32;
+
+/// `LARP_PC_STRUCTURES_OPT2=0`: a shape for each slot, and lists of descriptions and builds are kept only if they are short.
+#[derive(Clone, Copy)]
+pub(super) struct Opt2(pub(super) bool);
+
+impl Default for Opt2 {
+    fn default() -> Opt2 {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Opt2(*ON.get_or_init(|| super::super::dlss_inputs::says("LARP_PC_STRUCTURES_OPT2")))
+    }
+}
 
 #[derive(Default)]
 struct Prebuild {
@@ -43,22 +57,36 @@ fn shape(g: &Geometry) -> [u64; 5] {
 }
 
 #[derive(Default)]
-struct SizeCache(Vec<Prebuild>);
+struct SizeCache {
+    slots: Vec<Prebuild>,
+    #[cfg(test)]
+    asked: usize,
+}
 
 impl SizeCache {
-    fn get(&mut self, of: &Inputs, geometry: &[Geometry], sum: u64, ask: impl FnOnce() -> [u64; 3]) -> [u64; 3] {
+    fn get(&mut self, opt2: Opt2, of: &Inputs, geometry: &[Geometry], sum: u64, ask: impl FnOnce() -> [u64; 3]) -> [u64; 3] {
         if geometry.len() > MAX_GEOMETRIES {
             return ask();
         }
-        if self.0.is_empty() {
-            self.0.resize_with(SIZE_SLOTS, Prebuild::default);
+        let ways = if opt2.0 { SIZE_WAYS } else { 1 };
+        if self.slots.len() != SIZE_SLOTS * ways {
+            self.slots.resize_with(SIZE_SLOTS * ways, Prebuild::default);
         }
-        let slot = &mut self.0[(sum as usize ^ of.count as usize) % SIZE_SLOTS];
+        let first = (sum as usize ^ of.count as usize) % SIZE_SLOTS * ways;
+        let slot = &mut self.slots[first..first + ways];
         let key = (of.kind, of.wanted(), of.count);
-        if slot.key == Some(key) && slot.shapes.iter().copied().eq(geometry.iter().map(shape)) {
-            return slot.sizes;
+        if let Some(i) = slot.iter().position(|s| s.key == Some(key) && s.shapes.iter().copied().eq(geometry.iter().map(shape))) {
+            slot[..=i].rotate_right(1);
+            return slot[0].sizes;
+        }
+        #[cfg(test)]
+        {
+            self.asked += 1;
         }
         let sizes = ask();
+        // The one that was not asked for the longest makes room, and lends its list.
+        slot.rotate_right(1);
+        let slot = &mut slot[0];
         slot.shapes.clear();
         slot.shapes.extend(geometry.iter().map(shape));
         slot.key = Some(key);
@@ -267,14 +295,25 @@ pub(super) struct Build {
 /// storage per recorder so an unusually large streaming job does not set a permanent peak.
 #[derive(Default)]
 pub(super) struct Spare {
+    pub(super) opt2: Opt2,
     sizes: SizeCache,
     corners: std::sync::OnceLock<Option<ID3D12PipelineState>>,
     descriptions: Vec<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>>,
+    /// The same by the power of two they have room for, so that a long list neither grows out of a short one nor goes to a short one's build.
+    shelves: [Vec<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>>; SHELVES],
+    /// Descriptions all lists on the shelves have room for.
+    shelved: usize,
     groups: Vec<Vec<Build>>,
     jobs: Vec<Job>,
     /// Where the builds go that are prepared or wait, and are not recorded yet.
     targets: Map<u64, ()>,
 }
+
+/// Lists for up to 1024 descriptions are kept...
+const SHELVES: usize = 11;
+/// ...and for so many in all, which is what 1024 lists of [`MAX_GEOMETRIES`] took before. The same for builds: 64 lists of 256.
+const SHELVED: usize = 1024 * MAX_GEOMETRIES;
+const GROUPED: usize = 64 * 256;
 
 impl Spare {
     fn jobs(&mut self) -> Vec<Job> {
@@ -289,6 +328,14 @@ impl Spare {
     }
 
     fn descriptions(&mut self, count: usize) -> Vec<D3D12_RAYTRACING_GEOMETRY_DESC> {
+        if self.opt2.0 && (1..=1 << (SHELVES - 1)).contains(&count) {
+            let size = count.next_power_of_two();
+            let shelf = size.ilog2() as usize;
+            // (One twice as long serves, too.)
+            let Some(v) = self.shelves[shelf..(shelf + 2).min(SHELVES)].iter_mut().find_map(Vec::pop) else { return Vec::with_capacity(size) };
+            self.shelved -= v.capacity();
+            return v;
+        }
         if count == 0 || count > MAX_GEOMETRIES {
             return Vec::with_capacity(count);
         }
@@ -299,6 +346,15 @@ impl Spare {
 
     fn clear(&mut self, group: &mut Vec<Build>) {
         for mut build in group.drain(..) {
+            if self.opt2.0 {
+                let room = build.geometries.capacity();
+                if (1..1 << SHELVES).contains(&room) && self.shelved + room <= SHELVED {
+                    build.geometries.clear();
+                    self.shelved += room;
+                    self.shelves[room.ilog2() as usize].push(build.geometries);
+                }
+                continue;
+            }
             if self.descriptions.len() < 1024 && (1..=MAX_GEOMETRIES).contains(&build.geometries.capacity()) {
                 build.geometries.clear();
                 self.descriptions.push(build.geometries);
@@ -309,10 +365,23 @@ impl Spare {
     fn reclaim(&mut self, groups: &mut Vec<Vec<Build>>) {
         for mut group in groups.drain(..) {
             self.clear(&mut group);
-            if self.groups.len() < 64 && group.capacity() <= 256 {
+            let keep = if self.opt2.0 {
+                group.capacity() != 0 && self.groups.iter().map(Vec::capacity).sum::<usize>() + group.capacity() <= GROUPED
+            } else {
+                group.capacity() <= 256
+            };
+            if self.groups.len() < 64 && keep {
                 self.groups.push(group);
             }
         }
+    }
+
+    /// Times the driver was asked for sizes, and where the lists of descriptions lie that wait for the next builds.
+    #[cfg(test)]
+    pub(super) fn kept(&self) -> (usize, Vec<usize>) {
+        let mut lists: Vec<_> = self.shelves.iter().flatten().chain(&self.descriptions).map(|v| v.as_ptr() as usize).collect();
+        lists.sort_unstable();
+        (self.sizes.asked, lists)
     }
 }
 
@@ -333,6 +402,41 @@ fn completed_builds_lend_empty_storage_without_changing_deferred_descriptors() {
     let reused = spare.descriptions(1);
     assert!(reused.is_empty());
     assert_eq!(first, reused.as_ptr());
+}
+
+#[test]
+fn descriptions_are_kept_by_size_and_never_beyond_the_bound() {
+    let build = |geometries| Build { to: 0, of: Inputs::of_nothing(), again: false, instances: 0, geometries, notes: 0, size: None };
+    for opt2 in [true, false] {
+        let mut spare = Spare { opt2: Opt2(opt2), ..Default::default() };
+        // As many as they need, in an order that made short lists grow: the second time nothing is allocated.
+        let counts = [1, 20, 25, 3, 32, 33, 200, 1000, 0];
+        let mut lists = Vec::new();
+        for turn in 0..3 {
+            let mut group: Vec<_> = counts.iter().map(|&n| build(spare.descriptions(n))).collect();
+            assert!(group.iter().zip(counts).all(|(b, n)| b.geometries.is_empty() && b.geometries.capacity() >= n));
+            group.iter_mut().zip(counts).for_each(|(b, n)| b.geometries.resize_with(n, Default::default));
+            spare.clear(&mut group);
+            let now = spare.kept().1;
+            assert_eq!(now.len() == counts.len() - 1, opt2, "{}", now.len());
+            if opt2 && turn != 0 {
+                assert_eq!(now, lists);
+            }
+            lists = now;
+        }
+        // Too long a one is nobody's.
+        let mut group = vec![build(spare.descriptions(5000))];
+        spare.clear(&mut group);
+        assert_eq!(spare.kept().1, lists);
+        let mut group: Vec<_> = (0..100).map(|_| build(Vec::with_capacity(1024))).collect();
+        spare.clear(&mut group);
+        assert!(spare.shelved <= SHELVED);
+        assert_eq!(spare.shelved, spare.shelves.iter().flatten().map(Vec::capacity).sum::<usize>());
+        // Lists of builds: a long one is kept, too, but not any number of them.
+        let mut groups: Vec<Vec<Build>> = (0..40).map(|_| Vec::with_capacity(1000)).collect();
+        spare.reclaim(&mut groups);
+        assert_eq!(spare.groups.len(), if opt2 { GROUPED / 1000 } else { 0 });
+    }
 }
 
 /// An address on the card as our programs take one: on 16 bytes, and what is left of it.
@@ -596,19 +700,30 @@ impl Recorder {
 
     /// Adds a job to those that can run beside each other. What is in the way of it runs first.
     unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job) -> Result<(), String> {
+        let mut geometries = std::mem::take(&mut batch.geometry);
+        // SAFETY: the caller's.
+        let done = unsafe { self.prepare_of(batch, job, &mut geometries) };
+        // (A job that cannot be done lends its list to the next one, too.)
+        if rays::cpu_opt() && (done.is_ok() || self.spare.opt2.0) {
+            batch.geometry = geometries;
+        }
+        done
+    }
+
+    unsafe fn prepare_of(&mut self, batch: &mut Batch, job: &Job, geometries: &mut Vec<Geometry>) -> Result<(), String> {
         let r = self.shared();
         let all = &r.rays;
         let (room, before) = all.at(job.to).ok_or("a structure without memory of ours")?;
         let top = job.of.kind == TOP;
         let reuse = rays::cpu_opt();
-        let mut geometries = std::mem::take(&mut batch.geometry);
         // SAFETY: the caller's: geometry the engine has described.
-        unsafe { job.of.geometries_into(&mut geometries) };
-        let sum = job.of.sum(&geometries);
+        unsafe { job.of.geometries_into(geometries) };
+        let geometries = &geometries[..];
+        let sum = job.of.sum(geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
         // (Asked now: what the engine was told once may have been for fewer instances.)
-        let ask = || all.sizes(&job.of, &geometries);
-        let sizes = if structures_opt() { self.spare.sizes.get(&job.of, &geometries, sum, ask) } else { ask() };
+        let ask = || all.sizes(&job.of, geometries);
+        let sizes = if structures_opt() { self.spare.sizes.get(self.spare.opt2, &job.of, geometries, sum, ask) } else { ask() };
         if !again && sizes[0] > room {
             return Err("a structure that takes more than its memory".into());
         }
@@ -621,7 +736,7 @@ impl Recorder {
         }
         batch.places.clear();
         batch.places.reserve(geometries.len());
-        for g in &geometries {
+        for g in geometries {
             let [numbers, corners] = g.bytes();
             let numbers_at = if g.counts().0 != 0 { self.on_card(g.numbers_at(), numbers) } else { 0 };
             // (What says how to read small corners lies in front of them.)
@@ -734,9 +849,7 @@ impl Recorder {
         if rays::cpu_opt2() {
             self.spare.targets.insert(job.to, ());
         }
-        if reuse {
-            batch.geometry = geometries;
-        } else {
+        if !reuse {
             batch.places = Vec::new();
         }
 
@@ -1266,7 +1379,13 @@ mod tests {
 
     #[test]
     fn prebuild_checks_all_shapes_even_when_the_hash_collides() {
-        let mut cache = SizeCache::default();
+        struct Rolled(SizeCache);
+        impl Rolled {
+            fn get(&mut self, of: &Inputs, geometry: &[Geometry], sum: u64, ask: impl FnOnce() -> [u64; 3]) -> [u64; 3] {
+                self.0.get(Opt2(false), of, geometry, sum, ask)
+            }
+        }
+        let mut cache = Rolled(SizeCache::default());
         let mut of = Inputs::new(1, ALLOW_UPDATE, 2, 0);
         let a = Geometry([0, 0, 57 | 6 << 32, 12 | 8 << 32, 16, 32, 12]);
         let b = Geometry([1, 12, 256, 24, 0, 0, 0]);
@@ -1292,7 +1411,48 @@ mod tests {
         for i in 5..7 {
             assert_eq!(cache.get(&of, &[a; MAX_GEOMETRIES + 1], 7, || [i; 3]), [i; 3]);
         }
-        assert_eq!(cache.0.len(), SIZE_SLOTS);
+        assert_eq!(cache.0.slots.len(), SIZE_SLOTS);
+    }
+
+    #[test]
+    fn a_slot_remembers_the_shapes_asked_for_last() {
+        let shape_of = |n: u64| Geometry([0, 0, 6 << 32, (3 * n) << 32, 0, 256, 12]);
+        let of = Inputs::new(1, ALLOW_UPDATE, 1, 0);
+        for (opt2, ways) in [(Opt2(true), SIZE_WAYS as u64), (Opt2(false), 1)] {
+            let mut cache = SizeCache::default();
+            let mut get = |n: u64| {
+                let mut asked = false;
+                let sizes = cache.get(opt2, &of, &[shape_of(n)], 7, || {
+                    asked = true;
+                    [n; 3]
+                });
+                assert_eq!(sizes, [n; 3], "never another shape's");
+                asked
+            };
+            // All of these come to one slot. As many as it has room for are asked about once.
+            assert!((1..=ways).all(&mut get));
+            assert!(!(1..=ways).chain((1..=ways).rev()).any(&mut get));
+            // One more takes the place of the one that was not wanted the longest.
+            assert!(!get(ways) && get(ways + 1) && !get(ways + 1));
+            assert_eq!(get(ways), ways == 1);
+            assert_eq!(cache.slots.len(), SIZE_SLOTS * ways as usize);
+        }
+        // Some hundred shapes a frame, in the engine's order, as [`Inputs::sum`] spreads them: how often the driver is asked from the second on.
+        let asked = [Opt2(false), Opt2(true)].map(|opt2| {
+            let mut cache = SizeCache::default();
+            for frame in 0..4 {
+                if frame == 1 {
+                    cache.asked = 0;
+                }
+                for n in 1..=300 {
+                    let g = [shape_of(n)];
+                    assert_eq!(cache.get(opt2, &of, &g, of.sum(&g), || [n; 3]), [n; 3]);
+                }
+            }
+            cache.asked
+        });
+        println!("300 shapes for 3 frames: the driver is asked {} times, and {} with {SIZE_WAYS} ways", asked[0], asked[1]);
+        assert!(asked[1] * 4 < asked[0], "{asked:?}");
     }
 
     #[test]
@@ -1310,8 +1470,8 @@ mod tests {
                 [info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes]
             };
             let sum = of.sum(gs);
-            cache.get(&of, gs, sum, query);
-            let cached = cache.get(&of, gs, sum, || panic!("expected a cache hit"));
+            cache.get(Opt2::default(), &of, gs, sum, query);
+            let cached = cache.get(Opt2::default(), &of, gs, sum, || panic!("expected a cache hit"));
             assert_eq!(cached, query(), "{of:?} {gs:?}");
             assert_ne!(cached[0], 0);
         };
