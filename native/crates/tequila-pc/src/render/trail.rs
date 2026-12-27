@@ -60,6 +60,7 @@ struct Trail {
     seen: &'static [AtomicU32],
     buffer: ID3D12Resource,
     va: u64,
+    computes: bool,
     lists: Vec<One>,
     /// What there was to tell when the card stopped.
     end: OnceLock<String>,
@@ -73,6 +74,18 @@ unsafe impl Sync for Trail {}
 impl Trail {
     fn new(device: &ID3D12Device) -> Result<Trail, String> {
         const { assert!(LISTS * 4 <= BYTES) };
+        let mut opts3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: CheckFeatureSupport fills the standard options3 struct for this device.
+        unsafe {
+            device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, std::ptr::from_mut(&mut opts3).cast(), size_of_val(&opts3) as u32)
+                .map_err(err("write-buffer-immediate support"))?;
+        }
+        let flags = opts3.WriteBufferImmediateSupportFlags;
+        if (flags & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT) == D3D12_COMMAND_LIST_SUPPORT_FLAG_NONE {
+            return Err("the card does not support WriteBufferImmediate on direct lists".into());
+        }
+        let computes = (flags & D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE) != D3D12_COMMAND_LIST_SUPPORT_FLAG_NONE;
         let device: ID3D12Device3 = device.cast().map_err(err("a device that opens memory in place"))?;
         // (Memory of the process: what the card wrote is there whatever becomes of the device.)
         // SAFETY: memory of our own, noughts, that is never given back; a buffer over the heap that is made of it.
@@ -104,7 +117,7 @@ impl Trail {
                 whats: std::array::from_fn(|_| AtomicU8::new(0)),
                 numbers: std::array::from_fn(|_| AtomicU64::new(0)),
             };
-            Ok(Trail { seen: std::slice::from_raw_parts(seen as *const AtomicU32, LISTS), buffer, va, lists: (0..LISTS).map(one).collect(), end: OnceLock::new() })
+            Ok(Trail { seen: std::slice::from_raw_parts(seen as *const AtomicU32, LISTS), buffer, va, computes, lists: (0..LISTS).map(one).collect(), end: OnceLock::new() })
         }
     }
 
@@ -118,12 +131,18 @@ impl Trail {
         let Some(one) = self.lists.get(number).filter(|_| self.end.get().is_none()) else { return };
         one.count.store(0, Relaxed);
         one.computes.store(computes, Relaxed);
+        if computes && !self.computes {
+            return;
+        }
         self.seen[number].store(0, Relaxed);
         self.write(list, number, BEGUN, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
     }
 
     fn piece(&self, list: &ID3D12GraphicsCommandList7, number: usize, what: What, which: u64) {
         let Some(one) = self.lists.get(number) else { return };
+        if !self.computes && one.computes.load(Relaxed) {
+            return;
+        }
         // (Whoever records the list is alone with it.)
         let n = one.count.load(Relaxed);
         let last = (n as usize).wrapping_sub(1) % KEPT;
@@ -140,6 +159,9 @@ impl Trail {
 
     fn ends(&self, list: &ID3D12GraphicsCommandList7, number: usize) {
         let Some(one) = self.lists.get(number) else { return };
+        if !self.computes && one.computes.load(Relaxed) {
+            return;
+        }
         self.write(list, number, OVER, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
         one.out.store(true, Release);
     }

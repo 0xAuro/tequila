@@ -636,7 +636,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if kind == Kind::Shaders && native::chosen(config) {
         child
             .env("LARP_ENGINE", &launch.engine)
-            .env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+            .env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme))
+            .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" });
         return Ok(child);
     }
     config::validate_path("shaderReplace", &paths.shader_replace)?;

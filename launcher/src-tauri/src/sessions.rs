@@ -390,7 +390,11 @@ pub fn setting_facts<'a>(settings: impl Iterator<Item = (&'a str, &'a str)>) -> 
             _ => None,
         };
         let fact = match key {
-            "ray_tracing" | "ray_reconstruction" | "hdr" => switch.map(Value::from),
+            "ray_tracing" | "hdr" => switch.map(Value::from),
+            "ray_reconstruction" => match value.as_str() {
+                "force on" => Some(Value::from(true)),
+                _ => switch.map(Value::from),
+            },
             "beer_rr" => switch.map(Value::from),
             "upscaler" => matches!(value.as_str(), "dlss" | "fsr" | "xess").then(|| json!(value)),
             "frame_generation" => match value.as_str() {

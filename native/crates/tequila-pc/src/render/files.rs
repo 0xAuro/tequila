@@ -379,9 +379,6 @@ impl Store {
             (s.since, s.bytes) = (self.times, bytes);
             self.kept.insert(s.since, name);
             self.kept_bytes += s.bytes;
-            if s.bytes == 0 {
-                self.pending.push(s.since);
-            }
         }
     }
 
@@ -1982,14 +1979,15 @@ mod pressure_tests {
         let tex = Tex::new(&card, &key, &layout, 0);
         let mut store = Store::default();
         assert!(store.enter(name, key, &tex));
+        // Released before the copy worker allocates it: dropped from the cache instead of staying at 0 bytes.
         store.leave(name, &tex);
         store.charge_pending();
-        assert_eq!((store.kept_bytes, store.pending.len()), (0, 1));
-        assert!(Arc::ptr_eq(&store.find(name, &key).unwrap(), &tex));
-        store.leave(name, &tex);
+        assert_eq!((store.kept_bytes, store.pending.len()), (0, 0));
+        assert!(store.find(name, &key).is_none());
+        // Once allocated on the card, leaving caches it with its real byte size and trim(0) evicts it safely.
+        assert!(store.enter(name, key, &tex));
         let made = tex.there().unwrap();
-        store.charge_pending();
-        store.charge_pending();
+        store.leave(name, &tex);
         assert!(tex.bytes() > 0);
         assert_eq!((store.kept_bytes, store.pending.len()), (tex.bytes(), 0));
         assert!(store.find(name, &key).is_some());
@@ -2000,7 +1998,7 @@ mod pressure_tests {
         let later = Tex::new(&card, &key, &layout, 0);
         assert!(store.enter(name, key, &later));
         store.leave(name, &later);
-        assert_eq!(store.trim(0), 1, "even a pending zero-byte entry must leave");
+        assert_eq!(store.trim(0), 0, "an unallocated texture was already removed on leave");
         store.charge_pending();
         assert!(store.pending.is_empty());
     }

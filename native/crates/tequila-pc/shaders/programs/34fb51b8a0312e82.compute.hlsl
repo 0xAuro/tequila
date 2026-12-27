@@ -171,7 +171,7 @@ float3 hold_round_copy(float3 c, float u)
     float3 v = max(c, 0.0f);
     float3 ulp = asfloat(asuint(v) & 2139095040u) * float3(0.015625f, 0.015625f, 0.03125f);
     ulp = max(ulp, float3(9.53674316e-07f, 9.53674316e-07f, 1.90734863e-06f));
-    return floor(v / ulp + u) * ulp;
+    return min(floor(v / ulp + u) * ulp, float3(65024.0f, 65024.0f, 64512.0f));
 }
 
 float3 tonemap_fwd(float3 c, float s)

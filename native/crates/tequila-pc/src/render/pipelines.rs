@@ -1095,6 +1095,8 @@ impl Shared {
         let mut makers = lock(&self.makers);
         let Some(maker) = makers.iter_mut().find(|m| !m.raised && Arc::ptr_eq(&m.of, made)) else { return };
         maker.raised = true;
+        // Refresh the stuck clock once so a slow background compile gets a fresh window after being raised.
+        let _ = made.since.try_update(Ordering::AcqRel, Ordering::Acquire, |s| (s != 0).then(clock));
         self.raised.fetch_add(1, Ordering::AcqRel);
         // SAFETY: a thread of this process, which cannot end while it is among the makers; the handle is closed here.
         unsafe {
