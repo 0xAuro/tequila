@@ -396,6 +396,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::csm_tuning::install(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     // SAFETY: the image matches the original hash and the title has not started.

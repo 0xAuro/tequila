@@ -706,6 +706,63 @@ fn a_texture_nothing_names_is_let_go_of_outside_the_books() {
     b.quiet();
 }
 
+/// The engine's workers spin while they wait. With more of them than processors, whoever needs a texture is still not kept waiting for their turns.
+#[test]
+fn who_needs_a_texture_does_not_wait_for_threads_that_spin() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+    const ALONE: &str = "TEQUILA_TEST_SPINS";
+    if std::env::var_os(ALONE).is_none() {
+        // (In a process of its own: the threads go on until it ends, as in the game, and would beside the other tests.)
+        let of_this = ["--exact", "render::files::tests::who_needs_a_texture_does_not_wait_for_threads_that_spin", "--test-threads=1", "--nocapture"];
+        let ended = std::process::Command::new(std::env::current_exe().unwrap()).args(of_this).env(ALONE, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert!(ended.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ended.stderr));
+        return;
+    }
+    let Some(b) = Bench::new() else { return };
+    // (One processor stands for all of them: the third one, or the first where there are fewer.)
+    let one = if std::thread::available_parallelism().map_or(1, |n| n.get()) > 2 { 4 } else { 1 };
+    // SAFETY: the calling thread's own.
+    let there = move || assert_ne!(unsafe { SetThreadAffinityMask(GetCurrentThread(), one) }, 0);
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 70);
+    let memory: Vec<Vec<u8>> = (0..8).map(|_| file.tiled.clone()).collect();
+    let all: Vec<u64> = memory.iter().map(|m| b.port.plain(m.as_ptr() as u64, &file.key).expect("a handle")).collect();
+    let there_all = || all.iter().all(|&handle| b.port.now(handle, None, Duration::from_secs(5)).is_some());
+    for loads in [false, true] {
+        let f = b.port.clone();
+        std::thread::spawn(move || {
+            there();
+            if loads { f.work_loads() } else { f.work() }
+        });
+    }
+    assert!(there_all());
+    let over = AtomicBool::new(false);
+    let mut took = Vec::new();
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                there();
+                while !over.load(Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        for _ in 0..100 {
+            memory.iter().for_each(|m| b.port.memory_written(m.as_ptr() as u64));
+            let began = Instant::now();
+            assert!(there_all());
+            took.push(began.elapsed());
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        over.store(true, Relaxed);
+    });
+    took.sort_unstable();
+    println!("half {:?}, 95 of 100 {:?}, the longest {:?}", took[50], took[94], took[99]);
+    // (A few may stand behind another test's work.)
+    assert!(took[94] < Duration::from_millis(20), "{took:?}");
+    b.quiet();
+}
+
 #[test]
 fn landed_pieces_are_counted_once() {
     let mut l = Landed::default();
@@ -755,4 +812,10 @@ fn kept_textures_are_capped_by_vram_tier_pressure_and_override() {
     // Unknown DXGI budget falls back to UNTOLD and honors manual override.
     assert_eq!(kept_most(None, 0, 0, 0, None), GIB);
     assert_eq!(kept_most(None, 0, 0, 0, Some("512")), 512 * MIB);
+}
+
+#[test]
+fn the_threads_of_loading_go_first_unless_it_is_refused() {
+    assert!([None, Some(""), Some("1"), Some("on")].into_iter().all(loads_go_first));
+    assert!(!["0", " Off ", "false", "NO"].into_iter().any(|v| loads_go_first(Some(v))));
 }

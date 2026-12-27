@@ -14,6 +14,7 @@ mod buffer_deadline;
 mod bvh_pool;
 mod crashguard;
 pub mod crowds;
+mod csm_tuning;
 pub mod cutscene_bars;
 pub mod draw_distance;
 pub mod effects;
@@ -163,6 +164,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         weathers::install(base)?;
     }
     cutscene_bars::install(base);
+    csm_tuning::install(crate::title::BUILD, base);
     ultra::install(base);
     hair::install(base, image::BYTES);
     // SAFETY: by contract.

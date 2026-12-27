@@ -3008,8 +3008,30 @@ fn pad_cursor_hidden(was_hidden: bool, pad: bool, keyboard: bool, free: bool) ->
     !free && !keyboard && (pad || was_hidden)
 }
 
+/// With `LARP_MNK=0` the mouse does nothing in the game: no arrow over it, except for a panel of ours (`free`) and while another program
+/// is in front.
+fn refused_cursor_hidden(refused: bool, free: bool, in_front: bool) -> bool {
+    refused && !free && in_front
+}
+
+/// The window in front is one of this program's.
+fn in_front() -> bool {
+    let mut pid = 0;
+    // SAFETY: plain Win32 queries.
+    unsafe { wm::GetWindowThreadProcessId(wm::GetForegroundWindow(), &mut pid) };
+    pid == std::process::id()
+}
+
 /// Refresh a stationary cursor on its owning window thread when the device changes.
 pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
+    if refused() {
+        static HIDDEN: AtomicBool = AtomicBool::new(false);
+        let hide = refused_cursor_hidden(true, crate::held_out() || user_unlocked(), in_front());
+        if HIDDEN.swap(hide, Relaxed) != hide {
+            refresh_cursor();
+        }
+        return;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if !*ENABLED.get_or_init(|| std::env::var("LARP_HIDE_PAD_CURSOR").is_ok_and(|s| flag(&s) == Some(true))) {
         return;
@@ -3022,6 +3044,14 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
     if hide == was {
         return;
     }
+    PAD_CURSOR_HIDDEN.store(hide, Relaxed);
+    if !refresh_cursor() {
+        PAD_CURSOR_HIDDEN.store(false, Relaxed);
+    }
+}
+
+/// Has the window's thread choose the cursor again without a movement of the mouse; false when the mouse is not over our window in front.
+fn refresh_cursor() -> bool {
     // SAFETY: only post a cursor refresh to our own foreground client area.
     unsafe {
         let hwnd = wm::GetForegroundWindow();
@@ -3029,23 +3059,16 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
         wm::GetWindowThreadProcessId(hwnd, &mut pid);
         let mut point = POINT::default();
         let mut rect = RECT::default();
-        if pid != std::process::id()
-            || wm::GetCursorPos(&mut point) == 0
-            || wm::WindowFromPoint(point) != hwnd
-            || windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) == 0
-            || wm::GetClientRect(hwnd, &mut rect) == 0
-            || point.x < 0
-            || point.y < 0
-            || point.x >= rect.right
-            || point.y >= rect.bottom
-        {
-            PAD_CURSOR_HIDDEN.store(false, Relaxed);
-            return;
-        }
-        PAD_CURSOR_HIDDEN.store(hide, Relaxed);
-        if wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize) == 0 {
-            PAD_CURSOR_HIDDEN.store(false, Relaxed);
-        }
+        pid == std::process::id()
+            && wm::GetCursorPos(&mut point) != 0
+            && wm::WindowFromPoint(point) == hwnd
+            && windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) != 0
+            && wm::GetClientRect(hwnd, &mut rect) != 0
+            && point.x >= 0
+            && point.y >= 0
+            && point.x < rect.right
+            && point.y < rect.bottom
+            && wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize) != 0
     }
 }
 
@@ -3134,6 +3157,14 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
             let hide = crate::mouselook::captured() && !user_unlocked() && !crate::held_out() && wm::GetForegroundWindow() == hwnd;
             wm::SetCursor(if hide { std::ptr::null_mut() } else { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) });
         }
+        return Some(1);
+    }
+    if message == wm::WM_SETCURSOR
+        && (lparam & 0xFFFF) as u32 == wm::HTCLIENT
+        && refused_cursor_hidden(refused(), crate::held_out() || user_unlocked(), in_front())
+    {
+        // SAFETY: a plain Win32 call on the window's thread.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
         return Some(1);
     }
     if !enabled() {
@@ -5473,6 +5504,14 @@ mod tests {
         assert!(!pad_cursor_hidden(true, false, true, false));
         assert!(!pad_cursor_hidden(true, true, false, true));
         assert!(!pad_cursor_hidden(false, false, false, false));
+    }
+
+    #[test]
+    fn a_refused_mouse_has_no_arrow_over_the_game() {
+        assert!(refused_cursor_hidden(true, false, true));
+        assert!(!refused_cursor_hidden(false, false, true), "mouse and keyboard on: the look decides");
+        assert!(!refused_cursor_hidden(true, true, true), "a panel of ours needs the arrow");
+        assert!(!refused_cursor_hidden(true, false, false), "another program is in front");
     }
 
     #[test]

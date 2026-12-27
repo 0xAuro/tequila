@@ -81,12 +81,17 @@ impl Level {
         if to == self.set {
             return;
         }
-        self.set = to;
+        let mut all = true;
         for stream in &self.streams {
             if let Err(e) = set(stream, to) {
                 // (The stream may be over already: the output is gone. The next one gets its volume when it is made.)
                 once!(info, "sound: a stream did not take its volume: {e}");
+                all = false;
             }
+        }
+        // (Otherwise it is tried again at the next look.)
+        if all {
+            self.set = to;
         }
     }
 }

@@ -750,6 +750,11 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
     })
 }
 
+/// Whether the threads that lay loaded textures out go before the engine's workers (`LARP_PC_TEX_THREADS_FIRST=0`: they do not).
+fn loads_go_first(asked: Option<&str>) -> bool {
+    !asked.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// What a texture shows with a view's words.
 fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>) -> Option<FileTexture> {
     Some(FileTexture { words: tex.view(words)?, there: tex.there()? })
@@ -1281,6 +1286,7 @@ impl Files {
 
     /// Sends textures to the card and shows them when they are there, until the process ends.
     pub(crate) fn work(&self) {
+        crate::engine::placement::waited_for();
         let mut worker = Worker::default();
         if limit::trims().burst {
             self.trim();
@@ -1341,6 +1347,9 @@ impl Files {
 
     /// Lays loaded textures and those in the title's memory out, and looks after the latter, until the process ends.
     pub(crate) fn work_loads(&self) {
+        if loads_go_first(std::env::var("LARP_PC_TEX_THREADS_FIRST").ok().as_deref()) {
+            crate::engine::placement::waited_for();
+        }
         loop {
             let load = {
                 let mut all = lock(&self.loads.0);
