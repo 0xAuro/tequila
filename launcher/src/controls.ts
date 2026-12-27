@@ -275,14 +275,13 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsSpeaker',
     label: 'DualSense Speaker',
-    description: 'Routes controller speaker audio (phone calls, UI cues, chimes) to the DualSense built-in speaker over USB or Bluetooth (when no headphones are plugged in).',
-    control: 'toggle',
-  },
-  {
-    key: 'dsPoliceRadio',
-    label: 'DualSense Police Radio',
-    description: 'Routes police dispatch radio audio through the DualSense built-in speaker over USB or Bluetooth.',
-    control: 'toggle',
+    description: 'What plays on the controller\'s own speaker, over USB or Bluetooth, while no headphones are plugged into it. Everything else plays on your main output.',
+    control: 'select',
+    choices: [
+      ['off', 'All off'],
+      ['police', 'Only police radio'],
+      ['all', 'All on (radio, phone calls, menu sounds)'],
+    ],
   },
   {
     key: 'dsPs5Feel',
@@ -651,7 +650,6 @@ export const dualsenseFields: string[] = [
   'dsHapticsGainDb',
   'dsSpeaker',
   'dsSpeakerGainDb',
-  'dsPoliceRadio',
   'dsPs5Feel',
   'dsHapticsLog',
 ]

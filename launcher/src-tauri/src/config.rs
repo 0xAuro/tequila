@@ -138,12 +138,13 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub xbox_led: String,
     pub ds_haptics: bool,
-    pub ds_speaker: bool,
+    /// What plays on the DualSense's own speaker: "off", "police" (the police radio alone) or "all".
+    #[serde(deserialize_with = "ds_speaker_choice")]
+    pub ds_speaker: String,
     /// Set once the DualSense speaker was checked against the post-0.6.0
     /// opt-in default. Missing in 0.6.0 files: checked once by [`review_ds_speaker`].
     #[serde(default)]
     pub ds_speaker_reviewed: bool,
-    pub ds_police_radio: bool,
     pub ds_ps5_feel: String,
     pub ds_haptics_gain_db: Option<i32>,
     pub ds_speaker_gain_db: Option<i32>,
@@ -265,9 +266,8 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             xbox_led: "auto".into(),
             ds_haptics: true,
-            ds_speaker: false,
+            ds_speaker: "off".into(),
             ds_speaker_reviewed: true,
-            ds_police_radio: true,
             ds_ps5_feel: "auto".into(),
             ds_haptics_gain_db: None,
             ds_speaker_gain_db: None,
@@ -999,9 +999,20 @@ fn review_console(launch: &mut LaunchOptions, vram: u64) -> bool {
 /// turn it on is kept.
 fn review_ds_speaker(launch: &mut LaunchOptions) -> bool {
     launch.ds_speaker_reviewed = true;
-    let changed = launch.ds_speaker;
-    launch.ds_speaker = false;
+    let changed = launch.ds_speaker != "off";
+    launch.ds_speaker = "off".into();
     changed
+}
+
+/// Up to 0.7.3 this was a switch, with one of its own for the police radio that did nothing while this one was off.
+fn ds_speaker_choice<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    let saved = serde_json::Value::deserialize(from)?;
+    Ok(match (saved.as_bool(), saved.as_str()) {
+        (Some(true), _) | (_, Some("all")) => "all",
+        (_, Some("police")) => "police",
+        _ => "off",
+    }
+    .into())
 }
 
 #[cfg(test)]
@@ -1299,27 +1310,43 @@ mod tests {
     #[test]
     fn ds_speaker_defaults_off_and_migrates_060_default_once() {
         let new = LaunchOptions::default();
-        assert!(!new.ds_speaker);
+        assert_eq!(new.ds_speaker, "off");
         assert!(new.ds_speaker_reviewed);
         let saved = serde_json::to_string(&Config::default()).unwrap();
-        assert!(saved.contains("\"dsSpeaker\":false"));
+        assert!(saved.contains("\"dsSpeaker\":\"off\""));
         assert!(saved.contains("\"dsSpeakerReviewed\":true"));
 
         let missing: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
-        assert!(!missing.launch.ds_speaker);
+        assert_eq!(missing.launch.ds_speaker, "off");
 
         // A 0.6.0 profile with dsSpeaker=true and no review marker turns off once.
         let mut old: Config = serde_json::from_str(r#"{"launch":{"dsSpeaker":true}}"#).unwrap();
         assert!(!old.launch.ds_speaker_reviewed);
         assert!(review_ds_speaker(&mut old.launch));
-        assert_eq!((old.launch.ds_speaker, old.launch.ds_speaker_reviewed), (false, true));
+        assert_eq!((old.launch.ds_speaker.as_str(), old.launch.ds_speaker_reviewed), ("off", true));
 
         // Enabling it later is kept across save/load.
-        old.launch.ds_speaker = true;
+        old.launch.ds_speaker = "police".into();
         let reloaded: Config =
             serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
         assert!(reloaded.launch.ds_speaker_reviewed);
-        assert!(reloaded.launch.ds_speaker);
+        assert_eq!(reloaded.launch.ds_speaker, "police");
+    }
+
+    #[test]
+    fn the_two_switches_of_the_ds_speaker_become_one_choice() {
+        for (saved, choice) in [
+            (r#"{"dsSpeaker":false,"dsPoliceRadio":true}"#, "off"),
+            (r#"{"dsSpeaker":true,"dsPoliceRadio":true}"#, "all"),
+            (r#"{"dsSpeaker":true,"dsPoliceRadio":false}"#, "all"),
+            (r#"{"dsSpeaker":"police"}"#, "police"),
+            (r#"{"dsSpeaker":"all"}"#, "all"),
+            (r#"{"dsSpeaker":"loud"}"#, "off"),
+            (r#"{"dsSpeaker":null}"#, "off"),
+        ] {
+            let config: Config = serde_json::from_str(&format!(r#"{{"launch":{saved}}}"#)).unwrap();
+            assert_eq!(config.launch.ds_speaker, choice, "{saved}");
+        }
     }
 
     #[test]
