@@ -72,6 +72,9 @@ const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
 thread_local! {
     // Actual calls on this thread, independent of other tests using the same device.
     static PRESENT_CREATIONS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    // Fail once before entering the driver so the next draw can retry normally.
+    static FAIL_NEXT_PIPELINE: std::cell::Cell<Option<Draw>> = const { std::cell::Cell::new(None) };
+    static FAIL_NEXT_UPLOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
@@ -448,7 +451,9 @@ impl State {
                 self.ends = overlap::queue(&self.device).filter(|q| self.presents.as_ref() != Some(q));
                 let queue = self.presents.as_ref().unwrap_or(&self.queue);
                 // Before a proxy takes the window. A failure here is not a reason to abandon Streamline.
-                self.pass.prewarm(&self.device, shown, &mut self.sheets)?;
+                if let Err(why) = self.pass.prewarm(&self.device, shown, &mut self.sheets) {
+                    tracing::warn!(why, "PC renderer: overlay prewarm failed; falling back to lazy init");
+                }
                 let make = |owner| Chain::new(&self.device, queue, window, size, shown, owner);
                 self.chain = Some(make_chain(hands, make, streamline::leave)?);
                 window
@@ -838,11 +843,14 @@ impl Sheet {
         self.has.as_ref().is_some_and(|p| Arc::ptr_eq(p, pane))
     }
 
-    fn write(&mut self, pane: &Arc<Pane>) {
-        assert!(pane.texels.len() <= self.texels);
+    fn write(&mut self, pane: &Arc<Pane>) -> Result<(), String> {
+        if pane.texels.len() > self.texels {
+            return Err("the panel does not fit its sheet".into());
+        }
         // SAFETY: the sheet is new or its fence has passed, and the texels fit.
         unsafe { std::ptr::copy_nonoverlapping(pane.texels.as_ptr(), self.at, pane.texels.len()) };
         self.has = Some(pane.clone());
+        Ok(())
     }
 
     /// Where the card finds `pane`; the card is through with every present up to `done`. A sheet has a panel for as long as that is shown; then
@@ -855,14 +863,14 @@ impl Sheet {
         let sheet = if let Some(s) = sheets.all.iter_mut().find(|s| s.holds(pane)) {
             s
         } else if let Some(s) = sheets.all.iter_mut().find(|s| s.until <= done && s.texels >= pane.texels.len()) {
-            s.write(pane);
+            s.write(pane)?;
             s
         } else {
             let sheet = sheets.grow(device, pane)?;
             // The shared page stays with the pass even when a larger panel comes along.
             sheets.all.retain(|s| s.offset != 0 || s.until > done);
             sheets.all.push(sheet);
-            sheets.all.last_mut().unwrap()
+            sheets.all.last_mut().ok_or("no sheet")?
         };
         sheet.until = u64::MAX;
         // SAFETY: a plain question.
@@ -873,13 +881,16 @@ impl Sheet {
         let texels = pane.texels.len();
         let (buffer, at) = Self::upload(device, 4 * texels.max(1) as u64)?;
         let mut sheet = Sheet { buffer, offset: 0, at, texels, has: None, until: 0 };
-        sheet.write(pane);
+        sheet.write(pane)?;
         Ok(sheet)
     }
 
     fn upload(device: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, *mut u32), String> {
         #[cfg(test)]
         {
+            if FAIL_NEXT_UPLOAD.replace(false) {
+                return Err("injected panel upload failure".into());
+            }
             let (psos, uploads) = PRESENT_CREATIONS.get();
             PRESENT_CREATIONS.set((psos, uploads + 1));
         }
@@ -1257,8 +1268,9 @@ impl Chain {
             through.changes();
         }
         // Generation is off and all lists using the old format have finished.
-        // Leaving targets empty on failure makes even a same-size retry run setup again.
-        pass.prewarm(device, format, sheets)?;
+        if let Err(why) = pass.prewarm(device, format, sheets) {
+            tracing::warn!(why, "PC renderer: overlay prewarm failed; falling back to lazy init");
+        }
         // SAFETY: nobody has a buffer any more.
         unsafe { self.swap.ResizeBuffers(self.count, size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;
         (self.size, self.format) = (size, format);
@@ -1375,8 +1387,11 @@ impl PanelSlots {
                 sheet.until = 0;
             }
         } else {
-            sheets.start(device)?;
             let (buffer, cpu) = Sheet::upload(device, PANEL_PAGE as u64)?;
+            sheets.start(device)?;
+            // A previous failure may have left lazy pages. The shared page must be page zero.
+            self.pages.clear();
+            sheets.all.clear();
             // SAFETY: the first SHEET_OFFSET bytes belong to the disjoint CBV slots below.
             let at = unsafe { cpu.byte_add(SHEET_OFFSET) };
             sheets.all.push(Sheet {
@@ -1390,20 +1405,22 @@ impl PanelSlots {
 
     fn slot(&self) -> (usize, usize) {
         if self.shared {
-            assert!(self.next < SHARED_PANES);
             return (0, (self.flight * SHARED_PANES + self.next) * CBV_STRIDE);
         }
         (self.next / PANES, (self.flight * PANES + self.next % PANES) * CBV_STRIDE)
     }
 
     fn put(&mut self, device: &ID3D12Device, constants: &[u32; 8]) -> Result<u64, String> {
+        if self.flight >= IN_THE_AIR || self.shared && self.next >= SHARED_PANES {
+            return Err("no panel constant slot".into());
+        }
         let (page, offset) = self.slot();
         if page == self.pages.len() {
             let (buffer, cpu) = Sheet::upload(device, PANEL_PAGE as u64)?;
             self.pages.push((buffer, cpu as usize));
         }
+        let (buffer, cpu) = self.pages.get(page).ok_or("no panel constant page")?;
         self.next += 1; // Advance only after successful allocation.
-        let (buffer, cpu) = &self.pages[page];
         // SAFETY: Air::open waited for this list. Each panel has a unique slot until the next reuse.
         unsafe {
             std::ptr::copy_nonoverlapping(constants.as_ptr(), (cpu + offset) as *mut u32, constants.len());
@@ -1440,15 +1457,25 @@ impl Pass {
         if !*ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_PANEL_PREWARM")) {
             return Ok(());
         }
-        self.pipeline(device, format, Draw::Picture)?;
-        self.pipeline(device, format, Draw::InlinePanel)?;
-        if self.pane_signature.is_some() && let Err(why) = self.pipeline(device, format, Draw::Panel) {
-            tracing::warn!("PC renderer: falling back to inline panel constants: {why}");
-            self.pane_signature = None;
+        // Keep every successful step. Missing pipelines and storage are retried by the draw that needs them.
+        let mut failed = Vec::new();
+        let mut report = |step: &'static str, why: String| {
+            tracing::warn!(step, why, format = format.0, "PC renderer: overlay prewarm step failed");
+            failed.push(step);
+        };
+        for (draw, step) in [(Draw::Picture, "picture"), (Draw::InlinePanel, "inline panel"), (Draw::Panel, "CBV panel")] {
+            if draw == Draw::Panel && self.pane_signature.is_none() {
+                continue;
+            }
+            if let Err(why) = self.pipeline(device, format, draw) {
+                report(step, why);
+            }
         }
-        self.slots.prewarm(device, sheets)?;
+        if let Err(why) = self.slots.prewarm(device, sheets) {
+            report("panel slots", why);
+        }
         self.made.retain(|((of, _), _)| *of == format);
-        Ok(())
+        if failed.is_empty() { Ok(()) } else { Err(failed.join(", ")) }
     }
 
     fn panel_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
@@ -1545,6 +1572,11 @@ impl Pass {
         if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, draw)) {
             return Ok(p.clone());
         }
+        #[cfg(test)]
+        if FAIL_NEXT_PIPELINE.get() == Some(draw) {
+            FAIL_NEXT_PIPELINE.set(None);
+            return Err("injected pipeline failure".into());
+        }
         let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
         let pane = draw != Draw::Picture;
         let signature = if draw == Draw::Panel { self.pane_signature.as_ref().ok_or("no panel signature")? } else { &self.signature };
@@ -1608,8 +1640,8 @@ impl Pass {
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
         // SAFETY: the caller's.
         unsafe {
-            if let Some((pipeline, va)) = panel {
-                list.SetGraphicsRootSignature(self.pane_signature.as_ref().unwrap());
+            if let (Some((pipeline, va)), Some(signature)) = (panel, &self.pane_signature) {
+                list.SetGraphicsRootSignature(signature);
                 list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootConstantBufferView(0, va);
             } else {

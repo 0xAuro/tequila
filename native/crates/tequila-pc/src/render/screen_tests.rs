@@ -158,6 +158,78 @@ fn a_window_gets_its_own_queue_and_loses_it() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+#[test]
+fn failed_prewarm_keeps_the_chain_and_draws_every_panel_on_creation_and_resize() {
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    if !super::super::dlss_inputs::says("LARP_PC_PANEL_PREWARM") {
+        return;
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let every = Every::default();
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(every.clone()), hidden, |_| Vec::new()).unwrap();
+    let mut s = lock(&screen.0);
+    s.apart = || false;
+    let cbv = s.pass.pane_signature.is_some();
+    let mut swap = None;
+    for (i, failed) in [Draw::Picture, Draw::InlinePanel, Draw::Panel].into_iter().enumerate() {
+        if failed == Draw::Panel && !cbv {
+            break;
+        }
+        let (size, format) = if i == 1 { ([32, 16], 87) } else { ([16, 8], 28) };
+        let object = 0x100 + i;
+        let _held = texture(&gpu, &textures, object, size, format, |_, _| 0xff00_0000);
+        let planes = [plane(&object, 0)];
+        let format = shown_as(format).unwrap();
+
+        // Fail the shared upload on creation too. A later resize can reclaim the lazy pages.
+        FAIL_NEXT_PIPELINE.set(Some(failed));
+        FAIL_NEXT_UPLOAD.set(i == 0);
+        s.over = |_| Vec::new();
+        assert!(s.show(&planes, None).unwrap());
+        assert!(FAIL_NEXT_PIPELINE.get().is_none() && !FAIL_NEXT_UPLOAD.get());
+        let chain = s.chain.as_ref().unwrap();
+        assert_eq!((chain.size, chain.format), (size, format));
+        assert_eq!(&chain.swap, swap.get_or_insert_with(|| chain.swap.clone()));
+        let has = |draw| s.pass.made.iter().any(|(key, _)| *key == (format, draw));
+        assert!(has(Draw::Picture), "the first draw retries the picture");
+        assert_eq!(has(Draw::InlinePanel), failed != Draw::InlinePanel);
+        assert_eq!(has(Draw::Panel), cbv && failed != Draw::Panel);
+        assert_eq!(s.pass.slots.shared, i != 0);
+        if i != 0 {
+            assert_eq!(s.pass.slots.pages.len(), 1);
+            assert_eq!(s.pass.slots.pages[0].0, s.sheets.all[0].buffer);
+        }
+
+        // Each draw has its own pixel. The last one needs inline constants even with CBVs enabled.
+        s.over = |_| (0..=SHARED_PANES as u32).map(|x| Arc::new(Pane { at: [x, 0], size: [1; 2], texels: vec![0xff00_ff00] })).collect();
+        let (psos, uploads) = PRESENT_CREATIONS.get();
+        assert!(s.show(&planes, None).unwrap());
+        assert!(s.whys.is_empty(), "{:?}", s.whys);
+        if i == 0 {
+            assert!(PRESENT_CREATIONS.get().1 > uploads, "the first panels allocate lazily");
+        } else {
+            assert_eq!(PRESENT_CREATIONS.get(), (psos + 1, uploads), "only the missing pipeline is created");
+        }
+        let shots = lock(&every.0);
+        assert_eq!(shots.len(), 2 * (i + 1));
+        let shot = shots.last().unwrap();
+        assert_eq!((shot.size, shot.format), (size, format));
+        for x in 0..=SHARED_PANES as u32 {
+            assert_eq!(at(shot, x, 0), 0xff00_ff00, "panel {x} on frame {}", s.shown);
+        }
+        assert_eq!(at(shot, 0, 1), 0xff00_0000);
+    }
+    let window = s.chain.as_ref().unwrap().window;
+    drop(swap);
+    drop(s);
+    drop(screen);
+    // SAFETY: this thread created the window and the chain has retired.
+    unsafe { DestroyWindow(HWND(window as _)) }.unwrap();
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
 fn shown_by(apart: fn() -> bool) {
     // Both queue variants reset and advance the same panel sequence. Own it for the whole capture.
     static CAPTURE: Mutex<()> = Mutex::new(());

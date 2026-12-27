@@ -231,7 +231,8 @@ pub(super) struct Panels {
 impl Panels {
     /// Those that are shown now, for a present, in the memory `before` has.
     fn lent(&self, mut before: Vec<Arc<Pane>>) -> Vec<Arc<Pane>> {
-        if !screen_opt2() {
+        // An empty set needs no storage, even for the first lookup of the reuse option.
+        if self.shown.is_empty() || !screen_opt2() {
             return self.shown.clone();
         }
         before.clear();
@@ -258,7 +259,7 @@ impl Panels {
                     s.until <= done && s.texels >= pane.texels.len() && !self.shown.iter().chain(&panes).any(|p| s.holds(p))
                 });
                 if let Some(s) = spare {
-                    s.write(pane);
+                    s.write(pane)?;
                 } else {
                     missing.push(pane.clone());
                 }
@@ -276,7 +277,7 @@ impl Panels {
                 Err(mpsc::TryRecvError::Empty) => return Ok(self.shown.clone()),
                 Err(mpsc::TryRecvError::Disconnected) => Err("the panel upload thread stopped".into()),
             };
-            let (panes, _) = self.pending.take().unwrap();
+            let Some((panes, _)) = self.pending.take() else { return Ok(self.shown.clone()) };
             let made = made?;
             // Keep the previous set as spares for the next repaint, as well as every live list's sheets.
             sheets.retain(|s| s.offset != 0 || s.until > done || self.shown.iter().chain(&panes).any(|p| s.holds(p)));
