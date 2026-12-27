@@ -1,6 +1,8 @@
 // 84fa3f0e36ec63f4, pixel. Five G-buffer targets behind adb3ace598f95ee2.
 // BINDS: 452d6c98eec1dfd0
 // Build the coverage-masked form with -DQUAD_MASK=1 (quad bindings 0a57d7f7de663c1c).
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 84fa3f0e36ec63f4.pixel.dxil shaders/native/84fa3f0e36ec63f4.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 84fa3f0e36ec63f4.quad-mask-pixel.dxil shaders/native/84fa3f0e36ec63f4.pixel.hlsl
 #include "words.hlsli"
 
 cbuffer Roots : register(b0, space0) { uint4 c[5]; }

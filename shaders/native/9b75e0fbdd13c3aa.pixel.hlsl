@@ -1,3 +1,6 @@
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo 9b75e0fbdd13c3aa.pixel.dxil shaders/native/9b75e0fbdd13c3aa.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -D QUAD_MASK=1 -Fo 9b75e0fbdd13c3aa.quad-mask-pixel.dxil shaders/native/9b75e0fbdd13c3aa.pixel.hlsl
+// Build step 2: restore_mad on the -dumpbin listing, then native/tools/meshes/asm.cpp (see BUILD.md).
 #ifndef QUAD_MASK
 // BINDS: c156ded8e9844d5e
 #else

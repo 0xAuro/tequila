@@ -3,6 +3,7 @@
 // or eight full-resolution 8x4 groups. Pairs always share a tile word.
 // Only the byte-centred blue noise transform uses half precision.
 // Compile with -enable-16bit-types.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -enable-16bit-types -Fo 940c2635dc1312f4.compute.dxil shaders/native/940c2635dc1312f4.compute.hlsl
 
 cbuffer UserData : register(b0, space0)
 {

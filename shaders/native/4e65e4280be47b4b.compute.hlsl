@@ -1,5 +1,6 @@
 // 4e65e4280be47b4b, compute: checkerboard depth reduction and coverage.
 // BINDS: 20c79870cda5e15e
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 4e65e4280be47b4b.compute.dxil shaders/native/4e65e4280be47b4b.compute.hlsl
 #include "words.hlsli"
 
 cbuffer Roots : register(b0, space0) { uint4 c[2]; }

@@ -3,6 +3,8 @@
 // Deferred clustered lighting for fuzz materials, form 0. The body is in
 // 612df2975f0911b8.lighting.hlsli. Build with ps_6_6, -E main, -HV 2021 and
 // -O3; -D QUAD_MASK=1 for the packed quad root layout.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 612df2975f0911b8.pixel.dxil shaders/native/612df2975f0911b8.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 612df2975f0911b8.quad-mask-pixel.dxil shaders/native/612df2975f0911b8.pixel.hlsl
 #define COAT 0
 #ifndef QUAD_MASK
 #define QUAD_MASK 0

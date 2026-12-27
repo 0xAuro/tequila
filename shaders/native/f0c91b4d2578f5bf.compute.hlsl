@@ -2,6 +2,7 @@
 // the depth texture at t4 and the typed car bit buffer at t17 in space2.
 // Keep the quad write ahead of the inactive-lane return: an inactive
 // top-left lane may still be responsible for its neighbours' mask.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -enable-16bit-types -Fo f0c91b4d2578f5bf.compute.dxil shaders/native/f0c91b4d2578f5bf.compute.hlsl
 
 cbuffer UserData : register(b0, space0)
 {

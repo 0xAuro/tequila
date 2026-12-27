@@ -1,5 +1,7 @@
 // 1702071f810bed34, pixel. Deferred shading of one class of tiles: clustered
 // sphere, spot, tube and rectangle lights, ambient light, rain and the grid lines.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 1702071f810bed34.pixel.dxil shaders/native/1702071f810bed34.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 1702071f810bed34.quad-mask-pixel.dxil shaders/native/1702071f810bed34.pixel.hlsl
 #ifndef QUAD_MASK
 // BINDS: 8ae1c9f9b46b7775
 #else

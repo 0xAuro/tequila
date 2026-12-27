@@ -1,5 +1,6 @@
 // 0c028454b58543f0, compute: clear dispatch records, merge depth and build the 16x16 tile flags.
 // BINDS: 92a48d1eeb3d5a39
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 0c028454b58543f0.compute.dxil shaders/native/0c028454b58543f0.compute.hlsl
 cbuffer Roots : register(b0, space0) { uint4 c[2]; }
 cbuffer Volumes : register(b128, space1) { uint4 volumes[4096]; }
 cbuffer Features : register(b129, space1) { uint4 features[4096]; }

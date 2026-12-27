@@ -1,5 +1,6 @@
 // adb3ace598f95ee2, mesh. Rigid geometry with a clip plane and a 10:10:10 normal.
 // BINDS: f70a7a1b8bf530f5
+// Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo adb3ace598f95ee2.mesh.dxil shaders/native/adb3ace598f95ee2.mesh.hlsl
 #define RIGID_HELPERS_ONLY
 #include "b7a81f5b96f4ca93.mesh.hlsl"
 

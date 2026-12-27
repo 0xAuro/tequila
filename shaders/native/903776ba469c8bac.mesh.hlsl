@@ -1,6 +1,8 @@
 // BINDS: 6dcbfb955968451d
 // Form 0. Numbered values follow the unmasked DXIL listing.
 // Build with -Gis and restore explicit FMad contraction as in build_gbuffer.py.
+// Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo 903776ba469c8bac.mesh.dxil shaders/native/903776ba469c8bac.mesh.hlsl
+// Build step 2: restore_mad on the -dumpbin listing, then native/tools/meshes/asm.cpp (see BUILD.md).
 #include "gbuffer_words.hlsli"
 
 cbuffer CB0 : register(b0, space0) { uint4 root[5]; };

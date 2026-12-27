@@ -1,5 +1,8 @@
 // d4f7cbbbf181e452 | ROAD_MATERIAL
 // Build standalone DXIL with build_gbuffer.py to retain form-0 arithmetic and packing.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo d4f7cbbbf181e452.pixel.dxil shaders/native/d4f7cbbbf181e452.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -D QUAD_MASK=1 -Fo d4f7cbbbf181e452.quad-mask-pixel.dxil shaders/native/d4f7cbbbf181e452.pixel.hlsl
+// Build step 2: restore_mad on the -dumpbin listing, then native/tools/meshes/asm.cpp (see BUILD.md).
 #ifndef QUAD_MASK
 // BINDS: f2ed702b30a30473
 #else

@@ -1,4 +1,6 @@
 // 9c4c292ae0e257c9, pixel. Projected decal, six G-buffer targets.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 9c4c292ae0e257c9.pixel.dxil shaders/native/9c4c292ae0e257c9.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 9c4c292ae0e257c9.quad-mask-pixel.dxil shaders/native/9c4c292ae0e257c9.pixel.hlsl
 #ifndef QUAD_MASK
 // BINDS: 5d0047155bd35ac8
 #else

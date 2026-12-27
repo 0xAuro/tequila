@@ -1,5 +1,6 @@
 // cb6adcc6da2613ff, compute: screen-space tracing for 128 rays per probe.
 // BINDS: d566036a86e08a74
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo cb6adcc6da2613ff.compute.dxil shaders/native/cb6adcc6da2613ff.compute.hlsl
 #include "words.hlsli"
 
 cbuffer Roots : register(b0, space0) { uint4 c[2]; }

@@ -1,5 +1,6 @@
 // 93cbd0fbe56c13e3, compute: luminance-weighted downsample, 14x14 outputs plus a one-texel border.
 // BINDS: 9abbfed6490d9af0
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 93cbd0fbe56c13e3.compute.dxil shaders/native/93cbd0fbe56c13e3.compute.hlsl
 cbuffer Roots : register(b0, space0) { uint4 c[2]; }
 cbuffer Params : register(b128, space1) { float4 k[4096]; }
 ByteAddressBuffer exposure : register(t128, space1);

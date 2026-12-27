@@ -2,6 +2,7 @@
 // Each lane handles one 2x2 gather in a 16x16 tile. Gather order is BL, BR, TR, TL.
 // Form 0 deliberately has no promoted views. The two root SRVs are the
 // descriptor words and the byte offsets of raw views, respectively.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -I shaders/replace -Fo 2f03a2df10503cef.compute.dxil shaders/native/2f03a2df10503cef.compute.hlsl
 #include "view_heap_layout.hlsli"
 
 #ifndef LARP_PC_2F03_WAVE_IDS

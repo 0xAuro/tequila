@@ -2,6 +2,7 @@
 // 488b12f581b37bfc. Reproject a 3x3 material mask and test history depth.
 // One 8x8 tile per group. Both waves share the same one-pixel border.
 // The two low bits of user dword 6 hold the bias of t128 in dwords.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 488b12f581b37bfc.compute.dxil shaders/native/488b12f581b37bfc.compute.hlsl
 cbuffer UserData : register(b0) { uint4 ud[2]; };
 cbuffer Parameters : register(b128, space1)
 {

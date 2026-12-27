@@ -1,6 +1,8 @@
 // 3711fdad456538a1, pixel: two textured layers, detail normals and a tinted overlay.
 // BINDS: 29de5d2dc6a5a9cc
 // Compile with -DQUAD for the masked pass (quad bindings 2b5a498b7e774c44).
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 3711fdad456538a1.pixel.dxil shaders/native/3711fdad456538a1.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD=1 -Fo 3711fdad456538a1.quad-mask-pixel.dxil shaders/native/3711fdad456538a1.pixel.hlsl
 #include "words.hlsli"
 
 cbuffer Roots : register(b0, space0) { uint4 c[5]; }

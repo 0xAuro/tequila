@@ -3,6 +3,8 @@
 // Deferred clustered lighting for coated materials, form 0. The body is in
 // 612df2975f0911b8.lighting.hlsli. Build with ps_6_6, -E main, -HV 2021 and
 // -O3; -D QUAD_MASK=1 for the packed quad root layout.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 64952657564ac80b.pixel.dxil shaders/native/64952657564ac80b.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 64952657564ac80b.quad-mask-pixel.dxil shaders/native/64952657564ac80b.pixel.hlsl
 #define COAT 1
 #ifndef QUAD_MASK
 #define QUAD_MASK 0

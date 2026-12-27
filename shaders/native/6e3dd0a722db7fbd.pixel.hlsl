@@ -1,4 +1,6 @@
 // 6e3dd0a722db7fbd, pixel. Deferred G-buffer update with quad-based texture gradients.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 6e3dd0a722db7fbd.pixel.dxil shaders/native/6e3dd0a722db7fbd.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 6e3dd0a722db7fbd.quad-mask-pixel.dxil shaders/native/6e3dd0a722db7fbd.pixel.hlsl
 #ifndef QUAD_MASK
 // BINDS: c46ed00c8333c195
 #else

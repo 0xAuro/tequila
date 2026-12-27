@@ -1,6 +1,7 @@
 // 6bb493a39685ddcc, compute. Probe ray lighting, projection and packing.
 // BINDS: f531441bff707250
 // Numbered temporaries follow the packed form-zero SSA values for comparison.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 6bb493a39685ddcc.compute.dxil shaders/native/6bb493a39685ddcc.compute.hlsl
 cbuffer Roots : register(b0) { uint4 roots[3]; }
 ByteAddressBuffer probes : register(t1, space2);
 Buffer<float4> rays : register(t3, space2);

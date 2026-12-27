@@ -3,6 +3,8 @@
 // Use -Gis and restore explicit FMad as in build_gbuffer.py. Retain the
 // unreferenced t255 between t252 and t3 in the form-0 SRV metadata.
 // Preserve the empty primitive signature when assembling the container.
+// Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo 3e6992c064c72c10.mesh.dxil shaders/native/3e6992c064c72c10.mesh.hlsl
+// Build step 2: restore_mad on the -dumpbin listing, then native/tools/meshes/asm.cpp (see BUILD.md).
 #define RIGID_HELPERS_ONLY
 #include "b7a81f5b96f4ca93.mesh.hlsl"
 ByteAddressBuffer strides : register(t255, space1);

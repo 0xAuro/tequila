@@ -1,5 +1,6 @@
 // 8f9eb68d0c6dd5cf, compute. Skin positions and tangent frames, with optional motion.
 // BINDS: 777c2c08cbe46f6c
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 8f9eb68d0c6dd5cf.compute.dxil shaders/native/8f9eb68d0c6dd5cf.compute.hlsl
 
 cbuffer User : register(b0) { uint4 userData[4]; }
 cbuffer Root : register(b128, space1) { float4 rootData[4096]; }

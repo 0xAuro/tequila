@@ -1,4 +1,6 @@
 // 6800ca4531a415e8, pixel. Average four alpha taps in the compressed range.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo 6800ca4531a415e8.pixel.dxil shaders/native/6800ca4531a415e8.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 6800ca4531a415e8.quad-mask-pixel.dxil shaders/native/6800ca4531a415e8.pixel.hlsl
 #ifndef QUAD_MASK
 // BINDS: 802c373505807087
 #else

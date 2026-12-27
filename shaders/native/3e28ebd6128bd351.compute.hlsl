@@ -1,5 +1,6 @@
 // 3e28ebd6128bd351, compute. Accumulate projected influences along packed strands.
 // BINDS: d4d08c5482fc8bc2
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 3e28ebd6128bd351.compute.dxil shaders/native/3e28ebd6128bd351.compute.hlsl
 
 cbuffer User : register(b0) { uint4 userData[3]; }
 SamplerState atlasSampler : register(s0);

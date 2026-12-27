@@ -1,5 +1,6 @@
 // bad01f53f53248e5, compute: classify a 16x16 tile, append its origin and bin four 8x8 depth ranges.
 // BINDS: 90df2d24e640da1e
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo bad01f53f53248e5.compute.dxil shaders/native/bad01f53f53248e5.compute.hlsl
 #include "words.hlsli"
 
 cbuffer Roots : register(b0, space0) { uint4 c[2]; }

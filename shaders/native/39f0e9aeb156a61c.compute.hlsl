@@ -1,6 +1,7 @@
 // 39f0e9aeb156a61c, compute. Wave32 sample selection and voxel visibility.
 // BINDS: 358419ff40c52b2e
 // Scalar indices follow form 0 for the projection, packing and retry paths.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 39f0e9aeb156a61c.compute.dxil shaders/native/39f0e9aeb156a61c.compute.hlsl
 cbuffer CB0 : register(b0, space0) { uint4 roots[2]; }
 cbuffer CB128 : register(b128, space1) { uint4 frame[4096]; }
 cbuffer CB131 : register(b131, space1) { float4 view[4096]; }

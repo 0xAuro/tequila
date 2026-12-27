@@ -1,6 +1,7 @@
 // 3b471c122be79b3e, compute. Frustum and hierarchical depth culling with atomic list append.
 // BINDS: 2b5799969c905409
 // Numbered temporaries follow the packed form-zero SSA values for comparison.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 3b471c122be79b3e.compute.dxil shaders/native/3b471c122be79b3e.compute.hlsl
 SamplerState pointSampler : register(s0);
 cbuffer Roots : register(b0) { uint4 roots[3]; }
 ByteAddressBuffer viewOffsets : register(t253, space1);

@@ -1,6 +1,8 @@
 // 15c34c906ac8b908, pixel. One volumetric spot light at half resolution: the
 // span of the view ray inside the cone, the medium at its middle, six steps of
 // in-scattering along it, and the depth bounds and depth slices for the resolve.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 15c34c906ac8b908.pixel.dxil shaders/native/15c34c906ac8b908.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 15c34c906ac8b908.quad-mask-pixel.dxil shaders/native/15c34c906ac8b908.pixel.hlsl
 #ifndef QUAD_MASK
 // BINDS: 2d59a54e2c6fd7f7
 #else

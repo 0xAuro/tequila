@@ -1,5 +1,6 @@
 // ea2eadde55090b27, mesh. Two rows of a colour palette and two normalized tangent frames.
 // BINDS: 57c21e5923ad785c
+// Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo ea2eadde55090b27.mesh.dxil shaders/native/ea2eadde55090b27.mesh.hlsl
 #define RIGID_HELPERS_ONLY
 #include "b7a81f5b96f4ca93.mesh.hlsl"
 

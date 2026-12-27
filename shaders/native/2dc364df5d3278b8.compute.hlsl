@@ -5,6 +5,7 @@
 // ud[1].z bit 31 selects paired dispatch. ud[1].w packs raw view biases.
 // Only the exact byte-centre noise transform uses native half arithmetic.
 // SH accumulation, rays, depth, normal decoding and radiance stay in FP32.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -enable-16bit-types -Fo 2dc364df5d3278b8.compute.dxil shaders/native/2dc364df5d3278b8.compute.hlsl
 
 cbuffer UserData : register(b0, space0)
 {

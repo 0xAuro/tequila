@@ -1,5 +1,6 @@
 // CS_TAA2_Resolve. Keep the 8x8 tile, single sync and Wave32 flicker votes.
 // BINDS: 9772f888c069e84f
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -enable-16bit-types -Fo df11dcd012cd7382.compute.dxil shaders/native/df11dcd012cd7382.compute.hlsl
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 cbuffer Resolve : register(b128, space1) { float4 params[12]; };

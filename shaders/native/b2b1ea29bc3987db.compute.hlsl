@@ -1,5 +1,6 @@
 // Native temporal resolve for 8x8 output tiles.
 // BINDS: fa5a6bc03b9325fb
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo b2b1ea29bc3987db.compute.dxil shaders/native/b2b1ea29bc3987db.compute.hlsl
 cbuffer UserData : register(b0) { uint4 ud[2]; };
 cbuffer Lens : register(b128, space1) { float4 lens[15]; };
 cbuffer Frame : register(b129, space1) { float4 size; uint4 flags; };

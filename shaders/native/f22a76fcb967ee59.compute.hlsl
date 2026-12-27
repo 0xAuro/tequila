@@ -177,6 +177,7 @@
 //   counter-clockwise bit v54 into the kind from the denominator's sign v52 itself.
 //   Committed: triangle pointer v33, t max v28, cap flag v51. The candidate: t v48, the
 //   kind v52, the bit v54 (0), triangle pointer v31.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo f22a76fcb967ee59.compute.dxil shaders/native/f22a76fcb967ee59.compute.hlsl
 
 // Two-query facing walk: Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later.
 #include "../replace/facing_walk.hlsli"

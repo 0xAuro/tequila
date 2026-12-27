@@ -3,6 +3,8 @@
 // Async instance update, one 32-thread wave per group. Numbered
 // values follow the form-0 listing. Preserve the packed lookup table,
 // both descriptor kinds, loop limits and all six output paths.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo 5b6eed17c131f881.compute.dxil shaders/native/5b6eed17c131f881.compute.hlsl
+// Build step 2: restore_mad on the -dumpbin listing, then native/tools/meshes/asm.cpp (see BUILD.md).
 cbuffer CB0 : register(b0, space0) { float4 root[3]; };
 SamplerState smp0 : register(s0, space0);
 ByteAddressBuffer viewKinds : register(t255, space1);

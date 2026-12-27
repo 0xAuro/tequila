@@ -6,6 +6,7 @@
 // one bundled UAV table = 58 DWORDs. No structure views or heap access.
 // cb0[1].w is the group base. cb0[2].x contains two bits per raw SRV,
 // starting at bit 0 for t128. Each unit advances the address by 4 bytes.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 982f3cccd5c04294.compute.dxil shaders/native/982f3cccd5c04294.compute.hlsl
 cbuffer User0 : register(b0, space0) { uint4 cb0[3]; };
 cbuffer User128 : register(b128, space1) { uint4 cb128[186]; };
 cbuffer User129 : register(b129, space1) { uint4 cb129[36]; };

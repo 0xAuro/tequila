@@ -3,6 +3,8 @@
 // the samplers and uses USER_ZERO to index both 64 KiB constant buffers.
 // Keep SV_Target1 declared xyzw with only xyz written, exactly as packed.
 // DXC reports the unused w component when validating this signature.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -I shaders/replace -Fo d9fcb8a4425fc59b.pixel.dxil shaders/native/d9fcb8a4425fc59b.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -I shaders/replace -Fo d9fcb8a4425fc59b.quad-mask-pixel.dxil shaders/native/d9fcb8a4425fc59b.pixel.hlsl
 #ifndef LARP_PC_D9FC_FRAME
 #define LARP_PC_D9FC_FRAME 1
 #endif

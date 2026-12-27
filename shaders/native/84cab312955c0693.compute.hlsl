@@ -1,5 +1,6 @@
 // LARP_PC_84CAB312. Two grids of luminance-weighted samples, half a texel apart.
 // A 16x16 group supplies the 1-texel apron of a 14x14 output tile.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 84cab312955c0693.compute.dxil shaders/native/84cab312955c0693.compute.hlsl
 cbuffer UserData : register(b0) { uint4 ud[2]; }
 cbuffer Filter : register(b128, space1) { float4 k[12]; }
 ByteAddressBuffer exposure : register(t128, space1);

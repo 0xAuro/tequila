@@ -1,5 +1,6 @@
 // Temporal reflection resolve. Four groups cover a 16x16 tile from the input list.
 // Group lanes are consecutive 2x2 quads. Only lane zero can append a tile.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 71883e40620a567a.compute.dxil shaders/native/71883e40620a567a.compute.hlsl
 #ifndef LARP_PC_7188_STAGING
 #define LARP_PC_7188_STAGING 1
 #endif

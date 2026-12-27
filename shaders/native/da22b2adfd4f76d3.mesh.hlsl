@@ -1,5 +1,6 @@
 // da22b2adfd4f76d3, mesh. Two tangent frames, a clip plane and distance fades.
 // BINDS: 61c30b48f019d267
+// Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo da22b2adfd4f76d3.mesh.dxil shaders/native/da22b2adfd4f76d3.mesh.hlsl
 #define RIGID_HELPERS_ONLY
 #include "b7a81f5b96f4ca93.mesh.hlsl"
 

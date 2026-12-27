@@ -1,4 +1,6 @@
 // 6578e6455aa7bedc, pixel. Deferred G-buffer update.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 6578e6455aa7bedc.pixel.dxil shaders/native/6578e6455aa7bedc.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 6578e6455aa7bedc.quad-mask-pixel.dxil shaders/native/6578e6455aa7bedc.pixel.hlsl
 #ifndef QUAD_MASK
 // BINDS: a8809bcb3b243728
 #else

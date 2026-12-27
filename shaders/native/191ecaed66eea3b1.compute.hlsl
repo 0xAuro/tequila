@@ -7,6 +7,7 @@
 // Publish both material paths in one word per warp. Only the second half
 // of the march depends on the other warp. Preserve the precise arithmetic,
 // paired shadow angles, depth signs and console tap order throughout.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -enable-16bit-types -I shaders/replace -Fo 191ecaed66eea3b1.compute.dxil shaders/native/191ecaed66eea3b1.compute.hlsl
 
 #include "view_heap_layout.hlsli"
 

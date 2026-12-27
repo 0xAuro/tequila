@@ -1,4 +1,6 @@
 // 60aa3af524b8e3d4 | Deferred lighting and packed irradiance
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 60aa3af524b8e3d4.pixel.dxil shaders/native/60aa3af524b8e3d4.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 60aa3af524b8e3d4.quad-mask-pixel.dxil shaders/native/60aa3af524b8e3d4.pixel.hlsl
 #ifndef QUAD_MASK
 // BINDS: 8ae30cb0c62db5f3
 #else

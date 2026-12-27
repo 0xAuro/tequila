@@ -3,6 +3,7 @@
 // Keep the packed program's table indices, sample positions, froxel writes,
 // finite-value guards and 4096-iteration limits. The wave shares only depth
 // maxima. Each pixel still decides independently whether to write its column.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -I shaders/replace -Fo 8bbcbda6008eaa37.compute.dxil shaders/native/8bbcbda6008eaa37.compute.hlsl
 
 #include "view_heap_layout.hlsli"
 

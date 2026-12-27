@@ -3,6 +3,8 @@
 // Compile with QUAD_MASK for the masked pass (quad bindings 06273df02bf5ba90).
 // Numbered locals correspond to the unmasked translation. Keep the explicit
 // mad chains, zero guards and rounding points on either side of each sample.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo 7bdefdfde461f6e3.pixel.dxil shaders/native/7bdefdfde461f6e3.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -D QUAD_MASK=1 -Fo 7bdefdfde461f6e3.quad-mask-pixel.dxil shaders/native/7bdefdfde461f6e3.pixel.hlsl
 cbuffer CB0 : register(b0, space0) { uint4 root[5]; }
 cbuffer CB128 : register(b128, space1) { uint4 material[4096]; }
 cbuffer CB129 : register(b129, space1) { uint4 view[4096]; }

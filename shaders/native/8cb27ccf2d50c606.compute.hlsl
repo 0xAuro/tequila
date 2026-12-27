@@ -3,6 +3,7 @@
 // Preserve both grid walks, list traversal, and moment accumulation order.
 // The first walk avoids zero-weight visibility queries. Two 32-lane waves
 // exchange the final clamp count through a single shared word.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 8cb27ccf2d50c606.compute.dxil shaders/native/8cb27ccf2d50c606.compute.hlsl
 
 cbuffer UserData : register(b0) { uint4 ud[2]; };
 cbuffer Parameters : register(b128, space1) { uint4 P[4096]; };

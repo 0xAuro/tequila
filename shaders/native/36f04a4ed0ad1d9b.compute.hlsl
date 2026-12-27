@@ -149,6 +149,7 @@
 //   triangle pointer v7, instance pointer v12. The body reads the candidate
 //   instance's +52, +60 and +48 and its triangle's +48; nothing after X reads
 //   structure memory.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 36f04a4ed0ad1d9b.compute.dxil shaders/native/36f04a4ed0ad1d9b.compute.hlsl
 
 static uint _291;
 

@@ -1,5 +1,6 @@
 // 565cc0b38920b229, compute: repack selected G-buffer pixels and apply the projected mask.
 // BINDS: f32b219eb8071872
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 565cc0b38920b229.compute.dxil shaders/native/565cc0b38920b229.compute.hlsl
 #include "words.hlsli"
 
 cbuffer Roots : register(b0, space0) { uint4 c[3]; }

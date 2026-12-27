@@ -3,6 +3,7 @@
 //
 // The other three rigid mesh programs include just the common routines above main.
 // t0 space2 supplies either the meshlet stream or the two world transforms.
+// Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo b7a81f5b96f4ca93.mesh.dxil shaders/native/b7a81f5b96f4ca93.mesh.hlsl
 #include "words.hlsli"
 cbuffer Roots : register(b0, space0) { uint4 c[5]; }
 ByteAddressBuffer tables : register(t252, space1);

@@ -1,6 +1,7 @@
 // 792314eae4f7da77, mesh. Two palette rows, four UV sets and three tangent frames.
 // BINDS: 57c21e5923ad785c
 // The translation lists t255,space1 but never creates a handle for it.
+// Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 792314eae4f7da77.mesh.dxil shaders/native/792314eae4f7da77.mesh.hlsl
 #define RIGID_HELPERS_ONLY
 #include "b7a81f5b96f4ca93.mesh.hlsl"
 

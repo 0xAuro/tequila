@@ -3,6 +3,7 @@
 // Each Wave32 covers four rows of an 8x8 quadrant. The two waves do
 // independent work, including one half-resolution write per 2x2 block.
 // mad(a, b, -0) keeps DXC from reassociating a separately rounded product.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 731a39171b568298.compute.dxil shaders/native/731a39171b568298.compute.hlsl
 
 #ifndef LARP_PC_731A_NOISE
 #define LARP_PC_731A_NOISE 1

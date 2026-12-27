@@ -1,4 +1,6 @@
 // 983a4ff5b7f5e8b6, pixel. Deferred surface resolve, in-place G-buffer updates.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 983a4ff5b7f5e8b6.pixel.dxil shaders/native/983a4ff5b7f5e8b6.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 983a4ff5b7f5e8b6.quad-mask-pixel.dxil shaders/native/983a4ff5b7f5e8b6.pixel.hlsl
 #ifndef QUAD_MASK
 // BINDS: 901e7579600f1d27
 #else

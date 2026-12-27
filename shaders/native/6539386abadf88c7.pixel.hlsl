@@ -3,6 +3,8 @@
 // The other mesh permutation has different table entries, but form 0
 // promotes them to the same registers. Compile with QUAD_MASK for .quad.
 // Early returns enclosing implicit samples are uniform within each quad.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 6539386abadf88c7.pixel.dxil shaders/native/6539386abadf88c7.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 6539386abadf88c7.quad-mask-pixel.dxil shaders/native/6539386abadf88c7.pixel.hlsl
 #pragma dxc diagnostic ignored "-Winline-asm"
 
 #include "words.hlsli"

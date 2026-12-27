@@ -1,5 +1,6 @@
 // 422b8982321f5205, compute: four successive levels of minimum depth.
 // BINDS: 1de968086fdc61b2
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 422b8982321f5205.compute.dxil shaders/native/422b8982321f5205.compute.hlsl
 cbuffer Roots : register(b0, space0) { float4 c[3]; }
 SamplerState nearest : register(s0, space0);
 Texture2D<float4> depth : register(t0, space2);

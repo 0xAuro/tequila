@@ -9,6 +9,7 @@
 // in a rounded sample offset can move a horizon tap to a different texel.
 // The octahedral Z, rotation diagonal and neighbor weights below follow
 // the RTX 4080 driver's reassociations of the translation's fast math.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 117143a278e9a631.compute.dxil shaders/native/117143a278e9a631.compute.hlsl
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 cbuffer Occlusion : register(b128, space1) { float4 ao[17]; };
 cbuffer Camera : register(b129, space1) { float4 view[11]; };

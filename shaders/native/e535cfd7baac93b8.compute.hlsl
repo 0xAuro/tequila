@@ -1,5 +1,6 @@
 // e535cfd7baac93b8, compute: dilate a mask and update the reprojected history.
 // BINDS: fb593a8f3ae485e7
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo e535cfd7baac93b8.compute.dxil shaders/native/e535cfd7baac93b8.compute.hlsl
 cbuffer Params : register(b128, space1) { float4 k[4096]; }
 SamplerState nearest : register(s0, space0);
 SamplerState flagsSampler : register(s1, space0);
