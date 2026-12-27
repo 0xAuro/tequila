@@ -22,7 +22,7 @@ How the programs are linked: fat, as every published build is, or thin, which ta
 the better part of an hour and is for trying the package only. The closing line names it.
 .PARAMETER PipelineList
 A list of the engine's pipelines for tequila.exe to carry (apps/larp/src/native/list.rs), made with
-"tequila pipeline-list <file> --carry --from <render.pipelines>". With it a player's first native session has
+"tequila pipeline-list --carry <file> <render.pipelines>". With it a player's first native session has
 them compiled before play; without it only those that need no list, and the first session stutters. It
 holds hashes of the game's programs and states, none of the programs. Defaults to TEQUILA_NATIVE_LIST.
 .PARAMETER BuildId
