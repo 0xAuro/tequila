@@ -161,6 +161,20 @@ pub enum Ours {
     ScreenshotFolder,
     /// How loud what the reverbs give is.
     SpeakerVolume,
+    /// The output the sound goes to, by its place in the list of them the program has in this run (the file names it by Windows' name for it).
+    AudioDevice,
+    /// How loud the game is, in hundredths.
+    AudioVolume,
+    /// No sound while another window is in front.
+    AudioMuteBackground,
+    /// The loudspeakers the title mixes for, by their number: 0 as many as the output has, 2, 6 (5.1) or 8 (7.1).
+    AudioSpeakers,
+    /// How much of the sounds is decoded ahead: 0 as usual, 1 less, 2 more.
+    AudioLatency,
+    /// Where the threads that decode run: 0 with those that draw, 1 there on one processor of each core, 2 anywhere.
+    AudioCores,
+    /// Those threads are under Windows' "Pro Audio".
+    AudioRealtime,
     /// Another shape for the picture of 2560x1440: 0 none, else its place among them.
     AspectRatio,
     /// The title makes so much larger a picture than the window is for, each way.
@@ -296,7 +310,11 @@ impl Ours {
             Ours::HdrBrightness => "1.00x",
             Ours::HdrPeak => "Display",
             Ours::ScreenshotFolder => "tequila",
-            Ours::SpeakerVolume => "100%",
+            Ours::SpeakerVolume | Ours::AudioVolume => "100%",
+            Ours::AudioDevice => "Windows default",
+            Ours::AudioSpeakers | Ours::AudioLatency => "auto",
+            Ours::AudioCores => "fast",
+            Ours::AudioMuteBackground | Ours::AudioRealtime => "off",
             Ours::Pace | Ours::PauseIdle | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
         }
     }
@@ -624,6 +642,46 @@ const MIP_BIASES: &[Choice] = &[
     c("0.5", 0.5),
     c("0.75", 0.75),
     c("1", 1.0),
+];
+
+/// The outputs a menu can offer, as places in a list the program fills.
+const AUDIO_DEVICES: &[Choice] = &[
+    c("#1", 1.0),
+    c("#2", 2.0),
+    c("#3", 3.0),
+    c("#4", 4.0),
+    c("#5", 5.0),
+    c("#6", 6.0),
+    c("#7", 7.0),
+    c("#8", 8.0),
+    c("#9", 9.0),
+    c("#10", 10.0),
+    c("#11", 11.0),
+    c("#12", 12.0),
+];
+/// The volume, in steps of 5.
+const VOLUMES: &[Choice] = &[
+    c("0%", 0.0),
+    c("5%", 5.0),
+    c("10%", 10.0),
+    c("15%", 15.0),
+    c("20%", 20.0),
+    c("25%", 25.0),
+    c("30%", 30.0),
+    c("35%", 35.0),
+    c("40%", 40.0),
+    c("45%", 45.0),
+    c("50%", 50.0),
+    c("55%", 55.0),
+    c("60%", 60.0),
+    c("65%", 65.0),
+    c("70%", 70.0),
+    c("75%", 75.0),
+    c("80%", 80.0),
+    c("85%", 85.0),
+    c("90%", 90.0),
+    c("95%", 95.0),
+    c("100%", 100.0),
 ];
 
 /// The F9 overlay's corner.
@@ -1829,6 +1887,62 @@ pub const SETTINGS: &[Setting] = &[
         When::Now,
         Some("LARP_DSP_GAIN"),
     ),
+    // The Sound page of COROQ 1.5.1 (rad:z4UZCHMaBaq3yLXwHoG1q5DXVQL5U, GPL-3.0-or-later).
+    ours(
+        "audio_device",
+        "Output device",
+        "Where the sound plays. If it is unplugged, the Windows default takes over. Changing it cuts the sound for about a second.",
+        Ours::AudioDevice,
+        AUDIO_DEVICES,
+        When::Now,
+        Some("LARP_AUDIO_DEVICE"),
+    ),
+    ours("audio_volume", "Volume", "How loud the game is.", Ours::AudioVolume, VOLUMES, When::Now, Some("LARP_AUDIO_VOLUME")),
+    ours(
+        "audio_mute_background",
+        "Mute in the background",
+        "Silent while another window is in front.",
+        Ours::AudioMuteBackground,
+        SWITCH,
+        When::Now,
+        Some("LARP_AUDIO_MUTE_BACKGROUND"),
+    ),
+    ours(
+        "audio_speakers",
+        "Speakers",
+        "Auto follows the output device. Changing it cuts the sound for about a second.",
+        Ours::AudioSpeakers,
+        &[c("auto", 0.0), c("stereo", 2.0), c("5.1", 6.0), c("7.1", 8.0)],
+        When::Now,
+        Some("LARP_AUDIO_SPEAKERS"),
+    ),
+    ours(
+        "audio_latency",
+        "Audio latency",
+        "Safe decodes 43 ms more ahead, to prevent crackling when the processor is busy. Low decodes less ahead.",
+        Ours::AudioLatency,
+        &[c("auto", 0.0), c("low", 1.0), c("safe", 2.0)],
+        When::Now,
+        Some("LARP_AUDIO_LATENCY"),
+    ),
+    ours(
+        "audio_cores",
+        "Audio cores",
+        "Where the audio threads run: fast is beside the threads that draw, primary there on one thread per core, all is any core.",
+        Ours::AudioCores,
+        &[c("fast", 0.0), c("primary", 1.0), c("all", 2.0)],
+        When::Start("the audio threads are placed when they begin"),
+        Some("LARP_AUDIO_CORES"),
+    ),
+    ours(
+        "audio_realtime",
+        "Real-time audio",
+        "Puts the audio threads in Windows' Pro Audio scheduling. Can slow small or hybrid processors.",
+        Ours::AudioRealtime,
+        SWITCH,
+        When::Start("the audio threads ask Windows when they begin"),
+        Some("LARP_AUDIO_REALTIME"),
+    ),
     ours(
         "aspect_ratio",
         "Aspect ratio",
@@ -2039,6 +2153,36 @@ mod tests {
     fn the_rows_after_them_are_unknown_to_tequila() {
         for ours in &SETTINGS[tequila::SETTINGS.len()..] {
             assert!(tequila::SETTINGS.iter().all(|s| s.key != ours.key), "{}", ours.key);
+        }
+    }
+
+    #[test]
+    fn the_sound_is_as_it_was_until_something_is_chosen() {
+        let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        for (key, usual, live) in [
+            ("audio_device", "Windows default", true),
+            ("audio_volume", "100%", true),
+            ("audio_mute_background", "off", true),
+            ("audio_speakers", "auto", true),
+            ("audio_latency", "auto", true),
+            ("audio_cores", "fast", false),
+            ("audio_realtime", "off", false),
+        ] {
+            let def = of(key);
+            assert_eq!((def.target.layer_default(), def.when == When::Now), (Some(usual), live), "{key}");
+            assert_eq!(def.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
+            assert!(lines(def.about, 74) <= 2 && !def.target.in_block() && !def.at_launch(), "{key}");
+            assert!(key == "audio_device" || def.choices.iter().any(|c| c.text == usual), "{key}");
+        }
+        let texts = |key: &str| of(key).choices.iter().map(|c| c.text).collect::<Vec<_>>();
+        assert_eq!(texts("audio_speakers"), ["auto", "stereo", "5.1", "7.1"]);
+        assert_eq!(texts("audio_latency"), ["auto", "low", "safe"]);
+        assert_eq!(texts("audio_cores"), ["fast", "primary", "all"]);
+        for (n, volume) in of("audio_volume").choices.iter().enumerate() {
+            assert_eq!((volume.text, volume.value), (format!("{}%", n * 5).as_str(), n as f64 * 5.0));
+        }
+        for (n, device) in of("audio_device").choices.iter().enumerate() {
+            assert_eq!((device.text, device.value), (format!("#{}", n + 1).as_str(), n as f64 + 1.0));
         }
     }
 

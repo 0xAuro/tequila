@@ -359,7 +359,7 @@ fn for_sound(asked: Option<&str>, held: Option<usize>, cores: &[(u8, u64)]) -> O
 /// The calling thread is one of those that decode the sound.
 pub(crate) fn sounds() {
     let at = placement();
-    let mask = for_sound(std::env::var("LARP_AUDIO_CORES").ok().as_deref(), at.ours.or(at.bound), &topology().0);
+    let mask = for_sound(Some(crate::settings::sound::cores()), at.ours.or(at.bound), &topology().0);
     // SAFETY: the calling thread.
     let me = unsafe { GetCurrentThread() };
     if let Some(mask) = mask {

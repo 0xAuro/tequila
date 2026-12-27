@@ -398,6 +398,13 @@ What the two do in Darner (`crates/darner-gpu/src/mfg.rs`, `slfg.rs`, `apps/darn
 
 | Row | Setting key | Native program |
 | --- | --- | --- |
+| OUTPUT DEVICE | `audio_device`, `audio_device_name` in settings.ini | works: at once, and Windows' default while it is unplugged |
+| VOLUME | `audio_volume` in settings.ini | works |
+| MUTE IN THE BACKGROUND | `audio_mute_background` in settings.ini | works |
+| SPEAKERS | `audio_speakers` in settings.ini | works |
+| AUDIO LATENCY | `audio_latency` in settings.ini | works |
+| AUDIO CORES | `audio_cores` in settings.ini | works from the next start on |
+| REAL-TIME AUDIO | `audio_realtime` in settings.ini | works from the next start on |
 | WORLD SPEAKER VOLUME | menu `dsp_gain` | works |
 
 ## Stats panel (F3)

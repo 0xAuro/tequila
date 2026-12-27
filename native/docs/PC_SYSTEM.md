@@ -456,6 +456,23 @@ The engine plays on the output Windows names, if that has spatial sound (`endpoi
 are tried, each also in plain stereo. The engine looks again only when Windows reports another output, so somebody here tells it to, every two seconds
 while there is no sound at all, and when the right output can be had again.
 
+The player may choose (launcher: Settings > Sound; the menu's Sound rows; `settings.ini`; after COROQ 1.5.1). With everything at its default nothing
+stands between the engine and Windows, and no thread of ours runs for it.
+
+| Key | Variable | Default | What it does |
+| --- | --- | --- | --- |
+| `audio_device` (and `audio_device_name`) | `LARP_AUDIO_DEVICE=<Windows' name for it>` | Windows' own | The output, at once. While it is gone the usual way above is gone, and the sound comes back to it by itself (`endpoint.rs`). |
+| `audio_volume` | `LARP_AUDIO_VOLUME=<0 to 100>` | 100% | The volume of the game's streams, at once (`level.rs`). It ends with them: nothing stays behind in Windows' mixer. |
+| `audio_mute_background` | `LARP_AUDIO_MUTE_BACKGROUND=1` | off | Silent while another program's window is in front. |
+| `audio_speakers` | `LARP_AUDIO_SPEAKERS=stereo`, `5.1` or `7.1` | auto | How many channels the output is said to have (`proxy.rs`). |
+| `audio_latency` | `LARP_AUDIO_LATENCY=low` or `safe` | auto | 2 frames of 512 samples decoded ahead, or 4 more than usual (43 ms). |
+| `audio_cores` | `LARP_AUDIO_CORES` | fast | As above, from the next start on. |
+| `audio_realtime` | `LARP_AUDIO_REALTIME=1` | off | The decoding threads are under "Pro Audio" too, a step below the mixer, from the next start on. |
+
+A 5.1 output whose surround loudspeakers are behind the listener gets the sound of the sides there (`LARP_AUDIO_51_REMAP=0`: not), and the four channels
+of a DualSense are taken for headphones, as two of them shake it. `LARP_AUDIO_PROXY=0` leaves every output as it is: then there is no choice of loudspeakers, volume
+or muting.
+
 ## What nobody has
 
 `system/absent.rs`. A few functions the program names and never needs, or only for tools and reports: the console's library for requests over the

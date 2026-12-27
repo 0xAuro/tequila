@@ -323,7 +323,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side"]),
             ("look.section.achievements", &["+achievements", "+pause_entries"]),
             ("look.section.screenshots", &["+screenshot_folder"]),
-            ("look.section.sound", &["+dsp_gain"]),
+            (
+                "look.section.sound",
+                &["+audio_device", "+audio_volume", "+audio_mute_background", "+audio_speakers", "+audio_latency", "+audio_cores", "+audio_realtime", "+dsp_gain"],
+            ),
         ],
     ),
     (
@@ -1883,7 +1886,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         }
         // (PRESETS is stepped and applied by its own keys.)
         Item::Start(i) if super::picture::is_preset(i) => None,
-        Item::Start(i) if !super::extra::fixed(i) && waiting(s, i).is_none() => Some((super::extra::STARTS[i].values.len(), super::picture::current(s, i))),
+        Item::Start(i) if !super::extra::fixed(i) && waiting(s, i).is_none() => Some((super::extra::values(i).len(), super::picture::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
@@ -2648,8 +2651,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = waiting(s, i).map(|n| t(n).to_owned());
             }
             Some(&Item::Start(i)) => {
-                let n = super::extra::STARTS[i].values.len();
-                let now = super::extra::current(s, i);
+                let n = super::extra::values(i).len();
+                let now = super::extra::current(s, i).min(n - 1);
                 let default = if super::extra::STARTS[i].key == "vehicle_auto_center"
                     && mouse::profile() == mouse::Profile::Darner { 2 } else { 0 };
                 let to = if act & RESET != 0 { default } else if back { (now + n - 1) % n } else { (now + 1) % n };
@@ -3142,11 +3145,11 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::shown(s, i);
                     let fixed = super::extra::fixed(i);
-                    let values: Vec<String> = o.values.iter().map(|v| super::picture::value_name(o.key, v.0, v.1)).collect();
+                    let values: Vec<String> = super::extra::values(i).iter().map(|v| super::picture::value_name(o.key, v.0, v.1)).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values[at].clone() },
+                        value: if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values.get(at).or(values.first()).cloned().unwrap_or_default() },
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed || waiting(s, i).is_some(),
@@ -3466,7 +3469,7 @@ fn view(s: &State) -> View {
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::picture::value_name(o.key, v.0, v.1), j == at)).collect(),
+                super::extra::values(i).iter().enumerate().map(|(j, v)| (super::picture::value_name(o.key, v.0, v.1), j == at)).collect(),
                 notes,
             )
         }

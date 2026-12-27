@@ -141,6 +141,24 @@ const MIP_BIASES: &[(&str, &str)] = &[
 /// `LARP_NO_...` switch from it.
 const EFFECT: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 
+/// The row of the outputs, of which [`values`] says how many there are.
+const OUTPUTS: &str = "audio_device";
+/// The one Windows names, then the outputs by their places (`crate::settings::sound`).
+const AUDIO_DEVICES: &[(&str, &str)] = &[
+    ("default", "look.audio.default"),
+    ("#1", "#1"), ("#2", "#2"), ("#3", "#3"), ("#4", "#4"), ("#5", "#5"), ("#6", "#6"), ("#7", "#7"), ("#8", "#8"), ("#9", "#9"), ("#10", "#10"), ("#11", "#11"), ("#12", "#12"),
+];
+/// The volume, whole first.
+const VOLUMES: &[(&str, &str)] = &[
+    ("100%", "100%"), ("95%", "95%"), ("90%", "90%"), ("85%", "85%"), ("80%", "80%"), ("75%", "75%"), ("70%", "70%"), ("65%", "65%"), ("60%", "60%"), ("55%", "55%"), ("50%", "50%"), ("45%", "45%"), ("40%", "40%"), ("35%", "35%"), ("30%", "30%"), ("25%", "25%"), ("20%", "20%"), ("15%", "15%"), ("10%", "10%"), ("5%", "5%"), ("0%", "0%"),
+];
+
+/// The values row `i` has now: of the outputs only those there are.
+pub(super) fn values(i: usize) -> &'static [(&'static str, &'static str)] {
+    let all = STARTS[i].values;
+    if STARTS[i].key == OUTPUTS { &all[..(ours::choices(OUTPUTS) + 1).min(all.len())] } else { all }
+}
+
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
     Start {
@@ -523,6 +541,29 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("1", "look.dsp_gain.default"), ("1.5", "1.5"), ("2", "2"), ("3", "3"), ("4", "4")],
         first: Some("LARP_DSP_GAIN"),
     },
+    // The Sound page of COROQ 1.5.1 (rad:z4UZCHMaBaq3yLXwHoG1q5DXVQL5U, GPL-3.0-or-later). The outputs are those the PC has: `values`.
+    Start { key: OUTPUTS, store: Store::Menu, values: AUDIO_DEVICES, first: Some("LARP_AUDIO_DEVICE") },
+    Start { key: "audio_volume", store: Store::Menu, values: VOLUMES, first: Some("LARP_AUDIO_VOLUME") },
+    Start { key: "audio_mute_background", store: Store::Menu, values: OFF_ON, first: Some("LARP_AUDIO_MUTE_BACKGROUND") },
+    Start {
+        key: "audio_speakers",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("stereo", "look.audio.stereo"), ("5.1", "5.1"), ("7.1", "7.1")],
+        first: Some("LARP_AUDIO_SPEAKERS"),
+    },
+    Start {
+        key: "audio_latency",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("low", "look.audio.latency.low"), ("safe", "look.audio.latency.safe")],
+        first: Some("LARP_AUDIO_LATENCY"),
+    },
+    Start {
+        key: "audio_cores",
+        store: Store::Menu,
+        values: &[("fast", "look.audio.cores.fast"), ("primary", "look.audio.cores.primary"), ("all", "look.audio.cores.all")],
+        first: Some("LARP_AUDIO_CORES"),
+    },
+    Start { key: "audio_realtime", store: Store::Menu, values: OFF_ON, first: Some("LARP_AUDIO_REALTIME") },
     // Darner's Controls rows (its F1 menu): MOUSE CAPTURE, DIRECT MOUSE AIM,
     // MAP KEY SPEED (live), ENGLISH KEYBOARD, OTHER CONTROLLERS and STADIA
     // CONTROLLER. `darner run` hands each to the next start as its variable.
@@ -999,6 +1040,11 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "keep_awake",
     "dark_title",
     "dsp_gain",
+    "audio_device",
+    "audio_volume",
+    "audio_mute_background",
+    "audio_speakers",
+    "audio_latency",
     "hdr_paper_white",
 ];
 

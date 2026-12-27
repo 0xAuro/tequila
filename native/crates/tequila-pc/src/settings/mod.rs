@@ -12,6 +12,7 @@ mod file;
 mod held;
 mod late;
 mod shape;
+pub(crate) mod sound;
 
 pub use controller::{bind_pad, keep_macro};
 #[allow(unused_imports)]
@@ -57,6 +58,9 @@ impl Opt {
 
     /// A value as the file would have it.
     fn text(&self, v: f64) -> String {
+        if sound::is(self.def) {
+            return (v as usize).checked_sub(1).and_then(sound::label).map_or_else(|| "default".into(), |(name, _)| name);
+        }
         if self.def.target == Target::MipBias && v == larp_game::settings::MIP_ZERO {
             return "0".into();
         }
@@ -109,6 +113,9 @@ fn state() -> MutexGuard<'static, Option<State>> {
 fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     if of.is_default_value(text) {
         return Some(None);
+    }
+    if sound::is(of) {
+        return sound::place(of, text).map(Some);
     }
     if of.target == Target::Ours(Ours::PadFirstPerson) {
         return tequila_input::pad_camera::Bind::parse(text).map(|bind| Some(usize::from(bind.choice())));
@@ -198,6 +205,9 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Ours(Ours::HdrPeak) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| if n > 0.0 { n.clamp(100.0, 10_000.0) } else { 0.0 }),
         Target::Exposure if word != "off" => text.parse().ok().filter(|v| (-2.0..=2.0).contains(v)),
         Target::HudScale => part(text, 0.5, 1.5),
+        // (Any whole percent, also without the sign.)
+        Target::Ours(Ours::AudioVolume) => text.trim_end_matches('%').trim_end().parse::<u8>().ok().filter(|&v| v <= 100).map(f64::from),
+        Target::Ours(Ours::AudioCores) if word == "auto" => Some(0.0),
         // larp-gpu's framewarp::parse_reach_env, shared by the panel and renderer.
         Target::FrameWarpReach => text.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| f64::from(v.clamp(0.5, 15.0))),
         // Tequila's larp-hle::settings::env_value: these names are not boolean switches.
@@ -267,6 +277,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     for e in file.entries() {
         let at = format!("{} line {}", path.display(), e.line);
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+            if e.key == sound::NAME {
+                continue;
+            }
             if anothers_key(e.key) {
                 tracing::debug!("settings: {at}: {} is another program's, and stays as it is", e.key);
             } else {
@@ -290,6 +303,10 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             None => tracing::warn!("settings: {at}: {} is one of {}, not `{}`", e.key, file::values(o.def), e.value),
         }
+    }
+    let last = |key| file.entries().filter(|e| e.key == key).last().map(|e| e.value);
+    if let (Some(o), Some(id), Some(name)) = (opts.iter().find(|o| sound::is(o.def)), last(sound::DEVICE), last(sound::NAME)) {
+        sound::named(o.def, id, name);
     }
     for o in &mut opts {
         o.running = o.pick;
@@ -343,6 +360,13 @@ fn write(path: &Path, before: Option<&str>, text: &str) -> std::io::Result<()> {
 fn keep_chosen(path: &Path, of: &'static Setting) -> Result<(), String> {
     let _one = one_writes();
     let pick = state().as_ref().and_then(|s| s.opts.iter().find(|o| o.def.key == of.key)?.pick);
+    if sound::is(of) {
+        let output = pick.and_then(sound::output);
+        let [id, name] = output.map_or([const { String::new() }; 2], |output| [output.id, output.name]);
+        let lines = [(of.key, if id.is_empty() { "default" } else { &id }), (sound::NAME, &name)];
+        let kept = keep_lines(path, &lines, file::section(of.page));
+        return kept.map_err(|e| format!("it counts until the game ends; it is not kept: {e}"));
+    }
     let kept = keep(path, of, pick.map_or("default", |i| of.choices[i].text));
     kept.map_err(|e| format!("it counts until the game ends; it is not kept: {e}"))
 }
@@ -371,9 +395,15 @@ fn keep(path: &Path, of: &Setting, value: &str) -> std::io::Result<()> {
 }
 
 fn keep_line(path: &Path, key: &str, value: &str, section: &str) -> std::io::Result<()> {
+    keep_lines(path, &[(key, value)], section)
+}
+
+fn keep_lines(path: &Path, lines: &[(&str, &str)], section: &str) -> std::io::Result<()> {
     let before = read(path)?;
     let mut file = file::File::parse(&before.clone().unwrap_or_else(file::default_text));
-    file.set(key, value, section);
+    for (key, value) in lines {
+        file.set(key, value, section);
+    }
     write(path, before.as_deref(), &file.text())
 }
 
@@ -548,6 +578,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::SkipIntro => crate::system::skip_films(value.unwrap_or(0.0) as u8),
         Ours::SkipStart => tequila_input::answer_start_screen(value == Some(1.0)),
         Ours::SpeakerVolume => tequila_sound::set_echo(value.unwrap_or(1.0) as f32),
+        Ours::AudioDevice | Ours::AudioVolume | Ours::AudioMuteBackground | Ours::AudioSpeakers | Ours::AudioLatency | Ours::AudioRealtime => sound::tell(what, value),
         Ours::PreloadWorkers => crate::render::set_compile_threads(value.unwrap_or(0.0) as u32),
         Ours::Stretch => crate::render::canvas::set_stretch(value == Some(1.0)),
         Ours::PauseBars => crate::render::canvas::set_pause_bars(value != Some(0.0)),
@@ -557,7 +588,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         }
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
-        Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling => {}
+        Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::AudioCores => {}
     }
 }
 
@@ -644,7 +675,7 @@ pub(crate) fn shown() -> Vec<Shown> {
     let output = guard.as_ref().and_then(|s| s.output);
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
-        def: o.def,
+        def: if sound::is(o.def) { sound::shown(o.def) } else { o.def },
         usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
         // The camera can change just for this session while an F7 save is pending.
         pick: if o.def.target == Target::FirstPerson { o.running } else { o.pick },
@@ -1512,6 +1543,17 @@ mod tests {
             ("pace", "8", Some(8.0)),
             ("pause_idle", "90", Some(90.0)),
             ("dsp_gain", "150%", Some(1.5)),
+            ("audio_volume", "45%", Some(45.0)),
+            ("audio_volume", "33", Some(33.0)),
+            ("audio_volume", "101", None),
+            ("audio_mute_background", "1", Some(1.0)),
+            ("audio_speakers", "5.1", Some(6.0)),
+            ("audio_speakers", "Stereo", Some(2.0)),
+            ("audio_latency", "safe", Some(2.0)),
+            ("audio_cores", "auto", Some(0.0)),
+            ("audio_cores", "all", Some(2.0)),
+            ("audio_realtime", "0", Some(0.0)),
+            ("audio_device", "Speakers", None),
             ("skip_intro", "all", Some(2.0)),
         ];
         for (key, text, want) in all {
@@ -1526,6 +1568,36 @@ mod tests {
         let mut want: Vec<&str> = vec![];
         want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
         assert_eq!(missing, want);
+    }
+
+    #[test]
+    fn the_output_is_kept_by_windows_name_for_it_and_that_of_people() {
+        let _alone = alone();
+        let folder = std::env::temp_dir().join(format!("tequila-output-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        const ID: &str = "{0.0.0.00000000}.{5e7f0000-0000-4000-8000-000000000001}";
+        std::fs::write(&path, format!("[picture]\naudio_device = {ID}\naudio_device_name = Desk (USB)\naudio_volume = 45%\n")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut all = opts(&text);
+        assert_eq!(opt(&mut all, "audio_volume").value(), Some(45.0));
+        let at = opt(&mut all, "audio_device").pick.unwrap();
+        assert_eq!(sound::output(at), Some(tequila_sound::Output { id: ID.into(), name: "Desk (USB)".into() }));
+        assert_eq!(sound::label(at), Some(("Desk (USB)".into(), false)), "it is not one of this PC's");
+        // The menus have it by its name, at its place.
+        let shown = sound::shown(setting("audio_device"));
+        assert!(shown.choices[at].text.starts_with("Desk (USB)") && shown.choices[at].value == at as f64 + 1.0);
+        // Another choice replaces both lines, and nothing else.
+        *state() = Some(State { path: path.clone(), unread: None, turned_off: None, opts: all, output: None, changed: Vec::new() });
+        let def = setting("audio_device");
+        keep_chosen(&path, def).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        opt(&mut state().as_mut().unwrap().opts, "audio_device").pick = None;
+        keep_chosen(&path, def).unwrap();
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("audio_device = default\n") && kept.contains("audio_device_name = \n") && kept.contains("audio_volume = 45%\n"), "{kept}");
+        *state() = None;
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// One file for both ways to run the game: what this program does not know stays as it is, and so does the size of the picture.

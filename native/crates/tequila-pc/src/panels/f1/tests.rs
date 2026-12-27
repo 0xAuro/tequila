@@ -89,6 +89,44 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     let before = extra::current(state().as_ref().unwrap(), row);
     extra::set(state().as_mut().unwrap(), row, 1 - before);
     assert_eq!(extra::current(state().as_ref().unwrap(), row), 1 - before);
+    // The sound's rows are kept in the same file, and all but the last two count at once.
+    let audio = [
+        ("audio_volume", "35%", true),
+        ("audio_mute_background", "on", true),
+        ("audio_speakers", "7.1", true),
+        ("audio_latency", "safe", true),
+        ("audio_cores", "primary", false),
+        ("audio_realtime", "on", false),
+    ];
+    for (key, value, live) in audio {
+        let row = extra::start(key).unwrap();
+        assert!(base::ready::start(key) && extra::live_row(key) == live, "{key}");
+        assert_eq!(extra::current(state().as_ref().unwrap(), row), 0, "{key}: what it is by itself comes first");
+        let word = if value == "on" { "1" } else { value };
+        let to = extra::values(row).iter().position(|(v, _)| *v == word).unwrap();
+        extra::set(state().as_mut().unwrap(), row, to);
+        assert_eq!(extra::current(state().as_ref().unwrap(), row), to, "{key}");
+        assert!(kept().contains(&format!("{key} = {value}")), "{}", kept());
+        extra::set(state().as_mut().unwrap(), row, 0);
+        assert_eq!(extra::current(state().as_ref().unwrap(), row), 0, "{key}");
+    }
+    // The outputs are this PC's, by their names; there may be none.
+    let outputs = extra::start("audio_device").unwrap();
+    assert!(base::ready::start("audio_device") && extra::live_row("audio_device"));
+    let there = extra::values(outputs);
+    assert!((1..=13).contains(&there.len()) && there[0].0 == "default");
+    assert_eq!(extra::current(state().as_ref().unwrap(), outputs), 0);
+    assert_eq!(picture::value_name("audio_device", there[0].0, there[0].1), i18n::text("look.audio.default"));
+    if there.len() > 1 {
+        extra::set(state().as_mut().unwrap(), outputs, 1);
+        assert_eq!(extra::current(state().as_ref().unwrap(), outputs), 1);
+        assert!(kept().contains("audio_device = {") && !picture::value_name("audio_device", "#1", "#1").starts_with('#'), "{}", kept());
+        extra::set(state().as_mut().unwrap(), outputs, 0);
+        assert!(kept().contains("audio_device = default"), "{}", kept());
+    }
+    // (An export for another PC leaves the output out, and has the rest.)
+    let shared = share::render(&share::snapshot(state().as_ref().unwrap()));
+    assert!(!shared.contains("audio_device") && shared.contains("audio_volume = "), "{shared}");
     for (page, row, why) in look::dim_rows(state().as_ref().unwrap()) {
         println!("dim: {page} / {row}: {why}");
     }
