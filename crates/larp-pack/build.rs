@@ -77,9 +77,13 @@ fn main() {
     }
     let (mut usual, mut raw, mut native) = (merged.into_iter().collect::<Vec<_>>(), sources(&root.join("raw")), sources(&native));
     // Only mesh programs with a declared pack interface provide forms 83/84.
-    // The other sources ship as verified usual-form native_overrides in tequila-pc.
+    // Sources that already ship as verified form-0 native_overrides in tequila-pc are excluded here.
+    let native_overrides = shaders.join("../native/crates/tequila-pc/shaders/native_overrides");
+    println!("cargo:rerun-if-changed={}", native_overrides.display());
     native.retain(|(name, path)| {
-        name.ends_with(".mesh") && std::fs::read_to_string(path).expect("a native source").lines().any(|l| l.starts_with("// BINDS: "))
+        name.ends_with(".mesh")
+            && !native_overrides.join(format!("{name}.dxil")).is_file()
+            && std::fs::read_to_string(path).expect("a native source").lines().any(|l| l.starts_with("// BINDS: "))
     });
     // (The list is of `shaders/replace`: a program of the other folder may stand for the same one of the game's.)
     [&mut usual, &mut raw].into_iter().for_each(|all| all.retain(|(name, _)| !RETIRED.contains(&&**name) && !NATIVE_RETIRED.contains(&&**name)));
