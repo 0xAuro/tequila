@@ -81,11 +81,21 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 const MOST: u32 = 120;
 static BACKOFF: rr::Backoff = rr::Backoff::new(MOST);
 static REFUSED: AtomicBool = AtomicBool::new(false);
+/// It is refused for want of a program in the pack.
+static NOT_MADE: AtomicBool = AtomicBool::new(false);
 
 /// The title is changed for it.
 #[inline]
 pub(crate) fn armed() -> bool {
     ARMED.load(Relaxed)
+}
+
+/// Whether the pack has every program it takes, or what of them is not there.
+fn in_pack(pack: &Pack) -> Result<(), String> {
+    forms().into_iter().try_for_each(|(hash, form)| match pack.second(hash, Stage::Compute, form) {
+        Some(there) => there.map(drop),
+        None => Err(format!("the pack has no form {form} of program {hash:016x}")),
+    })
 }
 
 /// Changes the title for it, if it is wanted and all it needs is there; else the log says what is not, and everything is as without it. An error: the
@@ -122,13 +132,7 @@ pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) ->
                 room >> 20
             ));
         }
-        for (hash, form) in forms() {
-            match pack.second(hash, Stage::Compute, form) {
-                Some(Ok(_)) => {}
-                Some(Err(why)) => return Err(why),
-                None => return Err(format!("the pack has no form {form} of program {hash:016x}")),
-            }
-        }
+        in_pack(pack).inspect_err(|_| NOT_MADE.store(true, Relaxed))?;
         make_passes(device)
     };
     // SAFETY: the caller's.
@@ -184,7 +188,9 @@ pub(crate) fn rr_paused() -> bool {
 
 /// How it stands, for the menu.
 pub(crate) fn status() -> &'static str {
-    if REFUSED.load(Relaxed) || BACKOFF.permanent() {
+    if NOT_MADE.load(Relaxed) {
+        "Not active: a shader it needs is missing. Delete native\\render.pack, then press Prepare Shaders."
+    } else if REFUSED.load(Relaxed) || BACKOFF.permanent() {
         "Not active: turn on DLSS and Ray Reconstruction, then restart the game. The log says what was missing."
     } else if !armed() {
         if wanted() { "Counts from the next start of the game." } else { "Off." }
