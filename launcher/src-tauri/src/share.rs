@@ -27,6 +27,8 @@ const LOCAL_LAUNCH: &[&str] = &[
     "ultimateEdition",
     "viceCityPack",
     "mfgUnlocker",
+    "xemfgStandalone",
+    "dlssInt8FgEngine",
     "prewarmReviewed",
     "workersReviewed",
     "weatherFixReviewed",

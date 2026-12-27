@@ -43,6 +43,8 @@ export interface LaunchOptions {
   dlssPreset: string
   rrPreset: 'default' | 'D' | 'E' | 'F'
   dlssInt8: string
+  /** What the DLSS INT8 package generates frames with: `dlss` or `xess`. */
+  dlssInt8FgEngine: string
   rt: string
   rrForce: boolean
   mipBias: number | null
@@ -77,6 +79,8 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  /** The MFG Unlocker generates with Intel XeSS ("XeMFG standalone"). */
+  xemfgStandalone: boolean
   /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
   fgCamera: string
 }
@@ -229,6 +233,8 @@ export interface Package {
   status: 'Verified' | 'Installed' | 'Missing'
   missing: string[]
   mismatched: string[]
+  /** Files only an option of the package needs that are not there. */
+  extras: string[]
 }
 
 export interface RuntimeProgress {

@@ -657,4 +657,12 @@ export default {
   "AMD Foliage Fix (RX 6000)": "AMD 植被修复 (RX 6000)",
   "Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.": "仅限 Classic。修复 AMD Radeon RX 6000 (RDNA 2) 显卡上树冠周围的深色阶梯状轮廓（其他 AMD 显卡默认已开启）。开启后可能会重新准备着色器；如果发生驱动超时，请关闭此选项。",
   "Only for AMD Radeon GPUs.": "仅适用于 AMD Radeon 显卡。",
+  "DLSS INT8 Frame Generation Engine": "DLSS INT8 帧生成引擎",
+  "Which model makes the extra frames when DLSS INT8 does Frame Generation. DLSS, the default, works as before. XeSS runs Intel's model on the Tensor Cores instead, at 2× to 4×. It needs NVIDIA driver 580 or newer, and Frame Generation on with DLSS as its generator.": "由 DLSS INT8 负责帧生成时，使用哪个模型生成额外的帧。默认的 DLSS 与以往相同。XeSS 则在 Tensor 核心上运行 Intel 的模型，支持 2× 至 4×。需要 NVIDIA 580 或更新版本的驱动，并开启帧生成且将生成器设为 DLSS。",
+  "XeMFG (XeSS Multi Frame Generation)": "XeMFG（XeSS 多帧生成）",
+  "Experimental, off by default. MFG-Unlocker makes the extra frames with Intel XeSS instead of DLSS: 2× to 6× or Dynamic, chosen in its own menu (Backspace) while you play. Needs the Intel XeSS and MFG-Unlocker runtimes. RTX: keep Frame Generation on with DLSS. AMD and Intel: use FSR or XeSS upscaling and leave Frame Generation off. While this is off, your DLSS Frame Generation stays as it is.": "实验性功能，默认关闭。MFG-Unlocker 改用 Intel XeSS 而非 DLSS 生成额外的帧：2× 至 6× 或动态，可在游戏中通过它自己的菜单（Backspace）选择。需要 Intel XeSS 和 MFG-Unlocker 运行库。RTX：保持帧生成开启并使用 DLSS。AMD 和 Intel：使用 FSR 或 XeSS 超分辨率，并保持帧生成关闭。此选项关闭时，您的 DLSS 帧生成保持不变。",
+  "Turn on DLSS INT8 Acceleration above to choose its engine.": "请先开启上方的 DLSS INT8 加速，再选择其引擎。",
+  "Not together with DLSS INT8. Choose XeSS as its frame generation engine instead.": "不能与 DLSS INT8 同时使用。请改为将其帧生成引擎设为 XeSS。",
+  "Turn off FSR or XeSS Frame Generation to use XeMFG.": "关闭 FSR 或 XeSS 帧生成后，即可使用 XeMFG。",
+  "Turn on Built-in MFG-Unlocker above to use XeMFG.": "开启上方的内置 MFG-Unlocker 后，即可使用 XeMFG。",
 } satisfies Record<string, string>

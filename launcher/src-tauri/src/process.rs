@@ -21,6 +21,7 @@ use crate::{
     config::{self, Config, GAME_EXE},
     foreground, native, sessions,
     settings::{self, DEFAULT, SETTINGS, Values},
+    xemfg,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -350,6 +351,28 @@ fn resolve_mfg_unlocker(
     find_mfg_unlocker(root, game_dir, launch)
 }
 
+/// The unlocker of a start that is to have XeMFG ([`xemfg::wanted`]), and the folder with Intel's files for it.
+fn xemfg_parts(root: &Path, game_dir: &Path, launch: &config::LaunchOptions, settings: &Values) -> Option<(PathBuf, PathBuf)> {
+    if !xemfg::wanted(launch, settings) {
+        return None;
+    }
+    let unlocker = find_mfg_unlocker(root, game_dir, launch).ok()??;
+    let xess = xemfg::source(&unlocker, [root.join("xess"), game_dir.join("bin").join("xess")])?;
+    Some((unlocker, xess))
+}
+
+/// After a visit to the Runtimes page: Intel's files beside the unlocker are to be the ones just installed. Only for
+/// those who switched XeMFG on (`xemfg.rs` says what they do to others); the next start does it as well.
+pub fn renew_xemfg_pair(root: &Path, config: &Config) {
+    let launch = &config.launch;
+    if launch.xemfg_standalone
+        && let Some((unlocker, xess)) = xemfg_parts(root, &config.paths.game_dir, launch, &Values::new())
+        && let Err(error) = xemfg::copy_pair(&unlocker, &xess)
+    {
+        eprintln!("XeMFG standalone: {error:#}");
+    }
+}
+
 /// What the page says of the unlocker. The classic engine makes 3x and 4x on an RTX 40 by itself; the native one asks
 /// for this file.
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -506,12 +529,14 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_OVERLAY_THEME",
     "LARP_XESS_FG",
     "LARP_MFG_UNLOCKER",
+    "LARP_XEMFG",
     "LARP_FG_CAMERA",
     "LARP_DLSS_PRESET",
     "LARP_DLSS_RR_PRESET",
     "LARP_RR_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
+    "LARP_DLSS_INT8_FG_ENGINE",
     "LARP_OWNED",
     "LARP_RT",
     "LARP_RR_FORCE",
@@ -752,13 +777,20 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             child.env("LARP_XESS_FG", mult);
         }
     } else {
-        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
+        // (XeMFG does without Streamline: an AMD or Intel card has no use for it.)
+        let xemfg_parts = xemfg_parts(root, &paths.game_dir, launch, &saved_settings);
+        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some() || xemfg_parts.is_some()) {
             Ok(Some(mfg)) => {
-                child.env("LARP_MFG_UNLOCKER", mfg);
+                child.env("LARP_MFG_UNLOCKER", &mfg);
                 if kind == Kind::Play {
-                    settle_mfg_ui(root);
-                    if let Some(folder) = native::folder(&paths.larp_exe).filter(|f| native::chosen(config) && f.is_dir()) {
-                        settle_mfg_ui(&folder);
+                    let mut dirs = vec![root.to_owned()];
+                    dirs.extend(native::folder(&paths.larp_exe).filter(|f| native::chosen(config) && f.is_dir()));
+                    for dir in &dirs {
+                        settle_mfg_ui(dir);
+                    }
+                    let xess = xemfg_parts.as_ref().map(|(_, xess)| xess.as_path());
+                    if xemfg::settle(&dirs, &mfg, xess, xemfg::multiplier(&saved_settings)) {
+                        child.env("LARP_XEMFG", "1");
                     }
                 }
             }
@@ -782,6 +814,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child
             .env("LARP_DLSS_INT8", &launch.dlss_int8)
             .env("LARP_DLSS_INT8_DIR", dir);
+        // (With XeSS's own frame generation chosen the package makes none.)
+        if launch.dlss_int8_fg_engine != config::FG_ENGINE_DLSS && xess_fg_mult.is_none() {
+            child.env("LARP_DLSS_INT8_FG_ENGINE", &launch.dlss_int8_fg_engine);
+        }
     }
     child
         .env("LARP_RT", "hardware")
@@ -1337,6 +1373,7 @@ impl Runner {
                 first.env("LARP_D3D12_DRED", "faults");
             }
         }
+        let no_xemfg = kind == Kind::Play && config.launch.xemfg_standalone && !first.get_envs().any(|(key, _)| key == "LARP_XEMFG");
         if kind == Kind::Play {
             *self.last_env.lock().unwrap() = first
                 .get_envs()
@@ -1398,6 +1435,9 @@ impl Runner {
             output.note(format!("Launcher {} ({}) {}", env!("CARGO_PKG_VERSION"), env!("TEQUILA_BUILD_ID"), sessions::stamp_now()));
             if details {
                 output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
+            }
+            if no_xemfg {
+                output.note("XeMFG is on but not used in this start. It needs the MFG-Unlocker and Intel XeSS runtimes, DLSS INT8 off, and FSR or XeSS Frame Generation off.");
             }
             let result = runner.run(first, &config, &root, &mut output);
             embed_stop.store(true, Ordering::Relaxed);
@@ -2483,6 +2523,72 @@ mod tests {
             env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
             Some(runtime.as_os_str())
         );
+        // Its frame generation is DLSS's until the player says otherwise, and not said at all.
+        assert!(!env.contains_key(std::ffi::OsStr::new("LARP_DLSS_INT8_FG_ENGINE")));
+
+        config.launch.dlss_int8_fg_engine = config::FG_ENGINE_XESS.into();
+        let engine = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            child.get_envs().find(|(key, _)| *key == "LARP_DLSS_INT8_FG_ENGINE").and_then(|(_, value)| Some(value?.to_owned()))
+        };
+        assert_eq!(engine(&config), Some("xess".into()));
+        config.launch.dlss_int8 = "off".into();
+        assert_eq!(engine(&config), None);
+        assert!(is_managed_larp_env("LARP_DLSS_INT8_FG_ENGINE"));
+    }
+
+    #[test]
+    fn xemfg_reaches_a_start_only_when_it_is_on_and_everything_is_there() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        for (folder, name) in [("mfg", "MFGUnlocker.dll"), ("streamline", "sl.interposer.dll"), ("xess", "libxess_fg.dll"), ("xess", "libxell.dll")] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join(name), name).unwrap();
+        }
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.engine = config::ENGINE_CLASSIC.into();
+        let env = |config: &Config, kind, name: &str| {
+            let child = prepare_command(config, &root, kind).unwrap();
+            child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| Some(value?.to_owned()))
+        };
+        let (pair, json) = (root.join("mfg").join("RTXMFG-XeSS"), root.join("MFG-Unlocker").join("RTXMFG-Universal.json"));
+
+        // Off, with all of it installed: the start of before, and no file more.
+        assert_eq!(env(&config, Kind::Play, "LARP_XEMFG"), None);
+        assert!(env(&config, Kind::Play, "LARP_MFG_UNLOCKER").is_some());
+        renew_xemfg_pair(&root, &config);
+        assert!(!pair.exists() && !json.exists());
+
+        config.launch.xemfg_standalone = true;
+        // The Runtimes page and a preparation do no more than the files.
+        renew_xemfg_pair(&root, &config);
+        assert!(pair.join("libxess_fg.dll").is_file() && pair.join("libxell.dll").is_file());
+        config.launch.prepare_mode = "balanced".into();
+        let _ = prepare_command(&config, &root, Kind::Shaders);
+        assert!(!json.exists());
+        assert_eq!(env(&config, Kind::Play, "LARP_XEMFG"), Some("1".into()));
+        assert!(fs::read_to_string(&json).unwrap().contains("\"xemfgStandalone\":1"));
+
+        // An AMD or Intel card needs no Streamline for it; DLSS's frame generation still does.
+        fs::remove_dir_all(root.join("streamline")).unwrap();
+        assert!(env(&config, Kind::Play, "LARP_MFG_UNLOCKER").is_some());
+        fs::remove_dir_all(root.join("xess")).unwrap();
+        fs::remove_dir_all(&pair).unwrap();
+        assert_eq!(env(&config, Kind::Play, "LARP_XEMFG"), None, "no XeSS runtime: the game starts all the same");
+        assert_eq!(env(&config, Kind::Play, "LARP_MFG_UNLOCKER"), None);
+        assert!(is_managed_larp_env("LARP_XEMFG"));
     }
 
     #[test]
@@ -2838,6 +2944,7 @@ mod tests {
         launch.resolution = "1920x1080".into();
         launch.dlss_preset = "k".into();
         launch.dlss_int8 = "m-int8".into();
+        launch.dlss_int8_fg_engine = config::FG_ENGINE_XESS.into();
         launch.ultimate_edition = true;
         launch.allow_tearing = false;
         launch.hide_pipeline_banner = true;
@@ -2869,7 +2976,7 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_SHADOW_FIX", "LARP_ACHIEVEMENTS", "LARP_ACHIEVEMENT_SIZE", "LARP_ACHIEVEMENT_PLACE", "LARP_ACHIEVEMENT_VOLUME", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA", "LARP_RR_FORCE"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_SHADOW_FIX", "LARP_ACHIEVEMENTS", "LARP_ACHIEVEMENT_SIZE", "LARP_ACHIEVEMENT_PLACE", "LARP_ACHIEVEMENT_VOLUME", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA", "LARP_RR_FORCE", "LARP_DLSS_INT8_FG_ENGINE"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {

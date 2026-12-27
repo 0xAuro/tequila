@@ -30,6 +30,8 @@ struct Member {
     name: &'static str,
     in_archive: &'static str,
     sha256: &'static str,
+    /// Only an option of the package needs it: an install without it (from before Tequila took it) is whole.
+    optional: bool,
 }
 
 impl Member {
@@ -46,7 +48,12 @@ impl Member {
             name,
             in_archive,
             sha256,
+            optional: false,
         }
+    }
+
+    const fn optional(self) -> Self {
+        Self { optional: true, ..self }
     }
 }
 
@@ -228,6 +235,13 @@ const PACKAGES: &[Package] = &[
                 "dlssg_sm86/kernels/fg_kernels.dll",
                 "1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3",
             ),
+            // `[FrameGeneration] Engine=XeSS` only.
+            Member::new(
+                "dlssg_sm86/xefg/xefg_kernels.dll",
+                "dlssg_sm86/xefg/xefg_kernels.dll",
+                "00bf4d9a07ba9e855c9af2cdf76037c55ed14ab42a19e7f78917413ca846e73f",
+            )
+            .optional(),
             Member::new(
                 "dlssg_sm86/runtime/nvngx_dlssg.dll",
                 "dlssg_sm86/runtime/nvngx_dlssg.dll",
@@ -456,6 +470,8 @@ pub struct Status {
     status: State,
     missing: Vec<&'static str>,
     mismatched: Vec<&'static str>,
+    /// Files only an option needs that are not there.
+    extras: Vec<&'static str>,
 }
 
 #[derive(Clone, Serialize)]
@@ -497,10 +513,11 @@ fn status(root: &Path, package: &Package) -> Status {
     let dir = root.join(package.folder);
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
+    let mut extras = Vec::new();
     for member in package.members {
         let file = dir.join(member.name);
         if !file.is_file() {
-            missing.push(member.name);
+            if member.optional { extras.push(member.name) } else { missing.push(member.name) }
         } else if !File::open(file)
             .ok()
             .and_then(|file| hash(file, member.size_limit()).ok())
@@ -524,6 +541,7 @@ fn status(root: &Path, package: &Package) -> Status {
         status,
         missing,
         mismatched,
+        extras,
     }
 }
 
@@ -540,8 +558,9 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
                     detail: package.detail,
                     folder: package.folder,
                     status: State::Missing,
-                    missing: package.members.iter().map(|file| file.name).collect(),
+                    missing: package.members.iter().filter(|file| !file.optional).map(|file| file.name).collect(),
                     mismatched: Vec::new(),
+                    extras: package.members.iter().filter(|file| file.optional).map(|file| file.name).collect(),
                 }
             }
         })
@@ -720,7 +739,7 @@ fn install_one(
         Source::Files { base } => {
             let mut staged = Vec::new();
             for member in package.members.iter().filter(|member| {
-                current.missing.contains(&member.name) || current.mismatched.contains(&member.name)
+                [&current.missing, &current.mismatched, &current.extras].into_iter().any(|names| names.contains(&member.name))
             }) {
                 let file = download(
                     app,
@@ -753,7 +772,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     if let Some(id) = id {
         let package = lookup(id)?;
         let current = status(root, package);
-        if current.status != State::Verified {
+        if current.status != State::Verified || !current.extras.is_empty() {
             install_one(app, &client, root, package, &current)?;
         }
         return Ok(());
@@ -993,6 +1012,32 @@ mod tests {
                 .as_slice(),
             b"abc"
         );
+    }
+
+    #[test]
+    fn int8_installs_without_the_xess_kernels_stay_whole() {
+        let int8 = lookup("dlss-int8").unwrap();
+        let optional: Vec<_> = int8.members.iter().filter(|member| member.optional).collect();
+        assert_eq!(optional.len(), 1);
+        assert_eq!(optional[0].in_archive, "dlssg_sm86/xefg/xefg_kernels.dll");
+        assert_eq!(optional[0].sha256, "00bf4d9a07ba9e855c9af2cdf76037c55ed14ab42a19e7f78917413ca846e73f");
+        assert!(PACKAGES.iter().filter(|p| p.id != "dlss-int8").all(|p| p.members.iter().all(|m| !m.optional)));
+
+        const FILES: [Member; 2] = [
+            Member::new("a.dll", "", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            Member::new("xefg/b.dll", "", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").optional(),
+        ];
+        let package = Package { id: "t", title: "", detail: "", folder: "t", source: Source::Files { base: "" }, members: &FILES };
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("t/xefg")).unwrap();
+        let state = || status(temp.path(), &package);
+        assert!(state().status == State::Missing && state().missing == ["a.dll"]);
+        fs::write(temp.path().join("t/a.dll"), "abc").unwrap();
+        assert!(state().status == State::Verified && state().missing.is_empty() && state().extras == ["xefg/b.dll"]);
+        fs::write(temp.path().join("t/xefg/b.dll"), "other").unwrap();
+        assert!(state().status == State::Installed && state().mismatched == ["xefg/b.dll"] && state().extras.is_empty());
+        fs::write(temp.path().join("t/xefg/b.dll"), "abc").unwrap();
+        assert!(state().status == State::Verified && state().extras.is_empty());
     }
 
     #[test]

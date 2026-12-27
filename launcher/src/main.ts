@@ -469,7 +469,19 @@ function getFieldDimState(key: string): DimState {
   if ((key === 'asyncCompute' || key === 'subrenderWorkers') && config.launch.cpuProfile !== 'custom') {
     return { disabled: true, offHint: 'Set by the CPU Profile. Choose Custom to change it.' }
   }
+  if (key === 'dlssInt8FgEngine') {
+    const int8 = getFieldDimState('dlssInt8')
+    if (int8.disabled) return int8
+    if (config.launch.dlssInt8 === 'off') return { disabled: true, offHint: 'Turn on DLSS INT8 Acceleration above to choose its engine.' }
+    if (fgOff || gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
+  }
+  if (key === 'xemfgStandalone') {
+    if (config.launch.dlssInt8 !== 'off') return { disabled: true, offHint: 'Not together with DLSS INT8. Choose XeSS as its frame generation engine instead.' }
+    if (!fgOff && (gen === 'fsr' || gen === 'xess')) return { disabled: true, offHint: 'Turn off FSR or XeSS Frame Generation to use XeMFG.' }
+  }
   if (key === 'useMfgUnlocker') {
+    // (XeMFG needs no Frame Generation of the game's.)
+    if (fgOff && config.launch.xemfgStandalone) return { disabled: false }
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
@@ -2028,6 +2040,10 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     }
   }
 
+  if (field.key === 'xemfgStandalone' && !dim.disabled && config.launch.xemfgStandalone && !config.launch.useMfgUnlocker) {
+    desc = 'Turn on Built-in MFG-Unlocker above to use XeMFG.'
+  }
+
   if (field.control === 'dll') {
     const strVal = String(val ?? '')
     return `
@@ -2252,20 +2268,23 @@ function renderDlssRuntimeCallouts(): string {
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
+  const xemfg = config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled
+  const xessEngine = config.launch.dlssInt8FgEngine === 'xess' && !getFieldDimState('dlssInt8FgEngine').disabled
   const nr = settingValue('neural_rendering') === 'on'
   const gpu = hardware?.gpu ?? ''
   const features = [
     { enabled: settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: 'Reflex 2 Frame Warp' },
     { enabled: nr && /RTX\s*50\d\d/i.test(gpu), id: 'dlss-nr', label: 'signed DLSS 5 Neural Rendering' },
     { enabled: nr && /RTX\s*[234]0\d\d/i.test(gpu), id: 'dlss-nr-compat', label: 'unsigned openNR for DLSS 5' },
-    { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
+    { enabled: wantsXess || xemfg, id: 'xess', label: 'Intel XeSS 3.0.2' },
+    { enabled: xemfg, id: 'mfg', label: 'MFG-Unlocker 1.8.2' },
     { enabled: dlssAvailable && isRayReconstructionOn(settingValue('ray_reconstruction')), id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
-    { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
+    { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator', extras: xessEngine },
   ]
   const unavailable = !config.paths.larpExe
   const disabled = unavailable || runtimeBusy || isBusyProcess() || updateInstalling
   return features
-    .filter(({ enabled, id }) => enabled && packages.some(pkg => pkg.id === id && pkg.status === 'Missing'))
+    .filter(({ enabled, id, extras }) => enabled && packages.some(pkg => pkg.id === id && (pkg.status === 'Missing' || (extras && pkg.extras.length > 0))))
     .map(({ id, label }) => `
       <div class="callout" role="note">
         <div class="callout-body">

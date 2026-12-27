@@ -657,4 +657,12 @@ export default {
   "AMD Foliage Fix (RX 6000)": "AMD 植被修復 (RX 6000)",
   "Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.": "僅限 Classic。修復 AMD Radeon RX 6000 (RDNA 2) 顯示卡上樹冠周圍的深色階梯狀輪廓（其他 AMD 顯示卡預設已開啟）。開啟後可能會重新準備著色器；如果發生驅動程式逾時，請關閉此選項。",
   "Only for AMD Radeon GPUs.": "僅適用於 AMD Radeon 顯示卡。",
+  "DLSS INT8 Frame Generation Engine": "DLSS INT8 影格生成引擎",
+  "Which model makes the extra frames when DLSS INT8 does Frame Generation. DLSS, the default, works as before. XeSS runs Intel's model on the Tensor Cores instead, at 2× to 4×. It needs NVIDIA driver 580 or newer, and Frame Generation on with DLSS as its generator.": "由 DLSS INT8 負責影格生成時，使用哪個模型產生額外的影格。預設的 DLSS 與以往相同。XeSS 則在 Tensor 核心上執行 Intel 的模型，支援 2× 至 4×。需要 NVIDIA 580 或更新版本的驅動程式，並開啟影格生成且將產生器設為 DLSS。",
+  "XeMFG (XeSS Multi Frame Generation)": "XeMFG（XeSS 多影格生成）",
+  "Experimental, off by default. MFG-Unlocker makes the extra frames with Intel XeSS instead of DLSS: 2× to 6× or Dynamic, chosen in its own menu (Backspace) while you play. Needs the Intel XeSS and MFG-Unlocker runtimes. RTX: keep Frame Generation on with DLSS. AMD and Intel: use FSR or XeSS upscaling and leave Frame Generation off. While this is off, your DLSS Frame Generation stays as it is.": "實驗性功能，預設關閉。MFG-Unlocker 改用 Intel XeSS 而非 DLSS 產生額外的影格：2× 至 6× 或動態，可在遊戲中透過它自己的選單（Backspace）選擇。需要 Intel XeSS 和 MFG-Unlocker 執行環境。RTX：保持影格生成開啟並使用 DLSS。AMD 和 Intel：使用 FSR 或 XeSS 超解析度，並保持影格生成關閉。此選項關閉時，您的 DLSS 影格生成維持不變。",
+  "Turn on DLSS INT8 Acceleration above to choose its engine.": "請先開啟上方的 DLSS INT8 加速，再選擇其引擎。",
+  "Not together with DLSS INT8. Choose XeSS as its frame generation engine instead.": "無法與 DLSS INT8 同時使用。請改將其影格生成引擎設為 XeSS。",
+  "Turn off FSR or XeSS Frame Generation to use XeMFG.": "關閉 FSR 或 XeSS 影格生成後，即可使用 XeMFG。",
+  "Turn on Built-in MFG-Unlocker above to use XeMFG.": "開啟上方的內建 MFG-Unlocker 後，即可使用 XeMFG。",
 } satisfies Record<string, string>

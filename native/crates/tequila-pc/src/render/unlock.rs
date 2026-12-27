@@ -3,7 +3,9 @@
 //!
 //! - `LARP_MFG_UNLOCKER`, the path of a library (the launcher's option): loaded before anything of NVIDIA's. DLSS then makes up to three pictures to a
 //!   frame whatever it says of the card, unless `LARP_MFG_STREAMLINE_MOST=1`.
+//! - `LARP_XEMFG=1`: that library makes its pictures with Intel's XeSS ("XeMFG standalone"), which it does on cards of any maker.
 //! - `LARP_DLSS_INT8`, `LARP_DLSS_INT8_DIR`, `LARP_DLSS_INT8_FG`: the package with models in whole numbers for an RTX 20 or 30.
+//!   `LARP_DLSS_INT8_FG_ENGINE=xess`: it makes the pictures between two with Intel's model, not with DLSS's.
 //!
 //! Tequila also passes over a check in the loaded `nvngx_dlssg.dll` on an RTX 40 by itself (`framewarp/mfg.rs`), after which Streamline still offers
 //! such a card one picture to a frame. Tried here on an RTX 4080, the library then makes the same picture, the one half way, three times: that is left out.
@@ -30,6 +32,11 @@ fn unlocker(value: Option<String>) -> Option<PathBuf> {
     value.filter(|v| !["auto", "0", "1", "false", "true", "off", "on"].contains(&v.to_ascii_lowercase().as_str())).map(PathBuf::from)
 }
 
+/// Whether the library is wanted on a card that is not NVIDIA's too.
+pub(super) fn xemfg_wanted() -> bool {
+    var("LARP_XEMFG").as_deref() == Some("1")
+}
+
 /// The two modes of the package (DLSS's and Ray Reconstruction's) for one of the option's.
 fn int8_modes(value: &str) -> Option<[&'static str; 2]> {
     Some(match value.to_ascii_lowercase().as_str() {
@@ -48,20 +55,30 @@ pub(super) fn int8_wanted() -> bool {
     var("LARP_DLSS_INT8").is_some_and(|v| int8_modes(&v).is_some())
 }
 
-/// Whether the package makes the pictures between two as well. It and an unlocker do not bear each other, so it does where both are asked for;
-/// `LARP_DLSS_INT8_FG` says otherwise.
+/// Whether the package makes the pictures between two as well. It and an unlocker do not bear each other, so it does where both are asked for, and
+/// where its engine of Intel's is; `LARP_DLSS_INT8_FG` says otherwise.
 fn int8_makes() -> bool {
-    match var("LARP_DLSS_INT8_FG").as_deref() {
+    makes(var("LARP_DLSS_INT8_FG").as_deref(), unlocker(var("LARP_MFG_UNLOCKER")).is_some() || int8_xess(var("LARP_DLSS_INT8_FG_ENGINE").as_deref()))
+}
+
+fn makes(said: Option<&str>, otherwise: bool) -> bool {
+    match said {
         Some("1") => true,
         Some("0") => false,
-        _ => unlocker(var("LARP_MFG_UNLOCKER")).is_some(),
+        _ => otherwise,
     }
 }
 
-/// The package reads this when it is loaded.
-fn int8_ini([dlss, rays]: [&str; 2], makes: bool) -> String {
+/// Whether the package is to make them with Intel's model on the Tensor Cores (up to three to a frame). Anything else is its DLSS.
+fn int8_xess(engine: Option<&str>) -> bool {
+    engine.is_some_and(|v| v.eq_ignore_ascii_case("xess"))
+}
+
+/// The package reads this when it is loaded. It takes DLSS where no engine is named. (With more than three to a frame Intel's makes none.)
+fn int8_ini([dlss, rays]: [&str; 2], makes: bool, xess: bool) -> String {
+    let engine = if makes && xess { "[FrameGeneration]\nEngine=XeSS\nMaxGeneratedFrames=3\n\n" } else { "" };
     format!(
-        "; Written by TEQUILA from LARP_DLSS_INT8\n[General]\nEnabled={}\n\n[SuperResolution]\nMode={dlss}\n\n[RayReconstruction]\nMode={rays}\n\n\
+        "; Written by TEQUILA from LARP_DLSS_INT8\n[General]\nEnabled={}\n\n{engine}[SuperResolution]\nMode={dlss}\n\n[RayReconstruction]\nMode={rays}\n\n\
          [Logging]\nLevel=2\nDirectory=dlssg_sm86\\logs\n",
         u8::from(makes)
     )
@@ -84,8 +101,15 @@ fn load_int8(modes: [&str; 2]) -> Result<PathBuf, String> {
     if let Some(missing) = [library.clone(), folder.join(r"dlssg_sm86\backend\sm86_backend.dll")].iter().find(|f| !f.is_file()) {
         return Err(format!("there is no {} (LARP_DLSS_INT8_DIR names the package's folder)", missing.display()));
     }
+    // Without its kernels that engine refuses every picture.
+    let kernels = folder.join(r"dlssg_sm86\xefg\xefg_kernels.dll");
+    let asked = int8_xess(var("LARP_DLSS_INT8_FG_ENGINE").as_deref());
+    let xess = asked && kernels.is_file();
+    if asked {
+        tracing::info!("DLSS INT8: frame generation by {}", if xess { "XeSS" } else { "DLSS: install the package again for its XeSS engine" });
+    }
     let ini = folder.join("dlssg_sm86.ini");
-    std::fs::write(&ini, int8_ini(modes, int8_makes())).map_err(|e| format!("{}: {e}", ini.display()))?;
+    std::fs::write(&ini, int8_ini(modes, int8_makes(), xess)).map_err(|e| format!("{}: {e}", ini.display()))?;
     load(&library)
 }
 
@@ -198,7 +222,23 @@ mod tests {
         assert_eq!(unlocker(Some(r"C:\t\mfg\MFGUnlocker.dll".into())), Some(r"C:\t\mfg\MFGUnlocker.dll".into()));
         assert_eq!((int8_modes("Auto-Precision"), int8_modes("preset-l-performance")), (Some(["Auto-INT8", "Mixed"]), Some(["L-PERF", "Performance"])));
         assert_eq!((int8_modes("off"), int8_modes("yes")), (None, None));
-        let ini = int8_ini(["M-INT8", "Mixed"], true);
-        assert!(ini.contains("[General]\nEnabled=1\n") && ini.contains("[SuperResolution]\nMode=M-INT8\n") && ini.contains("[RayReconstruction]\nMode=Mixed\n"));
+        // The whole file, as it was before there was an engine to choose.
+        assert_eq!(
+            int8_ini(["M-INT8", "Mixed"], true, false),
+            "; Written by TEQUILA from LARP_DLSS_INT8\n[General]\nEnabled=1\n\n[SuperResolution]\nMode=M-INT8\n\n[RayReconstruction]\nMode=Mixed\n\n\
+             [Logging]\nLevel=2\nDirectory=dlssg_sm86\\logs\n"
+        );
+    }
+
+    #[test]
+    fn the_package_makes_pictures_with_intels_model_only_when_asked() {
+        assert!([None, Some("dlss"), Some("DLSS"), Some("1"), Some("fsr")].into_iter().all(|v| !int8_xess(v)));
+        assert!(int8_xess(Some("xess")) && int8_xess(Some("XeSS")));
+        let ini = int8_ini(["M-INT8", "Mixed"], true, true);
+        assert!(ini.contains("[General]\nEnabled=1\n\n[FrameGeneration]\nEngine=XeSS\nMaxGeneratedFrames=3\n\n[SuperResolution]\n"), "{ini}");
+        assert_eq!(int8_ini(["M-INT8", "Mixed"], false, true), int8_ini(["M-INT8", "Mixed"], false, false));
+        for otherwise in [false, true] {
+            assert_eq!((makes(None, otherwise), makes(Some("1"), otherwise), makes(Some("0"), otherwise)), (otherwise, true, false));
+        }
     }
 }

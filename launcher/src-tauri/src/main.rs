@@ -39,6 +39,7 @@ mod share;
 mod support;
 mod trophies;
 mod updater;
+mod xemfg;
 
 use std::{
     fs,
@@ -308,6 +309,9 @@ fn runtime_operation(
     ensure!(!native::running(), native::RUNNING);
     let root = process::runtime_dir(exe)?;
     action(&root)?;
+    if let Ok(config) = Config::load(&state.base) {
+        process::renew_xemfg_pair(&root, &config);
+    }
     Ok(runtimes::list(Some(&root)))
 }
 

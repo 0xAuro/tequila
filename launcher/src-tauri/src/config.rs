@@ -25,6 +25,9 @@ pub fn third_party_bindings() -> bool {
 /// never moves. Both engines read it while they run: no shader is made again for it.
 pub const FG_CAMERA_REAL: &str = "real";
 pub const FG_CAMERA_PROJECTION: &str = "projection";
+/// The engines of the DLSS INT8 package's frame generation, in the words `LARP_DLSS_INT8_FG_ENGINE` takes.
+pub const FG_ENGINE_DLSS: &str = "dlss";
+pub const FG_ENGINE_XESS: &str = "xess";
 pub const THEME_TOKENS: &[&str] = &[
     "bg",
     "bg-elevated",
@@ -81,6 +84,9 @@ pub struct LaunchOptions {
     pub dlss_preset: String,
     pub rr_preset: String,
     pub dlss_int8: String,
+    /// What the DLSS INT8 package makes the pictures between two with (`LARP_DLSS_INT8_FG_ENGINE`):
+    /// [`FG_ENGINE_DLSS`], as it always did, or [`FG_ENGINE_XESS`]. Missing in older files: DLSS.
+    pub dlss_int8_fg_engine: String,
     pub rt: String,
     /// 0.8.0's own switch for what is Ray Reconstruction's "force on" now (`LARP_RR_FORCE=1`). It has no row
     /// any more: [`settings::take_over_rr_force`] moves it into the setting.
@@ -165,6 +171,8 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// The MFG Unlocker makes its pictures with Intel's XeSS ("XeMFG standalone", `xemfg.rs`). Off by default.
+    pub xemfg_standalone: bool,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
 }
@@ -250,6 +258,7 @@ impl Default for LaunchOptions {
             dlss_preset: DEFAULT.into(),
             rr_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
+            dlss_int8_fg_engine: FG_ENGINE_DLSS.into(),
             rt: "hardware".into(),
             rr_force: false,
             fog_filter: DEFAULT.into(),
@@ -292,6 +301,7 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            xemfg_standalone: false,
             fg_camera: FG_CAMERA_REAL.into(),
         }
     }
@@ -574,6 +584,9 @@ impl Config {
         if !dlss_int8_supported(&launch.dlss_int8) {
             launch.dlss_int8 = defaults.dlss_int8;
         }
+        if !fg_engine_supported(&launch.dlss_int8_fg_engine) {
+            launch.dlss_int8_fg_engine = defaults.dlss_int8_fg_engine;
+        }
         if !prepare_mode_supported(&launch.prepare_mode) {
             launch.prepare_mode = defaults.prepare_mode;
         }
@@ -618,6 +631,7 @@ impl Config {
         ensure!(rr_preset_supported(&options.rr_preset), "Choose a supported Ray Reconstruction preset");
         ensure!(fog_filter_supported(&options.fog_filter), "Turn the fog and smoke filter on or off");
         ensure!(dlss_int8_supported(&options.dlss_int8), "Choose a supported DLSS INT8 mode");
+        ensure!(fg_engine_supported(&options.dlss_int8_fg_engine), "Choose DLSS or XeSS for DLSS INT8 frame generation");
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
             "Choose a ray tracing mode"
@@ -723,6 +737,10 @@ fn fog_filter_supported(value: &str) -> bool {
 
 fn dlss_int8_supported(value: &str) -> bool {
     matches!(value, "off" | "auto-precision" | "auto-performance" | "m-int8" | "m-perf" | "l-int8" | "l-perf")
+}
+
+fn fg_engine_supported(value: &str) -> bool {
+    matches!(value, FG_ENGINE_DLSS | FG_ENGINE_XESS)
 }
 
 fn mip_bias_mode_supported(value: &str) -> bool {
@@ -1344,6 +1362,26 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn frame_generation_stays_as_it_was_until_xess_is_chosen() {
+        let old: Config = serde_json::from_str(r#"{"launch":{"dlssInt8":"m-int8","useMfgUnlocker":true}}"#).unwrap();
+        assert_eq!((old.launch.dlss_int8_fg_engine.as_str(), old.launch.xemfg_standalone), (FG_ENGINE_DLSS, false));
+        let mut config = Config::default();
+        assert_eq!((config.launch.dlss_int8_fg_engine.as_str(), config.launch.xemfg_standalone), (FG_ENGINE_DLSS, false));
+
+        config.launch.dlss_int8_fg_engine = FG_ENGINE_XESS.into();
+        config.launch.xemfg_standalone = true;
+        config.validate().unwrap();
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""dlssInt8FgEngine":"xess""#) && json.contains(r#""xemfgStandalone":true"#), "{json}");
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
+
+        config.launch.dlss_int8_fg_engine = "fsr".into();
+        assert!(config.validate().is_err());
+        assert!(config.repair_values());
+        assert_eq!(config.launch.dlss_int8_fg_engine, FG_ENGINE_DLSS);
     }
 
     #[test]

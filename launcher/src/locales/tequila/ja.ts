@@ -657,4 +657,12 @@ export default {
   "AMD Foliage Fix (RX 6000)": "AMD 植生修正 (RX 6000)",
   "Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.": "Classic のみ。AMD Radeon RX 6000 (RDNA 2) GPU で樹冠の周囲に出る暗い階段状の輪郭を修正します（他の AMD カードでは既定で有効です）。有効にするとシェーダーを再準備する場合があります。ドライバーのタイムアウトが発生する場合はオフにしてください。",
   "Only for AMD Radeon GPUs.": "AMD Radeon GPU 専用です。",
+  "DLSS INT8 Frame Generation Engine": "DLSS INT8 のフレーム生成エンジン",
+  "Which model makes the extra frames when DLSS INT8 does Frame Generation. DLSS, the default, works as before. XeSS runs Intel's model on the Tensor Cores instead, at 2× to 4×. It needs NVIDIA driver 580 or newer, and Frame Generation on with DLSS as its generator.": "DLSS INT8 がフレーム生成を行うときに、追加フレームを作るモデルです。既定の DLSS はこれまでどおり動作します。XeSS では代わりに Intel のモデルを Tensor コアで実行します（2×～4×）。NVIDIA ドライバー 580 以降が必要で、フレーム生成をオンにし、生成方式を DLSS にしておく必要があります。",
+  "XeMFG (XeSS Multi Frame Generation)": "XeMFG（XeSS マルチフレーム生成）",
+  "Experimental, off by default. MFG-Unlocker makes the extra frames with Intel XeSS instead of DLSS: 2× to 6× or Dynamic, chosen in its own menu (Backspace) while you play. Needs the Intel XeSS and MFG-Unlocker runtimes. RTX: keep Frame Generation on with DLSS. AMD and Intel: use FSR or XeSS upscaling and leave Frame Generation off. While this is off, your DLSS Frame Generation stays as it is.": "試験的な機能で、既定ではオフです。MFG-Unlocker が DLSS の代わりに Intel XeSS で追加フレームを作ります。2×～6× または動的を、プレイ中に専用メニュー（Backspace）で選べます。Intel XeSS と MFG-Unlocker のランタイムが必要です。RTX：フレーム生成を DLSS でオンにしておいてください。AMD・Intel：FSR または XeSS のアップスケーリングを使い、フレーム生成はオフにしておいてください。この設定がオフの間、DLSS フレーム生成は今までどおりです。",
+  "Turn on DLSS INT8 Acceleration above to choose its engine.": "エンジンを選ぶには、上の「DLSS INT8 アクセラレーション」をオンにしてください。",
+  "Not together with DLSS INT8. Choose XeSS as its frame generation engine instead.": "DLSS INT8 とは併用できません。代わりに、そのフレーム生成エンジンとして XeSS を選んでください。",
+  "Turn off FSR or XeSS Frame Generation to use XeMFG.": "XeMFG を使うには、FSR または XeSS のフレーム生成をオフにしてください。",
+  "Turn on Built-in MFG-Unlocker above to use XeMFG.": "XeMFG を使うには、上の内蔵 MFG-Unlocker をオンにしてください。",
 } satisfies Record<string, string>

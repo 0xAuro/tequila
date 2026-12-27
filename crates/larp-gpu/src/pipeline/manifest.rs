@@ -499,6 +499,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRESENT_QUEUE",
     "LARP_SL_TAG_DROP_GRACE",
     "LARP_DLSS_INT8_DIR",
+    // Who makes the generated frames: no pipeline of the title's is made another way.
+    "LARP_DLSS_INT8_FG_ENGINE",
+    "LARP_XEMFG",
     "LARP_STREAMLINE_DIR",
     "LARP_TITLE_TEX_UPGRADES",
     "LARP_FG_CAMERA",
