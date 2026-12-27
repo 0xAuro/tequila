@@ -150,8 +150,16 @@ fn cpu_opt() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_LAYOUTS_CPU_OPT"))
 }
 
-/// The most subresources whose layouts are kept without an allocation. Nearly every texture that leaves home has no more.
-const FEW: usize = 8;
+/// `LARP_PC_LAYOUTS_OPT2=0`: what changes a texture several times before a command is given to the card step by step ([`Tracker::settle`]).
+fn opt2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_LAYOUTS_OPT2"))
+}
+
+/// The most subresources whose layouts are kept without an allocation: as many as fit where the pointer to more would be. That is a whole chain
+/// of levels.
+const FEW: usize = 22;
+const _: () = assert!(size_of::<Layouts>() == 24);
 
 /// A layout for each subresource of a texture. The states are made anew in every segment, so the usual ones must not cost an allocation.
 enum Layouts {
@@ -290,6 +298,47 @@ struct Pending {
     /// Where the last batch begins, and those before it.
     batch: usize,
     before: Vec<usize>,
+    /// The textures with more than one change.
+    again: Vec<u32>,
+}
+
+/// Puts what takes a texture of `mips` levels and `slices` slices from one set of layouts to another into as few parts as neighbours allow: each
+/// subresource that changes is in one of them, no other is in any.
+fn parts([mips, slices]: [u32; 2], was: &[Layout], then: impl Fn(usize) -> Layout, mut put: impl FnMut(Layout, Layout, Option<Range>)) {
+    let step = |i: usize| (was[i], then(i));
+    let first = step(0);
+    if (1..was.len()).all(|i| step(i) == first) {
+        if first.0 != first.1 {
+            put(first.0, first.1, None);
+        }
+        return;
+    }
+    // Combine neighbouring mips, and consecutive slices with identical mip layouts.
+    // Never span a hole, a different layout on either side or a plane boundary.
+    let of_plane = (mips * slices) as usize;
+    for plane in 0..was.len() / of_plane {
+        let at = |s: u32, m: u32| step(plane * of_plane + (s * mips + m) as usize);
+        let mut s = 0;
+        while s < slices {
+            let mut end = s + 1;
+            while end < slices && (0..mips).all(|m| at(end, m) == at(s, m)) {
+                end += 1;
+            }
+            let mut m = 0;
+            while m < mips {
+                let (from, to) = at(s, m);
+                let start = m;
+                m += 1;
+                while m < mips && at(s, m) == (from, to) {
+                    m += 1;
+                }
+                if from != to {
+                    put(from, to, Some(Range { mips: [start, m - start], slices: [s, end - s], planes: [plane as u32, 1] }));
+                }
+            }
+            s = end;
+        }
+    }
 }
 
 impl Pending {
@@ -297,6 +346,7 @@ impl Pending {
         self.batch = 0;
         self.changes.clear();
         self.before.clear();
+        self.again.clear();
     }
 
     /// At list end, undo only unissued changes, newest batch first. No command has used these
@@ -306,16 +356,7 @@ impl Pending {
             return false;
         }
         for c in self.changes.iter().rev() {
-            let state = states.get_mut(&c.id).expect("pending texture");
-            if let Some(range) = c.range {
-                for i in range.each(c.of[0], c.of[1]) {
-                    debug_assert_eq!(state.now[i], c.to);
-                    state.now[i] = c.from;
-                }
-            } else {
-                debug_assert!(state.now.iter().all(|&l| l == c.to));
-                state.now.fill(c.from);
-            }
+            c.undo(states.get_mut(&c.id).expect("pending texture"));
         }
         self.clear();
         true
@@ -324,49 +365,22 @@ impl Pending {
     /// After unwind, every subresource is visited once, in its actual layout. The resulting
     /// ranges are disjoint by construction, so they can all share the final batch.
     fn home(&mut self, state: &mut State) {
-        let first = state.now[0];
-        if state.now.iter().all(|&l| l == first) {
-            if first != Layout::Home {
-                self.changes.push(Change::new(&state.tex, first, Layout::Home, None));
-                state.now.fill(Layout::Home);
-            }
-            return;
-        }
-        // Combine neighbouring mips, and consecutive slices with identical mip layouts.
-        // Never span a hole, a different old layout or a plane boundary.
-        let [mips, slices, _] = shape(&state.tex).map(|n| n as usize);
-        for (plane, parts) in state.now.chunks_exact(mips * slices).enumerate() {
-            let row = |s: usize| &parts[s * mips..(s + 1) * mips];
-            let mut s = 0;
-            while s < slices {
-                let layouts = row(s);
-                let mut end = s + 1;
-                while end < slices && row(end) == layouts {
-                    end += 1;
-                }
-                let mut m = 0;
-                while m < mips {
-                    let from = layouts[m];
-                    let start = m;
-                    m += 1;
-                    while m < mips && layouts[m] == from {
-                        m += 1;
-                    }
-                    if from != Layout::Home {
-                        let range = Range { mips: [start as u32, (m - start) as u32], slices: [s as u32, (end - s) as u32], planes: [plane as u32, 1] };
-                        self.changes.push(Change::new(&state.tex, from, Layout::Home, Some(range)));
-                    }
-                }
-                s = end;
-            }
-        }
+        let [mips, slices, _] = shape(&state.tex);
+        parts([mips, slices], &state.now, |_| Layout::Home, |from, to, range| self.changes.push(Change::new(&state.tex, from, to, range)));
         state.now.fill(Layout::Home);
     }
 
     /// `true`: two changes of a part took each other back, but what was written between must still be seen.
     fn push(&mut self, c: Change) -> bool {
-        if let Some(i) = self.changes[self.batch..].iter().position(|o| o.resource == c.resource && o.meets(&c)) {
-            let i = self.batch + i;
+        let (mut again, mut met) = (false, None);
+        for (i, o) in self.changes.iter().enumerate().filter(|(_, o)| o.resource == c.resource) {
+            again = true;
+            if i >= self.batch && o.meets(&c) {
+                met = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = met {
             if self.changes[i].range == c.range {
                 debug_assert_eq!(self.changes[i].to, c.from);
                 self.changes[i].to = c.to;
@@ -378,6 +392,9 @@ impl Pending {
             }
             self.before.push(self.batch);
             self.batch = self.changes.len();
+        }
+        if again && !self.again.contains(&c.id) {
+            self.again.push(c.id);
         }
         self.changes.push(c);
         false
@@ -467,6 +484,19 @@ impl Change {
         }
     }
 
+    /// The state is as if it had not been asked for. (What came after it must be undone already.)
+    fn undo(&self, state: &mut State) {
+        if let Some(range) = self.range {
+            for i in range.each(self.of[0], self.of[1]) {
+                debug_assert_eq!(state.now[i], self.to);
+                state.now[i] = self.from;
+            }
+        } else {
+            debug_assert!(state.now.iter().all(|&l| l == self.to));
+            state.now.fill(self.from);
+        }
+    }
+
     /// COMMON on our textures permits shader reads and both copy accesses. A list is *not* an
     /// ExecuteCommandLists boundary (Submission::flush batches them), so NONE/NO_ACCESS would be
     /// wrong even on the last return. Keep SyncBefore broad at Home to cover any preceding
@@ -538,6 +568,7 @@ pub(crate) struct Counts {
 #[derive(Default)]
 pub(crate) struct Split {
     elide: bool,
+    dense: bool,
     textures: Vec<Arc<Tex>>,
     now: Vec<Layout>,
     pending: Pending,
@@ -545,7 +576,7 @@ pub(crate) struct Split {
 
 impl Split {
     pub(crate) fn finish(&self, list: &ID3D12GraphicsCommandList7) {
-        let mut t = Tracker { elide: self.elide, pending: self.pending.clone(), ..Default::default() };
+        let mut t = Tracker { elide: self.elide, dense: self.dense, pending: self.pending.clone(), ..Default::default() };
         let mut now = &self.now[..];
         for tex in &self.textures {
             let state = t.entry(tex);
@@ -562,6 +593,8 @@ impl Split {
 #[derive(Default)]
 pub(crate) struct Tracker {
     elide: bool,
+    /// Each part of a texture changes once in front of a command ([`Self::settle`]).
+    dense: bool,
     scope_home: bool,
     dirty: Dirty,
     /// Incremented by clears and copies, which can interrupt a draw sequence.
@@ -579,6 +612,7 @@ pub(crate) struct Tracker {
     after: Vec<D3D12_TEXTURE_BARRIER>,
     globals: Vec<D3D12_GLOBAL_BARRIER>,
     delayed: Vec<Change>,
+    last: Vec<Layout>,
     /// Ordinary UAVs still at Home. A list of clears/copies need never enter
     /// them. Keep actual layouts in State::now, including over a split.
     sleeping: Vec<u32>,
@@ -599,6 +633,7 @@ impl Tracker {
         let elide = super::dlss_inputs::says("LARP_PC_LAYOUT_ELIDE");
         Self {
             elide,
+            dense: opt2(),
             scope_home: !compute_queue && super::waits::home_scope() && super::waits::exact(),
             defer_uavs: elide && !compute_queue && super::dlss_inputs::says("LARP_PC_RENDER_DEFER_UAVS"),
             ..Self::default()
@@ -909,12 +944,12 @@ impl Tracker {
 
     pub(crate) fn split(&self) -> Box<Split> {
         let mut textures = Vec::with_capacity(self.states.len());
-        let mut now = Vec::new();
+        let mut now = Vec::with_capacity(self.states.values().map(|s| s.now.len()).sum());
         for state in self.states.values() {
             textures.push(state.tex.clone());
             now.extend_from_slice(&state.now);
         }
-        Box::new(Split { elide: self.elide, textures, now, pending: self.pending.clone() })
+        Box::new(Split { elide: self.elide, dense: self.dense, textures, now, pending: self.pending.clone() })
     }
 
     /// A queue wait is an acquire, never a release. Only carry exclusive
@@ -989,6 +1024,42 @@ impl Tracker {
         self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
     }
 
+    /// No command has seen a layout between two changes that wait. So of a texture that was changed several times only the way from the first to the
+    /// last counts, in as few parts as there can be, and no part has to wait for another: one call does for all. Where a depth texture's twins take
+    /// over or give back, texels are copied on the way, and everything stays as it was said.
+    fn settle(&mut self) {
+        let Pending { changes, batch, before, again } = &mut self.pending;
+        if !self.dense || again.is_empty() || changes.iter().any(Change::hands_over) || !again.iter().all(|id| self.states.contains_key(id)) {
+            return;
+        }
+        let mut returned = false;
+        for id in again.drain(..) {
+            let state = self.states.get_mut(&id).expect("just seen");
+            self.last.clear();
+            self.last.extend_from_slice(&state.now);
+            let mut restored = true;
+            for c in changes.iter().rev().filter(|c| c.id == id) {
+                c.undo(state);
+                restored &= c.restored && c.to == Layout::Written;
+            }
+            let [mips, slices, _] = shape(&state.tex);
+            let (was, last) = (&state.now, &self.last);
+            // As in Pending::push: what went to and fro has no barrier left, but what was written before must still be seen.
+            returned |= changes.iter().filter(|c| c.id == id).any(|c| match c.range {
+                Some(range) => range.each(mips, slices).any(|i| was[i] == last[i]),
+                None => was.iter().zip(last).any(|(a, b)| a == b),
+            });
+            changes.retain(|c| c.id != id);
+            parts([mips, slices], was, |i| last[i], |from, to, range| changes.push(Change { restored, ..Change::new(&state.tex, from, to, range) }));
+            state.now.copy_from_slice(&self.last);
+        }
+        *batch = 0;
+        before.clear();
+        if returned {
+            self.waits.all();
+        }
+    }
+
     /// Puts the barriers that wait into the list, in front of a command of our own: what the engine said of what comes is not said of that.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
         // This entry point precedes an opaque command, e.g. WriteBufferImmediate.
@@ -1006,6 +1077,7 @@ impl Tracker {
     /// hand-offs or anything across an overlapping batch.
     pub(crate) fn emit_transfer(&mut self, list: &ID3D12GraphicsCommandList7) {
         self.transfers = self.transfers.wrapping_add(1);
+        self.settle();
         if !self.defer_uavs || !self.pending.before.is_empty() || self.pending.changes.iter().any(Change::hands_over) {
             return self.emit_said(list);
         }
@@ -1027,6 +1099,7 @@ impl Tracker {
             return;
         }
         self.emitted = true;
+        self.settle();
         if self.pending.changes.is_empty() && super::recorder::opt2() {
             // A pure memory dependency needs no layout batches or texture scratch.
             self.counts.emitted += u64::from(put(list, &self.waits, &mut self.globals, &[]));
@@ -1401,6 +1474,202 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
+    /// What a card would make of the barriers that wait: each batch's are of different parts, and find the layouts they name.
+    fn follow(t: &Tracker, card: &mut Map<u32, Vec<Layout>>) -> usize {
+        let p = &t.pending;
+        let starts: Vec<_> = p.before.iter().copied().chain([p.batch, p.changes.len()]).collect();
+        for batch in starts.windows(2) {
+            let mut seen = std::collections::HashSet::new();
+            for c in &p.changes[batch[0]..batch[1]] {
+                let layouts = card.get_mut(&c.id).expect("one of the test's");
+                let which: Vec<_> = c.range.map_or_else(|| (0..layouts.len()).collect(), |r| r.each(c.of[0], c.of[1]).collect());
+                for i in which {
+                    assert!(seen.insert((c.id, i)), "a part twice in one call");
+                    assert_eq!(layouts[i], c.from);
+                    layouts[i] = c.to;
+                }
+            }
+        }
+        p.changes.len()
+    }
+
+    /// The same said to a tracker that settles what waits and to one that does not: the same layouts in front of every command, and the card takes
+    /// the barriers of both.
+    #[test]
+    fn settled_barriers_lead_to_the_same_layouts_in_fewer_calls() {
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let colours = [(); 2].map(|()| texture(&textures, 4, 3, 28, TARGET | UNORDERED));
+        let depth = texture(&textures, 1, 2, 118, DEPTH);
+        let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        let all = [&colours[0], &colours[1], &depth];
+        for defer_uavs in [false, true] {
+            let costs = [false, true].map(|dense| {
+                let mut t = Tracker { elide: true, scope_home: true, defer_uavs, dense, ..Default::default() };
+                let mut card: Map<u32, Vec<Layout>> = all.iter().map(|x| (x.id, vec![Layout::Home; shape(x).iter().product::<u32>() as usize])).collect();
+                let (mut told, mut barriers) = (Vec::new(), 0);
+                // (The same numbers for both.)
+                let mut seed = 0x1234_5678_u32;
+                let mut next = |n: u32| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed % n
+                };
+                for _ in 0..24 {
+                    gpu.run(|l| {
+                        t.enter(true);
+                        for _ in 0..12 {
+                            for _ in 0..1 + next(6) {
+                                let tex = all[next(2) as usize];
+                                let (m, s) = (next(4), next(3));
+                                let part = if next(4) == 0 { Range::whole(tex) } else { Range { mips: [m, 1 + next(4 - m)], slices: [s, 1 + next(3 - s)], planes: [0, 1] } };
+                                match next(6) {
+                                    0 => t.state(tex, part, false, true),
+                                    1 | 2 => t.state(tex, part, true, true),
+                                    3 => {
+                                        let colour = Bound { tex: tex.clone(), range: Range { mips: [m, 1], slices: [s, 1], planes: [0, 1] }, layout: Layout::Target };
+                                        let plane = |p| Range { planes: [p, 1], ..Range::whole(&depth) };
+                                        let stencil = if next(2) == 0 { Layout::Depth } else { Layout::DepthRead };
+                                        t.bind(&[
+                                            colour,
+                                            Bound { tex: depth.clone(), range: plane(0), layout: Layout::DepthRead },
+                                            Bound { tex: depth.clone(), range: plane(1), layout: stencil },
+                                        ]);
+                                    }
+                                    4 => t.unbind(),
+                                    _ => {
+                                        t.visit(tex, part);
+                                        t.after_visit(tex, part);
+                                    }
+                                }
+                            }
+                            if next(3) == 0 {
+                                // A copy between two whole levels, as the transfers ask for it.
+                                let part = Range { mips: [1, 1], slices: [2, 1], planes: [0, 1] };
+                                t.visit(&colours[0], part);
+                                t.visit(&colours[1], part);
+                                t.emit_transfer(l);
+                                assert!([0, 1].iter().all(|&i| t.layout(&colours[i], 9) == Layout::Home));
+                                assert!(t.pending.changes.iter().all(|c| c.restored));
+                                let place = |tex: &Tex| D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::ManuallyDrop::new(Some(tex.resource.clone())),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 9 },
+                                };
+                                let (mut to, mut from) = (place(&colours[1]), place(&colours[0]));
+                                // SAFETY: the same level of textures of one shape, both at home; the references are given back once.
+                                unsafe {
+                                    l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    std::mem::ManuallyDrop::drop(&mut to.pResource);
+                                    std::mem::ManuallyDrop::drop(&mut from.pResource);
+                                }
+                                t.wait(Wait::COPIED);
+                                t.after_visit(&colours[0], part);
+                                t.after_visit(&colours[1], part);
+                                // (What the card has now: all but what still waits.)
+                                for x in all {
+                                    card.insert(x.id, (0..card[&x.id].len()).map(|i| t.layout(x, i)).collect());
+                                }
+                                for c in t.pending.changes.iter().rev() {
+                                    let layouts = card.get_mut(&c.id).unwrap();
+                                    match c.range {
+                                        Some(r) => r.each(c.of[0], c.of[1]).for_each(|i| layouts[i] = c.from),
+                                        None => layouts.fill(c.from),
+                                    }
+                                }
+                                continue;
+                            }
+                            t.settle();
+                            if dense {
+                                assert!(t.pending.before.is_empty() && t.pending.again.is_empty());
+                            }
+                            barriers += follow(&t, &mut card);
+                            t.emit_said(l);
+                            for x in all {
+                                assert!(card[&x.id].iter().enumerate().all(|(i, &on)| t.layout(x, i) == on));
+                                told.extend_from_slice(&card[&x.id]);
+                            }
+                            // SAFETY: a live buffer of ours.
+                            unsafe { l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: work.GetGPUVirtualAddress(), Value: 1 }, None) };
+                            t.memory();
+                        }
+                        t.leave();
+                        barriers += follow(&t, &mut card);
+                        t.emit_said(l);
+                        assert!(card.values().flatten().all(|&on| on == Layout::Home));
+                    });
+                }
+                assert_eq!(gpu.complaints(), Vec::<String>::new(), "settled: {dense}");
+                (told, t.counts.emitted, barriers)
+            });
+            let [(plain, calls, barriers), (settled, fewer, less)] = costs;
+            assert_eq!(plain, settled);
+            assert!(fewer < calls && less < barriers, "{fewer} calls of {calls}, {less} barriers of {barriers}");
+        }
+    }
+
+    /// The usual ways, one by one: what is left of them, and that a write in front of a way to and fro is still waited for.
+    #[test]
+    fn of_several_changes_the_way_from_the_first_to_the_last_is_left() {
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let colour = texture(&textures, 4, 2, 28, TARGET | UNORDERED);
+        let depth = texture(&textures, 1, 1, 45, DEPTH);
+        let whole = Range::whole(&colour);
+        let level = |m, n| Range { mips: [m, n], ..whole };
+        let left = |t: &Tracker| t.pending.changes.iter().map(|c| (c.from, c.to, c.range)).collect::<Vec<_>>();
+        let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        let mut t = Tracker { elide: true, dense: true, ..Default::default() };
+        gpu.run(|l| {
+            // SAFETY: a live buffer of ours. (The debug layer wants a command between barriers.)
+            let command = || unsafe { l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: work.GetGPUVirtualAddress(), Value: 1 }, None) };
+            t.enter(true);
+            // Level by level: one barrier for all of it.
+            (0..4).for_each(|m| t.state(&colour, level(m, 1), true, true));
+            t.settle();
+            assert_eq!(left(&t), [(Layout::Home, Layout::Written, None)]);
+            assert!(t.waits.none());
+            t.emit_said(l);
+            command();
+            // All of it goes to be read, and a level is written on: that one has no change left, but it is waited for.
+            t.state(&colour, whole, false, true);
+            t.state(&colour, level(1, 1), true, true);
+            assert_eq!(t.pending.before.len(), 1);
+            t.settle();
+            assert_eq!(left(&t), [(Layout::Written, Layout::Home, Some(level(0, 1))), (Layout::Written, Layout::Home, Some(level(2, 2)))]);
+            assert_eq!(t.waits.api().next().unwrap().SyncBefore, D3D12_BARRIER_SYNC_ALL);
+            t.emit_said(l);
+            command();
+            // Written, then a target of one slice, by way of home.
+            let one = Range { slices: [1, 1], ..level(1, 1) };
+            t.state(&colour, level(1, 1), false, true);
+            t.bind(&[Bound { tex: colour.clone(), range: one, layout: Layout::Target }]);
+            t.settle();
+            let first = Range { slices: [0, 1], ..level(1, 1) };
+            assert_eq!(left(&t), [(Layout::Written, Layout::Home, Some(first)), (Layout::Written, Layout::Target, Some(one))]);
+            t.emit_said(l);
+            command();
+            // Both halves of a depth texture alike are one, else two.
+            let half = |p, layout| Bound { tex: depth.clone(), range: Range { planes: [p, 1], ..Range::whole(&depth) }, layout };
+            t.bind(&[half(0, Layout::Depth), half(1, Layout::Depth)]);
+            t.settle();
+            assert!(left(&t).contains(&(Layout::Home, Layout::Depth, None)));
+            t.emit_said(l);
+            command();
+            t.bind(&[half(0, Layout::DepthRead), half(1, Layout::Depth)]);
+            t.settle();
+            assert_eq!(left(&t), [(Layout::Depth, Layout::DepthRead, Some(half(0, Layout::Depth).range))]);
+            t.emit_said(l);
+            command();
+            // An abandoned split closes what still waits there.
+            t.state(&colour, whole, true, true);
+            t.state(&colour, level(2, 1), false, true);
+            t.split().finish(l);
+        });
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     /// Goes through what a frame does to textures; the debug layer checks every barrier against the ones before it.
     #[test]
     fn textures_leave_home_and_come_back_with_barriers_the_card_takes() {
@@ -1414,7 +1683,8 @@ mod tests {
         let level = |m| Range { mips: [m, 1], slices: [0, 1], planes: [0, 1] };
         let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         // (The second time level 3 is written already, so its neighbours change one by one, and level 2 in the barrier that waits for it.)
-        for calls in [4, 2] {
+        // (Unless each part changes once, whatever was said between.)
+        for calls in if t.dense { [2, 2] } else { [4, 2] } {
             t.enter(false);
             gpu.run(|l| {
                 // (A list of barriers alone is something the debug layer remarks on.)

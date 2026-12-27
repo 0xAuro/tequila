@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicU32;
 
 use super::overlap::By;
 use super::super::decode::{compressed, family, pc_format, unit};
+use super::super::fast::Map;
 use super::super::files::FileTexture;
 use super::super::files;
 use super::super::layouts::{Layout, Range};
@@ -119,7 +120,7 @@ type QueryKey = (usize, u32, i32);
 
 #[derive(Default)]
 struct QueryHeaps {
-    entries: HashMap<QueryKey, (u64, ID3D12QueryHeap)>,
+    entries: Map<QueryKey, (u64, ID3D12QueryHeap)>,
     /// Only heaps last used in earlier frames can be retired once all lists begun by this instant finish.
     checkpoint: Option<(u64, Instant)>,
 }
@@ -265,6 +266,28 @@ impl Spot<'_> {
 thread_local! {
     // Only empty storage is returned here. Each pair borrows from the current call's sides and Space.
     static SPOTS: Cell<Vec<(D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION)>> = const { Cell::new(Vec::new()) };
+    // The first and the number of each run of a query object's answers, and the places of the textures to bring. Empty between calls too.
+    static RUNS: Cell<Vec<(u32, u32)>> = const { Cell::new(Vec::new()) };
+    static WANTED: Cell<Vec<usize>> = const { Cell::new(Vec::new()) };
+}
+
+/// Hands the storage of a scratch on, emptied.
+fn give_back<T>(to: &'static std::thread::LocalKey<Cell<Vec<T>>>, mut scratch: Vec<T>) {
+    scratch.clear();
+    to.set(scratch);
+}
+
+/// The runs of queries that were asked, of which a byte says it for each. (The last run ends with one that was not, as in the engine.)
+fn runs_asked(count: u32, asked: impl Fn(u32) -> bool, runs: &mut Vec<(u32, u32)>) {
+    let mut from = 0;
+    for i in 0..count {
+        if !asked(i) {
+            if i > from {
+                runs.push((from, i - from));
+            }
+            from = i + 1;
+        }
+    }
 }
 
 /// Places in the engine's description of one end of a copy.
@@ -605,9 +628,16 @@ impl Recorder {
     /// by then.) The list only puts it aside; another one takes it from there, behind the word that others wait for ([`super::super::shelf`]).
     pub(super) fn bring_rows(&mut self, open: &mut Open, read: &[Arc<Tex>]) -> Option<Open> {
         let r = self.shared();
-        let (wanted, others): (Vec<_>, Vec<_>) = read.iter().partition(|t| t.in_place.as_ref().is_some_and(|p| p.wanted()));
-        others.into_iter().for_each(|t| r.textures.left_out(t, COMPUTE));
+        let mut wanted = WANTED.take();
+        for (i, t) in read.iter().enumerate() {
+            if t.in_place.as_ref().is_some_and(|p| p.wanted()) {
+                wanted.push(i);
+            } else {
+                r.textures.left_out(t, COMPUTE);
+            }
+        }
         if wanted.is_empty() {
+            WANTED.set(wanted);
             return None;
         }
         // close() has taken this compute list out of self.open. The late list is fresh.
@@ -626,9 +656,10 @@ impl Recorder {
             super::super::rays::barrier(&late.list);
             mark(late);
         }
-        for t in wanted {
-            self.put_in_place(&open.list, t, late.as_mut());
+        for &i in &wanted {
+            self.put_in_place(&open.list, &read[i], late.as_mut());
         }
+        give_back(&WANTED, wanted);
         let mut late = late?;
         let empty = late.holds.is_empty();
         if !empty && let Some(clock) = clock::running() {
@@ -956,8 +987,7 @@ impl Recorder {
                 list.CopyTextureRegion(a, x, y, 0, b, cut.as_ref().map(std::ptr::from_ref));
             }
             if reuse {
-                spots.clear();
-                SPOTS.set(spots);
+                give_back(&SPOTS, spots);
             }
             self.wrote(&to_side);
             self.leave(&sides);
@@ -1283,26 +1313,17 @@ impl Recorder {
             if get::<u8>(q + 0x3a) == 2 {
                 return;
             }
-            let mut runs = Vec::new();
+            let mut runs = RUNS.take();
             match get::<usize>(q + 0x40) {
                 0 => {
-                    // A byte says for each whether it was asked. (The last run ends with one that was not, as in the engine.)
                     let (count, asked) = (get::<u32>(q + 8), get::<usize>(q + 0x48));
-                    let mut from = 0;
-                    for i in 0..count {
-                        if get::<u8>(asked + i as usize) == 0 {
-                            if i > from {
-                                runs.push((from, i - from));
-                            }
-                            from = i + 1;
-                        }
-                    }
+                    runs_asked(count, |i| get::<u8>(asked + i as usize) != 0, &mut runs);
                 }
                 places => runs.push((0, get::<u32>(places + 0x30))),
             }
             runs.retain(|r| r.1 != 0);
             if runs.is_empty() || !self.begin() {
-                return;
+                return give_back(&RUNS, runs);
             }
             let r = self.shared();
             let (heap, kind) = match self.query_heap(q) {
@@ -1316,7 +1337,7 @@ impl Recorder {
             let list = self.list();
             self.tracker.emit(&list);
             self.release_for_write(Some(&list));
-            for (from, count) in runs {
+            for &(from, count) in &runs {
                 let to = address + 8 * u64::from(from);
                 self.reach("a query's result", to, 8 * u64::from(count));
                 self.answers_at(to, 8 * u64::from(count));
@@ -1325,6 +1346,7 @@ impl Recorder {
                     None => r.why("answers to queries outside the space"),
                 }
             }
+            give_back(&RUNS, runs);
             self.tracker.memory();
             self.worked = true;
         }
@@ -1567,6 +1589,22 @@ mod tests {
         assert_eq!(cache.entries.len(), 1);
         assert!(cache.entries.contains_key(&key(1)));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn runs_of_queries_end_where_one_was_not_asked_and_their_storage_stays() {
+        let of = |asked: &[u8]| {
+            let mut runs = RUNS.take();
+            assert!(runs.is_empty());
+            runs_asked(asked.len() as u32, |i| asked[i as usize] != 0, &mut runs);
+            let said = runs.clone();
+            give_back(&RUNS, runs);
+            said
+        };
+        assert_eq!(of(&[1, 1, 0, 0, 1, 0]), [(0, 2), (4, 1)]);
+        assert_eq!(of(&[0, 1, 1, 1, 0, 1]), [(1, 3)], "the last run has no end");
+        assert_eq!(of(&[]), []);
+        assert!(RUNS.take().capacity() >= 2);
     }
 
     /// The compute path ends the tracker before it appends the row copies to the very same list.
