@@ -42,5 +42,7 @@ void main(uint3 id : SV_DispatchThreadID)
     // Preserve the left fold through both adds. DXC may rebalance a plain sum.
     float total = mad(-wd, -1.0f, mad(-wc, -1.0f, wb + wa));
     float3 colour = select(total > 0.0f, scale(sum, 1.0f / total), sum);
-    result[id.xy] = float4(gain.y * colour, 0.0f);
+    float3 out_colour = gain.y * colour;
+    out_colour = all(isfinite(out_colour)) ? clamp(out_colour, 0.0f, 65504.0f) : 0.0f;
+    result[id.xy] = float4(out_colour, 0.0f);
 }

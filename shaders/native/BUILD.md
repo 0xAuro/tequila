@@ -36,7 +36,7 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
-## Programs new or changed since `207a096c` (159)
+## Programs new or changed since `207a096c` (157)
 
 | DXIL | HLSL source | Profile | Entry | Defines | After dxc | Command |
 |---|---|---|---|---|---|---|
@@ -109,7 +109,6 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 | `native_overrides/84cab312955c0693.compute.dxil` | `shaders/native/84cab312955c0693.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 84cab312955c0693.compute.dxil shaders/native/84cab312955c0693.compute.hlsl` |
 | `native_overrides/84fa3f0e36ec63f4.pixel.dxil` | `shaders/native/84fa3f0e36ec63f4.pixel.hlsl` | `ps_6_6` | `main` | - | - | `dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 84fa3f0e36ec63f4.pixel.dxil shaders/native/84fa3f0e36ec63f4.pixel.hlsl` |
 | `native_overrides/84fa3f0e36ec63f4.quad-mask-pixel.dxil` | `shaders/native/84fa3f0e36ec63f4.pixel.hlsl` | `ps_6_6` | `main` | `QUAD_MASK=1` | - | `dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 84fa3f0e36ec63f4.quad-mask-pixel.dxil shaders/native/84fa3f0e36ec63f4.pixel.hlsl` |
-| `native_overrides/89a622617919c92a.mesh.dxil` | `shaders/native/89a622617919c92a.mesh.hlsl` | `ms_6_6` | `main` | - | - | `dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 89a622617919c92a.mesh.dxil shaders/native/89a622617919c92a.mesh.hlsl` |
 | `native_overrides/8bbcbda6008eaa37.compute.dxil` | `shaders/native/8bbcbda6008eaa37.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -I shaders/replace -Fo 8bbcbda6008eaa37.compute.dxil shaders/native/8bbcbda6008eaa37.compute.hlsl` |
 | `native_overrides/8cb27ccf2d50c606.compute.dxil` | `shaders/native/8cb27ccf2d50c606.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 8cb27ccf2d50c606.compute.dxil shaders/native/8cb27ccf2d50c606.compute.hlsl` |
 | `native_overrides/8f9eb68d0c6dd5cf.compute.dxil` | `shaders/native/8f9eb68d0c6dd5cf.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 8f9eb68d0c6dd5cf.compute.dxil shaders/native/8f9eb68d0c6dd5cf.compute.hlsl` |
@@ -128,7 +127,6 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 | `native_overrides/9e67b86ced357358.quad-mask-pixel.dxil` | `shaders/native/9e67b86ced357358.pixel.hlsl` | `ps_6_6` | `main` | `QUAD_MASK=1` | - | `dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 9e67b86ced357358.quad-mask-pixel.dxil shaders/native/9e67b86ced357358.pixel.hlsl` |
 | `native_overrides/a53a7977fe762268.compute.dxil` | `shaders/native/a53a7977fe762268.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo a53a7977fe762268.compute.dxil shaders/native/a53a7977fe762268.compute.hlsl` |
 | `native_overrides/adb3ace598f95ee2.mesh.dxil` | `shaders/native/adb3ace598f95ee2.mesh.hlsl` | `ms_6_6` | `main` | - | - | `dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo adb3ace598f95ee2.mesh.dxil shaders/native/adb3ace598f95ee2.mesh.hlsl` |
-| `native_overrides/adc5c689b0552cc2.mesh.dxil` | `shaders/native/adc5c689b0552cc2.mesh.hlsl` | `ms_6_6` | `main` | - | - | `dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo adc5c689b0552cc2.mesh.dxil shaders/native/adc5c689b0552cc2.mesh.hlsl` |
 | `native_overrides/b0e293b1b8fa5a77.pixel.dxil` | `shaders/native/b0e293b1b8fa5a77.pixel.hlsl` | `ps_6_6` | `main` | - | - | `dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo b0e293b1b8fa5a77.pixel.dxil shaders/native/b0e293b1b8fa5a77.pixel.hlsl` |
 | `native_overrides/b0e293b1b8fa5a77.quad-mask-pixel.dxil` | `shaders/native/b0e293b1b8fa5a77.pixel.hlsl` | `ps_6_6` | `main` | `QUAD_MASK=1` | - | `dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo b0e293b1b8fa5a77.quad-mask-pixel.dxil shaders/native/b0e293b1b8fa5a77.pixel.hlsl` |
 | `native_overrides/b2b1ea29bc3987db.compute.dxil` | `shaders/native/b2b1ea29bc3987db.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo b2b1ea29bc3987db.compute.dxil shaders/native/b2b1ea29bc3987db.compute.hlsl` |
