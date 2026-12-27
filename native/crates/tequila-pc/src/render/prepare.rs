@@ -220,8 +220,10 @@ struct Far {
     /// The same by what they cost ([`Pipelines::work`]): half of them take the driver a few seconds, and one alone may take it fifteen.
     work: u32,
     done: u32,
-    /// What nobody may begin without ([`first`]): the work of all of it, and so many are not compiled yet.
+    /// Compute work and its own progress. Graphics can finish while the last compute jobs are in flight.
     early: u32,
+    early_done: u32,
+    /// How many compute jobs are still outstanding.
     first: u32,
 }
 
@@ -239,14 +241,16 @@ impl Far {
 
     /// What a player sees who does not want to wait for all of it: only what comes first.
     fn early(self) -> Far {
-        Far { work: self.early, done: self.done.min(self.early), ..self }
+        Far { work: self.early, done: self.early_done, ..self }
     }
 }
 
 /// (Noughts at first.)
+/// Kept layout-compatible with `apps/larp/src/native/prepare.rs`: `far[0..7]`, `stop`, `whole`, `len`, `text` stay at exact offsets `0/28/32/36/40`,
+/// with `early_done` tucked in the final 4 bytes so `size_of::<Sheet>() == 40 + (16 << 10)`.
 #[repr(C)]
 struct Sheet {
-    /// [`Far`], in its order.
+    /// `[looked, missing, made, work, done, early, first]`.
     far: [AtomicU32; 7],
     /// The game wants to begin now.
     stop: AtomicU32,
@@ -254,18 +258,30 @@ struct Sheet {
     whole: AtomicU32,
     /// The files the driver and Windows keep something of it in: so many bytes, a line for each.
     len: AtomicU32,
-    text: [AtomicU8; 16 << 10],
+    text: [AtomicU8; (16 << 10) - 4],
+    /// Compute work finished so far (`Far::early_done`), kept at the tail to preserve the cross-process `Sheet` ABI.
+    early_done: AtomicU32,
 }
+
+const _: () = assert!(
+    std::mem::offset_of!(Sheet, stop) == 28
+        && std::mem::offset_of!(Sheet, whole) == 32
+        && std::mem::offset_of!(Sheet, len) == 36
+        && std::mem::offset_of!(Sheet, text) == 40
+        && std::mem::size_of::<Sheet>() == 40 + (16 << 10)
+);
 
 impl Sheet {
     fn is(&self, far: Far) {
-        let Far { looked, missing, made, work, done, early, first } = far;
+        let Far { looked, missing, made, work, done, early, early_done, first } = far;
+        self.early_done.store(early_done, Release);
         self.far.iter().zip([looked, missing, made, work, done, early, first]).for_each(|(to, n)| to.store(n, Release));
     }
 
     fn far(&self) -> Far {
         let [looked, missing, made, work, done, early, first] = std::array::from_fn(|i| self.far[i].load(Acquire));
-        Far { looked, missing, made, work, done, early, first }
+        let early_done = self.early_done.load(Acquire);
+        Far { looked, missing, made, work, done, early, early_done, first }
     }
 
     /// (As many of them as there is room for.)
@@ -848,7 +864,9 @@ fn all(
                     // If an extra compute form was already drawn, retain the
                     // ordinary late check for that second request only.
                     let unique = wanted[i].0 != 0 || drawn_names.insert(job.name);
-                    checked.push(unique.then_some(job));
+                    // Each slot has one consumer. Retire its ticket promptly so the
+                    // last sibling releases the tuple's reference to rewritten DXIL.
+                    checked.push(Mutex::new(unique.then_some(job)));
                 }
                 Some(Err(why)) => lock(&failed).push(why),
                 _ => {}
@@ -890,6 +908,7 @@ fn all(
     let work: u32 = turn.iter().map(|(_, work)| work).sum();
     let leads = || turn.iter().filter(|(of, _)| first(&of.0));
     let (early, first_left) = (leads().map(|(_, work)| work).sum(), AtomicU32::new(leads().count() as u32));
+    let early_done = AtomicU32::new(0);
     let (done, took, began) = (AtomicU32::new(0), AtomicU32::new(0), Instant::now());
     let said = |made: usize| {
         let (done, took, minutes, failed) = (done.load(Relaxed), took.load(Relaxed), began.elapsed().as_secs_f64() / 60.0, lock(&failed));
@@ -915,7 +934,10 @@ fn all(
             last = Instant::now();
             tracing::info!("PC renderer: {called}: {}", said(made));
         }
-        let far = Far { looked: many as u32, missing: turn.len() as u32, made: made as u32, work, done: done.load(Relaxed), early, first: first_left.load(Acquire) };
+        let first = first_left.load(Acquire);
+        let done = done.load(Relaxed);
+        let early_done = if fast { early_done.load(Relaxed) } else { done.min(early) };
+        let far = Far { looked: many as u32, missing: turn.len() as u32, made: made as u32, work, done, early, early_done, first };
         look(far) && pipelines.not_kept() < LOST
     };
     let whole = looked
@@ -923,7 +945,7 @@ fn all(
             when.begins(pipelines);
             let ((of, quad), work) = &turn[k];
             let began = Instant::now();
-            let result = match checked.get(k).and_then(Option::as_ref) {
+            let result = match checked.get(k).and_then(|slot| lock(slot).take()) {
                 Some(job) => job.keep(pipelines, of, *quad),
                 None => pipelines.keep(of, *quad),
             };
@@ -933,6 +955,9 @@ fn all(
             took.fetch_add(began.elapsed().as_millis() as u32, Relaxed);
             done.fetch_add(*work, Relaxed);
             if first(of) {
+                if fast {
+                    early_done.fetch_add(*work, Relaxed);
+                }
                 first_left.fetch_sub(1, Release);
             }
         })?;
@@ -980,11 +1005,12 @@ struct PairGate(Mutex<PairQueues>);
 
 #[derive(Default)]
 struct PairQueues {
-    compute: VecDeque<usize>,
-    early: usize,
+    compute_seeds: VecDeque<usize>,
+    compute_ready: VecDeque<usize>,
     seeds: VecDeque<usize>,
     ready: VecDeque<usize>,
-    siblings: HashMap<usize, Vec<usize>>,
+    /// The seed's kind determines where to publish its siblings, even if both kinds finish together.
+    siblings: HashMap<usize, (bool, Vec<usize>)>,
 }
 
 impl PairGate {
@@ -995,7 +1021,6 @@ impl PairGate {
         let mut seeds = Vec::new();
         for (k, &(i, what)) in missing.iter().enumerate() {
             let (of, quad) = &wanted[i].1;
-            queues.early += usize::from(first(of));
             let (seed, others) = groups.entry(pair_key(of, *quad)).or_insert_with(|| (k, Vec::new()));
             if k != *seed {
                 // A whole compile warms the shaders even when the first
@@ -1012,7 +1037,7 @@ impl PairGate {
             seeds.push(seed);
             costs[seed] = work(&of(seed).1.0).max(AGAIN);
             if !others.is_empty() {
-                queues.siblings.insert(seed, others);
+                queues.siblings.insert(seed, (first(&of(seed).1.0), others));
             }
         }
         for (cost, &(_, what)) in costs.iter_mut().zip(missing) {
@@ -1031,7 +1056,7 @@ impl PairGate {
         for seed in seeds {
             let p = &of(seed).1.0;
             if first(p) {
-                queues.compute.push_back(seed);
+                queues.compute_seeds.push_back(seed);
                 continue;
             }
             let mut slot = next;
@@ -1060,24 +1085,21 @@ impl PairGate {
         (costs, Self(Mutex::new(queues)))
     }
 
-    /// The flag asks for a completion callback. No worker waits on a pair
-    /// while independent work is runnable.
+    /// Prefer runnable compute jobs, then graphics. Within each kind, reuse the
+    /// most recently warmed shaders before starting another seed. Only seeds publish.
     fn take(&self) -> Option<(usize, bool)> {
         let mut q = lock(&self.0);
-        if q.early != 0 {
-            return q.compute.pop_front().map(|k| (k, true));
-        }
-        q.seeds.pop_front().map(|k| (k, true)).or_else(|| q.ready.pop_front().map(|k| (k, false)))
+        q.compute_ready.pop_back().map(|k| (k, false))
+            .or_else(|| q.compute_seeds.pop_front().map(|k| (k, true)))
+            .or_else(|| q.ready.pop_back().map(|k| (k, false)))
+            .or_else(|| q.seeds.pop_front().map(|k| (k, true)))
     }
 
     fn finished(&self, k: usize) {
         let mut q = lock(&self.0);
-        let siblings = q.siblings.remove(&k).unwrap_or_default();
-        if q.early != 0 {
-            q.early -= 1;
-            q.compute.extend(siblings);
-        } else {
-            q.ready.extend(siblings);
+        if let Some((compute, siblings)) = q.siblings.remove(&k) {
+            let ready = if compute { &mut q.compute_ready } else { &mut q.ready };
+            ready.extend(siblings);
         }
     }
 }

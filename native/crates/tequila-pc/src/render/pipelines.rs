@@ -24,6 +24,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -85,6 +86,24 @@ pub enum Rectangles {
     Itself,
 }
 
+impl Rectangles {
+    fn stage(self, first: &[u8], pair: Option<&Resolved>) -> Result<Option<&'static [u8]>, String> {
+        if self != Self::GeometryStage {
+            return Ok(None);
+        }
+        // Topology belongs to the description, but the geometry shader depends only on
+        // the vertex bytecode. Never apply the cached stage to a different input.
+        if let Some(pair) = pair && std::ptr::eq(first, &*pair.first) {
+            return pair.rect_stage.get_or_init(|| {
+                #[cfg(test)]
+                pair.stage_calls.fetch_add(1, Ordering::Relaxed);
+                rectangles::stage(first)
+            }).clone().map(Some);
+        }
+        rectangles::stage(first).map(Some)
+    }
+}
+
 /// A pipeline: what to set for it, and its state as soon as that is made.
 pub struct Made {
     /// What to set. Equal ones of one root signature are one object.
@@ -119,6 +138,8 @@ struct State {
     born: Instant,
     /// How often lists had it set, while somebody wants to know ([`slow::begins`]).
     sets: AtomicU32,
+    #[cfg(test)]
+    released: Option<tests::Released>,
 }
 
 /// So many threads make things ahead while somebody plays.
@@ -320,7 +341,11 @@ impl Made {
         let mut done = lock(&self.done);
         match result {
             Ok(state) => {
-                let state = State { state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0) };
+                let state = State {
+                    state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0),
+                    #[cfg(test)]
+                    released: None,
+                };
                 self.state.store(Box::into_raw(Box::new(state)), Ordering::SeqCst);
             }
             Err(why) => drop(self.failed.set(why)),
@@ -425,8 +450,42 @@ impl Stats {
     }
 }
 
+type Retired = (Instant, Vec<Box<State>>);
+
+/// Receives only batches whose last possible GPU use is already complete.
+struct PsoDrops {
+    send: SyncSender<Vec<Retired>>,
+    worker: JoinHandle<()>,
+}
+
+impl PsoDrops {
+    fn new() -> Option<Self> {
+        let (send, receive) = sync_channel(4);
+        let work = move || receive.into_iter().for_each(drop);
+        match std::thread::Builder::new().name("pc-pso-drop".into()).spawn(work) {
+            Ok(worker) => Some(Self { send, worker }),
+            Err(why) => {
+                tracing::warn!("PC renderer: cannot release pipeline states in the background: {why}");
+                None
+            }
+        }
+    }
+
+    fn release(&self, free: Vec<Retired>) {
+        match self.send.try_send(free) {
+            Ok(()) => {}
+            Err(TrySendError::Full(free)) => drop(free),
+            Err(TrySendError::Disconnected(free)) => {
+                tracing::warn!("PC renderer: pipeline release worker stopped, freeing states here");
+                drop(free);
+            }
+        }
+    }
+}
+
 /// The pipelines of one device.
 pub struct Pipelines {
+    drops: Option<PsoDrops>,
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
     /// What was ever drawn with stays, however much that is; what goes was only made ahead ([`Self::drawn_stay`]).
@@ -436,7 +495,6 @@ pub struct Pipelines {
 }
 
 struct Shared {
-    device: ID3D12Device2,
     pack: Arc<Pack>,
     compiled: Option<Compiled>,
     /// Set where pipelines are only finished for later ([`Pipelines::finishing`]).
@@ -474,11 +532,13 @@ struct Shared {
     /// Those that have a state.
     there: Mutex<Vec<Arc<Made>>>,
     /// States taken away, and when: lists begun before that may still have them.
-    going: Mutex<VecDeque<(Instant, Vec<Box<State>>)>>,
+    going: Mutex<VecDeque<Retired>>,
     gone: AtomicU64,
     /// Who makes something ahead now, and [`Stats::raised`].
     makers: Mutex<Vec<Maker>>,
     raised: AtomicU64,
+    /// Declared last so even states still in `there` or `going` are released first.
+    device: ID3D12Device2,
 }
 
 struct Options {
@@ -610,8 +670,10 @@ impl Pipelines {
             let shared = shared.clone();
             std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
         };
-        let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
-        Ok(Self { shared, threads, drawn: false, most: KEPT })
+        let threads = (0..threads).map(start).collect::<Result<Vec<_>, _>>()?;
+        // The standalone compiler never installs a state in the live set.
+        let drops = if !threads.is_empty() && super::dlss_inputs::says("LARP_PC_PSO_ASYNC_DROP") { PsoDrops::new() } else { None };
+        Ok(Self { drops, shared, threads, drawn: false, most: KEPT })
     }
 
     /// From now on what counts as kept ([`Self::keep`]) has its other half with Windows, too; what `finished` does not know is made for that.
@@ -732,8 +794,9 @@ impl Pipelines {
             None => recipe.make_of(&s.device, &first, pixel.as_deref(), given.as_deref())?,
             Some(library) => {
                 let called = windows::core::HSTRING::from(format!("{name:032x}"));
+                let codes = Codes::Direct { first: &first, pixel: pixel.as_deref(), trim: None };
                 // SAFETY: a description that is whole while this is asked.
-                recipe.described(&first, pixel.as_deref(), None, None, |desc| unsafe { library.LoadPipeline(&called, desc) })?
+                recipe.described(codes, None, |desc| unsafe { library.LoadPipeline(&called, desc) })?
             }
         };
         Ok(Trial { name, programs: recipe.programs.to_string(), took: began.elapsed(), given, state: Some(state) })
@@ -776,7 +839,11 @@ impl Pipelines {
             let count = going.iter().take_while(|(when, _)| through(*when)).count();
             going.drain(..count).collect()
         };
-        drop(free);
+        if let Some(drops) = &self.drops && !free.is_empty() {
+            drops.release(free);
+        } else {
+            drop(free);
+        }
         let count = lock(&s.there).len();
         if count <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
             return now;
@@ -786,8 +853,7 @@ impl Pipelines {
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
         let mut idle: Vec<(u32, usize)> = there.iter().enumerate().map(|(i, m)| (m.last.load(Ordering::Relaxed), i)).filter(|&(last, _)| last <= until && (last == 0 || !self.drawn)).collect();
-        idle.sort_unstable();
-        let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(_, i)| Some((i, there[i].take(until)?))).unzip();
+        let (mut went, states): (Vec<usize>, Vec<_>) = oldest(&mut idle, over).iter().filter_map(|&(_, i)| Some((i, there[i].take(until)?))).unzip();
         went.sort_unstable();
         went.iter().rev().for_each(|&i| drop(there.swap_remove(i)));
         lock(&s.there).append(&mut there);
@@ -824,6 +890,11 @@ impl Pipelines {
     }
 }
 
+/// Keep the original index as the tie-breaker. Only the removal indices need sorting.
+fn oldest(idle: &mut [(u32, usize)], over: usize) -> &[(u32, usize)] {
+    if over < idle.len() { idle.select_nth_unstable(over).0 } else { idle }
+}
+
 impl Drop for Pipelines {
     /// What is being made is waited for, what is not begun is given up.
     fn drop(&mut self) {
@@ -834,6 +905,13 @@ impl Drop for Pipelines {
             now.drain(..).chain(ahead.drain(..)).collect()
         };
         self.shared.work.notify_all();
+        if let Some(drops) = self.drops.take() {
+            // Close the sole sender and finish every queued COM release while shared.device is live.
+            drop(drops.send);
+            if drops.worker.join().is_err() {
+                tracing::warn!("PC renderer: pipeline release worker panicked");
+            }
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -1308,6 +1386,35 @@ struct Resolved {
     pixel: Option<Taken>,
     alternate: Option<Code>,
     trims: bool,
+    trimmed: OnceLock<Option<meshtrim::Trimmed>>,
+    rect_stage: OnceLock<Result<&'static [u8], String>>,
+    #[cfg(test)]
+    trim_calls: AtomicUsize,
+    #[cfg(test)]
+    stage_calls: AtomicUsize,
+}
+
+impl Resolved {
+    /// The selected (possibly packed or joined) containers and process-wide trim
+    /// settings are fixed. A cache hit during the scan never needs the rewrite.
+    fn codes(&self) -> (&[u8], Option<&[u8]>) {
+        let pixel = self.pixel.as_deref();
+        let trim = || {
+            #[cfg(test)]
+            self.trim_calls.fetch_add(1, Ordering::Relaxed);
+            meshtrim::trim(&self.first, pixel?)
+        };
+        if self.trims && let Some([mesh, pixel]) = self.trimmed.get_or_init(trim).as_deref() {
+            return (mesh, Some(pixel));
+        }
+        (&self.first, pixel)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Codes<'a> {
+    Direct { first: &'a [u8], pixel: Option<&'a [u8]>, trim: Option<bool> },
+    Scanned(&'a Resolved),
 }
 
 type PairCell = Arc<OnceLock<Result<Arc<Resolved>, String>>>;
@@ -1345,7 +1452,13 @@ impl Scan {
             let (first, pixel) = programs.code(pack).map_err(|why| format!("{programs}: {why}"))?;
             let alternate = programs.alternate(pack, &first, pixel.as_deref());
             let trims = programs.trims(&first, pixel.as_deref());
-            Ok(Arc::new(Resolved { programs, first, pixel, alternate, trims }))
+            Ok(Arc::new(Resolved {
+                programs, first, pixel, alternate, trims, trimmed: OnceLock::new(), rect_stage: OnceLock::new(),
+                #[cfg(test)]
+                trim_calls: AtomicUsize::new(0),
+                #[cfg(test)]
+                stage_calls: AtomicUsize::new(0),
+            }))
         }).clone()
     }
 
@@ -1355,7 +1468,7 @@ impl Scan {
         let pair = self.pair(&s.pack, of, quad)?;
         let description = with_key(of, quad, |key| compiled::name(NAMELESS, key));
         let (layout, rectangles, base) = s.parts(of, quad, &pair.programs, Some(description))?;
-        let (name, _) = Recipe::variant_of(base, rectangles, &pair.first, pair.pixel.as_deref(), pair.trims);
+        let (name, _) = Recipe::variant_of(base, rectangles, &pair.first, pair.pixel.as_deref(), pair.trims, Some(&pair));
         let alternate = pair.alternate.as_ref().map(|code| compiled::name(name, mark(code))).filter(|&key| layout.lasting && compiled.has(key));
         let name = alternate.unwrap_or(name);
         let missing = Recipe::missing_for(layout.lasting, name, compiled, s.finished.get());
@@ -1375,17 +1488,18 @@ impl Prepared {
             graphics: of.graphics.as_ref().map(|g| s.state_of(g, quad)),
             name: self.name, lasting: true, reserve_stream: s.options.stream,
         };
-        let make = |first: &[u8], pixel: Option<&[u8]>, name, missing, trims| {
-            recipe.keep_selected(&s.device, compiled, s.finished.get(), first, pixel, name, missing, Some(trims))
+        let make = |codes: Codes<'_>, name, missing| recipe.keep_selected(&s.device, compiled, s.finished.get(), codes, name, missing);
+        let alternate = |code: &Code, key, missing| {
+            make(Codes::Direct { first: code, pixel: None, trim: Some(false) }, key, missing)
         };
         if self.alternate {
             let code = pair.alternate.as_ref().expect("selected alternate");
-            return make(code, None, self.name, self.missing, false).map_err(|why| format!("{}: alternate: {why}", pair.programs));
+            return alternate(code, self.name, self.missing).map_err(|why| format!("{}: alternate: {why}", pair.programs));
         }
-        let made = make(&pair.first, pair.pixel.as_deref(), self.name, self.missing, pair.trims);
+        let made = make(Codes::Scanned(pair), self.name, self.missing);
         let other = pair.alternate.as_ref().map(|code| (compiled::name(self.name, mark(code)), code));
         recipe.retry(&s.device, self.name, other, made, |code, key| {
-            make(code, None, key, recipe.missing(key, compiled, s.finished.get()), false)
+            alternate(code, key, recipe.missing(key, compiled, s.finished.get()))
         })
     }
 }
@@ -1610,7 +1724,7 @@ impl Recipe {
                     hit.bytes = blob.len() as u64;
                 }
                 let trim = shared.options.trim.then_some(trims);
-                let state = self.described(first, pixel, Some(&blob), trim, |desc| {
+                let state = self.described(Codes::Direct { first, pixel, trim }, Some(&blob), |desc| {
                     let start = timed();
                     // SAFETY: described keeps all subobjects, codes and the verified blob live until this returns.
                     let result = unsafe { super::guard::pipeline(device, desc, &self.programs) };
@@ -1646,18 +1760,18 @@ impl Recipe {
     fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, String> {
         self.with_code(device, pack, Some(compiled), |first, pixel, name, _| {
             let missing = self.missing(name, compiled, finished);
-            self.keep_selected(device, compiled, finished, first, pixel, name, missing, None)
+            self.keep_selected(device, compiled, finished, Codes::Direct { first, pixel, trim: None }, name, missing)
         })
     }
 
-    fn keep_selected(&self, device: &ID3D12Device2, compiled: &Compiled, finished: Option<&Finished>, first: &[u8], pixel: Option<&[u8]>,
-        name: Name, missing: Missing, trim: Option<bool>) -> Result<bool, String> {
+    fn keep_selected(&self, device: &ID3D12Device2, compiled: &Compiled, finished: Option<&Finished>, codes: Codes<'_>,
+        name: Name, missing: Missing) -> Result<bool, String> {
         if missing == Missing::Nothing {
             return Ok(false);
         }
         let make = |before: Option<&[u8]>| {
             // SAFETY: described keeps the selected programs and the blob live through the call.
-            self.described(first, pixel, before, trim, |desc| unsafe { super::guard::pipeline(device, desc, &self.programs) })
+            self.described(codes, before, |desc| unsafe { super::guard::pipeline(device, desc, &self.programs) })
         };
         // (One that waits to be written cannot be read yet: it has only just been compiled.)
         let half = if missing == Missing::Rest { compiled.get(name) } else { None };
@@ -1689,16 +1803,16 @@ impl Recipe {
 
     /// The name and the trim decision must refer to the exact same selected (possibly joined or packed) code.
     fn variant(&self, first: &[u8], pixel: Option<&[u8]>) -> (Name, bool) {
-        Self::variant_of(self.name, self.rectangles, first, pixel, self.trims(first, pixel))
+        Self::variant_of(self.name, self.rectangles, first, pixel, self.trims(first, pixel), None)
     }
 
-    fn variant_of(base: Name, rectangles: Rectangles, first: &[u8], pixel: Option<&[u8]>, trims: bool) -> (Name, bool) {
+    fn variant_of(base: Name, rectangles: Rectangles, first: &[u8], pixel: Option<&[u8]>, trims: bool, pair: Option<&Resolved>) -> (Name, bool) {
         let name = compiled::name(base, mark(first));
         let name = pixel.map_or(name, |p| compiled::name(name, mark(p)));
         // (What is left out of the two follows from them, and need not be worked out to know the name.)
         let name = if trims { compiled::name(name, meshtrim::version()) } else { name };
         // (The stage between them is ours, and may change from one version of this program to the next.)
-        let between = if rectangles == Rectangles::GeometryStage { rectangles::stage(first).ok() } else { None };
+        let between = rectangles.stage(first, pair).ok().flatten();
         (between.map_or(name, |stage| compiled::name(name, mark(stage))), trims)
     }
 
@@ -1710,16 +1824,23 @@ impl Recipe {
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
     fn make_of(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
         // SAFETY: a description that is whole while this is asked.
-        self.described(first, pixel, before, None, |desc| unsafe { super::guard::pipeline(device, desc, &self.programs) })
+        self.described(Codes::Direct { first, pixel, trim: None }, before, |desc| unsafe { super::guard::pipeline(device, desc, &self.programs) })
     }
 
     /// Has `make` make it by its description.
-    fn described<F>(&self, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>, trim: Option<bool>, make: F) -> Result<ID3D12PipelineState, String>
+    fn described<F>(&self, codes: Codes<'_>, before: Option<&[u8]>, make: F) -> Result<ID3D12PipelineState, String>
     where
         F: FnOnce(&D3D12_PIPELINE_STATE_STREAM_DESC) -> windows::core::Result<ID3D12PipelineState>,
     {
-        let trimmed = pixel.filter(|_| trim.unwrap_or_else(|| self.trims(first, pixel))).and_then(|pixel| meshtrim::trim(first, pixel));
-        let (first, pixel) = trimmed.as_deref().map_or((first, pixel), |[first, pixel]| (first, Some(pixel)));
+        let trimmed;
+        let ((first, pixel), pair) = match codes {
+            Codes::Scanned(pair) => (pair.codes(), Some(pair)),
+            Codes::Direct { first, pixel, trim } => {
+                trimmed = pixel.filter(|_| trim.unwrap_or_else(|| self.trims(first, pixel))).and_then(|pixel| meshtrim::trim(first, pixel));
+                let codes = trimmed.as_deref().map_or((first, pixel), |[first, pixel]| (first, Some(pixel)));
+                (codes, None)
+            }
+        };
         // Take the storage out for the synchronous call, including on reentry. Never retain pointers to
         // a previous recipe or blob as live elements. Stream::add zeroes each part again, including padding.
         thread_local! {
@@ -1747,8 +1868,8 @@ impl Recipe {
             if let Some(pixel) = pixel {
                 stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bytecode(pixel));
             }
-            if self.rectangles == Rectangles::GeometryStage {
-                stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, bytecode(rectangles::stage(first)?));
+            if let Some(stage) = self.rectangles.stage(first, pair)? {
+                stream.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, bytecode(stage));
             }
             if self.programs.first.stage == Stage::Vertex {
                 inputs.extend(g.inputs.iter().map(element));
@@ -1971,6 +2092,21 @@ pub(crate) mod tests {
     // -------------------------------------------------------------------
     // Without a card.
     // -------------------------------------------------------------------
+
+    #[test]
+    fn partition_selects_the_same_oldest_states_including_ties_and_short_lists() {
+        for count in [0, 1, 17, 256, 10_327] {
+            let idle: Vec<_> = (0..count).map(|i| (((i * 73) % 31) as u32, i)).collect();
+            let mut sorted = idle.clone();
+            sorted.sort_unstable();
+            for over in [0, 1, 16, 255, 256, count, count + 1] {
+                let mut input = idle.clone();
+                let mut selected = oldest(&mut input, over).to_vec();
+                selected.sort_unstable();
+                assert_eq!(selected, &sorted[..over.min(count)]);
+            }
+        }
+    }
 
     #[test]
     fn concurrent_misses_publish_one_pipeline_and_hits_reuse_the_key() {
@@ -2468,6 +2604,96 @@ pub(crate) mod tests {
         }
     }
 
+    /// The last field of a test state runs after its COM handle has been released.
+    pub(super) struct Released(Box<dyn Fn() + Send + Sync>);
+
+    impl Drop for Released {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    #[test]
+    fn turn_releases_only_completed_states_and_joins_the_bounded_worker() {
+        const CHILD: &str = "TEQUILA_TEST_PSO_DROP";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["default", "0"] {
+                let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+                run.args(["--exact", "render::pipelines::tests::turn_releases_only_completed_states_and_joins_the_bounded_worker", "--nocapture"])
+                    .env(CHILD, mode).env_remove("LARP_PC_PSO_ASYNC_DROP");
+                if mode == "0" {
+                    run.env("LARP_PC_PSO_ASYNC_DROP", mode);
+                }
+                let child = run.output().unwrap();
+                let output = String::from_utf8_lossy(&child.stdout);
+                print!("{output}");
+                eprint!("{}", String::from_utf8_lossy(&child.stderr));
+                assert!(child.status.success() && output.contains("1 passed"), "{output}");
+            }
+            return;
+        };
+        let (Some(device), Some(pack)) = (device(), small_pack("drop-worker")) else {
+            assert!(!watched(), "debug verification requires D3D12 and DXC");
+            return;
+        };
+        if watched() {
+            assert!(device.cast::<ID3D12InfoQueue>().is_ok());
+        }
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap().at_most(0);
+        let enabled = mode == "default";
+        assert_eq!(pipelines.drops.is_some(), enabled);
+        let frame = std::thread::current().id();
+        let worker = pipelines.drops.as_ref().map(|drops| {
+            assert_eq!(drops.worker.thread().name(), Some("pc-pso-drop"));
+            drops.worker.thread().id()
+        });
+        let (sent, observed) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let paused = Arc::new(Mutex::new(paused));
+        let timeout = Duration::from_secs(20);
+        // SAFETY: no list uses these states. Only the simulated GPU completion changes.
+        let turn = |through| unsafe { pipelines.turn(&|_| through) };
+        for _ in 0..STAYS {
+            turn(false);
+        }
+        for i in 0..6 {
+            let of = described(V_TRIANGLE, None, Graphics { sample_mask: i, ..depth_alone() });
+            let made = pipelines.prepare(&of, false);
+            assert!(made.wait(timeout).is_some(), "{:?}", made.failed());
+            counted(&pipelines, 1);
+            turn(false);
+            assert!(made.state().is_none());
+            let shared = Arc::downgrade(&pipelines.shared);
+            let (sent, paused) = (sent.clone(), paused.clone());
+            lock(&pipelines.shared.going)[0].1[0].released = Some(Released(Box::new(move || {
+                sent.send((i, std::thread::current().id(), shared.strong_count() > 0)).unwrap();
+                if enabled && i == 0 {
+                    lock(&paused).recv_timeout(timeout).unwrap();
+                }
+            })));
+            turn(false);
+            assert!(observed.try_recv().is_err());
+            turn(true);
+            assert!(lock(&pipelines.shared.going).is_empty());
+            // Stall the first release. Four batches fit behind it and the sixth must fall back inline.
+            if i == 0 || i == 5 || !enabled {
+                let expected = if i == 0 { worker.unwrap_or(frame) } else { frame };
+                assert_eq!(observed.recv_timeout(timeout).unwrap(), (i, expected, true));
+            }
+        }
+        if enabled {
+            resume.send(()).unwrap();
+        }
+        drop(pipelines);
+        let remaining: Vec<_> = observed.try_iter().collect();
+        if let Some(worker) = worker {
+            assert_eq!(remaining, [1, 2, 3, 4].map(|i| (i, worker, true)));
+        } else {
+            assert!(remaining.is_empty());
+        }
+        assert_eq!(complaints(&device), Vec::<String>::new());
+    }
+
     #[test]
     fn what_nobody_wanted_for_long_goes_and_comes_again() {
         let (Some(device), Some(pack)) = (device(), small_pack("idle")) else { return };
@@ -2672,6 +2898,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mesh_siblings_share_one_lazy_rewrite_with_the_exact_selected_bytes() {
+        // The pixel program reads only one of four interpolants. Leave enough
+        // output vertices for removing the others to increase group occupancy.
+        const MESH_SOURCE: &str = r#"
+            struct V { float4 at : SV_Position; float4 a : TEXCOORD0; float4 b : TEXCOORD1;
+                       float4 c : TEXCOORD2; float4 d : TEXCOORD3; };
+            [outputtopology("triangle")] [numthreads(1,1,1)]
+            void main(out vertices V v[128], out indices uint3 t[64]) {
+                SetMeshOutputCounts(3, 1);
+                t[0] = uint3(0,1,2);
+                for (uint i = 0; i < 3; ++i) {
+                    v[i].at = float4(i == 2, i == 1, 0, 1);
+                    v[i].a = i; v[i].b = i+1; v[i].c = i+2; v[i].d = i+3;
+                }
+            }"#;
+        let (Some(mesh), Some(pixel)) = (compiled("ms_6_5", MESH_SOURCE), compiled("ps_6_0", "float4 main(float4 a : TEXCOORD0) : SV_Target { return a; }")) else {
+            assert!(!watched(), "debug verification requires DXC");
+            return;
+        };
+        let pack = pack("trim-siblings", &[(1, 4, 0, Data::of(MESH).written(), mesh), (2, 2, 0, Data::of(PIXEL).written(), pixel)]);
+        let scan = Scan::default();
+        let sibling = |sample_mask| Pipeline {
+            compute: None, mesh: Some(1), vertex: None, pixel: Some(2), form: 0,
+            graphics: Some(Graphics { sample_mask, ..depth_alone() }),
+        };
+        let pair = scan.pair(&pack, &sibling(0), false).unwrap();
+        assert!(pair.trimmed.get().is_none() && pair.rect_stage.get().is_none());
+        let first = &*pair.first;
+        let pixel = pair.pixel.as_deref().unwrap();
+        let reference = meshtrim::trim(first, pixel);
+        if std::env::var_os("LARP_MESH_TRIM").is_none() && super::super::card::get().is_none_or(|card| card.vendor == 0x10de) {
+            assert!(pair.trims && reference.is_some(), "fixture must exercise a real mesh rewrite");
+        }
+        let expected = reference.as_deref().map_or((first, Some(pixel)), |[m, p]| (m, Some(p)));
+        std::thread::scope(|scope| {
+            for worker in 0..10 {
+                let (scan, pack, pair) = (&scan, &pack, &pair);
+                scope.spawn(move || {
+                    for i in 0..15 {
+                        let other = scan.pair(pack, &sibling(worker * 15 + i), false).unwrap();
+                        assert!(Arc::ptr_eq(pair, &other));
+                        assert_eq!(other.codes(), expected);
+                    }
+                });
+            }
+        });
+        assert_eq!(pair.trim_calls.load(Ordering::Relaxed), usize::from(pair.trims));
+        assert!(pair.rect_stage.get().is_none());
+    }
+
+    #[test]
+    fn a_missing_rectangle_stage_is_cached_only_for_rectangles() {
+        let pack = pack("no-rectangle", &[(1, 1, 0, Data::of(VERTEX).written(), QUAD_MASK_SHADER.to_vec())]);
+        let pair = Scan::default().pair(&pack, &described(1, None, depth_alone()), false).unwrap();
+        let error = rectangles::stage(&pair.first).unwrap_err();
+        for _ in 0..3 {
+            assert_eq!(Rectangles::GeometryStage.stage(&pair.first, Some(&pair)).unwrap_err(), error);
+            assert_eq!(Rectangles::No.stage(&pair.first, Some(&pair)), Ok(None));
+        }
+        assert_eq!(pair.stage_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn scan_reuses_selected_code_but_keeps_every_state_and_disk_name() {
         use super::super::compiled::{card, tests::folder};
         use super::super::driver::Place;
@@ -2680,7 +2969,15 @@ pub(crate) mod tests {
         let head = card(&device).unwrap();
         let scan = Scan::default();
         let open = || Pipelines::with(&device, pack.clone(), 0, Some(Compiled::open(&dir, head).unwrap())).unwrap();
-        let of = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let of = |sample_mask| {
+            let mut graphics = Graphics { sample_mask, ..depth_alone() };
+            if sample_mask % 2 == 0 {
+                graphics.topology = TOPOLOGY_RECTANGLES;
+            }
+            described(V_TRIANGLE, None, graphics)
+        };
+        let pair = scan.pair(&pack, &of(1), false).unwrap();
+        assert!(pair.rect_stage.get().is_none());
         let mut names = Vec::new();
         {
             let pipelines = open();
@@ -2691,6 +2988,10 @@ pub(crate) mod tests {
                 let recipe = pipelines.shared.recipe(&p, false).unwrap().1;
                 let (first, pixel) = recipe.programs.code(&pack).unwrap();
                 assert_eq!(job.name, recipe.name_with(&first, pixel.as_deref()));
+                assert_eq!(pair.stage_calls.load(Ordering::Relaxed), usize::from(mask >= 2));
+                if mask % 2 == 0 {
+                    assert_eq!(*pair.rect_stage.get().unwrap().as_ref().unwrap(), rectangles::stage(&first).unwrap());
+                }
                 assert_eq!(job.missing, Missing::Whole);
                 assert!(previous.as_ref().is_none_or(|pair| Arc::ptr_eq(pair, &job.pair)));
                 previous = Some(job.pair.clone());
@@ -2713,6 +3014,8 @@ pub(crate) mod tests {
             assert!(scan.check(&pipelines, &p, false).unwrap().is_none());
         }
         assert!(pipelines.finish_writes());
+        assert_eq!(pair.stage_calls.load(Ordering::Relaxed), 1);
+        assert!(pair.trimmed.get().is_none());
         assert_eq!(pipelines.shared.compiled.as_ref().unwrap().len(), 12);
         assert_eq!(complaints(&device), Vec::<String>::new());
         drop(pipelines);

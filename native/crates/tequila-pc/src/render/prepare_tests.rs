@@ -89,7 +89,7 @@ fn both_see_the_same_sheet() {
     }
     let other = Shared::of(Owned(same)).unwrap();
     assert_eq!((other.far(), other.names()), (Far::default(), Vec::new()));
-    let far = Far { looked: 20, missing: 9, made: 3, work: 700, done: 500, early: 600, first: 2 };
+    let far = Far { looked: 20, missing: 9, made: 3, work: 700, done: 500, early: 600, early_done: 450, first: 2 };
     other.is(far);
     let names = [r"NVIDIA\DXCache\0002a91ab3aa6b95.nvph", r"D3DSCache\c20a976f3ebf293a\A.dxcache-shm"].map(str::to_owned);
     other.write(&names);
@@ -120,13 +120,14 @@ fn how_long_it_takes_follows_the_last_half_minute() {
     assert_eq!((speed.left(began, far(5, 10)), speed.left(began + Duration::from_secs(9), far(5, 10))), (None, None));
 }
 
-/// "Play now": not before the compute programs are done, which are compiled before all others.
+/// "Play now" still waits for compute, even when graphics work has finished too.
 #[test]
 fn nobody_begins_without_the_compute_programs() {
-    let far = Far { looked: 9, missing: 5, made: 1, work: 1000, done: 100, early: 400, first: 1 };
+    let far = Far { looked: 9, missing: 5, made: 1, work: 1000, done: 100, early: 400, early_done: 100, first: 1 };
     assert!(!Far::default().enough() && !Far { missing: 0, first: 0, ..far }.enough(), "nobody knows yet what is missing");
     assert!(!far.enough() && Far { first: 0, ..far }.enough());
-    assert_eq!((far.early().work, far.early().done, Far { done: 700, ..far }.early().done), (400, 100, 400));
+    assert_eq!((far.early().work, far.early().done, Far { done: 700, ..far }.early().done), (400, 100, 100));
+    assert_eq!(Far { done: 700, early_done: 400, first: 0, ..far }.early().done, 400);
     let draws = |pixel| Pipeline { compute: None, mesh: None, vertex: Some(1), pixel: Some(pixel), graphics: None, form: 0 };
     let computes = |hash| Pipeline::compute(hash, 0);
     let wanted = [(0, (draws(900), false)), (0, (computes(5), false)), (3, (computes(70), false)), (3, (computes(80), false))];
@@ -190,6 +191,7 @@ fn fast_is_default_only_in_the_compiler_and_zero_restores_the_original_path() {
         assert_eq!(fast(), expected == "1");
         // Exercise the selected scheduler, pack, writer and scan together.
         without_a_list_the_compute_programs_are_compiled();
+        mixed_compiler_jobs();
         return;
     }
     for (compiler, setting, expected) in [(true, None, "1"), (true, Some("1"), "1"), (true, Some("0"), "0"), (false, Some("1"), "0")] {
@@ -208,6 +210,47 @@ fn fast_is_default_only_in_the_compiler_and_zero_restores_the_original_path() {
         eprint!("{}", String::from_utf8_lossy(&child.stderr));
         assert!(child.status.success() && output.contains("1 passed"), "{output}");
     }
+}
+
+/// Run in each compiler mode above. The ordinary lookup must find every variant
+/// under its original name, including triangles and rectangles sharing a vertex shader.
+fn mixed_compiler_jobs() {
+    use crate::render::bindings::tests::VERTEX;
+    use crate::render::desc::TOPOLOGY_RECTANGLES;
+    use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
+
+    let Some(gpu) = Gpu::get() else { return };
+    let Some(vertex) = program("vs_6_0", "float4 main(uint i : SV_VertexID) : SV_Position { return float4(i == 1, i == 2, 0, 1); }") else { return };
+    let compute = program("cs_6_0", "[numthreads(1,1,1)] void main() {}").unwrap();
+    let pack = Arc::new(pack_of("mixed-compile", &[
+        (1, 1, 0, Data::of(VERTEX).written(), vertex),
+        (2, 3, 0, Data::of(COMPUTE).written(), compute),
+    ]));
+    let drawn: Vec<_> = (1..=8).map(|mask| {
+        let mut g = created::plain();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.sample_mask = mask;
+        g.topology = if mask % 2 == 0 { TOPOLOGY_RECTANGLES } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 };
+        (Pipeline { compute: None, vertex: Some(1), mesh: None, pixel: None, form: 0, graphics: Some(g) }, false)
+    }).collect();
+    let folder = test_folder("mixed-compile");
+    let kept = Compiled::open(&folder, compiled::card(&gpu.device).unwrap()).unwrap();
+    let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(kept)).unwrap();
+    for expected in [9, 0] {
+        let last = std::cell::Cell::new(Far::default());
+        all(&pipelines, &pack, &[], drawn.clone(), 4, When::Before, &|far| { last.set(far); true }).unwrap();
+        let far = last.get();
+        assert_eq!((far.missing, far.made, far.first), (expected, expected, 0));
+        assert_eq!((far.done, far.early_done), (far.work, far.early));
+        for (of, quad) in &drawn {
+            assert_eq!(pipelines.missing(of, *quad).unwrap(), Missing::Nothing);
+        }
+        assert_eq!(pipelines.missing(&Pipeline::compute(2, 0), false).unwrap(), Missing::Nothing);
+    }
+    drop(pipelines);
+    assert_eq!(crate::d3d::tests::complaints(&gpu.device), Vec::<String>::new());
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 fn paired_jobs(groups: usize, count: usize) -> (PairGate, Vec<(u8, Wanted)>) {
@@ -232,17 +275,11 @@ fn every_index_once_after_its_own_seed_even_with_a_slow_tail() {
     const COUNT: usize = 114_493;
     let (gate, wanted) = paired_jobs(GROUPS, COUNT);
     let done: Vec<_> = (0..wanted.len()).map(|_| AtomicU8::new(0)).collect();
-    let computes = AtomicUsize::new(0);
     let start = Instant::now();
     let run = |i: usize| {
         let first_index = i % GROUPS;
         let seed = if first_index % 7 == 0 { first_index + GROUPS } else { first_index };
         assert_eq!(done[i].swap(1, Acquire), 0, "duplicate {i}");
-        if first(&wanted[i].1.0) {
-            computes.fetch_add(1, Relaxed);
-        } else {
-            assert_eq!(computes.load(Relaxed), COUNT.div_ceil(GROUPS));
-        }
         if i != seed {
             assert_eq!(done[seed].load(Acquire), 2, "overlap {seed} and {i}");
         } else if i % 7 == 1 {
@@ -263,6 +300,61 @@ fn every_index_once_after_its_own_seed_even_with_a_slow_tail() {
 }
 
 #[test]
+fn newest_siblings_preempt_seeds_and_late_compute_preempts_graphics() {
+    let draw = |v| (0, (Pipeline { vertex: Some(v), mesh: None, pixel: None, compute: None, graphics: None, form: 0 }, false));
+    let compute = |c| (0, (Pipeline::compute(c, 0), false));
+    let wanted = [
+        draw(1), draw(2), draw(3), compute(4), compute(5), compute(6),
+        draw(1), draw(2), draw(2), compute(4), compute(5), compute(6), compute(6),
+    ];
+    let missing: Vec<_> = (0..wanted.len()).map(|i| (i, Missing::Whole)).collect();
+    let (_, gate) = PairGate::new(&wanted, &missing, 4, &|_| 100);
+    assert_eq!(gate.take(), Some((3, true)));
+    gate.finished(3);
+    assert_eq!(gate.take(), Some((9, false)));
+    for seed in [4, 5, 0, 1] {
+        assert_eq!(gate.take(), Some((seed, true)));
+    }
+    gate.finished(0);
+    gate.finished(1);
+    assert_eq!(gate.take(), Some((8, false)));
+    gate.finished(4);
+    gate.finished(5);
+    for sibling in [12, 11, 10, 7, 6] {
+        assert_eq!(gate.take(), Some((sibling, false)));
+    }
+    assert_eq!(gate.take(), Some((2, true)));
+    gate.finished(2);
+    assert_eq!(gate.take(), None);
+
+    // The rollback dispatch consumes the original sorted list, with no pair callbacks.
+    let stock = in_turn(&wanted, &missing, &|_| 100);
+    let order = Mutex::new(Vec::new());
+    assert!(each(stock.len(), 1, &mut |_| true, &|i| lock(&order).push(stock[i].0)));
+    assert_eq!(*lock(&order), [3, 4, 5, 9, 10, 11, 12, 0, 1, 2, 6, 7, 8]);
+}
+
+#[test]
+fn graphics_can_finish_a_family_while_the_compute_seed_is_still_running() {
+    // Job 2 (Whole) replaces 0 (Rest) as compute seed, and job 1 releases 3.
+    let (gate, wanted) = paired_jobs(2, 4);
+    let (sent, received) = std::sync::mpsc::channel();
+    let received = Mutex::new(received);
+    let done = Mutex::new(Vec::new());
+    let run = |i| {
+        if i == 2 {
+            lock(&received).recv_timeout(Duration::from_secs(5)).expect("graphics blocked behind compute");
+        }
+        lock(&done).push(i);
+        if i == 3 {
+            sent.send(()).unwrap();
+        }
+    };
+    assert!(dispatch(wanted.len(), 2, Some(&gate), &mut |_| true, &run, || Ok(2)).unwrap());
+    assert_eq!(*lock(&done), [1, 3, 2, 0]);
+}
+
+#[test]
 fn seeds_spread_both_stages_and_unrelated_siblings_are_ready_at_once() {
     let draw = |m, p| (0, (Pipeline { mesh: Some(m), pixel: Some(p), compute: None, vertex: None, graphics: None, form: 0 }, false));
     let wanted = [draw(9, 9), draw(9, 8), draw(8, 9), draw(4, 4), draw(3, 3), draw(9, 9), draw(4, 4)];
@@ -272,11 +364,11 @@ fn seeds_spread_both_stages_and_unrelated_siblings_are_ready_at_once() {
     assert_eq!(gate.take(), Some((0, true)));
     assert_eq!(gate.take(), Some((3, true)));
     gate.finished(3);
+    assert_eq!(gate.take(), Some((6, false)));
     for k in [4, 1, 2] {
         assert_eq!(gate.take(), Some((k, true)));
         gate.finished(k);
     }
-    assert_eq!(gate.take(), Some((6, false)));
     assert_eq!(gate.take(), None);
     gate.finished(0);
     assert_eq!(gate.take(), Some((5, false)));
@@ -294,6 +386,9 @@ fn pair_queue_can_cancel_or_recover_while_all_workers_are_parked() {
         let healthy = Headroom { commit: 12 << 30, ram: 8 << 30 };
         let mut samples = 0;
         let mut budget = || {
+            if samples == 1 && started.load(Acquire) < 4 {
+                return Ok(4);
+            }
             samples += 1;
             let free = match samples {
                 1 => healthy,
@@ -319,7 +414,7 @@ fn pair_queue_can_cancel_or_recover_while_all_workers_are_parked() {
         };
         let whole = dispatch(wanted.len(), 4, Some(&pairs), &mut look, &run, &mut budget).unwrap();
         assert_eq!(whole, !cancel);
-        assert_eq!(progress, if cancel { 1 } else { wanted.len() });
+        assert_eq!(progress, if cancel { 4 } else { wanted.len() });
         assert_eq!(started.load(Relaxed), progress);
     }
 }
