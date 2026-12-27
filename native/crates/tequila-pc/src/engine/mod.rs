@@ -12,6 +12,7 @@ mod beside;
 pub mod budget;
 mod buffer_deadline;
 mod bvh_pool;
+pub mod color_filter;
 mod crashguard;
 pub mod crowds;
 mod csm_tuning;
@@ -162,6 +163,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
+        color_filter::install(crate::title::BUILD, base);
         rain_range::install(base, hooks)?;
         weathers::install(base)?;
     }
