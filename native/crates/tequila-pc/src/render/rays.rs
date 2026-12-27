@@ -14,6 +14,7 @@
 use std::cell::{Cell, LazyCell};
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -395,6 +396,48 @@ pub(crate) struct Counts {
     pub(super) early: AtomicU64,
 }
 
+/// Batches that wait behind the one being freed, at the most.
+const DROPS_WAITING: usize = 4;
+
+/// Frees what no list uses any more on a thread of its own: Windows can take long to take a big buffer's memory back.
+struct Drops<T> {
+    send: SyncSender<Vec<T>>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl<T: Send + 'static> Drops<T> {
+    fn new() -> Option<Self> {
+        let (send, receive) = sync_channel::<Vec<T>>(DROPS_WAITING);
+        match std::thread::Builder::new().name("pc-rays-drop".into()).spawn(move || receive.into_iter().for_each(drop)) {
+            Ok(worker) => Some(Self { send, worker }),
+            Err(why) => {
+                tracing::warn!("PC renderer: cannot free buffers of builds in the background: {why}");
+                None
+            }
+        }
+    }
+
+    /// Never waits, and never keeps more than the queue has room for: what does not fit is freed here.
+    fn release(&self, batch: Vec<T>) {
+        match self.send.try_send(batch) {
+            Ok(()) => {}
+            Err(TrySendError::Full(batch)) => drop(batch),
+            Err(TrySendError::Disconnected(batch)) => {
+                tracing::warn!("PC renderer: the thread that frees buffers of builds has stopped, freeing them here");
+                drop(batch);
+            }
+        }
+    }
+
+    /// Everything handed over is freed when this returns.
+    fn finish(self) {
+        drop(self.send);
+        if self.worker.join().is_err() {
+            tracing::warn!("PC renderer: the thread that frees buffers of builds panicked");
+        }
+    }
+}
+
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
@@ -425,7 +468,10 @@ pub(crate) struct Rays {
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
     frame: AtomicU64,
+    /// Buffers given up, and in which frame: lists in flight may still use them.
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// `None`: they are freed where the frame ends (`LARP_PC_RAYS_ASYNC_DROP=0`).
+    drops: Option<Drops<ID3D12Resource>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
@@ -435,6 +481,16 @@ pub(crate) struct Rays {
 unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
+
+impl Drop for Rays {
+    fn drop(&mut self) {
+        // This runs before any field goes, the device among them: no buffer is left to the thread after it.
+        if let Some(drops) = self.drops.take() {
+            drops.finish();
+        }
+        self.old.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
 
 /// The dependency at each point in a batch. Geometry and instance descriptions are ordinary
 /// buffers (SRV at build time), scratch and postbuild sizes are UAVs, and only the AS itself
@@ -568,11 +624,11 @@ pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Reso
 impl Rays {
     /// `mapper`: who puts memory behind the structures' addresses.
     pub(crate) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>) -> Result<Rays, String> {
-        Rays::on_a_card(device, mapper, super::card::rays_of(device), super::card::radeon())
+        Rays::on_a_card(device, mapper, super::card::rays_of(device), super::card::radeon(), super::dlss_inputs::says("LARP_PC_RAYS_ASYNC_DROP"))
     }
 
-    /// `tier`: how much of ray tracing the card has. Below 1.1 rays hit nothing, below 1.0 nothing is ever built.
-    fn on_a_card(device: &ID3D12Device, mapper: &Arc<Mapper>, tier: i32, radeon: Option<Radeon>) -> Result<Rays, String> {
+    /// `tier`: how much of ray tracing the card has. Below 1.1 rays hit nothing, below 1.0 nothing is ever built. `async_drop`: see [`Drops`].
+    fn on_a_card(device: &ID3D12Device, mapper: &Arc<Mapper>, tier: i32, radeon: Option<Radeon>, async_drop: bool) -> Result<Rays, String> {
         let builds = tier >= D3D12_RAYTRACING_TIER_1_0.0;
         let own: ID3D12Device5 = device.cast().map_err(err("the device's ray tracing"))?;
         // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
@@ -636,6 +692,7 @@ impl Rays {
             programs,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
+            drops: if async_drop { Drops::new() } else { None },
             past: Mutex::default(),
             counts: Counts::default(),
         })
@@ -963,7 +1020,15 @@ impl Rays {
         let tight = LazyCell::new(super::field::pressure_trim);
         self.structures.collect(now, || *tight);
         self.pool.collect(now, || *tight);
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
+        // (The lock goes at the end of the statement. Recorders that give a buffer up do not wait until others are freed.)
+        let done: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).map(|(_, buffer)| buffer).collect();
+        if done.is_empty() {
+            return;
+        }
+        match &self.drops {
+            Some(drops) => drops.release(done),
+            None => drop(done),
+        }
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.
