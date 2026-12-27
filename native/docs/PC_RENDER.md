@@ -104,6 +104,18 @@ engine's frames while another program is in front; both are off by themselves.
 reserved buffers of 4 GiB, one every 2 GiB; card memory stands behind the 64 KiB granules that hold buffers, from the first buffer there until
 six frames after the last one went (frames that count, see below). It is card memory the processor writes in place (`GPU_UPLOAD`, resizable BAR).
 
+* **Without Resizable BAR**, `LARP_PC_RENDER_SHARED=1` lets Native use ordinary memory when neither Windows nor NVAPI provides a local
+  upload heap. For individually allocated buffer tiles, the CPU writes an L0 mapping and the GPU reads a matching buffer in VRAM.
+  The mapping queue copies each dirty range after the tile mappings and before their fence signal. A batch of copies alone signals too.
+  Gaps between writes can contain GPU results and stay untouched. The CPU mapping contains the CPU's last writes. Readback buffers,
+  the frame arena, explicit spills and heaps without room for a local copy retain their direct mappings. On a card with local upload
+  heaps the staging path stays off, including after an individual allocation falls back to L0.
+* **Comparing buffer costs.** The ignored `render::space_cost` test measures sequential and scattered GPU reads and a round of 160 CPU writes
+  totalling 18 MiB followed by a scattered 16 MiB read. Set `LARP_PC_RENDER_GPU_UPLOAD=0` and `LARP_CVV=0` to mask both local providers,
+  then compare `LARP_PC_RENDER_SHARED=1` with `LARP_PC_RENDER_SHARED=bus` in separate test processes. These timings exclude game rendering.
+* **Adjacent mappings on Wine and Proton.** Addresses can descend. After trying the card heap first, the arena allocator tries ordinary
+  memory first on alternate attempts. It always checks that ordinary memory follows the card mapping and retains the same retry and
+  memory limits. Native Windows keeps the card-first order. The log reports the successful attempt or the fallback to one shared arena.
 * **What the engine only writes lies in the card's memory. What it reads back lies in ordinary memory, with a copy on the card.** The processor
   needs 649 ns to read a word of the card's memory and 10 ns for one of its own; with the whole block of the frames' data (220 MiB: arena, frame
   heaps, the pool of materials' constants) on the card the game ran at 12 frames a second. So the first 120 MiB, which the engine only writes, are
@@ -357,6 +369,12 @@ views lie in the engine's order, so its ready tables need no copy at all. A tabl
 | behind | a ring for the views made for one draw |
 
 A raw view on the PC begins at a multiple of 16 bytes; the rest is a shift, which stands in the word of a table and in `t253`.
+
+**Wine and Proton.** With vkd3d-proton a list can still read a shader-visible descriptor through
+`VK_EXT_descriptor_buffer` after the CPU starts preparing another frame. Native rotates the view and sampler heaps over six
+counted frames. A replacement or clear updates the current heap immediately. Older lists keep their bound heap and the same slot
+numbers. Before a heap returns, changed persistent slots are copied from the plain heap and its samplers are refreshed.
+This takes five additional visible heap pairs. Native Windows uses one pair by default.
 
 ### Records
 
@@ -1104,7 +1122,8 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_RENDER_ROWS_ALL=1` | whatever the card writes into plain rows goes to the title's memory at the frame's end, whether anybody there can read it or not ("What the processor reads") |
 | `LARP_PC_RENDER_ROWS_SAID=1` | the log says each of those copies |
 | `LARP_PC_RENDER_ROWS_LATE=0` | a list of a compute queue copies its rows in front of its word, and the graphics queue waits for that too ("What the processor reads") |
-| `LARP_PC_RENDER_SHARED=1` | a card whose memory the processor cannot write in place (Resizable BAR is off, an older Windows) draws with this renderer all the same, out of ordinary memory: slower than with it. Otherwise the classic version draws there (`cvv.rs`) |
+| `LARP_PC_RENDER_SHARED=1` | opt into shared memory with staged VRAM copies when local upload heaps are unavailable. The Native renderer also accepts `bus` for direct reads over the bus. Use `1` with the launcher because its preflight does not recognize `bus`. Classic remains the default. |
+| `LARP_PC_DEFER_VIEWS=1` | force six-frame descriptor heap rotation. `0` disables it. By default Native checks for `wine_get_version` in `ntdll.dll` once and enables rotation on Wine and Proton. |
 | `LARP_ULTRAWIDE=1` | the size of the picture, the camera's angle and the size of the interface come from `ultrawide\uw-options.ini` beside the program, made at the first such start (`engine/wide.rs`). A `resolution` the engine does not list comes before it. `0`: at such a size the interface keeps 16:9 in the middle instead of taking the whole width |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `LARP_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver |

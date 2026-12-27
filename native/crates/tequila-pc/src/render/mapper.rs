@@ -9,7 +9,11 @@
 //! thread that does nothing else ([`Mapper::work`]). Whoever submits lists does not stand still for that thread: a queue may wait for a value of the fence
 //! that nobody has asked for yet. So it only wakes the thread. (It did it itself before that, or stood behind the thread's calls. 7 of 100 long
 //! frames on players' PCs had more than 5 ms in handing lists over, which was that and the driver's own call.)
+//!
+//! On a shared-only adapter, copy CPU writes to local buffers after the mappings and before the same signal.
+//! A batch with copies alone must wake the worker and order subsequent lists just like a mapping.
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -32,11 +36,77 @@ pub(super) struct Row {
 /// So long others may come with the first, before the thread goes to the queue with them, unless lists are submitted ([`Pending::wanted`]).
 const GATHER: Duration = Duration::from_micros(200);
 
+/// The same range in a CPU mapping and its placed VRAM buffer.
+pub(super) struct Bytes {
+    pub(super) from: ID3D12Resource,
+    pub(super) to: ID3D12Resource,
+    pub(super) at: u64,
+    pub(super) len: u64,
+}
+
+struct CopyList {
+    value: u64,
+    memory: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    // ExecuteCommandLists does not keep the source or destination alive.
+    _copies: Vec<Bytes>,
+}
+
+#[derive(Default)]
+struct Copier {
+    under_way: VecDeque<CopyList>,
+}
+
+impl Copier {
+    fn retire(&mut self, done: u64) -> Option<CopyList> {
+        let mut reuse = None;
+        while self.under_way.front().is_some_and(|c| c.value <= done) {
+            reuse = self.under_way.pop_front();
+        }
+        reuse
+    }
+
+    fn run(&mut self, mapper: &Mapper, value: u64, copies: Vec<Bytes>) -> Result<(), String> {
+        // SAFETY: only this submitter records lists. The fence covers every use of a recycled allocator.
+        // Both buffers remain alive through execution and the ranges are within their respective heaps.
+        unsafe {
+            let (memory, list) = if let Some(used) = self.retire(mapper.done()) {
+                used.memory.Reset().map_err(err("the copies' memory"))?;
+                used.list.Reset(&used.memory, None).map_err(err("the copies' list"))?;
+                (used.memory, used.list)
+            } else {
+                let mut device: Option<ID3D12Device> = None;
+                mapper.queue.GetDevice(&mut device).map_err(err("the mapping queue's device"))?;
+                let device = device.ok_or("no device for buffer copies")?;
+                let memory = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).map_err(err("memory for copies"))?;
+                let list = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &memory, None).map_err(err("a list of copies"))?;
+                (memory, list)
+            };
+            for b in &copies {
+                list.CopyBufferRegion(&b.to, b.at, &b.from, b.at, b.len);
+            }
+            list.Close().map_err(err("the copies"))?;
+            mapper.queue.ExecuteCommandLists(&[Some(list.cast().map_err(err("the copies' list"))?)]);
+            mapper.copied.fetch_add(copies.len() as u64, Relaxed);
+            mapper.copied_bytes.fetch_add(copies.iter().map(|b| b.len).sum(), Relaxed);
+            self.under_way.push_back(CopyList { value, memory, list, _copies: copies });
+        }
+        Ok(())
+    }
+}
+
 /// All rows of one map request share a pair of COM references through Signal.
 #[derive(Default)]
 struct Batch {
     sources: Vec<(ID3D12Resource, Option<ID3D12Heap>)>,
     rows: Vec<(usize, Row)>,
+    copies: Vec<Bytes>,
+}
+
+impl Batch {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.copies.is_empty()
+    }
 }
 
 /// What the queue has not been told yet.
@@ -50,9 +120,10 @@ struct Pending {
     wanted: bool,
 }
 
-/// Only the thread issuing the next signal uses these. No COM references survive a batch here.
+/// Only the thread issuing the next signal uses these. The copier owns in-flight lists even when scratch reuse is disabled.
 #[derive(Default)]
 struct Scratch {
+    copier: Copier,
     /// Swap an empty allocation into Pending while the previous batch is being submitted.
     pending_rows: Vec<(usize, Row)>,
     rows: Vec<(usize, usize, Row)>,
@@ -100,6 +171,8 @@ pub(crate) struct Mapper {
     works: AtomicBool,
     /// The last value the queue was asked for.
     told: AtomicU64,
+    copied: AtomicU64,
+    copied_bytes: AtomicU64,
     calls: AtomicU64,
     asked: AtomicU64,
     waits: AtomicU64,
@@ -217,6 +290,8 @@ impl Mapper {
             completed: AtomicU64::new(0),
             repeated: AtomicU64::new(0),
             told: AtomicU64::new(0),
+            copied: AtomicU64::new(0),
+            copied_bytes: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             waits: AtomicU64::new(0),
@@ -262,10 +337,30 @@ impl Mapper {
         }
     }
 
-    /// Everything mapped so far is so once the fence has come to this value ([`Self::done`]).
+    /// Only merge adjacent writes to the same pair. Even a one-byte gap may contain a GPU result.
+    pub(super) fn copy(&self, copies: impl IntoIterator<Item = Bytes>) {
+        let mut copies = copies.into_iter().filter(|c| c.len != 0).peekable();
+        if copies.peek().is_none() {
+            return;
+        }
+        let mut p = self.pending();
+        for c in copies {
+            match p.batch.copies.last_mut() {
+                Some(last) if last.to == c.to && last.from == c.from && last.at + last.len == c.at => last.len += c.len,
+                _ => p.batch.copies.push(c),
+            }
+        }
+        let asleep = std::mem::take(&mut p.asleep);
+        drop(p);
+        if asleep {
+            self.some.notify_one();
+        }
+    }
+
+    /// Fence value behind all mappings and copies requested so far.
     pub(super) fn sent(&self) -> u64 {
         let p = self.pending();
-        p.value - u64::from(p.batch.rows.is_empty())
+        p.value - u64::from(p.batch.is_empty())
     }
 
     /// Tells the queue of what it does not know yet.
@@ -284,7 +379,7 @@ impl Mapper {
         };
         let (asked, value) = {
             let mut p = self.pending();
-            if p.batch.rows.is_empty() {
+            if p.batch.is_empty() {
                 return Ok(());
             }
             p.value += 1;
@@ -305,8 +400,14 @@ impl Mapper {
             scratch.pending_rows = asked.rows;
             scratch.pending_rows.clear();
         } else {
-            *scratch = Scratch::default();
+            *scratch = Scratch { copier: std::mem::take(&mut scratch.copier), ..Scratch::default() };
         }
+        let copied = if asked.copies.is_empty() {
+            Ok(())
+        } else {
+            scratch.copier.run(self, value, asked.copies)
+        };
+        // Signal even on a recording error. Other queues may already be waiting on this value.
         // SAFETY: our queue and fence.
         let done = unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the mapping's signal"));
         self.told.store(value, Release);
@@ -316,7 +417,10 @@ impl Mapper {
         }
         drop(scratch);
         self.submit_us.fetch_max(acquired.elapsed().as_micros() as u64, Relaxed);
-        done
+        match (copied, done) {
+            (Err(copy), Err(signal)) => Err(format!("{copy}; {signal}")),
+            (copied, done) => copied.and(done),
+        }
     }
 
     fn batch(&self, asked: &Batch, scratch: &mut Scratch) {
@@ -393,7 +497,7 @@ impl Mapper {
         let _works = Works(&self.works);
         loop {
             let mut p = self.pending();
-            while p.batch.rows.is_empty() {
+            while p.batch.is_empty() {
                 // Tests share a D3D device while any queue remains alive. Let the test join its worker.
                 #[cfg(test)]
                 if !self.works.load(Acquire) {
@@ -420,12 +524,24 @@ impl Mapper {
 
     /// Waits until everything asked for so far is done: before a buffer or a heap of it goes.
     pub(super) fn settle(&self) {
-        let _ = self.tell();
+        if let Err(why) = self.tell() {
+            tracing::warn!(why, "PC renderer: failed to settle mappings and copies");
+        }
         let n = self.told.load(Acquire);
         if self.done() < n {
             // SAFETY: our fence; without an event the call returns when it has come so far.
-            let _ = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) };
+            if let Err(why) = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) } {
+                tracing::warn!(%why, "PC renderer: failed to wait for mappings and copies");
+            }
         }
+        if self.copied.load(Relaxed) != 0 {
+            self.retire_copies();
+        }
+    }
+
+    /// Unmapping can be the last use of a heap. Do not keep its buffers until another upload arrives.
+    pub(super) fn retire_copies(&self) {
+        self.telling.lock().unwrap_or_else(|e| e.into_inner()).copier.retire(self.done());
     }
 
     // Darner 6decdd9 (GPL-3.0-or-later).
@@ -436,7 +552,7 @@ impl Mapper {
             return Ok(self.told.load(Acquire));
         }
         let mut p = self.pending();
-        if p.batch.rows.is_empty() {
+        if p.batch.is_empty() {
             return Ok(p.value - 1);
         }
         // (Awake it may be in its moment, or on its way with those before.)
@@ -489,7 +605,10 @@ impl Mapper {
 
     pub(crate) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let line = format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits));
+        let mut line = format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits));
+        if n(&self.copied) != 0 {
+            line.push_str(&format!("; {} copies to the card with {} MiB", n(&self.copied), n(&self.copied_bytes) >> 20));
+        }
         format!(
             "{line}; ranges={} scratch={} release_after_unlock={} range_batches={} avoided_entries={} range_fallbacks={} lock_max_us={} submit_max_us={} repeated_waits_avoided={}",
             self.ranges, self.reuse, self.release_after_unlock, n(&self.row_batches), n(&self.tiles_saved), n(&self.retries),
@@ -634,6 +753,51 @@ pub(super) mod tests {
         let told = [(1, vec![row(12, 0, 1), row(14, 0, 1), row(17, 0, 2)]), (0, vec![row(10, 0, 2), row(15, 5, 2)]), (2, vec![row(13, 5, 1)])];
         assert_eq!(calls(&asked), told);
         assert!(calls(&[]).is_empty());
+    }
+
+    #[test]
+    fn copies_alone_wake_the_worker_and_order_the_waiting_queue() {
+        use super::super::testgpu::committed;
+
+        let Some(gpu) = Gpu::get() else { return };
+        let m = Mapper::new(&gpu.device).unwrap();
+        let buffer = || committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 64, D3D12_RESOURCE_FLAG_NONE);
+        let (from, to) = (buffer(), buffer());
+        gpu.write_buffer(&from, 0, &[7; 64]);
+        gpu.write_buffer(&to, 0, &[42; 64]);
+        let bytes = |at, len| Bytes { from: from.clone(), to: to.clone(), at, len };
+        m.copy([bytes(0, 0)]);
+        assert_eq!(m.sent(), 0);
+        m.copy([bytes(1, 3), bytes(4, 4), bytes(9, 1)]);
+        assert_eq!(m.pending().batch.copies.len(), 2);
+        assert_eq!(m.sent(), 1);
+        assert_eq!(gpu.read_buffer(&to, 0, 11), [42, 7, 7, 7, 7, 7, 7, 7, 42, 7, 42]);
+        assert_eq!((m.copied.load(Relaxed), m.copied_bytes.load(Relaxed)), (2, 8));
+        let worker = m.clone();
+        let worker = std::thread::spawn(move || worker.work());
+        let since = Instant::now();
+        while !m.pending().asleep {
+            assert!(since.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let telling = m.telling.lock().unwrap();
+        m.copy([bytes(8, 1)]);
+        let signal = m.sent();
+        assert_eq!(signal, 2);
+        m.before(&gpu.queue).unwrap();
+        assert!(m.pending().wanted);
+        assert!(m.done() < signal);
+        drop(telling);
+        assert_eq!(gpu.read_buffer(&to, 8, 1), [7]);
+        {
+            let _pending = m.pending();
+            m.works.store(false, Release);
+            m.some.notify_one();
+        }
+        worker.join().unwrap();
+        m.settle();
+        assert!(m.telling.lock().unwrap().copier.under_way.is_empty());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

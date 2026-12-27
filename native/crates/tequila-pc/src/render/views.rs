@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -478,7 +478,94 @@ impl Counts {
     }
 }
 
+fn defer_views(value: Option<&str>, wine: impl FnOnce() -> bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => wine(),
+    }
+}
+
+fn defer_on_wine() -> bool {
+    static DEFER: OnceLock<bool> = OnceLock::new();
+    *DEFER.get_or_init(|| defer_views(std::env::var("LARP_PC_DEFER_VIEWS").ok().as_deref(), crate::panels::f1::base::rig::on_wine))
+}
+
+struct Visible {
+    seen: Heap,
+    samplers: Heap,
+}
+
+impl Visible {
+    fn new(device: &ID3D12Device) -> Result<Self, String> {
+        Ok(Self {
+            seen: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SLOTS, true)?,
+            samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true)?,
+        })
+    }
+}
+
+// A shader can index a persistent slot directly by its title number. Keep that number fixed
+// and change the heap bound to new lists instead. Only the current copy receives replacements
+// and nulls. An older copy cannot be written again until FRAMES counted frames have elapsed.
+struct Deferred {
+    others: Vec<Visible>,
+    plain_samplers: Heap,
+    active: AtomicUsize,
+    // One bit per persistent slot per heap. Serialize writes to the plain source with rotation.
+    dirty: Mutex<[Vec<u64>; FRAMES as usize]>,
+}
+
+thread_local! {
+    // A loading-screen frame can end while another thread is still filling its list.
+    // Its handles and transient writes must keep targeting the heap it bound.
+    static BOUND: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+impl Deferred {
+    fn new(device: &ID3D12Device, plain: &Heap) -> Result<Self, String> {
+        let mut others = Vec::with_capacity(FRAMES as usize - 1);
+        for _ in 1..FRAMES {
+            let heap = Visible::new(device)?;
+            // SAFETY: initialization, before any list. The plain heap includes the system views.
+            unsafe { device.CopyDescriptorsSimple(SLOTS, heap.seen.at(0), plain.at(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            others.push(heap);
+        }
+        Ok(Self {
+            others,
+            plain_samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, false)?,
+            active: AtomicUsize::new(0),
+            dirty: Mutex::new(std::array::from_fn(|_| vec![0; TITLE.div_ceil(64) as usize])),
+        })
+    }
+
+    fn heap<'a>(&'a self, first: &'a Visible, index: usize) -> &'a Visible {
+        if index == 0 { first } else { &self.others[index - 1] }
+    }
+
+    fn rotate(&self, v: &Views) {
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let next = (self.active.load(Relaxed) + 1) % FRAMES as usize;
+        let heap = self.heap(&v.visible, next);
+        for (word, bits) in dirty[next].iter_mut().enumerate() {
+            let mut pending = std::mem::take(bits);
+            while pending != 0 {
+                let first = pending.trailing_zeros();
+                let count = (pending >> first).trailing_ones();
+                let slot = word as u32 * 64 + first;
+                // SAFETY: adjacent changed slots in an expired heap. The source is protected by dirty.
+                unsafe { v.device.CopyDescriptorsSimple(count, heap.seen.at(slot), v.plain.at(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+                pending &= !(u64::MAX >> (64 - count) << first);
+            }
+        }
+        // SAFETY: the small sampler heap has a complete CPU shadow under the same lock.
+        unsafe { v.device.CopyDescriptorsSimple(SAMPLER_SLOTS, heap.samplers.at(0), self.plain_samplers.at(0), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) };
+        self.active.store(next, Release);
+    }
+}
+
 struct Options {
+    defer: bool,
     optimize: bool,
     opt2: bool,
     tables: bool,
@@ -492,6 +579,7 @@ impl Options {
     fn new() -> Self {
         let on = |name| !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         Self {
+            defer: defer_on_wine(),
             optimize: on("LARP_PC_VIEWS_OPT"),
             opt2: on("LARP_PC_VIEWS_OPT2"),
             tables: on("LARP_PC_VIEWS_TABLES"),
@@ -507,10 +595,10 @@ impl Options {
 pub(crate) struct Views {
     options: Options,
     device: ID3D12Device,
-    seen: Heap,
+    visible: Visible,
+    deferred: Option<Box<Deferred>>,
     plain: Heap,
     guards: Option<Guards>,
-    samplers: Heap,
     /// Formats the card reads buffers in, and those shaders write them in: a bit for each. (A view in another takes the card down.)
     texels: [u128; 2],
     shifts: Mapped,
@@ -654,12 +742,12 @@ impl Views {
         let copies_at = space.reserve_near(COPIES)?;
         let copies = if super::dlss_inputs::vram_trim() { None } else { Some(Copies::new(space.back_near(&copies_at)?)) };
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let v = Arc::new(Views {
+        let mut v = Views {
             device: device.clone(),
-            seen: Heap::new(device, kind, SLOTS, true)?,
+            visible: Visible::new(device)?,
+            deferred: None,
             plain: Heap::new(device, kind, SLOTS, false)?,
             guards: (space.shadows.is_some() && super::screen::on("LARP_PC_GUARD_OPT")).then(Guards::new),
-            samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true)?,
             texels: texels(device),
             shifts: Mapped::new(device, u64::from(LISTED) * 4)?,
             strides: Mapped::new(device, u64::from(LISTED) * 4)?,
@@ -699,13 +787,8 @@ impl Views {
             loose: Mutex::new(Vec::new()),
             counts: Counts::default(),
             nulls: Mutex::new(HashMap::new()),
-        });
-        let me: Weak<Self> = Arc::downgrade(&v);
-        v.files.shown_by(me);
+        };
         v.empty();
-        for s in 0..SAMPLER_SLOTS {
-            v.sampler(s, &as_desc::<D3D12_SAMPLER_DESC, 13>(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]));
-        }
         let (window, at) = v.space.place_of_any(0).ok_or("the space has no first window")?;
         debug_assert_eq!(at, 0);
         v.raw(ARENA, window, 0, (ARENA_BYTES / 4) as u32);
@@ -713,6 +796,16 @@ impl Views {
             v.raw(SYSTEM + n, &m.resource, 0, (m.bytes / 4) as u32);
         }
         v.says(ARENA, 0, 0, 0, 1);
+        if v.options.defer {
+            v.deferred = Some(Box::new(Deferred::new(device, &v.plain)?));
+            tracing::info!("PC renderer: deferring descriptor reuse for {FRAMES} frames (LARP_PC_DEFER_VIEWS=0 disables it)");
+        }
+        for s in 0..SAMPLER_SLOTS {
+            v.sampler(s, &as_desc::<D3D12_SAMPLER_DESC, 13>(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]));
+        }
+        let v = Arc::new(v);
+        let me: Weak<Self> = Arc::downgrade(&v);
+        v.files.shown_by(me);
         Ok(v)
     }
 
@@ -735,15 +828,30 @@ impl Views {
 
     /// The heaps every list of ours sets.
     pub(crate) fn heaps(&self) -> [Option<ID3D12DescriptorHeap>; 2] {
-        [Some(self.seen.heap.clone()), Some(self.samplers.heap.clone())]
+        let visible = if let Some(d) = &self.deferred {
+            let active = d.active.load(Acquire);
+            BOUND.set((self.visible.seen.gpu, active));
+            d.heap(&self.visible, active)
+        } else {
+            &self.visible
+        };
+        [Some(visible.seen.heap.clone()), Some(visible.samplers.heap.clone())]
     }
+
+    #[inline]
+    fn bound(&self) -> &Visible {
+        let Some(d) = &self.deferred else { return &self.visible };
+        let (first, index) = BOUND.get();
+        d.heap(&self.visible, if first == self.visible.seen.gpu { index } else { d.active.load(Acquire) })
+    }
+
     #[inline]
     pub(crate) fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        self.seen.card(slot)
+        self.bound().seen.card(slot)
     }
     #[inline]
     pub(crate) fn sampler_card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        self.samplers.card(slot)
+        self.bound().samplers.card(slot)
     }
     /// A slot of the ring's block.
     #[inline]
@@ -755,12 +863,26 @@ impl Views {
     /// made there: it need not make it twice. (The caller owns the slot, as for any write.)
     #[inline]
     fn write(&self, slot: u32, make: impl Fn(D3D12_CPU_DESCRIPTOR_HANDLE)) {
-        make(self.plain.at(slot));
-        if self.options.opt2 {
-            // SAFETY: one slot of our own heaps, written just now in the plain one.
-            unsafe { self.device.CopyDescriptorsSimple(1, self.seen.at(slot), self.plain.at(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        let write = |seen: &Heap| {
+            make(self.plain.at(slot));
+            if self.options.opt2 {
+                // SAFETY: one slot of our own heaps, written just now in the plain one.
+                unsafe { self.device.CopyDescriptorsSimple(1, seen.at(slot), self.plain.at(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            } else {
+                make(seen.at(slot));
+            }
+        };
+        if let Some(d) = &self.deferred && slot < TITLE {
+            let mut dirty = d.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let active = d.active.load(Relaxed);
+            write(&d.heap(&self.visible, active).seen);
+            for (i, pending) in dirty.iter_mut().enumerate() {
+                if i != active {
+                    pending[slot as usize / 64] |= 1 << (slot % 64);
+                }
+            }
         } else {
-            make(self.seen.at(slot));
+            write(&self.bound().seen);
         }
     }
 
@@ -779,7 +901,7 @@ impl Views {
             done += count;
         }
         // SAFETY: all of one heap into the other, which is as long.
-        unsafe { self.device.CopyDescriptorsSimple(SLOTS, self.seen.at(0), self.plain.at(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        unsafe { self.device.CopyDescriptorsSimple(SLOTS, self.visible.seen.at(0), self.plain.at(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
     /// A slot of ours that shows nothing.
@@ -811,7 +933,7 @@ impl Views {
                 Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: dwords, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
             },
         };
-        for h in [&self.plain, &self.seen] {
+        for h in [&self.plain, &self.visible.seen] {
             // SAFETY: a view of a live buffer in our own heap.
             unsafe { self.device.CreateShaderResourceView(buffer, Some(&desc), h.at(slot)) };
         }
@@ -973,7 +1095,7 @@ impl Views {
     }
     /// Where the card finds a slot's view, to be written until the lists that use it are sent.
     pub(super) fn place(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        self.seen.at(slot)
+        self.bound().seen.at(slot)
     }
     /// Where the words of a ready table of the engine's that begins at a persistent record lie in the tables' buffer, in bytes.
     #[inline]
@@ -1146,7 +1268,7 @@ impl Views {
         self.len_of[slot as usize].store(0, Relaxed);
         self.texture_of[slot as usize].store(0, Relaxed);
         // SAFETY: a view of a buffer of ours that stays, in our own heap.
-        unsafe { self.device.CreateConstantBufferView(Some(&desc), self.seen.at(slot)) };
+        unsafe { self.device.CreateConstantBufferView(Some(&desc), self.bound().seen.at(slot)) };
         if let Some(g) = &self.guards {
             // The plain descriptor is untouched. Only the visible copy goes.
             g.copied(slot, std::iter::once(NULL));
@@ -1214,8 +1336,16 @@ impl Views {
     /// Writes the title's sampler into its slot.
     fn sampler(&self, slot: u32, desc: &D3D12_SAMPLER_DESC) {
         if slot < SAMPLER_SLOTS {
-            // SAFETY: a sampler in our own heap.
-            unsafe { self.device.CreateSampler(desc, self.samplers.at(slot)) };
+            // SAFETY: an in-range sampler. Rotation cannot race either the shadow or the active write.
+            unsafe {
+                if let Some(d) = &self.deferred {
+                    let _writing = d.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                    self.device.CreateSampler(desc, d.plain_samplers.at(slot));
+                    self.device.CreateSampler(desc, d.heap(&self.visible, d.active.load(Relaxed)).samplers.at(slot));
+                } else {
+                    self.device.CreateSampler(desc, self.visible.samplers.at(slot));
+                }
+            }
         }
     }
 
@@ -2122,7 +2252,7 @@ impl Views {
     #[inline]
     pub(crate) fn copy(&self, to: u32, from: u32, count: u32) {
         // SAFETY: slots of our own heaps, the source the plain one.
-        unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        unsafe { self.device.CopyDescriptorsSimple(count, self.bound().seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         if let Some(g) = &self.guards {
             g.copied(to, from..from + count);
         }
@@ -2154,7 +2284,7 @@ impl Views {
                 // The destination is a separate, shader-visible heap, reserved for this entire run.
                 unsafe {
                     self.device.CopyDescriptors(
-                        1, &self.seen.at(to), Some(&total), n as u32, starts.as_ptr().cast(), Some(sizes.as_ptr().cast()), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        1, &self.bound().seen.at(to), Some(&total), n as u32, starts.as_ptr().cast(), Some(sizes.as_ptr().cast()), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     );
                 }
                 if let Some(g) = &self.guards {
@@ -2167,6 +2297,9 @@ impl Views {
     }
 
     pub(crate) fn frame(&self) {
+        if let Some(d) = &self.deferred {
+            d.rotate(self);
+        }
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.samplers_anew();
         self.places.frame();
@@ -2463,6 +2596,100 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
+
+    #[test]
+    fn view_deferral_defaults_to_wine_and_accepts_explicit_overrides() {
+        for wine in [true, false] {
+            assert_eq!(defer_views(None, || wine), wine);
+            assert_eq!(defer_views(Some("unknown"), || wine), wine);
+        }
+        assert!(defer_views(Some(" 1 "), || panic!("unnecessary probe")));
+        assert!(!defer_views(Some("0"), || panic!("unnecessary probe")));
+        assert_eq!(defer_on_wine(), defer_views(std::env::var("LARP_PC_DEFER_VIEWS").ok().as_deref(), crate::panels::f1::base::rig::on_wine));
+    }
+
+    #[test]
+    fn earlier_lists_keep_their_slot_through_replacement_and_clear_until_retirement() {
+        const READ: &str = r#"ByteAddressBuffer b : register(t0); RWByteAddressBuffer o : register(u0);
+            [RootSignature("DescriptorTable(SRV(t0)), UAV(u0)")]
+            [numthreads(1,1,1)] void main() { o.Store(0, b.Load(0)); }"#;
+        let (Some(gpu), Some(code)) = (Gpu::get(), crate::render::pipelines::tests::compiled("cs_6_6", READ)) else { return };
+        let d = &gpu.device;
+        // SAFETY: our own shader with embedded root signature, bound below to live buffers.
+        let (root, state): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = d.CreateRootSignature(0, &code).unwrap();
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let state = d.CreateComputePipelineState(&desc).unwrap();
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            (root, state)
+        };
+        let out = super::super::testgpu::committed(d, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let space = Arc::new(Space::new(d).unwrap());
+        let address = 9u64 << 30;
+        space.hold(address, 256).unwrap();
+        // SAFETY: both ranges are in the held tile.
+        unsafe {
+            space.write(address, [11; 16].as_ptr(), 16).unwrap();
+            space.write(address + 16, [22; 16].as_ptr(), 16).unwrap();
+        }
+        for (defer, opt2) in [(false, true), (true, true), (true, false)] {
+            let tables = Arc::new(Mapped::new(d, WORDS + 65536).unwrap());
+            let options = Options { defer, opt2, ..Options::new() };
+            let v = Views::with(d, space.clone(), Arc::new(Textures::new(d).unwrap()), tables, Files::new(d).unwrap(), options).unwrap();
+            let slot = 63;
+            let install = |address| assert!(v.buffer(slot, &BufferView { unordered: false, form: Form::Raw, address, count: 4, shift: 0, stride: 4 }));
+            let bind = || (v.heaps(), v.card(slot), v.sampler_card(0));
+            let read = |(heaps, handle, _): &([Option<ID3D12DescriptorHeap>; 2], D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE)| {
+                // SAFETY: the handle belongs to the saved heap and the backing buffers live through execution.
+                gpu.run(|l| unsafe {
+                    l.SetDescriptorHeaps(heaps);
+                    l.SetComputeRootSignature(&root);
+                    l.SetPipelineState(&state);
+                    l.SetComputeRootDescriptorTable(0, *handle);
+                    l.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                    l.Dispatch(1, 1, 1);
+                });
+                gpu.read_buffer(&out, 0, 4)
+            };
+            install(address);
+            let first = bind();
+            assert_eq!(read(&first), [11; 4]);
+            assert_eq!(v.deferred.is_some(), defer);
+            // The frame ends on another thread while this one is still filling the original list.
+            std::thread::scope(|s| s.spawn(|| v.frame()).join().unwrap());
+            assert_eq!(v.card(slot).ptr, first.1.ptr);
+            let second = bind();
+            assert_eq!(read(&second), [11; 4]);
+            assert_eq!(first.1.ptr != second.1.ptr, defer);
+            assert_eq!(first.2.ptr != second.2.ptr, defer);
+            install(address + 16);
+            assert_eq!(read(&second), [22; 4]);
+            if !defer {
+                assert_eq!(read(&first), [22; 4]);
+                continue;
+            }
+            v.frame();
+            v.null(slot, decode::BUFFER);
+            for _ in 2..FRAMES {
+                let current = bind();
+                assert_ne!(current.1.ptr, first.1.ptr);
+                assert_eq!(read(&current), [0; 4]);
+                assert_eq!(read(&first), [11; 4]);
+                assert_eq!(read(&second), [22; 4]);
+                v.frame();
+            }
+            let reused = bind();
+            assert_eq!(reused.1.ptr, first.1.ptr);
+            assert_eq!(read(&reused), [0; 4]);
+            assert_eq!(read(&second), [22; 4]);
+            assert_eq!(gpu.complaints(), Vec::<String>::new());
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
 
     #[test]
     fn copy_spans_preserve_holes_repeats_and_source_order() {

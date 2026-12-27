@@ -19,6 +19,10 @@
 //! reads there too is ordinary memory, with a separate GPU-visible copy ([`super::cached`]).
 //! On shared-only devices the arena uses one write-back mapping. `LARP_PC_SPACE_SHARED_ARENA=0` restores the old allocation order and error handling.
 //!
+//! Where the processor does not reach the card's memory (`cvv.rs`, [`cvv::staged`]), a heap that is dealt out has as much ordinary memory beside it.
+//! The processor writes there, and what it wrote is copied to the card's in front of whatever is submitted next ([`Mapper::copy`]): those bytes and
+//! none beside them, for the card may have written there.
+//!
 //! What processor and card both use at any time (results the processor reads, memory it writes with no window around it) is the title's own
 //! memory on the card too: a buffer of ours lies over it in place ([`Space::show`]), so both see each other's writes as on the console. The
 //! card reaches it over the bus, which is for small things. (The driver takes such memory for buffers of their own and not for the windows'
@@ -52,7 +56,7 @@ use super::card;
 use super::cvv;
 use super::files;
 use super::limit::{self, Pressure};
-use super::mapper::{Mapper, Row};
+use super::mapper::{Bytes, Mapper, Row};
 use super::slow::{self, On};
 use super::views::Mapped;
 use crate::d3d::err;
@@ -226,13 +230,22 @@ const WRITE_BACK: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES { CPUPagePropert
 struct Heap {
     heap: ID3D12Heap,
     /// Kept: its mapping is where the processor writes.
-    _whole: ID3D12Resource,
+    whole: ID3D12Resource,
+    /// A placed buffer over the local heap when the CPU mapping is a separate L0 staging buffer.
+    on_card: Option<ID3D12Resource>,
     cpu: usize,
     gpu_upload: bool,
     /// Residency of this allocation, including per-heap fallbacks by Windows or NVAPI.
     local: bool,
     /// Explicit spill only. NvAPI can describe local memory as CUSTOM, too.
     spill: bool,
+}
+
+impl Heap {
+    fn bytes(&self, tile: u32, offset: u64, len: u64) -> Option<Bytes> {
+        let to = self.on_card.as_ref()?;
+        Some(Bytes { from: self.whole.clone(), to: to.clone(), at: u64::from(tile) * GRANULE + offset, len })
+    }
 }
 
 /// A heap by its number.
@@ -638,6 +651,7 @@ pub(crate) struct Space {
     device: ID3D12Device,
     /// A successful L0 allocation in place of GPU_UPLOAD indicates a refusal only with a local provider.
     local_upload: bool,
+    staged: bool,
     pub(super) benches: Mutex<Vec<IdleBuildBuffer>>,
     copy: CopyOptions,
     placement: Placement,
@@ -803,11 +817,16 @@ impl Space {
         if !cvv::has(device) {
             return Err("the processor cannot write this card's memory in place (resizable BAR is off)".into());
         }
+        Self::with(device, cvv::staged(device))
+    }
+
+    fn with(device: &ID3D12Device, staged: bool) -> Result<Space, String> {
         let second = second();
         Ok(Space {
+            staged,
             second_from: second.as_ref().map_or(0, |s| s.from),
             device: device.clone(),
-            local_upload: cvv::on_card(device),
+            local_upload: !staged && cvv::on_card(device),
             benches: Mutex::default(),
             placement: Placement::new(),
             shadows: Shadows::configured(),
@@ -1568,7 +1587,7 @@ impl Space {
             if ahead % 16 == 0 && !card::memory_used().is_some_and(|[used, room]| room.saturating_sub(used) >= 6 << 30) {
                 break;
             }
-            let heap = match self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) {
+            let heap = match self.heap_to_deal(UPLOAD) {
                 Ok(heap) => heap,
                 Err(why) => {
                     tracing::warn!(why, "PC renderer: stopping startup buffer allocation");
@@ -1647,7 +1666,7 @@ impl Space {
         if let Some(properties) = more
             && (properties == SPILL || !self.placement.guard(limit::pressure()))
         {
-            self.stock(self.heap_of(HEAP, properties, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?);
+            self.stock(self.heap_to_deal(properties)?);
         }
         Ok(true)
     }
@@ -1669,6 +1688,9 @@ impl Space {
         }
         let local = gone.iter().filter(|heap| heap.local).count() as u64;
         if local != 0 {
+            if self.staged {
+                self.mapper.retire_copies();
+            }
             self.counts.local.fetch_sub(HEAP * local, Relaxed);
         }
         self.counts.heaps.fetch_sub(HEAP * gone.len() as u64, Relaxed);
@@ -1758,7 +1780,7 @@ impl Space {
                 }
                 self.counts.spill_fallbacks.fetch_add(1, Relaxed);
             }
-            self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
+            self.heap_to_deal(UPLOAD)
         })
     }
 
@@ -1834,6 +1856,10 @@ impl Space {
                 // (What else lies there and was never announced is there still. If some of it cannot be read, nobody ever wrote it.)
                 // SAFETY: memory of ours that nobody else has yet.
                 files::copied(g * GRANULE, unsafe { std::slice::from_raw_parts_mut(cpu as *mut u8, GRANULE as usize) });
+                if let Some(bytes) = heap.bytes(tile, 0, GRANULE) {
+                    wc_fence();
+                    self.mapper.copy([bytes]);
+                }
                 self.counts.instead.fetch_add(1, Relaxed);
             }
             self.set_granule(g, Tile::new(cpu, heap.gpu_upload, tile == 0));
@@ -1961,7 +1987,7 @@ impl Space {
 
     fn map_near(&self, range: &Near, h: Heap) -> Result<Mapped, String> {
         let Near { short, count } = *range;
-        let (resource, cpu) = (h._whole.clone(), h.cpu);
+        let (resource, cpu) = (h.whole.clone(), h.cpu);
         let mut b = self.lock();
         let n = b.heaps.len() as u32;
         b.heaps.push(Tiles::whole(h));
@@ -2090,7 +2116,7 @@ impl Space {
                 Err(why) => tracing::warn!("PC renderer: no contiguous shared frame arena ({why}), trying adjacent heaps"),
             }
         }
-        self.adjacent_or_shared(card, own, shared, limit::tuned(capacity()), make)
+        self.adjacent_or_shared(card, own, shared, limit::tuned(capacity()), crate::panels::f1::base::rig::on_wine(), make)
     }
 
     fn adjacent_or_shared(
@@ -2099,6 +2125,7 @@ impl Space {
         own: u64,
         retry: bool,
         tuned: bool,
+        wine: bool,
         mut make: impl FnMut(u64, D3D12_HEAP_PROPERTIES) -> Result<Heap, String>,
     ) -> Result<Vec<(u64, Heap)>, String> {
         // Keep rejected mappings until the search ends to fill holes. Account for each
@@ -2107,19 +2134,30 @@ impl Space {
         let found = (|| {
             // Rejected pairs stay resident during the search. On small cards try at most
             // four pairs and stop on the first local refusal, even if CVV supplied L0.
-            for _ in 0..arena_attempts(card + own, tuned) {
+            for attempt in 0..arena_attempts(card + own, tuned) {
+                // Wine can map downwards. Reverse creation on odd retries, but always publish the card first.
+                // Push each allocation immediately so a failed second half is accounted for too.
+                let reverse = wine && attempt % 2 == 1;
+                if reverse {
+                    unused.push((own, make(own, WRITE_BACK)?));
+                }
                 let a = make(card, UPLOAD)?;
-                if tuned && !a.local {
-                    unused.push((card, a));
+                let refused = tuned && !a.local;
+                unused.push((card, a));
+                if refused {
                     break;
                 }
-                let end = a.cpu + card as usize;
-                unused.push((card, a));
-                let b = make(own, WRITE_BACK)?;
-                if b.cpu == end {
-                    return Ok(Some(vec![unused.pop().unwrap(), (own, b)]));
+                if reverse {
+                    let n = unused.len();
+                    unused.swap(n - 2, n - 1);
+                } else {
+                    unused.push((own, make(own, WRITE_BACK)?));
                 }
-                unused.push((own, b));
+                let n = unused.len();
+                if unused[n - 1].1.cpu == unused[n - 2].1.cpu + card as usize {
+                    tracing::info!("PC renderer: {} MiB of card and {} MiB of ordinary memory in a row, try {}", card >> 20, own >> 20, attempt + 1);
+                    return Ok(Some(unused.split_off(n - 2)));
+                }
             }
             Ok(None)
         })();
@@ -2127,7 +2165,7 @@ impl Space {
         drop(unused);
         match found {
             Ok(Some(pair)) => return Ok(pair),
-            Ok(None) => {}
+            Ok(None) => tracing::warn!("PC renderer: {} MiB of card and {} MiB of ordinary memory were never in a row, using ordinary memory for all", card >> 20, own >> 20),
             Err(why) if retry => tracing::warn!("PC renderer: could not allocate adjacent frame heaps ({why}), trying a shared arena"),
             Err(why) => return Err(why),
         }
@@ -2160,7 +2198,7 @@ impl Space {
         unsafe {
             // Ememas07/tequila (GPL-3.0-or-later). Never pin an L0 fallback as local VRAM.
             let (heap, local) = if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
-                cvv::heap_with_location(&self.device, &desc)?
+                if self.staged { cvv::shared_heap(&self.device, &desc)? } else { cvv::heap_with_location(&self.device, &desc)? }
             } else {
                 let mut heap: Option<ID3D12Heap> = None;
                 self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
@@ -2189,11 +2227,76 @@ impl Space {
             }
             // cvv::heap can substitute a write-combined L0 heap. Only a confirmed GPU_UPLOAD mapping is eligible.
             let gpu_upload = local && heap.GetDesc().Properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD;
-            Ok(Heap { heap, _whole: whole, cpu: cpu as usize, gpu_upload, local, spill })
+            Ok(Heap { heap, whole, cpu: cpu as usize, on_card: None, gpu_upload, local, spill })
+        }
+    }
+
+    /// Only individually dealt heaps get a VRAM mirror. Spills are a deliberate response to memory
+    /// pressure. The arena, near mappings and shared readback buffers must remain directly accessible.
+    fn heap_to_deal(&self, properties: D3D12_HEAP_PROPERTIES) -> Result<Heap, String> {
+        let own = self.heap_of(HEAP, properties, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
+        if !self.staged || own.spill {
+            return Ok(own);
+        }
+        let local = || -> Result<_, String> {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: HEAP,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT.into(),
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            };
+            let mut heap = None;
+            // SAFETY: a plain buffer heap. Its placed alias and the reserved windows use the same offsets.
+            unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a local heap for staged buffers"))?;
+            let heap = heap.ok_or("no local heap for staged buffers")?;
+            let whole = self.over(&heap, 0, HEAP, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
+            Ok((heap, whole))
+        };
+        match local() {
+            Ok((heap, whole)) => {
+                card::stays(&self.device, &heap, false);
+                self.counts.local.fetch_add(HEAP, Relaxed);
+                // Charge the dealt heap to VRAM, but never mark its CPU mapping as a direct upload.
+                Ok(Heap { heap, on_card: Some(whole), local: true, ..own })
+            }
+            Err(why) => {
+                card::invalidate_look_cache();
+                tracing::warn!(why, "PC renderer: using the shared buffer over the bus for this heap");
+                Ok(own)
+            }
+        }
+    }
+
+    /// Publish one dirty span, never the clean gaps between spans of an unlock.
+    #[inline]
+    fn to_card(&self, address: u64, len: u64) {
+        if !self.staged {
+            return;
+        }
+        if len == 0 {
+            return;
+        }
+        let b = self.lock();
+        let end = address + len;
+        let mut copies = Vec::new();
+        for g in address / GRANULE..end.div_ceil(GRANULE) {
+            let Some(&(heap, tile)) = b.places.get(&g).filter(|_| self.shown_at(g) == 0) else { continue };
+            let start = address.max(g * GRANULE);
+            let len = end.min((g + 1) * GRANULE) - start;
+            if let Some(bytes) = b.heaps[heap as usize].there().bytes(tile, start % GRANULE, len) {
+                copies.push(bytes);
+            }
+        }
+        drop(b);
+        if !copies.is_empty() {
+            // The worker can submit immediately, even before the caller ends its write batch.
+            wc_fence();
+            self.mapper.copy(copies);
         }
     }
 
     /// Where the processor finds the byte at a title address (as far as its granule goes).
+    /// For staged buffers this is the processor's copy. GPU results have their own readback path.
     #[inline]
     pub(crate) fn pointer(&self, address: u64) -> Option<*mut u8> {
         if address >= SPAN {
@@ -2293,6 +2396,7 @@ impl Space {
                 }
             }
         }
+        self.to_card(address, len);
         Ok(())
     }
 
@@ -2368,6 +2472,7 @@ impl Space {
                 });
                 format!("; the frames' data: {} MiB of the card's and {} MiB of ordinary memory{cached}", b.on_card >> 20, (b.len - b.on_card) >> 20)
             })
+            + if self.staged { "; staged buffers" } else if cvv::using_shared_fallback() { "; shared fallback in use" } else { "" }
             + "; "
             + &self.mapper.line()
     }
@@ -2505,7 +2610,7 @@ mod tests {
             }
             let seconds = start.elapsed().as_secs_f64();
             println!("GPU_UPLOAD stream={stream}, {:.2} GB/s", (src.len() * REPS) as f64 / seconds / 1e9);
-            assert!(gpu.read_buffer(&heap._whole, 0, HEAP) == src);
+            assert!(gpu.read_buffer(&heap.whole, 0, HEAP) == src);
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
@@ -2628,12 +2733,109 @@ mod tests {
             let p = space.pointer(address).expect("memory");
             // SAFETY: the first bytes, inside the granule.
             let first = unsafe { std::slice::from_raw_parts(p, 8) }.to_vec();
-            assert_eq!(first, turned[..8], "at {address:#x}, read in place");
+            assert_eq!(gpu.read_buffer(window, at, 8), turned[..8]);
+            assert_eq!(first, if space.staged { &all[n] } else { &turned }[..8], "at {address:#x}, read in place");
         }
         assert!(space.counts.over_seams.load(Relaxed) == 1 && space.back(SPAN - 4, 8).is_err() && !Space::holds(0, 4));
         assert!(space.place(60 * gib).is_none() && space.va(60 * gib) == 0);
         assert!(space.place_of_any(60 * gib + 8).is_some_and(|p| p.1 == 8) && !space.backed(60 * gib, 4) && space.place_of_any(SPAN).is_none());
         println!("{}", space.line());
+    }
+
+    /// Where the processor does not reach the card's memory: what it writes is there for the next list all the same, the last of it counts, and what the
+    /// card wrote beside it stays.
+    #[test]
+    fn what_the_processor_writes_beside_the_cards_memory_is_copied_there_and_nothing_else() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::with(&gpu.device, true).expect("the space");
+        // (From the end of a granule through a whole one into a third.)
+        let (address, len) = ((5u64 << 30) + GRANULE - 1000, GRANULE + 3000);
+        space.hold(address, len).expect("held");
+        let card = |at: u64, len: u64| {
+            let (window, place) = space.place(at).expect("a window");
+            gpu.read_buffer(window, place, len)
+        };
+        // SAFETY: our own bytes, as many as there are.
+        let write = |at: u64, bytes: &[u8]| unsafe { space.write(at, bytes.as_ptr(), bytes.len() as u64) }.expect("written");
+        assert!(space.lock().heaps.iter().all(|t| t.there().on_card.is_some()), "memory of the card's behind it");
+        assert_eq!(space.bytes_on_card(), HEAP);
+        assert_eq!(space.counts.spilled.load(Relaxed), 0);
+        assert!(!space.direct_upload(address, len));
+        let mut all = bytes_of(3, len as u32);
+        write(address, &all);
+        assert!(card(address, len) == all);
+        // The card writes some of them, and the processor right before and behind, twice.
+        let (window, place) = space.place(address + 2000).expect("a window");
+        gpu.write_buffer(window, place, &[0xa5; 512]);
+        all[2000..2512].fill(0xa5);
+        for n in [1u8, 2] {
+            write(address + 1900, &[n; 100]);
+            write(address + 2512, &[n; 7]);
+        }
+        // One batched unlock covers the GPU-written gap. Only the dirty spans belong on the queue.
+        let mut batch = Written::batch(address, len);
+        // SAFETY: the two held, disjoint ranges stay exclusively ours until the batch ends.
+        unsafe {
+            space.write_no_fence(&mut batch, address + 1900, [2; 100].as_ptr(), 100).unwrap();
+            space.write_no_fence(&mut batch, address + 2512, [2; 7].as_ptr(), 7).unwrap();
+        }
+        space.finish_write_batch(batch, address, len, 107);
+        all[1900..2000].fill(2);
+        all[2512..2519].fill(2);
+        assert!(card(address, len) == all);
+        // Its own memory has what the processor wrote, not what the card did.
+        let mut seen = [0u8; 4];
+        // SAFETY: as above.
+        assert!(unsafe { space.read(address + 1998, seen.as_mut_ptr(), 4) } && seen[..2] == [2, 2] && seen[2..] != [0xa5, 0xa5]);
+        // Many small ones, by several threads, over many frames' lists.
+        for round in 0..20u8 {
+            std::thread::scope(|s| {
+                for t in 0..8u64 {
+                    let write = &write;
+                    s.spawn(move || (0..32).for_each(|n| write(address + 4096 + (t * 32 + n) * 48, &[round ^ n as u8; 48])));
+                }
+            });
+            let there = card(address + 4096, 8 * 32 * 48);
+            assert!(there.chunks(48).enumerate().all(|(i, c)| c.iter().all(|&b| b == round ^ (i % 32) as u8)), "round {round}");
+        }
+        assert!(space.mapper.line().contains("copies to the card"));
+        // Release the last pair after an unmap even if there are no more uploads.
+        write(address, &[3; 16]);
+        space.let_go(address, len);
+        (0..FRAMES).for_each(|_| space.frame());
+        {
+            let mut b = space.lock();
+            space.heaps_go(&mut b, space.frames(), Reserve { spare: 0, low: 0, immediate: true });
+            assert_eq!(b.gone.len(), 1);
+            assert!(space.past(&mut b).is_empty());
+        }
+        gpu.run(|_| {});
+        space.frame();
+        assert_eq!((space.bytes_on_card(), space.counts.heaps.load(Relaxed)), (0, 0));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn direct_writes_do_not_lock_backing_or_schedule_copies() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::with(&gpu.device, false).unwrap();
+        let at = 5 * STEP;
+        space.hold(at, GRANULE).unwrap();
+        space.mapper.settle();
+        let value = space.mapper.sent();
+        {
+            let b = space.lock();
+            assert!(b.heaps.iter().all(|h| h.there().on_card.is_none()));
+            // The direct path must not need this lock even for a nonempty span.
+            space.to_card(at, GRANULE);
+        }
+        // SAFETY: the source holds all the bytes and the destination is ours.
+        unsafe { space.write(at, [0x5a; 48].as_ptr(), 48) }.unwrap();
+        assert_eq!(space.mapper.sent(), value);
+        let (window, offset) = space.place(at).unwrap();
+        assert_eq!(gpu.read_buffer(window, offset, 48), [0x5a; 48]);
+        assert!(!space.mapper.line().contains("copies to the card"));
+        assert!(gpu.complaints().is_empty());
     }
 
     #[test]
@@ -2889,7 +3091,7 @@ mod tests {
     #[test]
     fn refused_upload_tiles_are_reused_without_local_or_spill_charges() {
         let Some(gpu) = Gpu::get() else { return };
-        let space = Space::new(&gpu.device).unwrap();
+        let space = Space::with(&gpu.device, false).unwrap();
         let at = 4 * STEP;
         cvv::REFUSE_UPLOAD.set(true);
         space.hold(at, GRANULE).unwrap();
@@ -2921,7 +3123,7 @@ mod tests {
         let space = Space::new(&gpu.device).unwrap();
         let seam = 5 * STEP;
         let at = seam - GRANULE;
-        let expected_local = if cvv::on_card(&gpu.device) { HEAP } else { 0 };
+        let expected_local = if space.staged || cvv::on_card(&gpu.device) { HEAP } else { 0 };
         space.hold(seam - HEAP, HEAP).unwrap();
         // DXGI usage is process-wide, so report the deltas without asserting them in parallel test runs.
         // SAFETY: query the adapter that owns this test's device.
@@ -3159,14 +3361,41 @@ mod tests {
     }
 
     #[test]
+    fn descending_arena_mappings_reverse_only_the_second_wine_attempt() {
+        let Some(gpu) = Gpu::get() else { return };
+        for wine in [true, false] {
+            let space = Space::new(&gpu.device).unwrap();
+            let mut order = Vec::new();
+            let pair = space.adjacent_or_shared(2 * GRANULE, GRANULE, false, false, wine, |bytes, properties| {
+                order.push(properties);
+                let mut heap = space.heap_of(bytes, properties, D3D12_HEAP_FLAG_NONE)?;
+                // Simulate descending mappings, then an ascending pair on native Windows.
+                heap.cpu = match (order.len(), wine) {
+                    (1, _) => 10, (2, _) => 0,
+                    (3, true) | (4, false) => 2 * GRANULE as usize,
+                    (4, true) | (3, false) => 0,
+                    _ => panic!("missed a contiguous pair"),
+                };
+                Ok(heap)
+            }).unwrap();
+            assert_eq!(order, if wine { [UPLOAD, WRITE_BACK, WRITE_BACK, UPLOAD] } else { [UPLOAD, WRITE_BACK, UPLOAD, WRITE_BACK] });
+            assert_eq!((pair[0].0, pair[1].0, pair[0].1.cpu, pair[1].1.cpu), (2 * GRANULE, GRANULE, 0, 2 * GRANULE as usize));
+            assert_eq!(space.counts.heaps.load(Relaxed), 3 * GRANULE);
+            space.unaccount_arena(&pair);
+            assert_eq!((space.counts.heaps.load(Relaxed), space.bytes_on_card()), (0, 0));
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
     fn small_arenas_bound_rejected_pairs_and_stop_at_the_first_l0_mapping() {
         assert_eq!(arena_attempts(27 << 20, true), 4);
         assert_eq!(arena_attempts(27 << 20, false), 64);
         assert_eq!(arena_attempts(1 << 30, true), 3);
         let Some(gpu) = Gpu::get() else { return };
-        let space = Space::new(&gpu.device).unwrap();
+        let space = Space::with(&gpu.device, false).unwrap();
         let mut calls = 0;
-        let heaps = space.adjacent_or_shared(2 * GRANULE, GRANULE, true, true, |bytes, properties| {
+        let heaps = space.adjacent_or_shared(2 * GRANULE, GRANULE, true, true, false, |bytes, properties| {
             calls += 1;
             assert_eq!((space.counts.heaps.load(Relaxed), space.bytes_on_card()), (0, 0));
             match calls {
@@ -3198,7 +3427,7 @@ mod tests {
                 let space = Space::new(&gpu.device).unwrap();
                 let mut calls = 0;
                 let total = || (space.counts.heaps.load(Relaxed), space.bytes_on_card());
-                let result = space.adjacent_or_shared(2 * GRANULE, GRANULE, retry, false, |bytes, properties| {
+                let result = space.adjacent_or_shared(2 * GRANULE, GRANULE, retry, false, true, |bytes, properties| {
                     calls += 1;
                     if calls == fail_at {
                         return Err("injected failure".into());
@@ -3243,7 +3472,9 @@ mod tests {
         space.hold(address + len, GRANULE).unwrap();
         assert!(!space.direct_upload(address + len, GRANULE));
         let line = space.line();
-        assert!(line.contains(&format!("{} MiB of dealt heaps in shared fallback", HEAP >> 20)));
+        let bus = if space.staged { 0 } else { HEAP };
+        assert!(line.contains(&format!("{} MiB of dealt heaps in shared fallback", bus >> 20)));
+        assert_eq!(space.bytes_on_card(), HEAP - bus);
         assert!(line.contains("with a copy in shared memory"));
         assert_eq!(space.counts.spilled.load(Relaxed), 0);
         assert!(gpu.complaints().is_empty());
@@ -3360,10 +3591,17 @@ mod tests {
                     l.ClearUnorderedAccessViewUint(card, handle, window, &[value; 4], &[]);
                 });
                 let p = space.pointer(address).expect("memory").cast::<u32>();
-                assert_eq!((p.read_volatile(), p.add(512).read_volatile()), (value, value), "a view at {address:#x}");
+                let there = |more: u64| u32::from_le_bytes(gpu.read_buffer(window, at + more, 4).try_into().unwrap());
+                assert_eq!((there(0), there(2048)), (value, value), "a view at {address:#x}");
+                if !space.staged {
+                    assert_eq!((p.read_volatile(), p.add(512).read_volatile()), (value, value), "a view at {address:#x}");
+                }
                 buffers.invalidate(address, 4);
                 gpu.run(|l| l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: space.va(address), Value: !value }, None));
-                assert_eq!(p.read_volatile(), !value, "a write by address at {address:#x}");
+                assert_eq!(there(0), !value, "a write by address at {address:#x}");
+                if !space.staged {
+                    assert_eq!(p.read_volatile(), !value, "a write by address at {address:#x}");
+                }
             }
         }
     }

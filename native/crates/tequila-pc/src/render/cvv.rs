@@ -6,8 +6,8 @@
 //! (`NvAPI_D3D12_QueryCpuVisibleVidmem`). It is asked where Windows has none, unless `LARP_CVV=0` says not to.
 //! With Resizable BAR off a card shows up to 256 MiB, which is not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
 //!
-//! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker), ordinary memory that the card reads over the bus
-//! stands in only with `LARP_PC_RENDER_SHARED=1` (slower the more of it a frame reads: players had 7 to 15 a second). Otherwise the classic version draws.
+//! Without either provider, LARP_PC_RENDER_SHARED=1 opts into staging engine buffer writes in ordinary memory for a copy to VRAM.
+//! LARP_PC_RENDER_SHARED=bus keeps the slower direct reads over the bus. Otherwise the classic version draws.
 //! If Windows or NVIDIA refuses an individual local allocation, ordinary memory also stands in for it.
 //! (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where it is what every such card gets.)
 //!
@@ -21,7 +21,32 @@ use windows::core::Interface;
 // The launcher and Native are separate Cargo workspaces. Compile the same
 // read-only probe in both, keeping device state and heap allocation here.
 #[path = "../../../../../apps/larp/src/native/card.rs"]
-pub(crate) mod probe;
+mod adapter;
+
+// The shared launcher probe recognizes the normal opt-in. Native also accepts
+// "bus" for comparisons, with exactly the same adapter and feature checks.
+pub(crate) mod probe {
+    pub(crate) use super::adapter::*;
+    use windows::Win32::Graphics::{Direct3D12::ID3D12Device, Dxgi::DXGI_ADAPTER_DESC1};
+
+    pub(crate) fn shared() -> bool {
+        super::adapter::shared() || super::bus()
+    }
+
+    pub(crate) fn check(device: &ID3D12Device, desc: &DXGI_ADAPTER_DESC1, asked: bool) -> Result<(Can, Upload), String> {
+        super::adapter::check(device, desc, asked).or_else(|why| {
+            if !super::bus() || super::identity(device) != luid(desc.AdapterLuid) {
+                return Err(why);
+            }
+            let can = Can::of(device, true);
+            if !can.lacks().is_empty() {
+                return Err(why);
+            }
+            tracing::warn!("PC renderer: {why}. Reading shared memory over the bus (LARP_PC_RENDER_SHARED=bus)");
+            Ok((can, Upload::Shared))
+        })
+    }
+}
 pub(crate) use probe::{Options, options};
 use probe::{CreateHeap, Params, Upload, VERSION};
 
@@ -29,6 +54,27 @@ use probe::{CreateHeap, Params, Upload, VERSION};
 const SEEN: u32 = 1;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
+static USING_SHARED: AtomicBool = AtomicBool::new(false);
+
+/// A successful L0 fallback, including one refused allocation on a local adapter.
+pub(super) fn using_shared_fallback() -> bool {
+    USING_SHARED.load(Relaxed)
+}
+
+fn over_the_bus(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("bus"))
+}
+
+fn bus() -> bool {
+    static BUS: OnceLock<bool> = OnceLock::new();
+    *BUS.get_or_init(|| over_the_bus(std::env::var("LARP_PC_RENDER_SHARED").ok().as_deref()))
+}
+
+/// Choose once per space. An individual refusal must never switch a local adapter to staging.
+pub(super) fn staged(device: &ID3D12Device) -> bool {
+    !on_card(device) && probe::shared() && !bus()
+}
+
 /// Only the selected card can supply the heap creator, and only for that LUID.
 static MAKES: OnceLock<(u64, CreateHeap)> = OnceLock::new();
 
@@ -43,8 +89,12 @@ pub(super) fn by_windows(device: &ID3D12Device) -> bool {
 
 /// Only publish a creator after the adapter passed every capability check.
 pub(super) fn select(upload: Upload, device: &ID3D12Device) {
-    if let Upload::Nvidia((_, makes)) = upload {
-        let _ = MAKES.set((identity(device), makes));
+    match upload {
+        Upload::Nvidia((_, makes)) => {
+            let _ = MAKES.set((identity(device), makes));
+        }
+        Upload::Shared if !bus() => tracing::info!("PC renderer: staging shared buffer writes to VRAM (LARP_PC_RENDER_SHARED=1)"),
+        _ => {}
     }
 }
 
@@ -116,7 +166,7 @@ fn windows_upload<T>(device: &ID3D12Device, make: impl FnOnce() -> Result<T, Str
 
 fn fallback<T>(why: String, bytes: u64, make: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     tracing::warn!("PC renderer: {why}; trying {bytes} bytes of CPU-visible system memory (L0)");
-    make().map_err(|other| format!("{why}; L0 fallback failed: {other}"))
+    make().map_err(|other| format!("{why}; L0 fallback failed: {other}")).inspect(|_| USING_SHARED.store(true, Relaxed))
 }
 
 /// A heap for buffers in memory of the card's that the processor writes in place: `desc` is one of Windows' own kind.
@@ -124,17 +174,26 @@ pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D
     heap_with_location(device, desc).map(|(heap, _)| heap)
 }
 
+/// The mapped alias needs COMMON and UAV writes even if VRAM allocation fails.
+pub(super) fn shared_heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<(ID3D12Heap, bool), String> {
+    let heap = windows_own(device, &D3D12_HEAP_DESC { Properties: BESIDE, ..*desc })?;
+    USING_SHARED.store(true, Relaxed);
+    Ok((heap, false))
+}
+
 /// Whether this particular allocation is local. NVAPI uses a custom L0 descriptor even on success.
 pub(super) fn heap_with_location(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<(ID3D12Heap, bool), String> {
-    // The placed alias in Space needs COMMON and UAV writes. A plain UPLOAD heap cannot provide those.
-    let beside = D3D12_HEAP_DESC { Properties: BESIDE, ..*desc };
-    let shared = || windows_own(device, &beside).map(|heap| (heap, false));
+    let shared = || shared_heap(device, desc);
     let local = if let Some(result) = windows_upload(device, || windows_own(device, desc)) {
         result.map_err(|why| format!("GPU_UPLOAD CreateHeap: {why}"))
     } else if let Some(makes) = creator(device) {
-        by_nvidia(makes, device, &beside)
+        by_nvidia(makes, device, &D3D12_HEAP_DESC { Properties: BESIDE, ..*desc })
     } else {
-        return if probe::shared() { shared() } else { Err("there is no CPU-visible heap provider for this adapter".into()) };
+        return if probe::shared() {
+            shared()
+        } else {
+            Err("there is no CPU-visible heap provider for this adapter".into())
+        };
     };
     local.map(|heap| (heap, true)).or_else(|why| fallback(why, desc.SizeInBytes, shared))
 }
@@ -190,6 +249,14 @@ mod tests {
     use super::*;
     use std::ffi::c_void;
     use windows::core::GUID;
+
+    #[test]
+    fn bus_is_a_separate_explicit_opt_in() {
+        assert!(over_the_bus(Some(" Bus ")));
+        for value in [None, Some("1"), Some("off"), Some("true"), Some("buses")] {
+            assert!(!over_the_bus(value));
+        }
+    }
 
     fn test_gpu() -> Option<Gpu> {
         let gpu = Gpu::get();
@@ -267,6 +334,8 @@ mod tests {
         REFUSE_UPLOAD.set(true);
         let (heap, local) = heap_with_location(&gpu.device, &request).unwrap();
         assert!(!REFUSE_UPLOAD.get() && !local);
+        assert!(using_shared_fallback());
+        assert_eq!(staged(&gpu.device), !on_card(&gpu.device) && adapter::shared());
         // SAFETY: a query on the returned heap.
         let actual = unsafe { heap.GetDesc() };
         assert_eq!((actual.SizeInBytes, actual.Alignment), (request.SizeInBytes, request.Alignment));
