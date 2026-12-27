@@ -234,6 +234,8 @@ fn unpacked(v: u32) -> [f32; 3] {
 
 const USUAL: Wanted = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 1.0, mirror: 1.0 };
 
+static CHOICES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn choose(w: Wanted) {
     let of = [(Light::Estimate, w.share), (Light::Neutral, w.neutral), (Light::Reflections, w.reflections), (Light::Air, w.air), (Light::Mirror, w.mirror)];
     of.into_iter().for_each(|(l, v)| set(l, Some(v.into())));
@@ -242,6 +244,7 @@ fn choose(w: Wanted) {
 /// (All in one test: the choices are the program's, not a renderer's.)
 #[test]
 fn what_rays_would_find_is_estimated() {
+    let _guard = CHOICES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     set(Light::Air, None);
     assert_eq!(Wanted::now(), USUAL, "as it is without a choice");
     let Some(mut room) = Room::new() else { return };
@@ -312,4 +315,144 @@ fn what_rays_would_find_is_estimated() {
     assert!(mirrored(&mut room, 28).iter().all(|p| near(*p, 0x8000_0000)));
     choose(USUAL);
     room.d.quiet();
+}
+
+#[test]
+fn amd_light_estimate_finds_heap_indexed_depth_without_touching_nvidia() {
+    use super::super::super::card::{Radeon, TEST_RADEON};
+
+    struct RestoreRadeon(Option<Radeon>);
+    impl Drop for RestoreRadeon {
+        fn drop(&mut self) {
+            TEST_RADEON.set(self.0);
+        }
+    }
+
+    let _guard = CHOICES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreRadeon(TEST_RADEON.replace(None));
+
+    const RESOLVES_NO_SRV: &str = "RWTexture2D<uint> o : register(u0, space2);
+        [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = 0x12345678; }";
+    let sources = [KEEPS, RESOLVES_NO_SRV, SHOWS].map(|s| ("cs_6_0", s));
+    let code: Vec<_> = sources.into_iter().map_while(|(profile, s)| compiled(profile, s)).collect();
+    let Ok([keeps, resolves_no_srv, shows]) = <[Vec<u8>; 3]>::try_from(code) else { return };
+    let (scene, written) = (u32::from(SCENE), u32::from(WRITTEN));
+    let of = |srvs, uavs| Data { srvs, uavs, ..Data::of(COMPUTE) };
+    let keeps_sum = ROLES.iter().find(|r| r.1 == Role::Keeps).unwrap().0;
+    let resolves_sums: Vec<u64> = ROLES.iter().filter(|r| r.1 == Role::Resolves).map(|r| r.0).take(2).collect();
+    // Program 0: Keeps. Program 1: Resolves with depth only in slot_entries (no promoted register SRVs).
+    // Program 2: Resolves with depth only in a Source::Table (no promoted register SRVs or slot_entries).
+    // Program 3: Shows.
+    let all = [
+        (keeps_sum, of(vec![], vec![[0, written, 2, 2]]), keeps),
+        (resolves_sums[0], Data { slot_views: vec![[scene, 80]], ..of(vec![], vec![[0, written, 22, 2]]) }, resolves_no_srv.clone()),
+        (resolves_sums[1], Data { words: vec![[0, scene, TABLE, 0]], ..of(vec![], vec![[0, written, 22, 2]]) }, resolves_no_srv),
+        (0x60, Data { roots: [vec![], vec![], vec![4]], ..of(vec![[0, scene, 0, 2], [1, scene, 1, 2], [2, scene, 2, 4]], vec![]) }, shows),
+    ];
+    let objects: Vec<Object> = all.iter().map(|p| Object { programs: vec![(5, p.0)], parts: vec![] }).collect();
+    let count = objects.len();
+    let all: Vec<_> = all.into_iter().map(|(sum, data, code)| (sum, 3, 0, data.written(), code)).collect();
+    let Some(mut d) = Desk::new("estimate-amd", &all, &objects) else { return };
+    d.r.estimate.without_rays.store(true, Relaxed);
+
+    let shapes = [shape(42, UNORDERED, 1), shape(26, UNORDERED, 1), shape(26, UNORDERED, 8), shape(40, DEPTH, 1)];
+    let mut pictures = shapes.map(|s| api::plain(s, 0));
+    let (far, api, _) = d.texture(40, DEPTH, 1, false, 0);
+    pictures[3] = api;
+    put(far + 0x12, 1u16);
+    let words = |format: u32, deep: bool, unordered: bool| match (deep, unordered) {
+        (false, false) => [format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0],
+        (true, false) => [format, 8, 0x1688, 0, 0, 1, 0, 0, 0, 0],
+        (false, true) => [format, 4, 0, 0, 0, 0, 0, 0, 0, 0],
+        (true, true) => [format, 8, 0, 0, 8, 0, 0, 0, 0, 0],
+    };
+    for (i, &object) in pictures.iter().enumerate() {
+        let format = if i == 3 { 41 } else { shapes[i][8] };
+        for unordered in [false, true].into_iter().take(if i == 3 { 1 } else { 2 }) {
+            let slot = 40 + 2 * i as u32 + u32::from(unordered);
+            put(d.record(slot), records::of_object(unordered, Name::of(object), Some(&words(format, i == 2, unordered)), 0).unwrap());
+            // SAFETY: the record written above.
+            unsafe { d.r.views.record(slot, d.record(slot) as u64) };
+        }
+        d.rec.first_use(object, [0xffff; 3], i != 3);
+    }
+
+    let scene_layout = d.layout(127, &[(4, 80), (6, 0), (8, 1), (10, 2)], &[], &[]);
+    let written_layout = d.layout(23, &[], &[(2, 22), (4, 2)], &[]);
+    let programs: Vec<usize> = (1..=count)
+        .map(|object| {
+            let p = d.m.take(0x130);
+            put(p + 0xe8, [scene_layout, written_layout]);
+            put(p + 0x108, [SCENE, WRITTEN, 0xff, 0xff]);
+            put(p + 0x112, [4u8, 1]);
+            put(p + 0x120, object);
+            p
+        })
+        .collect();
+    for (slot, record) in [(4, 46), (6, 40), (8, 42), (10, 44)] {
+        d.bind(0, slot, d.record(record));
+    }
+    for (slot, record) in [(2, 41), (4, 43)] {
+        d.bind(1, slot, d.record(record));
+    }
+    d.set(Pipe::Compute.values().3, RESULTS);
+    let tracker = d.m.take(0x200);
+    put(tracker + 0x84, 0.02f32);
+    let trackers = d.m.of([tracker, tracker]);
+    put(d.r.engine.trackers, trackers);
+    let deep = d.onto(far, pictures[3], true, None);
+    d.set(at::DEPTH, deep);
+    // SAFETY: the context's thread.
+    unsafe { d.rec.clear(0, true, false) };
+    d.rec.texture_barrier([4, 6], pictures[3], [u32::MAX, 0, 0, 0, 0, 0]);
+
+    let run = |d: &mut Desk, program: usize| {
+        d.set(Pipe::Compute.values().1, 0u32);
+        d.set(at::PROGRAM, programs[program]);
+        d.raise(engine::table_bits(0) | engine::table_bits(1));
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+    };
+    let light_word = |d: &mut Desk| -> u32 {
+        for p in &pictures[..3] {
+            d.rec.texture_barrier([3, 6], *p, [u32::MAX, 0, 0, 0, 0, 0]);
+        }
+        run(d, 3);
+        let all = d.results(64 * 16);
+        for p in &pictures[..3] {
+            d.rec.texture_barrier([6, 3], *p, [u32::MAX, 0, 0, 0, 0, 0]);
+        }
+        all[16 * (4 * 8 + 4)]
+    };
+
+    choose(USUAL);
+    // Prime the cells with Keeps across frames so an estimate is ready.
+    for _ in 0..3 {
+        run(&mut d, 0);
+        d.r.frame();
+    }
+
+    // Non-AMD (NVIDIA): fallback is never entered, so neither heap-indexed Resolves variant runs the estimate.
+    for program in [1, 2] {
+        run(&mut d, program);
+        assert_eq!(light_word(&mut d), 0x1234_5678, "non-AMD must not enter fallback for program {program}");
+    }
+
+    // AMD: both slot_entries (program 1) and Source::Table (program 2) fallbacks find the depth texture and run the estimate.
+    TEST_RADEON.set(Some(Radeon::Rdna3));
+    for program in [1, 2] {
+        run(&mut d, program);
+        let light = unpacked(light_word(&mut d));
+        assert!(light[0] > 0.2 && light[0] <= 2.0, "AMD fallback program {program}: {light:?}");
+        assert!((light[0] / light[1] - 2.0).abs() < 0.1 && (light[1] / light[2] - 2.0).abs() < 0.1, "AMD fallback program {program}: {light:?}");
+    }
+    // Only the two non-AMD runs above should have missed depth; both AMD fallback runs succeeded cleanly.
+    {
+        let mut whys = d.r.whys.lock().unwrap();
+        assert_eq!(whys.len(), 1, "{whys:?}");
+        assert_eq!(whys.get("light estimate: no depth of the picture's size where the engine resolves its light"), Some(&2), "{whys:?}");
+        whys.clear();
+    }
+    choose(USUAL);
+    d.quiet();
 }
