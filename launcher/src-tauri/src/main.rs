@@ -9,6 +9,7 @@ mod discord_rpc;
 mod foreground;
 mod game_state;
 mod hardware;
+mod marketplace;
 mod migrate;
 mod mods;
 mod native;
@@ -896,6 +897,9 @@ fn main() {
             let _ = win.center();
             Ok(())
         })
+        .register_asynchronous_uri_scheme_protocol(marketplace::PICTURES, |context, request, answer| {
+            marketplace::answer_picture(context.app_handle(), &request, answer);
+        })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 let state = window.state::<Launcher>();
@@ -958,6 +962,23 @@ fn main() {
             mods::move_mod,
             mods::set_mods_off,
             mods::open_mods_folder,
+            marketplace::marketplace_browse,
+            marketplace::marketplace_mod_detail,
+            marketplace::marketplace_install,
+            marketplace::marketplace_cancel_download,
+            marketplace::marketplace_uninstall,
+            marketplace::marketplace_toggle_mod,
+            marketplace::marketplace_list_installed,
+            marketplace::marketplace_check_updates,
+            marketplace::marketplace_list_sources,
+            marketplace::marketplace_probe_source,
+            marketplace::marketplace_add_source,
+            marketplace::marketplace_edit_source,
+            marketplace::marketplace_enable_source,
+            marketplace::marketplace_remove_source,
+            marketplace::marketplace_sync_source,
+            marketplace::marketplace_open_page,
+            marketplace::marketplace_open_folder,
             trophies::list_trophies,
             benchmark::benchmark_available,
             benchmark::open_benchmark_results,

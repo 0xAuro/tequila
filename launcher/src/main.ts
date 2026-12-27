@@ -107,6 +107,8 @@ import './shell.css'
 import './tequila-ui.css'
 import './mods/mods.css'
 import { createModsPage } from './mods/mods'
+import './marketplace/marketplace.css'
+import { createMarketPage } from './marketplace/marketplace'
 import './trophies/trophies.css'
 import './picker/picker.css'
 import { createTrophiesPage } from './trophies/trophies'
@@ -122,6 +124,7 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Settings', label: 'Settings', icon: icons.settings },
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
   { id: 'Mods', label: 'Mods', icon: icons.mods },
+  { id: 'Marketplace', label: 'Marketplace', icon: icons.market },
   { id: 'Trophies', label: 'Trophies', icon: icons.trophies },
   { id: 'Console', label: 'Console', icon: icons.console },
 ]
@@ -973,6 +976,8 @@ function getTopbarSubtitle(): string {
     }
     case 'Mods':
       return 'Add, order and switch off the mods loaded with the game.'
+    case 'Marketplace':
+      return 'Mods from the sources you add: install them and keep them up to date.'
     case 'Trophies':
       return 'Every trophy of the game, and how far you are.'
     case 'Console':
@@ -1056,6 +1061,8 @@ function updateChrome(): void {
       runtimesBadge.textContent = String(missing)
     }
   }
+
+  updateMarketBadge()
 
   const consoleDot = el('nav-dot-console')
   if (consoleDot) consoleDot.hidden = !process?.active
@@ -3587,6 +3594,29 @@ const modsPage = createModsPage({
 })
 
 /* ============================================================================
+ * Marketplace
+ * ============================================================================ */
+
+const marketPage = createMarketPage({
+  config: () => config,
+  visible: () => tab === 'Marketplace',
+  redraw: () => renderPane(),
+  badge: updateMarketBadge,
+  notice: setNotice,
+  esc,
+  formatBytes,
+  icons,
+})
+
+function updateMarketBadge(): void {
+  const badge = el('nav-badge-market')
+  if (!badge) return
+  const count = marketPage.updates()
+  badge.hidden = !count
+  badge.textContent = String(count)
+}
+
+/* ============================================================================
  * Trophies
  * ============================================================================ */
 
@@ -3632,6 +3662,9 @@ function renderPane(): void {
       break
     case 'Mods':
       pane.innerHTML = modsPage.render()
+      break
+    case 'Marketplace':
+      pane.innerHTML = marketPage.render()
       break
     case 'Trophies':
       pane.innerHTML = trophiesPage.render()
@@ -3778,6 +3811,7 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       runtimeRequest++
       void refreshRuntimes(tab === 'Runtimes')
       modsPage.reset()
+      marketPage.reset()
       trophiesPage.reset()
     }
     if (tab === 'Settings') drawSettingsTabContent()
@@ -4903,6 +4937,8 @@ function selectTab(next: Tab, focus = false): void {
       else void refreshSetup()
     }
     if (tab === 'Mods') modsPage.opened()
+    if (tab === 'Marketplace') marketPage.opened()
+    else marketPage.left()
     if (tab === 'Trophies') trophiesPage.opened()
   }
   if (focus) el('tab-' + next)?.focus()
@@ -5236,6 +5272,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         config = report.config
         tequilaReport = report
         modsPage.reset()
+        marketPage.reset()
         trophiesPage.reset()
         await Promise.all([refreshSettings(), refreshBindings(), refreshReady()])
         updateChrome()
@@ -5528,6 +5565,8 @@ function wireEvents(): void {
         if (canvas) canvas.scrollTop = 0
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
+      } else if (button.dataset.market) {
+        await marketPage.click(button)
       } else if (button.dataset.trophyFilter) {
         trophiesPage.click(button)
       } else if (button.dataset.modMove || button.dataset.modRemove) {
@@ -5585,6 +5624,7 @@ function wireEvents(): void {
 
   app.addEventListener('change', event => {
     const target = event.target as HTMLInputElement | HTMLSelectElement
+    if (marketPage.change(target)) return
     if (target.dataset.language !== undefined) {
       void setLanguage(target.value)
     } else if (target.dataset.path) {
@@ -5649,6 +5689,7 @@ function wireEvents(): void {
   app.addEventListener('input', event => {
     const target = event.target as HTMLInputElement
 
+    if (marketPage.input(target)) return
     if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
@@ -5988,6 +6029,7 @@ function mountShell(): void {
               <span class="nav-meta">
                 ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
                 ${item.id === 'Setup' ? '<span class="nav-pill" id="nav-badge-setup" hidden>0</span>' : ''}
+                ${item.id === 'Marketplace' ? '<span class="nav-pill" id="nav-badge-market" hidden>0</span>' : ''}
                 ${item.id === 'Console' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
               </span>
             </button>`,
@@ -6226,6 +6268,7 @@ async function main(): Promise<void> {
   if (config.paths.larpExe) {
     whenIdle('runtimes', () => void refreshRuntimes(false))
   }
+  whenIdle('marketplace', () => void marketPage.start().catch(error => console.warn('Marketplace updates', error)))
   drawUpdateUi()
   initLiquidGlass()
   const frameEl = el('app-frame')
