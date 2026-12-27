@@ -15,6 +15,7 @@
 //! other views made for one draw.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -50,7 +51,7 @@ use super::space::{Space, Wants};
 use super::targets::Targets;
 use super::textures::{COMPUTE, Shape, Tex, Textures};
 use super::waits::{self, Wait};
-use super::work;
+use super::{trail, work};
 use super::views::{Blocks, DrawViews, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, copy_spans, short_word};
 use crate::d3d::err;
 use crate::title::get;
@@ -1281,6 +1282,12 @@ impl Recorder {
     /// The work recorded from here on is of this kind ([`clock`], [`crash`]).
     #[inline]
     pub(super) fn mark(&mut self, kind: u64, name: impl Fn() -> String) {
+        // (Programs and what lies in a list by itself say more of themselves.)
+        if kind < NOTHING && kind != clock::ASIDE
+            && let Some(open) = &self.open
+        {
+            trail::kind(open, kind);
+        }
         self.crumb(&name);
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
@@ -1473,6 +1480,7 @@ impl Recorder {
                 if let Some(clock) = clock::running() {
                     clock.mark(&mut open, clock::HOME, || "back to the layouts between lists".into());
                 }
+                trail::kind(&open, clock::HOME);
                 // leave() already resolved the scope. emit() widens command-local waits.
                 self.tracker.emit_said(&open.list);
             }
@@ -1490,6 +1498,7 @@ impl Recorder {
                 clock.close(&mut open);
             }
             work::ends(&open);
+            trail::ends(&open);
             // SAFETY: a list of ours, recorded on this thread.
             if let Err(e) = unsafe { open.list.Close() } {
                 r.why(&format!("a list that does not close: {e}"));
@@ -1531,6 +1540,7 @@ impl Recorder {
     ///
     /// # Safety
     /// See [`Self::begin`].
+    #[track_caller]
     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         // (Which of them it writes nobody says.)
         // SAFETY: the caller's.
@@ -1542,11 +1552,13 @@ impl Recorder {
     ///
     /// # Safety
     /// See [`Self::begin`].
+    #[track_caller]
     pub(super) unsafe fn aside_at(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         // SAFETY: the caller's.
         unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), f) }
     }
 
+    #[track_caller]
     unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         self.end();
         // SAFETY: the caller's.
@@ -1560,6 +1572,9 @@ impl Recorder {
         }
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ASIDE, || "lists of our own".into());
+        if let Some(open) = &self.open {
+            trail::aside(open, Location::caller());
+        }
         if let Some(touch) = self.touch() {
             touch.ours = says.is_none();
             let (reads, writes) = says.unwrap_or((textures, textures));
@@ -1587,6 +1602,7 @@ impl Recorder {
     ///
     /// # Safety
     /// See [`Self::begin`].
+    #[track_caller]
     pub(super) unsafe fn alone(&mut self, reads: &[u32], writes: &[u32], copied: Vec<Arc<overlap::Twin>>, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         self.end();
         let r = self.shared();
@@ -1607,11 +1623,13 @@ impl Recorder {
         if let Some(clock) = clock::running() {
             clock.mark(&mut open, clock::ASIDE, || "lists of our own".into());
         }
+        trail::aside(&open, Location::caller());
         f(&open.list);
         if let Some(clock) = clock::running() {
             clock.close(&mut open);
         }
         work::ends(&open);
+        trail::ends(&open);
         // SAFETY: a list of ours, recorded on this thread.
         if let Err(e) = unsafe { open.list.Close() } {
             r.why(&format!("a list that does not close: {e}"));
@@ -1929,6 +1947,12 @@ impl Recorder {
                 return;
             }
             let (made, quad) = made;
+            if trail::on()
+                && let (Some(open), Some((_, program))) = (&self.open, &self.program)
+            {
+                let [_, vertex, pixel] = program.hashes();
+                trail::program(open, true, pixel.or(vertex).or(program.mesh()).unwrap_or(0));
+            }
             if crash::on() || clock::running().is_some() {
                 self.mark_draw();
             }
@@ -2137,6 +2161,11 @@ impl Recorder {
             }
             let held = if self.opt2 { None } else { self.list() };
             let list = held.as_ref();
+            if trail::on()
+                && let (Some(open), Some(hash)) = (&self.open, self.hashes()[0])
+            {
+                trail::program(open, false, hash);
+            }
             if clock::running().is_some() || crash::on() {
                 self.mark_dispatch(object);
             }

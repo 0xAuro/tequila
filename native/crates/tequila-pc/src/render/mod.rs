@@ -139,6 +139,7 @@ mod tickhold;
 mod xefg;
 mod xess;
 mod tokens;
+mod trail;
 mod trial;
 mod turns;
 mod unlock;

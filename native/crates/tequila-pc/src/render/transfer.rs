@@ -652,6 +652,7 @@ impl Recorder {
         // close() has taken this compute list out of self.open. The late list is fresh.
         self.release_cbvs(Some(&open.list), 1);
         let mark = |open: &mut Open| {
+            trail::kind(open, clock::ROWS);
             if let Some(clock) = clock::running() {
                 clock.mark(open, clock::ROWS, || "rows for the title's processor".into());
             }
@@ -675,6 +676,7 @@ impl Recorder {
             clock.close(&mut late);
         }
         work::ends(&late);
+        trail::ends(&late);
         // SAFETY: a list of ours, recorded on this thread.
         match unsafe { late.list.Close() } {
             Ok(()) if !empty => return Some(late),

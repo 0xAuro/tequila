@@ -1048,6 +1048,7 @@ impl Submission {
         super::work::begins(&end);
         split.finish(&end.list);
         super::work::ends(&end);
+        super::trail::ends(&end);
         // SAFETY: a fresh graphics list. Its pair keeps the textures until the batch lands.
         let closed = unsafe { end.list.Close() }.and_then(|()| self.options.command(&end));
         let list = match closed {
@@ -1167,6 +1168,8 @@ impl Submission {
         // Device removal is not completion. Leave the pairs intact for work()'s
         // device-loss path instead of recycling lists and their resources.
         if done.contains(&u64::MAX) {
+            // (Before the lists are anybody's again.)
+            super::trail::stopped();
             return done;
         }
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
@@ -1210,6 +1213,7 @@ impl Submission {
                     }
                     super::work::landed(card.kind, *pair);
                     super::rings::landed(*pair);
+                    super::trail::landed(*pair);
                     if !self.options.retire {
                         self.give_back(*pair);
                     }
@@ -1276,7 +1280,7 @@ impl Submission {
                     super::crash::ended(&self.device, "nothing that was sent to the card comes back");
                 }
                 gone = true;
-                tracing::error!("PC renderer: the card's device is gone: nothing that was sent to it comes back");
+                tracing::error!("PC renderer: the card's device is gone: nothing that was sent to it comes back{}", super::trail::stopped());
                 std::thread::sleep(ANOTHER);
                 continue;
             }
@@ -1351,6 +1355,7 @@ impl Submission {
     }
 
     fn give_back(&self, pair: usize) {
+        super::trail::landed(pair);
         if self.signals.optimize {
             let kind = self.let_go(std::iter::once(pair));
             return self.unused(kind, std::iter::once(pair));
@@ -1490,9 +1495,14 @@ impl Lists for Submission {
             }
         };
         if let Some(number) = number {
-            let p = &mut lock(&self.pairs)[number];
-            (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() });
+            let list = {
+                let p = &mut lock(&self.pairs)[number];
+                (p.begun, p.since) = (true, Instant::now());
+                p.list.clone()
+            };
+            let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+            super::trail::begins(&open, compute);
+            return Ok(open);
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, self.dispatch_type][kind];
         // SAFETY: plain creations.
@@ -1510,7 +1520,9 @@ impl Lists for Submission {
             pairs.push(pair);
             pairs.len() - 1
         };
-        Ok(Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() })
+        let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+        super::trail::begins(&open, compute);
+        Ok(open)
     }
 
     fn send(&self, open: Open, token: usize) {
