@@ -15,6 +15,7 @@ use std::time::Duration;
 use larp_shader::emit::{self, HostShader};
 use larp_shader::{Container, FourCC, HwStage, NativeProgram};
 
+mod ballots;
 pub mod bindings;
 mod handed;
 mod ours;
@@ -206,6 +207,9 @@ pub fn recipe(card: Card) -> String {
     larp_shader::sources().iter().for_each(|s| part(s.as_bytes()));
     part(&emit::settings_hash(&emit::effective_settings()));
     if card.no_rays { MAKER } else { MADE_AS }.iter().for_each(|s| part(s.as_bytes()));
+    if !card.nvidia {
+        part(include_str!("ballots.rs").as_bytes());
+    }
     let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
     let ours = ours::digests(card.no_rays).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
     format!("all {}{ours}", all.finalize().to_hex())
@@ -295,7 +299,12 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
         _ => Stage::Pixel,
     };
     let titles = |stage: Stage, form: u8, note: Option<String>| -> Result<Made, String> {
-        let (host, _) = chosen(container, stage == Stage::Quad)?;
+        let (mut host, _) = chosen(container, stage == Stage::Quad)?;
+        if !emit::host_nvidia() && matches!(stage, Stage::Pixel | Stage::Quad)
+            && let Some(patched) = ballots::look_at_both_ballot_words(&host.dxil)
+        {
+            host.dxil = patched;
+        }
         Ok(Made { hash, stage, bindings: bindings::written(&host, &native)?, code: host.dxil, ours: false, form, note })
     };
     let missing = |why: String| Missing { hash, stage: Some(stage), why };
@@ -464,7 +473,13 @@ impl Half<'_> {
                 host if same(&host) => host,
                 _ => link(true).ok().filter(same).ok_or("it binds something else than the usual form")?,
             };
-            Ok(Made { hash: self.hash, stage: self.stage, bindings: Vec::new(), code: host.dxil, ours: false, form: JOINED, note: None })
+            let mut code = host.dxil;
+            if !emit::host_nvidia() && matches!(self.stage, Stage::Pixel | Stage::Quad)
+                && let Some(patched) = ballots::look_at_both_ballot_words(&code)
+            {
+                code = patched;
+            }
+            Ok(Made { hash: self.hash, stage: self.stage, bindings: Vec::new(), code, ours: false, form: JOINED, note: None })
         };
         made().map_err(|why| Missing { hash: self.hash, stage: Some(self.stage), why: format!("half of a pair: {why}") })
     }
@@ -860,6 +875,7 @@ mod tests {
     use super::*;
 
     const CARD: Card = Card { nvidia: true, amd: false, lanes: 32, half: true, blackwell: false, rdna2: false, rx_9000: false, wine: false, no_rays: false };
+    static CARD_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_kind_of_card_is_one_word() {
@@ -876,16 +892,54 @@ mod tests {
     /// compares again (`make-pack --against`), then either writes the new word here or makes [`MADE_AS`] the new files.
     #[test]
     fn the_maker_makes_what_it_made() {
+        let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let word = |files: &[&str]| {
             let mut all = blake3::Hasher::new();
             // (Without this test's own word.)
             files.iter().flat_map(|f| f.lines()).filter(|l| !l.contains("LOOKED_AT: &str")).for_each(|l| _ = all.update(l.as_bytes()).update(b"\n"));
             all.finalize().to_hex()[..16].to_owned()
         };
-        const LOOKED_AT: &str = "7c1085d60d04d547";
+        const LOOKED_AT: &str = "582075ff7cd848df";
         assert_eq!(word(&MAKER), LOOKED_AT);
         // A card without rays has packs of its own.
         assert_ne!(identity(CARD), identity(Card { no_rays: true, ..CARD }));
+    }
+
+    #[test]
+    fn nvidia_digest_is_unchanged_and_amd_digest_includes_ballots() {
+        let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Recomputes the exact pre-change (cb7343ea) recipe for a card with rays:
+        // MADE_AS only, without `ballots.rs`.
+        let pre_change = |card: Card| -> [u8; 32] {
+            set_card(card);
+            let mut all = blake3::Hasher::new();
+            let mut part = |b: &[u8]| {
+                all.update(&(b.len() as u64).to_le_bytes()).update(b);
+            };
+            part(card.to_string().as_bytes());
+            larp_shader::sources().iter().for_each(|s| part(s.as_bytes()));
+            part(&emit::settings_hash(&emit::effective_settings()));
+            MADE_AS.iter().for_each(|s| part(s.as_bytes()));
+            let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
+            let ours = ours::digests(false).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
+            let text = format!("all {}{ours}", all.finalize().to_hex());
+            *blake3::hash(text.as_bytes()).as_bytes()
+        };
+        for nv in [
+            CARD,
+            Card { half: false, ..CARD },
+            Card { blackwell: true, ..CARD },
+            Card { wine: true, ..CARD },
+        ] {
+            assert_eq!(identity(nv), pre_change(nv), "NVIDIA digest must not change for {nv}");
+        }
+        for non_nv in [
+            Card { nvidia: false, amd: true, lanes: 64, half: true, ..Card::default() },
+            Card { nvidia: false, amd: true, lanes: 64, half: true, rdna2: true, ..Card::default() },
+            Card { nvidia: false, amd: false, lanes: 32, half: true, ..Card::default() },
+        ] {
+            assert_ne!(identity(non_nv), pre_change(non_nv), "non-NVIDIA digest must change for {non_nv}");
+        }
     }
 
     /// A mesh program and a pixel program with the same nine components between them. `half`: whether four of them have 16 bits.
@@ -1021,6 +1075,7 @@ mod tests {
 
     #[test]
     fn a_recipe_says_what_changed() {
+        let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let now = recipe(CARD);
         let before = |recipe: &str| Before { pack: Path::new(""), recipe }.changed(&now);
         assert_eq!(before(&now), Some(HashSet::new()));
