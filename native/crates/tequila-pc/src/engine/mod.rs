@@ -29,6 +29,7 @@ mod futex;
 mod guards;
 mod hair;
 mod hotspots;
+pub mod hud_width;
 mod image;
 mod jobpool;
 mod joinwake;
