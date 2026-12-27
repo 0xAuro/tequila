@@ -266,8 +266,7 @@ impl Copies {
     }
 
     fn frame(&mut self, now: u64) {
-        while self.old.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
-            let (_, class, at) = self.old.pop_front().expect("just seen");
+        while let Some((_, class, at)) = self.old.pop_front_if(|(since, ..)| *since + FRAMES <= now) {
             self.free[class].push(at);
         }
     }
@@ -306,7 +305,11 @@ struct WritableView {
 
 impl Drop for WritableView {
     fn drop(&mut self) {
-        self.space.shadows.as_ref().unwrap().guard(self.address, self.len, false);
+        if let Some(shadows) = &self.space.shadows {
+            shadows.guard(self.address, self.len, false);
+        } else {
+            tracing::warn!(address = self.address, len = self.len, "PC renderer: missing shadows while releasing a writable view");
+        }
     }
 }
 
@@ -1094,7 +1097,7 @@ impl Views {
         // SAFETY: the caller's.
         let words = match unsafe { self.read(record) }? {
             Says::Shader { desc, .. } => desc,
-            Says::Placed { unordered: false, desc, .. } => Some(desc[..10].try_into().expect("ten")),
+            Says::Placed { unordered: false, desc, .. } => Some(*placed_view(&desc).0),
             _ => return None,
         };
         let (words, _) = tex.view(words.as_ref(), false)?;
@@ -1172,11 +1175,14 @@ impl Views {
                 None
             } else if self.space.in_arena(address) && self.space.in_arena(address + len - 1) {
                 None
-            } else {
+            } else if let Some(shadows) = &self.space.shadows {
                 // Include any leading alignment bytes and the actual clipped
                 // extent, before either heap exposes a writable descriptor.
-                self.space.shadows.as_ref().unwrap().guard(address, len, true);
+                shadows.guard(address, len, true);
                 Some(Arc::new(WritableView { space: self.space.clone(), address, len }))
+            } else {
+                tracing::warn!(slot, address, len, "PC renderer: missing shadows while guarding a writable view");
+                None
             }
         } else {
             None
@@ -1682,7 +1688,10 @@ impl Views {
             if self.options.retire {
                 let mut gone = VecDeque::new();
                 for _ in 0..old.len() {
-                    let entry = old.pop_front().expect("one of the original entries");
+                    let Some(entry) = old.pop_front() else {
+                        tracing::warn!("PC renderer: view retirement queue emptied before all entries were examined");
+                        break;
+                    };
                     if is(&entry.1) { gone.push_back(entry) } else { old.push_back(entry) }
                 }
                 gone
@@ -1772,15 +1781,15 @@ impl Views {
                 }
             }
             Says::Placed { unordered, resource, desc } => {
-                let address = self.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
-                let words: [u32; 10] = desc[..10].try_into().expect("ten");
+                let (words, memory) = placed_view(desc);
+                let address = self.space.title_address(memory);
                 if resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 {
                     self.turn(slot, None);
-                    self.described_buffer(slot, &words, *unordered, address, r, last);
+                    self.described_buffer(slot, words, *unordered, address, r, last);
                 } else if let Some(object) = self.textures.target_at(address)
                     && let Some(What::Texture { desc: shape, .. }) = resources::what(object)
                 {
-                    self.own(slot, object, &shape, Some(&words), *unordered);
+                    self.own(slot, object, &shape, Some(words), *unordered);
                 } else if *unordered {
                     self.turn(slot, None);
                     self.why("a texture shaders write in memory without an object");
@@ -1792,9 +1801,9 @@ impl Views {
                 } else {
                     self.note(slot, address, r);
                     match self.textures.copied_at(address).map(|o| (o, resources::what(o))) {
-                        Some((object, Some(What::Texture { desc: shape, .. }))) => self.own(slot, object, &shape, Some(&words), false),
-                        _ if files::is_handle(address) => self.streamed(slot, address, Some(&words)),
-                        _ => self.in_memory(slot, address, resource, Some(&words)),
+                        Some((object, Some(What::Texture { desc: shape, .. }))) => self.own(slot, object, &shape, Some(words), false),
+                        _ if files::is_handle(address) => self.streamed(slot, address, Some(words)),
+                        _ => self.in_memory(slot, address, resource, Some(words)),
                     }
                 }
             }
@@ -1946,8 +1955,8 @@ impl Views {
                 decode::buffer(&words, unordered, address).ok()
             }
             Says::Placed { unordered, resource, desc } if resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
-                let address = self.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
-                decode::buffer(desc[..10].try_into().expect("ten"), *unordered, address).ok()
+                let (words, memory) = placed_view(desc);
+                decode::buffer(words, *unordered, self.space.title_address(memory)).ok()
             }
             _ => None,
         }
@@ -1972,7 +1981,8 @@ impl Views {
                 What::Texture { .. } => return None,
             },
             Says::Placed { unordered: false, resource, desc } if resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
-                (desc[..10].try_into().expect("ten"), u64::from(desc[10]) | u64::from(desc[11]) << 32)
+                let (words, memory) = placed_view(&desc);
+                (*words, memory)
             }
             _ => return None,
         };
@@ -2005,8 +2015,8 @@ impl Views {
             Says::Shader { resource, desc } => (desc, resource, false),
             Says::Unordered { resource, desc } => (desc, resource, true),
             Says::Placed { unordered, resource, desc } if resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
-                let memory = self.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
-                let v = decode::buffer(&desc[..10].try_into().expect("ten"), unordered, memory).ok()?;
+                let (words, memory) = placed_view(&desc);
+                let v = decode::buffer(words, unordered, self.space.title_address(memory)).ok()?;
                 return Some((v.address, v.own_bytes(), v.shift.into()));
             }
             _ => return None,
@@ -2180,26 +2190,22 @@ impl Views {
                 return nothing();
             }
         }
-        match tex.as_ref().and_then(|t| t.view(words, unordered)) {
-            Some((words, part)) => {
-                let tex = tex.expect("it has a view");
-                if self.options.ring && Self::of_ring(slot) {
-                    // turn would immediately drop the extra Arc for this draw. Keep the lookup's Arc through descriptor creation.
-                    self.texture_of[slot as usize].store(tex.id, Relaxed);
-                } else {
-                    self.turn(slot, Some(Keep::Ours(tex.clone())));
-                }
-                self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
+        if let Some(tex) = &tex && let Some((words, part)) = tex.view(words, unordered) {
+            if self.options.ring && Self::of_ring(slot) {
+                // turn would immediately drop the extra Arc for this draw. Keep the lookup's Arc through descriptor creation.
+                self.texture_of[slot as usize].store(tex.id, Relaxed);
+            } else {
+                self.turn(slot, Some(Keep::Ours(tex.clone())));
             }
-            None => {
-                self.turn(slot, None);
-                self.why_with(|| format!(
-                    "a view the texture does not have: unordered {unordered}, words {:?} of {:?}",
-                    words.map(|w| &w[..6]),
-                    tex.map(|t| (t.title, t.format))
-                ));
-                self.null(slot, words.map_or(4, |w| w[1].clamp(2, 10)));
-            }
+            self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
+        } else {
+            self.turn(slot, None);
+            self.why_with(|| format!(
+                "a view the texture does not have: unordered {unordered}, words {:?} of {:?}",
+                words.map(|w| &w[..6]),
+                tex.map(|t| (t.title, t.format))
+            ));
+            self.null(slot, words.map_or(4, |w| w[1].clamp(2, 10)));
         }
     }
 
@@ -2689,6 +2695,13 @@ fn texels(device: &ID3D12Device) -> [u128; 2] {
     can
 }
 
+/// Both compact and padded placed records start with ten view words and a 64-bit address.
+#[inline]
+fn placed_view<const N: usize>(desc: &[u32; N]) -> (&[u32; 10], u64) {
+    const { assert!(N >= 12) }
+    (&desc.as_chunks::<10>().0[0], u64::from(desc[10]) | u64::from(desc[11]) << 32)
+}
+
 /// A whole buffer as raw bytes, in a view's words.
 fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
     let mut w = [0u32; 10];
@@ -2813,6 +2826,47 @@ mod tests {
             assert_eq!(copy_spans(&slots).count(), count as usize);
             assert!(copy_spans(&slots).flat_map(|(start, n)| start..start + n).eq(slots.iter().copied()));
         }
+    }
+
+    #[test]
+    fn placed_views_read_the_same_words_and_address_with_or_without_padding() {
+        let compact = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x1234_5678, 0x9abc_def0];
+        let mut padded = [u32::MAX; 16];
+        padded[..12].copy_from_slice(&compact);
+        assert_eq!(placed_view(&compact), (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 0x9abc_def0_1234_5678));
+        assert_eq!(placed_view(&padded), placed_view(&compact));
+    }
+
+    #[test]
+    fn missing_shadows_still_publish_the_uav_and_release_the_previous_guard() {
+        let debug = std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1");
+        let Some(gpu) = Gpu::get() else {
+            assert!(!debug, "debug verification requested but no D3D12 device");
+            return;
+        };
+        let d = &gpu.device;
+        if debug {
+            d.cast::<ID3D12InfoQueue>().expect("D3D12 debug layer must be active");
+        }
+        let mut space = Space::new(d).unwrap();
+        space.shadows = None;
+        let space = Arc::new(space);
+        let address = 9u64 << 30;
+        space.hold(address, 65536).unwrap();
+        let textures = Arc::new(Textures::new(d).unwrap());
+        let tables = Arc::new(Mapped::new(d, WORDS + 65536).unwrap());
+        let views = Views::new(d, space.clone(), textures, tables, Files::new(d).unwrap()).unwrap();
+        let mut v = Arc::into_inner(views).unwrap();
+        // Simulate guard tracking outliving the shadow backing, including a guard due to be dropped.
+        let slot = 10;
+        let guards = Guards::new(v.options.opt3);
+        guards.replace(slot, Some(Arc::new(WritableView { space: space.clone(), address, len: 64 })));
+        v.guards = Some(guards);
+        let view = BufferView { unordered: true, form: Form::Raw, address, count: 16, shift: 0, stride: 4 };
+        assert!(v.buffer(slot, &view));
+        assert_eq!(v.bytes_in(slot), (space.va(address), 64, true));
+        assert!(!v.guards.as_ref().unwrap().has(slot));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

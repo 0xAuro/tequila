@@ -356,7 +356,11 @@ impl Pending {
             return false;
         }
         for c in self.changes.iter().rev() {
-            c.undo(states.get_mut(&c.id).expect("pending texture"));
+            let Some(state) = states.get_mut(&c.id) else {
+                tracing::warn!(texture = c.id, "PC renderer: missing texture state while unwinding pending barriers");
+                continue;
+            };
+            c.undo(state);
         }
         self.clear();
         true
@@ -915,7 +919,10 @@ impl Tracker {
             return;
         }
         for id in self.sleeping.drain(..) {
-            let state = self.states.get_mut(&id).expect("texture in the current segment");
+            let Some(state) = self.states.get_mut(&id) else {
+                tracing::warn!(texture = id, "PC renderer: missing texture state while restoring a deferred UAV");
+                continue;
+            };
             if state.now.iter().zip(state.want.iter()).any(|(&now, &want)| now == Layout::Home && want == Layout::Written) {
                 self.counts.entered += 1;
                 Self::turn(&mut self.pending, &mut self.waits, &mut self.in_place_wrote, state, Range::whole(&state.tex), |s, i| {
@@ -1029,12 +1036,18 @@ impl Tracker {
     /// over or give back, texels are copied on the way, and everything stays as it was said.
     fn settle(&mut self) {
         let Pending { changes, batch, before, again } = &mut self.pending;
-        if !self.dense || again.is_empty() || changes.iter().any(Change::hands_over) || !again.iter().all(|id| self.states.contains_key(id)) {
+        if !self.dense || again.is_empty() || changes.iter().any(Change::hands_over) {
             return;
         }
         let mut returned = false;
         for id in again.drain(..) {
-            let state = self.states.get_mut(&id).expect("just seen");
+            let Some(state) = self.states.get_mut(&id) else {
+                tracing::warn!(texture = id, "PC renderer: missing texture state while coalescing barriers");
+                // The state owns the resource behind these borrowed pointers. Keep the wait and settle the other textures.
+                changes.retain(|c| c.id != id);
+                returned = true;
+                continue;
+            };
             self.last.clear();
             self.last.extend_from_slice(&state.now);
             let mut restored = true;
@@ -1235,6 +1248,47 @@ mod tests {
         t.wrote(&read);
         t.segment();
         assert!(!t.in_place_wrote && t.written().is_empty());
+    }
+
+    #[test]
+    fn missing_state_does_not_interrupt_live_uav_restores_unwind_or_coalescing() {
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let live = texture(&textures, 2, 1, 28, UNORDERED);
+        let stale = texture(&textures, 2, 1, 28, UNORDERED);
+        let mut t = Tracker { elide: true, dense: true, scope_home: true, defer_uavs: true, ..Default::default() };
+        t.state(&live, Range::whole(&live), true, false);
+        t.open_list(true);
+        t.sleeping.insert(0, stale.id);
+        t.restore_uavs();
+        assert!(t.sleeping.is_empty());
+        assert_eq!((t.counts.entered, t.layout(&live, 0)), (1, Layout::Written));
+
+        // The missing entry is first in reverse order. The live change still has to be undone.
+        t.state(&stale, Range::whole(&stale), true, true);
+        t.states.remove(&stale.id);
+        assert!(t.pending.unwind(&mut t.states));
+        assert!(t.pending.changes.is_empty());
+        assert_eq!((t.layout(&live, 0), t.layout(&live, 1)), (Layout::Home, Layout::Home));
+
+        for tex in [&stale, &live] {
+            for mip in 0..2 {
+                t.state(tex, Range::one(mip, 2, 1), true, true);
+            }
+        }
+        t.states.remove(&stale.id);
+        t.settle();
+        assert_eq!(t.pending.changes, [Change::new(&live, Layout::Home, Layout::Written, None)]);
+        assert!(t.pending.again.is_empty() && !t.waits.none());
+        gpu.run(|l| {
+            t.emit_said(l);
+            t.leave();
+            t.emit_said(l);
+            // SAFETY: the textures match and the live mips have returned to COMMON. The stale texture never left it.
+            unsafe { l.CopyResource(&stale.resource, &live.resource) };
+        });
+        assert_eq!(t.counts.textures, 2);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
