@@ -310,50 +310,71 @@ fn read(device: &ID3D12Device, queue: &ID3D12CommandQueue, signature: &ID3D12Roo
     }
 }
 
+/// What the probe says of the pipelines that are kept in a folder.
+#[derive(Debug)]
+pub(super) enum Held {
+    /// They read through the right samplers.
+    Good,
+    /// Nothing there can say so anymore: they are to be compiled anew. And why.
+    Rebuild(String),
+}
+
+/// The probe of v0.7: its number and the driver's blob, without a head and a sum. No other release wrote it so.
+fn bare(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let (number, blob) = bytes.split_first_chunk::<4>()?;
+    (!bytes.starts_with(TAG) && !blob.is_empty()).then(|| (u32::from_le_bytes(*number), blob))
+}
+
 /// Whether what was compiled in the runs before reads through the right samplers in this one: the program in `folder` says so. The first run there
-/// compiles it. An error: nothing that is kept there may be used now.
-pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &Path) -> Result<(), String> {
+/// compiles it. An error: nothing that is kept there may be used now, and it may be good in another run.
+pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &Path) -> Result<Held, String> {
     let path = folder.join(FILE);
     let io = |e: std::io::Error| format!("{}: {e}", path.display());
     let head = compiled::card(device)?;
     let bytes = load(&path).map_err(io)?;
-    let kept = checked(&bytes, &head);
-    let (signature, state, new) = if let Some((number, blob)) = kept {
-        let (signature, state) = probe(device, number, blob)?;
-        (signature, state, None)
-    } else {
-        // No unverified bytes go to the driver, including during migration. For a cache
-        // with existing PSOs only an identical freshly compiled legacy probe can vouch
-        // for the original sampler order. A new probe alone proves nothing about it.
-        let populated = match std::fs::metadata(folder.join(compiled::LIST)) {
-            Ok(m) => m.len() > compiled::HEAD as u64,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(io(e)),
-        };
-        let legacy = bytes.split_first_chunk::<4>().filter(|(_, blob)| !bytes.starts_with(TAG) && !blob.is_empty());
-        let unverified = |why| format!("{why} for existing pipelines in {}. Clear the pipeline cache once with LARP_PC_RENDER_AGAIN=clear to rebuild it", folder.display());
-        let number = if populated {
-            let (number, _) = legacy.ok_or_else(|| unverified("missing or damaged sampler probe"))?;
-            u32::from_le_bytes(*number)
-        } else {
-            std::time::UNIX_EPOCH.elapsed().map_or(1, |t| (t.as_nanos() / 100) as u32)
-        };
-        let (signature, state) = probe(device, number, &[])?;
-        let blob = super::pipelines::blob(&state).filter(|b| !b.is_empty()).ok_or("no compiled sampler probe")?;
-        if populated && !legacy.is_some_and(|(_, old)| old == blob) {
-            return Err(unverified("could not verify the old sampler probe"));
+    let populated = match std::fs::metadata(folder.join(compiled::LIST)) {
+        Ok(m) => m.len() > compiled::HEAD as u64,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(io(e)),
+    };
+    // v0.7's is taken only beside pipelines: `Compiled::open` has seen by then that they are of this card, driver and runtime, and the probe is as old as
+    // they are. It is never compiled anew to be compared: a driver does not make the same bytes twice, and those who came from v0.7 could not start.
+    let before = match checked(&bytes, &head) {
+        Some((number, blob)) => Some((number, blob, false)),
+        None => bare(&bytes).filter(|_| populated).map(|(number, blob)| (number, blob, true)),
+    };
+    let before = before.and_then(|(number, blob, bare)| match probe(device, number, blob) {
+        Ok((signature, state)) => Some((signature, state, bare.then(|| record(&head, number, blob)))),
+        Err(why) => {
+            tracing::warn!(why, "PC renderer: the driver does not take the kept sampler probe");
+            None
         }
-        (signature, state, Some(record(&head, number, &blob)))
+    });
+    let anew = before.is_none();
+    let (signature, state, new) = match before {
+        Some(before) => before,
+        None => {
+            // Another number than any before: the driver has no answer ready for it.
+            let number = std::time::UNIX_EPOCH.elapsed().map_or(1, |t| (t.as_nanos() / 100) as u32);
+            let (signature, state) = probe(device, number, &[])?;
+            let blob = super::pipelines::blob(&state).filter(|b| !b.is_empty()).ok_or("no compiled sampler probe")?;
+            (signature, state, Some(record(&head, number, &blob)))
+        }
     };
     let read = read(device, queue, &signature, &state)?;
     if read == READS {
+        // A new probe says nothing about older pipelines. It does say that this card compiles and runs one now, so that they are not thrown away for a
+        // failure that has nothing to do with them.
+        if anew && populated {
+            return Ok(Held::Rebuild(format!("missing or damaged sampler probe for the pipelines in {}", folder.display())));
+        }
         if let Some(new) = new {
             save(&path, &new).map_err(io)?;
         }
-        return Ok(());
+        return Ok(Held::Good);
     }
     let wrong = read.iter().zip(&READS).filter(|(a, b)| a != b).count();
-    Err(if new.is_some() {
+    Err(if anew {
         format!("{wrong} of {} samplers in a new program do not read what they should: {read:?}", READS.len())
     } else {
         format!("another part of this process (an overlay? a mod?) had samplers before the game's: {wrong} of {} would be others", READS.len())
@@ -455,39 +476,42 @@ mod tests {
             println!("others {others}: {held}");
             held
         };
-        assert!(run("none").starts_with("Ok"), "compiled");
-        assert!(run("none").starts_with("Ok"), "kept");
+        assert!(run("none").starts_with("Ok(Good"), "compiled");
+        assert!(run("none").starts_with("Ok(Good"), "kept");
         let file = folder.join(FILE);
         let saved = std::fs::read(&file).unwrap();
-        // Migrate a real run's old headerless probe without passing its bytes to D3D12.
+        // What v0.7 left beside its pipelines is taken as it is, and written with a head and a sum.
         let legacy = &saved[TAG.len() + compiled::HEAD..saved.len() - 32];
-        std::fs::write(&file, legacy).unwrap();
         let list = folder.join(compiled::LIST);
         std::fs::write(&list, [0; compiled::HEAD + 48]).unwrap();
-        let migrated = run("none");
-        if migrated.starts_with("Ok") {
-            assert_eq!(std::fs::read(&file).unwrap(), saved);
-        } else {
-            // Driver blobs need not be deterministic. An unverifiable pair must stay intact.
-            assert!(migrated.contains("could not verify the old sampler probe"), "{migrated}");
-            assert_eq!(std::fs::read(&file).unwrap(), legacy);
+        std::fs::write(&file, legacy).unwrap();
+        assert!(run("none").starts_with("Ok(Good"), "v0.7's");
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        // It is still what tells of others' samplers. (Other makers' cards have no such table, and it holds there, too.)
+        std::fs::write(&file, legacy).unwrap();
+        let mixed = run("first");
+        if !mixed.starts_with("Ok(Good") {
+            assert!(mixed.contains("had samplers before the game's"), "{mixed}");
+            assert_eq!(std::fs::read(&file).unwrap(), legacy, "for a run without them");
         }
-        std::fs::write(&file, &legacy[..5]).unwrap();
-        assert!(run("truncated").contains("could not verify the old sampler probe"));
+        // Where nothing can tell what the pipelines read through, they are made anew, and the game starts.
+        for (what, bytes) in [("cut to one byte", &legacy[..5]), ("cut in half", &legacy[..legacy.len() / 2]), ("torn", &saved[..saved.len() - 1]), ("empty", &[][..])] {
+            std::fs::write(&file, bytes).unwrap();
+            let held = run("none");
+            assert!(held.starts_with("Ok(Rebuild"), "{what}: {held}");
+            assert_eq!(std::fs::read(&file).unwrap(), bytes, "{what}");
+        }
         std::fs::remove_file(&file).unwrap();
-        assert!(run("unpaired").contains("LARP_PC_RENDER_AGAIN=clear"));
-        std::fs::write(&file, &saved[..saved.len() - 1]).unwrap();
-        assert!(run("torn").contains("damaged sampler probe"));
-        assert_eq!(std::fs::read(&file).unwrap(), &saved[..saved.len() - 1]);
+        assert!(run("none").starts_with("Ok(Rebuild"), "without one");
+        assert!(!file.exists());
         std::fs::remove_file(list).unwrap();
         std::fs::write(&file, saved).unwrap();
-        // (Other makers' cards have no such table, and it holds there, too.)
         let mixed = run("first");
-        assert!(mixed.contains("had samplers before the game's") || mixed.starts_with("Ok"), "{mixed}");
-        assert!(run("none").starts_with("Ok"), "and it is still good");
+        assert!(mixed.contains("had samplers before the game's") || mixed.starts_with("Ok(Good"), "{mixed}");
+        assert!(run("none").starts_with("Ok(Good"), "and it is still good");
         std::fs::write(folder.join(FILE), b"nonsense").unwrap();
-        assert!(run("nonsense").starts_with("Ok"), "refused, and made anew");
-        assert!(run("none").starts_with("Ok"), "kept again");
+        assert!(run("nonsense").starts_with("Ok(Good"), "refused, and made anew");
+        assert!(run("none").starts_with("Ok(Good"), "kept again");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

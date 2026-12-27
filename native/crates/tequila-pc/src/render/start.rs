@@ -29,7 +29,7 @@ use super::programs::Programs;
 use super::raw;
 use super::raw_shadows;
 use super::recorder::Renderer;
-use super::sampler_places;
+use super::sampler_places::{self, Held};
 use super::screen::{Asked, Screen};
 use super::space::Space;
 use super::submit::Submission;
@@ -80,14 +80,26 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
 pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>, windows_cache: bool) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
     let Some(folder) = folder else { return (None, None, Vec::new()) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
-    let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
-    let compiled = compiled.and_then(|all| {
-        // The sampler check can already load a cached compute pipeline.
-        let off = driver::configure_cache(device, windows_cache);
-        sampler_places::hold(device, queue, folder)?;
-        tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());
-        Ok(all)
-    }).map_err(say).ok();
+    // The sampler check can already load a cached compute pipeline.
+    let off = driver::configure_cache(device, windows_cache);
+    let open = || {
+        let all = Compiled::open(folder, compiled::card(device)?)?;
+        Ok::<_, String>((sampler_places::hold(device, queue, folder)?, all))
+    };
+    let compiled = open().and_then(|(held, all)| {
+        let Held::Rebuild(why) = held else { return Ok(all) };
+        tracing::warn!(why, "PC renderer: the kept pipelines are compiled anew");
+        drop(all);
+        prepare::gone_from(folder, true).map_err(|e| format!("{}: {e}", folder.display()))?;
+        match open()? {
+            (Held::Good, all) => Ok(all),
+            (Held::Rebuild(why), _) => Err(why),
+        }
+    });
+    let compiled = compiled
+        .inspect(|_| tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display()))
+        .map_err(say)
+        .ok();
     match Drawn::open(folder) {
         Ok((drawn, before)) => (compiled, Some(drawn), before),
         Err(why) => {

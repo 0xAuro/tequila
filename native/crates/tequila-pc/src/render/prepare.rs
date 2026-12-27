@@ -206,7 +206,7 @@ pub(crate) fn begins_again(places: &Places) {
 }
 
 /// Removes what says that nothing is missing, and with `all` what was compiled and the names of what is finished. The lists of what to compile stay.
-fn gone_from(folder: &Path, all: bool) -> std::io::Result<usize> {
+pub(super) fn gone_from(folder: &Path, all: bool) -> std::io::Result<usize> {
     let ours = |name: &str| {
         let numbered = |of: &str| name.starts_with(of) && name.ends_with(".bin");
         numbered("ready-") || all && (numbered("finished-") || [compiled::CODE, compiled::LIST].contains(&name))

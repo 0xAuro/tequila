@@ -9,6 +9,7 @@
 - **Steadier frame times** after a late picture or a changed FPS limit, and less work for the processor.
 - **Less work with ray tracing off:** the engine's scene for the rays rests (from COROQ).
 - **8 GB cards:** Ray Reconstruction no longer switches on and off when memory is short.
+- **Updating from 0.7:** Prepare Shaders no longer stops with "pipelines cannot be kept". Pipelines kept from before are used again, and compiled anew only when they cannot be trusted.
 
 ### Picture
 - **RenoDX HDR**, next to HDR10: choose **Off**, **HDR10** or **RenoDX HDR** in the launcher, in the native version and in Classic. It rolls bright highlights off softly, keeps their colour and protects contrast in the shadows. HDR10 stays as it was.
