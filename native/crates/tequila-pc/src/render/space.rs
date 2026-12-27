@@ -735,10 +735,36 @@ pub(super) fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESO
     }
 }
 
+/// The low addresses taken before anything of others' was loaded, until the space takes them over.
+static EARLY: Mutex<Option<Second>> = Mutex::new(None);
+
+/// Before the first mod is loaded: mod loaders such as VISE take memory all over the low addresses, and no stretch long enough is left behind them.
+pub(crate) fn reserve_low_addresses_early() {
+    match reserve_into(&EARLY, low_addresses) {
+        Some((from, bytes)) => tracing::info!("PC renderer: {} MiB of low addresses at {from:#x} are kept for the card", bytes >> 20),
+        None => tracing::warn!("PC renderer: no low addresses are to be had yet; they are asked for again with the renderer"),
+    }
+}
+
+/// Fills `early` if it is empty. Where what it holds then begins, and its bytes.
+fn reserve_into(early: &Mutex<Option<Second>>, reserve: impl FnOnce() -> Option<Second>) -> Option<(u64, u64)> {
+    let mut early = early.lock().unwrap_or_else(|e| e.into_inner());
+    if early.is_none() {
+        *early = reserve();
+    }
+    early.as_ref().map(|second| (second.from, u64::from(second.granules) * GRANULE))
+}
+
+/// What `early` holds, which it gives away once; else what `reserve` finds.
+fn take_or(early: &Mutex<Option<Second>>, reserve: impl FnOnce() -> Option<Second>) -> Option<Second> {
+    let kept = early.lock().unwrap_or_else(|e| e.into_inner()).take();
+    kept.or_else(reserve)
+}
+
 /// Takes a stretch of low addresses out of the process: nobody else is given them as long as it lives.
 #[cfg(not(test))]
 fn second() -> Option<Second> {
-    low_addresses()
+    take_or(&EARLY, low_addresses)
 }
 
 /// The same for tests, of which many have a space at the same time, more than there are low addresses for: it waits until one of them is through.
@@ -746,7 +772,7 @@ fn second() -> Option<Second> {
 fn second() -> Option<Second> {
     let until = Instant::now() + std::time::Duration::from_secs(300);
     loop {
-        let found = low_addresses();
+        let found = take_or(&EARLY, low_addresses);
         if found.is_some() || Instant::now() > until {
             return found;
         }
@@ -3358,6 +3384,37 @@ mod tests {
         println!("{}", space.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn low_addresses_taken_early_are_given_away_once() {
+        let early = Mutex::new(None);
+        // (`second` waits until the other tests leave some.)
+        let (from, bytes) = reserve_into(&early, second).expect("low addresses");
+        assert!(from >= 256 << 20 && from + bytes <= SHORT && SECOND.contains(&bytes));
+        let state = |at: u64| {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: a question about an address, with room for the answer.
+            unsafe { VirtualQuery(Some(at as *const _), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            (info.AllocationBase as u64, info.State)
+        };
+        assert!([from, from + bytes - 1].map(state).iter().all(|is| *is == (from, MEM_RESERVE)), "nobody else is given them");
+        // Asked again, it keeps the same ones.
+        assert_eq!(reserve_into(&early, || panic!("reserved twice")), Some((from, bytes)));
+        let taken = take_or(&early, || panic!("the early ones were not used")).unwrap();
+        assert_eq!((taken.from, u64::from(taken.granules) * GRANULE, taken.used), (from, bytes, 0));
+        // They are gone from there: the next one asks for its own.
+        let mut asked = 0;
+        assert!(take_or(&early, || { asked += 1; None }).is_none() && asked == 1);
+    }
+
+    #[test]
+    fn without_an_early_reservation_low_addresses_are_asked_for_as_before() {
+        let early = Mutex::new(None);
+        // It failed early: nothing is kept, and that is no error yet.
+        assert_eq!(reserve_into(&early, || None), None);
+        let own = take_or(&early, second).expect("low addresses");
+        assert!(own.from >= 256 << 20 && own.from + u64::from(own.granules) * GRANULE <= SHORT);
     }
 
     #[test]

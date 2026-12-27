@@ -416,6 +416,9 @@ function getFieldDimState(key: string): DimState {
   if ((key === 'path_tracing' || key === 'standalone_rtao') && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use this DXR 1.1 feature.' }
   }
+  if (key === 'fogFilter' && config.launch.engine !== 'native') {
+    return { disabled: true, offHint: 'Select Native to use this filter.' }
+  }
   if (key === 'path_tracing' && !isNvidiaGpu()) {
     return { disabled: true, offHint: 'Requires DLSS Ray Reconstruction and DXR 1.1 hardware.' }
   }

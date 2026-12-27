@@ -28,7 +28,7 @@
 //! `LARP_MODS_DISABLE_JOB_HOOKS=<name>,..` leaves out only those, to find the one that clashes.
 //!
 //! The game's program is there already when a mod loads. If one changes a place in it that we change too, ours finds other bytes there and the game does
-//! not start: then [`blamed`] names the mods.
+//! not start: then [`blamed`] names the proxies and the mods.
 //! Classic proxy and VISE compatibility adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::collections::HashSet;
@@ -37,8 +37,16 @@ use std::sync::OnceLock;
 
 mod host_name;
 
-/// Those that were loaded, by their files' names, and those left to a plugin host.
-static LOADED: OnceLock<Vec<String>> = OnceLock::new();
+/// What was loaded, by the files' names.
+#[derive(Default)]
+struct Loaded {
+    /// Of [`ROOT_PROXIES`].
+    proxies: Vec<String>,
+    /// From the mods folders, with those left to a plugin host.
+    mods: Vec<String>,
+}
+
+static LOADED: OnceLock<Loaded> = OnceLock::new();
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -645,10 +653,11 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
             add_dll_dir(dir);
         }
     }
-    let (mut loaded, vise_proxy_loaded) = match program.as_deref() {
+    let (proxies, vise_proxy_loaded) = match program.as_deref() {
         Some(prog) => load_root_proxies(prog, compat, compat_path),
         None => (Vec::new(), false),
     };
+    let mut loaded = Loaded { proxies, mods: Vec::new() };
     let there: Vec<String> = dirs.iter().filter(|dir| dir.is_dir()).map(|dir| dir.display().to_string()).collect();
     tracing::info!("mods: folders read: {}", if there.is_empty() { "none is there".to_owned() } else { there.join(", ") });
 
@@ -697,7 +706,7 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
                 if is_external_input_mod_name(&name) {
                     tequila_input::note_external_input_mod(&name);
                 }
-                loaded.push(name.into_owned());
+                loaded.mods.push(name.into_owned());
             }
         }
         if let ModEvent::Loaded(path) = &event
@@ -708,15 +717,16 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
         report(event);
     });
     drop(_pe_size_guard);
-    if !loaded.is_empty() {
+    let all: Vec<&String> = loaded.proxies.iter().chain(&loaded.mods).collect();
+    if !all.is_empty() {
         let said = |name: &str| std::env::var(name).ok();
         let keep = said("LARP_MODS_KEEP_JOB_HOOKS");
         let off = quiet_job_hooks(said, keep.as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref());
         if !off.is_empty() {
-            tracing::info!(mods = ?loaded, disabled = ?off,
+            tracing::info!(mods = ?all, disabled = ?off,
                 "mods: CPU job hooks disabled for compatibility. Set LARP_MODS_KEEP_JOB_HOOKS=1 to keep them");
         } else if keep.as_deref().is_some_and(|v| v.trim() == "1") {
-            tracing::info!(mods = ?loaded, "mods: CPU job hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
+            tracing::info!(mods = ?all, "mods: CPU job hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
         }
         for name in off {
             // SAFETY: Windows guards its environment block; the switches are read later, when our changes go in.
@@ -726,16 +736,18 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     let _ = LOADED.set(loaded);
 }
 
-/// To an error while the game starts: that a mod may be behind it, if there is one.
+/// To an error while the game starts: what of others' was loaded before it, if anything. (It need not be behind it.)
 pub fn blamed(why: String) -> String {
-    with_mods(why, LOADED.get().map_or(&[], Vec::as_slice))
+    match LOADED.get() {
+        Some(loaded) => with_mods(why, loaded),
+        None => why,
+    }
 }
 
-fn with_mods(why: String, loaded: &[String]) -> String {
-    if loaded.is_empty() {
-        return why;
-    }
-    format!("{why}. These mods were loaded before, and one may have changed the game's program first: {}. Try without them", loaded.join(", "))
+fn with_mods(why: String, loaded: &Loaded) -> String {
+    let kinds = [("root proxies", &loaded.proxies), ("mods", &loaded.mods)];
+    let named: Vec<String> = kinds.iter().filter(|(_, names)| !names.is_empty()).map(|(kind, names)| format!("{kind}: {}", names.join(", "))).collect();
+    if named.is_empty() { why } else { format!("{why}. Loaded before failure ({})", named.join("; ")) }
 }
 
 /// Our changes that clash with most `.asi` mods. (Of Tequila's list `LARP_PHASE_AWARE_SPIN` is missing: there is no such change here.)
@@ -817,7 +829,7 @@ fn report(event: ModEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{JOB_HOOKS, ModEvent, dirs_of, error_meaning, load_folders, load_from, quiet_job_hooks, with_mods};
+    use super::{JOB_HOOKS, Loaded, ModEvent, dirs_of, error_meaning, load_folders, load_from, quiet_job_hooks, with_mods};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -897,10 +909,15 @@ mod tests {
     }
 
     #[test]
-    fn an_error_at_the_start_names_the_mods() {
-        assert_eq!(with_mods("it is another at +1".into(), &[]), "it is another at +1");
-        let said = with_mods("it is another at +1".into(), &["a.dll".into(), "b.asi".into()]);
-        assert!(said.starts_with("it is another at +1. ") && said.contains("a.dll, b.asi"));
+    fn an_error_at_the_start_names_root_proxies_and_mods_apart() {
+        let said = |proxies: &[&str], mods: &[&str]| {
+            let [proxies, mods] = [proxies, mods].map(|names| names.iter().map(|name| name.to_string()).collect());
+            with_mods("it is another at +1".into(), &Loaded { proxies, mods })
+        };
+        assert_eq!(said(&[], &[]), "it is another at +1");
+        assert_eq!(said(&["xinput1_4.dll"], &["a.dll", "b.asi"]), "it is another at +1. Loaded before failure (root proxies: xinput1_4.dll; mods: a.dll, b.asi)");
+        assert_eq!(said(&["xinput1_4.dll", "winmm.dll"], &[]), "it is another at +1. Loaded before failure (root proxies: xinput1_4.dll, winmm.dll)");
+        assert_eq!(said(&[], &["a.dll"]), "it is another at +1. Loaded before failure (mods: a.dll)");
     }
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {

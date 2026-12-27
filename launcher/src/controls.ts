@@ -57,6 +57,8 @@ export const pathFields: PathFieldMeta[] = [
 export type LaunchOptions = Omit<BaseLaunchOptions, 'mipBias'> & {
   mipBias: string
   prepareMode: 'fast' | 'balanced' | 'full'
+  /** `default` until switched here: the native F1 menu decides then. */
+  fogFilter: 'default' | 'off' | 'on'
 }
 
 export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'bias' | 'dll'
@@ -148,6 +150,13 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Force Ray Reconstruction & Max RT',
     description: 'Keeps Ray Reconstruction and maximum ray tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. Can overfill VRAM and cause stutter (sets LARP_RR_FORCE=1).',
     control: 'toggle',
+  },
+  {
+    key: 'fogFilter',
+    label: 'Fog and Smoke Filter',
+    description: 'Native only, off by default. Evens out the grain and dither pattern in fog and smoke. Until you switch it here, the game\'s F1 menu decides; after that this switch does. Reset it to give the choice back to F1.',
+    control: 'toggle',
+    words: ['off', 'on'],
   },
   {
     key: 'useMfgUnlocker',
@@ -647,6 +656,7 @@ export const postfxFields: string[] = [
   'aim_vignette',
   'dark_edges',
   'heat_haze',
+  'fogFilter',
 ]
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */

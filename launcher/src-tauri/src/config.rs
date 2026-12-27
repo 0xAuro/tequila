@@ -82,6 +82,9 @@ pub struct LaunchOptions {
     /// Keeps Ray Reconstruction on for cards under 10 GB when they would pause it (`LARP_RR_FORCE=1`).
     #[serde(default)]
     pub rr_force: bool,
+    /// Native's Fog and smoke filter (`LARP_FOG_FILTER`), off by itself. `default`: never switched here, so
+    /// the game's F1 menu decides; `on` and `off` go before what that menu keeps.
+    pub fog_filter: String,
     // The profile importer constructs and reads this numeric override directly.
     // Both forms share one JSON key and only one value reaches the engine.
     #[serde(skip)]
@@ -231,6 +234,7 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             rr_force: false,
+            fog_filter: DEFAULT.into(),
             mip_bias: None,
             mip_bias_mode: "stable".into(),
             prepare_mode: "fast".into(),
@@ -534,6 +538,9 @@ impl Config {
         if !rr_preset_supported(&launch.rr_preset) {
             launch.rr_preset = defaults.rr_preset;
         }
+        if !fog_filter_supported(&launch.fog_filter) {
+            launch.fog_filter = defaults.fog_filter;
+        }
         if !dlss_int8_supported(&launch.dlss_int8) {
             launch.dlss_int8 = defaults.dlss_int8;
         }
@@ -579,6 +586,7 @@ impl Config {
         ensure!(resolution_supported(&options.resolution), "Choose a supported resolution");
         ensure!(dlss_preset_supported(&options.dlss_preset), "Choose a supported DLSS preset");
         ensure!(rr_preset_supported(&options.rr_preset), "Choose a supported Ray Reconstruction preset");
+        ensure!(fog_filter_supported(&options.fog_filter), "Turn the fog and smoke filter on or off");
         ensure!(dlss_int8_supported(&options.dlss_int8), "Choose a supported DLSS INT8 mode");
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
@@ -677,6 +685,10 @@ fn dlss_preset_supported(value: &str) -> bool {
 
 fn rr_preset_supported(value: &str) -> bool {
     matches!(value, DEFAULT | "D" | "E" | "F")
+}
+
+fn fog_filter_supported(value: &str) -> bool {
+    matches!(value, DEFAULT | "off" | "on")
 }
 
 fn dlss_int8_supported(value: &str) -> bool {
@@ -1081,6 +1093,23 @@ mod tests {
                     .unwrap();
             assert_eq!(cfg.launch.quad_prewarm, enabled);
         }
+    }
+
+    #[test]
+    fn fog_filter_is_left_alone_until_switched() {
+        // A profile from before it existed.
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"vsync":true}}"#).unwrap();
+        assert_eq!(config.launch.fog_filter, DEFAULT);
+        for value in [DEFAULT, "off", "on"] {
+            config.launch.fog_filter = value.into();
+            assert!(config.validate().is_ok() && !config.repair_values());
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(saved.contains(&format!("\"fogFilter\":\"{value}\"")));
+            assert_eq!(serde_json::from_str::<Config>(&saved).unwrap(), config);
+        }
+        config.launch.fog_filter = "maybe".into();
+        assert!(config.validate().is_err() && config.repair_values());
+        assert_eq!(config.launch.fog_filter, DEFAULT);
     }
 
     #[test]

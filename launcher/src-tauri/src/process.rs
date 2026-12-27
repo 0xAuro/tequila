@@ -475,6 +475,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_OWNED",
     "LARP_RT",
     "LARP_RR_FORCE",
+    "LARP_FOG_FILTER",
     "LARP_FORCE_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
@@ -724,6 +725,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         return Ok(child);
     }
     child.env("LARP_ENGINE", &launch.engine);
+    // Only native has it. Off is "0", over an older choice in its F1 menu; never switched here, that menu decides.
+    if native::chosen(config) && launch.fog_filter != DEFAULT {
+        child.env("LARP_FOG_FILTER", if launch.fog_filter == "on" { "1" } else { "0" });
+    }
     // Unset, both engines take the game's own camera.
     if launch.fg_camera == config::FG_CAMERA_PROJECTION {
         child.env("LARP_FG_CAMERA", &launch.fg_camera);
@@ -2632,6 +2637,39 @@ mod tests {
 
         config.launch.ds_speaker = true;
         assert_eq!(speaker_env(&config).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn fog_filter_reaches_native_once_switched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_managed_larp_env("LARP_FOG_FILTER"));
+        let mut fog = |engine: &str, value: &str| {
+            config.launch.engine = engine.into();
+            config.launch.fog_filter = value.into();
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            child
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new("LARP_FOG_FILTER"))
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert_eq!(fog(config::ENGINE_NATIVE, DEFAULT), None, "the F1 menu's own choice counts");
+        assert_eq!(fog(config::ENGINE_NATIVE, "on").as_deref(), Some("1"));
+        assert_eq!(fog(config::ENGINE_NATIVE, "off").as_deref(), Some("0"));
+        assert_eq!(fog(config::ENGINE_CLASSIC, "on"), None);
     }
 
     #[test]
