@@ -30,9 +30,16 @@ use super::fast::Map;
 use super::files_card::{Card, Done, Job, Made, Tex, Upload, Worker};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
+use super::limit::{self, Pressure};
 
 /// Whether the engine has a handle where it had an address.
 pub(crate) use super::handles::is_handle;
+
+/// Single rollback for streaming changes, independent of the existing per-feature switches.
+pub(super) fn stream_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_STREAM_OPT"))
+}
 
 /// Frames after which no list reads a slot any more that belonged to a handle the engine gave up.
 const FRAMES: u64 = 6;
@@ -42,13 +49,24 @@ const RESERVE: u64 = 1 << 30;
 const KEPT_RESERVE_MAX: u64 = 2 << 30;
 /// Default caps on unused textures kept for reuse (`LARP_KEPT_MIPS_MB` overrides).
 const KEPT_CAP_SMALL: u64 = 256 << 20;
+const KEPT_CAP_TRIM: u64 = 320 << 20;
 const KEPT_CAP_MIDDLE: u64 = 768 << 20;
 const KEPT_CAP_LARGE: u64 = 1536 << 20;
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
 
-fn kept_reserve(budget: u64) -> u64 {
-    (budget / 7).clamp(RESERVE, KEPT_RESERVE_MAX)
+// Nerr / beef-71 ab44cbd (GPL-3.0-or-later). The first sixteenth is typically stranded in live heaps.
+fn reclaimable(all: u64, spare: u64, adaptive: bool) -> u64 {
+    if adaptive { spare.saturating_sub(all / 16) } else { spare }
+}
+
+fn reserve(budget: u64, fg: bool) -> u64 {
+    if limit::tuned(budget) { limit::headroom(budget, fg) } else if fg { 1536 << 20 } else { RESERVE }
+}
+
+fn kept_reserve(budget: u64, fg: bool) -> u64 {
+    let floor = reserve(budget, fg);
+    if limit::tuned(budget) { floor } else { (budget / 7).clamp(floor, KEPT_RESERVE_MAX) }
 }
 
 fn kept_ceiling(budget: Option<u64>, manual_mb: Option<&str>) -> u64 {
@@ -66,10 +84,33 @@ fn kept_ceiling(budget: Option<u64>, manual_mb: Option<&str>) -> u64 {
 fn kept_most(budget: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64, manual_mb: Option<&str>) -> u64 {
     let cap = kept_ceiling(budget.map(|(b, _)| b), manual_mb);
     let room = budget.map_or(UNTOLD, |(budget, used)| {
-        let others = used.saturating_sub(spare + kept);
-        budget.saturating_sub(kept_reserve(budget)).saturating_sub(others).saturating_sub(beside)
+        let others = used.saturating_sub(spare.saturating_add(kept));
+        // DXGI's local usage excludes L0 heaps. Keep the old spill penalty only outside the 8 GiB policy.
+        let penalty = if limit::tuned(budget) { 0 } else { beside };
+        budget.saturating_sub(kept_reserve(budget, super::card::fg_reserve())).saturating_sub(others).saturating_sub(penalty)
     });
     room.min(cap)
+}
+
+/// Limit only the recycle cache. Respect smaller tiers, explicit caps and the existing reserve calculation.
+fn recycle_limit(most: u64, budget: Option<(u64, u64)>, manual_mb: Option<&str>, trim: bool) -> u64 {
+    if trim && budget.is_some_and(|(room, used)| room <= 12 << 30 || room.saturating_sub(used) < 2560 << 20)
+        && manual_mb.and_then(|s| s.trim().parse::<u64>().ok()).is_none()
+    {
+        most.min(KEPT_CAP_TRIM)
+    } else {
+        most
+    }
+}
+
+/// A hole in a still-live heap cannot pay for another heap, render target or ray structure. Under pressure count actual headroom,
+/// retaining at most half the surplus above the reserve. The ordinary tier and any smaller user cap still win.
+fn under_pressure(most: u64, budget: Option<(u64, u64)>, pressure: Pressure, enabled: bool) -> u64 {
+    if enabled && pressure == Pressure::Tight && let Some((room, used)) = budget {
+        most.min(room.saturating_sub(used).saturating_sub(reserve(room, super::card::fg_reserve())) / 2)
+    } else {
+        most
+    }
 }
 
 fn kept_asked() -> Option<&'static str> {
@@ -272,6 +313,8 @@ struct Store {
     /// Those nobody has, the one that was let go first in front.
     kept: BTreeMap<u64, Name>,
     kept_bytes: u64,
+    /// The last handle left before the copy worker allocated the texture. Recheck only these, by their unique keep number.
+    pending: Vec<u64>,
     times: u64,
 }
 
@@ -308,17 +351,39 @@ impl Store {
             (s.since, s.bytes) = (self.times, tex.bytes());
             self.kept.insert(s.since, name);
             self.kept_bytes += s.bytes;
+            if s.bytes == 0 {
+                self.pending.push(s.since);
+            }
         }
+    }
+
+    fn charge_pending(&mut self) {
+        self.pending.retain(|since| {
+            // Reused, evicted or replaced in the meantime.
+            let Some(name) = self.kept.get(since) else { return false };
+            let Some(s) = self.named.get_mut(name) else { return false };
+            let Some(bytes) = s.tex.allocated() else { return true };
+            s.bytes = bytes;
+            self.kept_bytes += bytes;
+            false
+        });
     }
 
     /// Lets go of those nobody has, but for so many bytes. How many went.
     fn trim(&mut self, bytes: u64) -> u64 {
+        self.trim_into(bytes, None)
+    }
+
+    fn trim_into(&mut self, bytes: u64, mut retired: Option<&mut Vec<Arc<Tex>>>) -> u64 {
         let mut n = 0;
-        while self.kept_bytes > bytes
+        while (bytes == 0 || self.kept_bytes > bytes)
             && let Some((_, name)) = self.kept.pop_first()
         {
             if let Some(s) = self.named.remove(&name) {
                 self.kept_bytes -= s.bytes;
+                if let Some(retired) = &mut retired {
+                    retired.push(s.tex);
+                }
                 n += 1;
             }
         }
@@ -362,7 +427,10 @@ struct Plain {
     /// The [`sum`] of what it was made from the last time, and another one that was seen in its memory since.
     sum: Option<u64>,
     seen: Option<u64>,
-    /// It was written while the one before was on its way.
+    // Darner e777546 (GPL-3.0-or-later).
+    /// The one on its way has begun to be read: what is written from now on may not be in it.
+    begun: bool,
+    /// It was written since then: it comes once more.
     again: bool,
     /// The object it belonged to is gone: what lies in the memory now may be anything.
     left: bool,
@@ -563,6 +631,9 @@ struct Counts {
     /// Uses of handles there are not (any more).
     stale: AtomicU64,
     trimmed: AtomicU64,
+    /// Cumulative logical cache bytes, not dedicated allocations or residency.
+    charged_late: AtomicU64,
+    pressure_trimmed: AtomicU64,
     images: AtomicU64,
     starts: AtomicU64,
     objects: AtomicU64,
@@ -582,7 +653,7 @@ pub(crate) struct Files {
     buffers: RwLock<BTreeMap<usize, Arc<Buffer>>>,
     reading: AtomicUsize,
     blocks: Arc<Blocks>,
-    layouts: Mutex<HashMap<Key, Option<Arc<Layout>>>>,
+    layouts: Mutex<HashMap<(Key, u32), Option<Arc<Layout>>>>,
     tell: OnceLock<Weak<dyn Shows>>,
     /// Goes up with every texture the card is through with.
     done: (Mutex<u64>, Condvar),
@@ -712,15 +783,29 @@ impl Files {
     }
 
     fn layout(&self, key: &Key) -> Option<Arc<Layout>> {
-        let mut all = lock(&self.layouts);
-        if let Some(l) = all.get(key) {
+        self.layout_at(key, 0)
+    }
+
+    fn layout_at(&self, key: &Key, first: u32) -> Option<Arc<Layout>> {
+        if first != 0 && !stream_opt() {
+            return tiles::from_level(key, first).map(Arc::new);
+        }
+        let id = (*key, first);
+        let all = lock(&self.layouts);
+        if let Some(l) = all.get(&id) {
             return l.clone();
         }
-        let l = tiles::layout(key).map(Arc::new);
-        if l.is_none() {
+        let held = (!stream_opt()).then_some(all);
+        let l = if first == 0 { tiles::layout(key) } else { tiles::from_level(key, first) }.map(Arc::new);
+        let mut all = held.unwrap_or_else(|| lock(&self.layouts));
+        if let Some(known) = all.get(&id) {
+            return known.clone();
+        }
+        all.insert(id, l.clone());
+        drop(all);
+        if first == 0 && l.is_none() {
             self.odd("a description nobody knows how it lies in memory", || format!("{key:x?}"));
         }
-        all.insert(*key, l.clone());
         l
     }
 
@@ -861,7 +946,7 @@ impl Files {
             self.counts.failed.fetch_add(1, Relaxed);
             self.odd("a read that failed", || format!("{} bytes at {:#x} of {:#x}", b.bytes, b.offset, b.handle));
         }
-        let (layout, image, tex, new, plain) = {
+        let (layout, shift, tex, new, plain) = {
             let mut books = self.books();
             let Some(r) = books.get(b.handle) else { return };
             let front = r.changes.front().map(|c| c.id);
@@ -870,12 +955,12 @@ impl Files {
             c.since.get_or_insert_with(Instant::now);
             match (r.layout.clone(), c.tex.clone()) {
                 (Some(l), Some(tex)) if !failed => {
-                    let image = (shifted && c.first > 0).then(|| tiles::from_level(&key, c.first).map(|l| (l, c.first))).flatten();
+                    let shift = (shifted && c.first > 0).then_some((key, c.first));
                     // A read of the whole texture for a few new levels: it also brings those an earlier change should have, if that came to nothing or may.
                     let all = b.offset == 0 && b.bytes as u64 >= l.size && kind == Kind::InPlace && !shifted && !tiles::volume(&l);
                     let more = all && c.new.0 < c.new.1 && c.new.1 < l.desc.mips && (held.is_none_or(|h| h > c.new.1) || front != Some(c.id));
                     let new = if more { (c.first, l.desc.mips) } else { c.new };
-                    (l, image, tex, new, cpu_read)
+                    (l, shift, tex, new, cpu_read)
                 }
                 _ => {
                     // (There is nothing to lay out: the change goes on without it.)
@@ -884,6 +969,8 @@ impl Files {
                 }
             }
         };
+        // A cube can have many separate reads of the same shifted layout. No tile math under the handle lock.
+        let image = shift.and_then(|(key, first)| self.layout_at(&key, first).map(|l| (l, first)));
         let began = Instant::now();
         // SAFETY: every byte of it is there, and nobody writes to it any more: requests that brought them are over.
         let bytes = unsafe { std::slice::from_raw_parts(b.block.at as *const u8, b.bytes) };
@@ -950,7 +1037,7 @@ impl Files {
             Some(&handle) => handle,
             None => {
                 let mut r = Record::new(key, Some(layout), Kind::Whole);
-                r.own = Some(Plain { address, sum: None, seen: None, again: false, left: true, alone: None });
+                r.own = Some(Plain { address, sum: None, seen: None, begun: false, again: false, left: true, alone: None });
                 let handle = books.insert(r)?;
                 books.plain.insert((address, key), handle);
                 handle
@@ -970,14 +1057,15 @@ impl Files {
         self.books().plain.get(&(address, tiles::key(desc))).copied()
     }
 
-    /// What lies in the title's memory now is on its way to the card: at once, or behind the one that is.
+    /// What lies in the title's memory now is on its way to the card: at once, or behind the one that is. (One nobody has begun to read yet takes
+    /// it along: whoever waits for the last write waits for one less then.)
     fn read_again(&self, handle: u64, r: &mut Record) {
         let (Some(p), Some(layout)) = (&mut r.own, &r.layout) else { return };
-        p.again = r.flying > 0;
-        if p.again {
+        p.again = r.flying > 0 && p.begun;
+        if r.flying > 0 {
             return;
         }
-        r.flying = 1;
+        (r.flying, p.begun) = (1, false);
         let load = Load { handle, tex: Tex::new(&self.card, &r.key, layout, 0), layout: layout.clone(), bytes: Bytes::At(p.address) };
         lock(&self.loads.0).push_back(load);
         self.loads.1.notify_one();
@@ -986,6 +1074,10 @@ impl Files {
     /// Lays out what lies in the title's memory, if it is not what is shown already.
     fn load_plain(&self, l: &Load, address: u64) {
         self.counts.plain.fetch_add(1, Relaxed);
+        // (Before a byte of it is read.)
+        if let Some(p) = self.books().get(l.handle).and_then(|r| r.own.as_mut()) {
+            p.begun = true;
+        }
         with_copy(address, l.layout.size as usize, |copy| {
             let new = {
                 let mut books = self.books();
@@ -1140,10 +1232,11 @@ impl Files {
     /// Sends textures to the card and shows them when they are there, until the process ends.
     pub(crate) fn work(&self) {
         let mut worker = Worker::default();
+        if limit::trims().burst {
+            self.trim();
+        }
         loop {
-            if worker.turn(&self.card, &mut |d| self.done(d)) {
-                self.trim();
-            }
+            worker.serve(&self.card, &mut |d| self.done(d), || self.trim());
             worker.wait(&self.card);
         }
     }
@@ -1219,18 +1312,33 @@ impl Files {
 
     /// Textures nobody shows go when the card has no room for them.
     fn trim(&self) {
-        let budget = self.card.budget();
-        let (_, spare) = self.card.memory();
-        // (While some lie beside the card, those nobody shows go first.)
-        let (beside, _) = self.card.memory_beside();
+        let (budget, pressure) = self.card.budget();
+        pressure.publish();
+        let (all, spare, beside) = self.card.usage();
+        let mut retired = Vec::new();
         let mut books = self.books();
+        let before = books.store.kept_bytes;
+        books.store.charge_pending();
         let kept = books.store.kept_bytes;
+        if kept > before {
+            self.counts.charged_late.fetch_add(kept - before, Relaxed);
+        }
         // (What nobody shows is no reason to stream less.)
         if let Some((budget, used)) = budget {
-            crate::system::pool_size::card(used.saturating_sub(spare + kept), budget.saturating_sub(RESERVE));
+            crate::system::pool_size::card(used.saturating_sub(spare.saturating_add(kept)), budget.saturating_sub(RESERVE));
         }
+        // The reserve applies to unused textures only. Leave the engine's live streaming pool unchanged.
+        let spare = reclaimable(all, spare, super::card::adaptive_trim());
         let most = kept_most(budget, spare, kept, beside, kept_asked());
-        let gone = books.store.trim(most);
+        let most = recycle_limit(most, budget, kept_asked(), super::dlss_inputs::vram_trim());
+        let target = under_pressure(most, budget, pressure, limit::trims().cache);
+        let gone = if stream_opt() { books.store.trim_into(target, Some(&mut retired)) } else { books.store.trim(target) };
+        if target < most && kept > target {
+            self.counts.pressure_trimmed.fetch_add(kept - books.store.kept_bytes, Relaxed);
+        }
+        drop(books);
+        // Dropping the last reference can enqueue a COM resource for collection. Keep that out of the handle lock.
+        drop(retired);
         self.counts.trimmed.fetch_add(gone, Relaxed);
     }
 
@@ -1238,37 +1346,39 @@ impl Files {
 
     /// The view of a handle is written into a slot in this turn: what there is to show, and it is told of everything that comes.
     pub(crate) fn view(&self, handle: u64, slot: u32, turn: u32, words: Option<&[u32; 10]>) -> Seen {
-        {
-            let mut books = self.books();
-            let Some(r) = books.get(handle) else {
-                drop(books);
-                self.stale("a view", handle);
-                return Seen::Nothing;
-            };
-            if r.slots.len() >= r.look_at {
-                if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
-                    r.slots.retain(|&s, &mut (turn, _)| who.there(s, turn));
-                }
-                r.look_at = (2 * r.slots.len()).max(64);
+        let mut books = self.books();
+        let Some(r) = books.get(handle) else {
+            drop(books);
+            self.stale("a view", handle);
+            return Seen::Nothing;
+        };
+        if r.slots.len() >= r.look_at {
+            if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
+                r.slots.retain(|&s, &mut (turn, _)| who.there(s, turn));
             }
-            r.slots.insert(slot, (turn, words.copied()));
+            r.look_at = (2 * r.slots.len()).max(64);
         }
+        r.slots.insert(slot, (turn, words.copied()));
+        if stream_opt() {
+            return Self::snapshot(books, handle, words);
+        }
+        drop(books);
         self.seen(handle, words)
     }
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (tex, coming) = {
-            let mut books = self.books();
-            match books.get(handle) {
-                Some(r) => match &r.shown {
-                    Some(t) => (t.clone(), r.coming(words, t)),
-                    None if r.flying > 0 => return Seen::Coming,
-                    None => return Seen::Nothing,
-                },
-                None => return Seen::Nothing,
-            }
+        Self::snapshot(self.books(), handle, words)
+    }
+
+    fn snapshot(mut books: MutexGuard<'_, Books>, handle: u64, words: Option<&[u32; 10]>) -> Seen {
+        let Some(r) = books.get(handle) else { return Seen::Nothing };
+        let (tex, coming) = match &r.shown {
+            Some(t) => (t.clone(), r.coming(words, t)),
+            None if r.flying > 0 => return Seen::Coming,
+            None => return Seen::Nothing,
         };
+        drop(books);
         Seen::Here { what: shown(&tex, words), coming }
     }
 
@@ -1367,7 +1477,7 @@ impl Files {
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
              {} reads with {} MiB ({} failed), {} answered from the card ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
              {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
-             forgotten; {}{}",
+             forgotten; {}; cache totals in MiB: {} charged after upload, {} trimmed under pressure{}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -1398,6 +1508,8 @@ impl Files {
             n(&c.same),
             n(&c.alone),
             self.card.line(),
+            n(&c.charged_late) >> 20,
+            n(&c.pressure_trimmed) >> 20,
             if odd.is_empty() { String::new() } else { format!("; odd: {}", odd.join(", ")) },
         )
     }
@@ -1531,7 +1643,10 @@ impl Files {
         };
         // (Its memory may go as soon as it is in its place: what waits is a copy.)
         if self.staged.fetch_add(bytes.len(), Relaxed) + bytes.len() <= STAGED {
-            lock(&self.loads.0).push_back(Load { handle, tex, layout, bytes: Bytes::Kept(bytes.to_vec()) });
+            // Copy before locking so other loaders can take their next job during a large read.
+            let held = (!stream_opt()).then(|| lock(&self.loads.0));
+            let load = Load { handle, tex, layout, bytes: Bytes::Kept(bytes.to_vec()) };
+            held.unwrap_or_else(|| lock(&self.loads.0)).push_back(load);
             self.loads.1.notify_one();
         } else {
             self.staged.fetch_sub(bytes.len(), Relaxed);
@@ -1645,3 +1760,139 @@ impl Files {
 #[cfg(test)]
 #[path = "files_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::super::files_tiles::tests::described;
+    use super::super::testgpu::Gpu;
+    use super::*;
+
+    #[test]
+    fn only_free_bytes_above_the_fragmentation_floor_count_towards_reserve() {
+        assert_eq!(reclaimable(1024, 48, true), 0);
+        assert_eq!(reclaimable(1024, 128, true), 64);
+        assert_eq!(reclaimable(1024, 128, false), 128);
+        assert_eq!([reserve(12 << 30, false), reserve(12 << 30, true)], [1024 << 20, 1536 << 20]);
+        let small = if limit::trims().tune_8gb { [768 << 20, 1024 << 20] } else { [(8u64 << 30) / 7, 1536 << 20] };
+        assert_eq!([false, true].map(|fg| kept_reserve(8 << 30, fg)), small);
+        assert_eq!(kept_reserve(16 << 30, true), KEPT_RESERVE_MAX);
+        assert_eq!(kept_reserve(16 << 30, false), KEPT_RESERVE_MAX);
+    }
+
+    #[test]
+    fn nonlocal_heaps_do_not_consume_the_tuned_local_texture_allowance() {
+        const MIB: u64 = 1 << 20;
+        let budget = Some((7400 * MIB, 6323 * MIB));
+        let cap = |beside, manual| kept_most(budget, 0, 0, beside, manual);
+        assert_eq!(KEPT_CAP_SMALL, 256 * MIB);
+        if limit::trims().tune_8gb {
+            assert_eq!(cap(0, None), KEPT_CAP_SMALL);
+            assert_eq!(cap(2500 * MIB, None), KEPT_CAP_SMALL);
+            assert_eq!(cap(2500 * MIB, Some("128")), 128 * MIB);
+            assert_eq!(cap(2500 * MIB, Some("512")), (1077 - 768) * MIB);
+        } else {
+            assert_eq!(cap(2500 * MIB, None), 0);
+        }
+        assert_eq!(kept_most(Some((7400 * MIB, 7401 * MIB)), 0, 0, 0, None), 0);
+    }
+
+    #[test]
+    fn recycled_mips_keep_a_warm_cache_on_middle_cards_and_low_headroom() {
+        const MIB: u64 = 1 << 20;
+        let cap = |gib: u64, free: u64, manual, trim| {
+            let room = gib << 30;
+            let budget = Some((room, room - free));
+            recycle_limit(kept_most(budget, 0, 2048 * MIB, 0, manual), budget, manual, trim)
+        };
+        assert_eq!(cap(8, 3 << 30, None, true), KEPT_CAP_SMALL);
+        for gib in [10, 11, 12] {
+            assert_eq!(cap(gib, 3 << 30, None, true), 320 * MIB);
+            assert_eq!(cap(gib, 3 << 30, None, false), KEPT_CAP_MIDDLE);
+            assert_eq!(cap(gib, 3 << 30, Some("512"), true), 512 * MIB);
+        }
+        for gib in [16, 24] {
+            assert_eq!(cap(gib, 2560 * MIB - 1, None, true), 320 * MIB);
+            assert_eq!(cap(gib, 2560 * MIB, None, true), kept_ceiling(Some(gib << 30), None));
+        }
+        assert_eq!(recycle_limit(UNTOLD, None, None, true), UNTOLD);
+    }
+
+    #[test]
+    fn fragmented_heaps_cannot_cover_new_allocations_during_a_burst() {
+        const MIB: u64 = 1 << 20;
+        let eight = 8192 * MIB;
+        let cap = |free: u64, was_short, enabled| {
+            let used = eight - free * MIB;
+            let budget = Some((eight, used));
+            let ordinary = kept_most(budget, 1600 * MIB, KEPT_CAP_SMALL, 0, None);
+            under_pressure(ordinary, budget, Pressure::sample(eight, used, was_short, false).0, enabled)
+        };
+        assert_eq!(cap(2048, false, true), KEPT_CAP_SMALL);
+        assert_eq!(cap(1536, false, true), KEPT_CAP_SMALL);
+        if limit::trims().tune_8gb {
+            assert_eq!(cap(1077, false, true), KEPT_CAP_SMALL);
+            assert_eq!(cap(896, false, true), KEPT_CAP_SMALL);
+            assert_eq!(cap(896, true, true), 64 * MIB);
+            assert_eq!(cap(767, true, true), 0);
+        } else {
+            assert_eq!(cap(1280, false, true), 128 * MIB);
+            assert_eq!(cap(1024, false, true), 0);
+        }
+        assert_eq!(cap(512, true, true), 0);
+        assert_eq!(cap(512, true, false), KEPT_CAP_SMALL);
+        assert_eq!(under_pressure(32 * MIB, Some((eight, eight - 1280 * MIB)), Pressure::Tight, true), 32 * MIB);
+        assert_eq!(under_pressure(UNTOLD, None, Pressure::Normal, true), UNTOLD);
+        let dry = Some((14_808 * MIB, 11_147 * MIB));
+        assert_eq!(under_pressure(kept_most(dry, 0, KEPT_CAP_MIDDLE, 0, None), dry, Pressure::Normal, true), KEPT_CAP_MIDDLE);
+        assert_eq!(under_pressure(KEPT_CAP_MIDDLE, Some((16 << 30, (15 << 30) + 1)), Pressure::Tight, true), 0);
+    }
+
+    #[test]
+    fn shifted_layouts_reuse_only_the_same_description_and_first_level() {
+        let Some(gpu) = Gpu::get() else { return };
+        let files = Files::new(&gpu.device).unwrap();
+        let key = described(3, 256, 256, 6, 9, 95);
+        let full = files.layout(&key).unwrap();
+        let smaller = files.layout_at(&key, 2).unwrap();
+        let again = files.layout_at(&key, 2).unwrap();
+        assert_eq!(Arc::ptr_eq(&smaller, &again), stream_opt());
+        assert_eq!((full.desc.width, smaller.desc.width, smaller.desc.mips), (256, 64, 7));
+        assert_eq!(files.layout_at(&key, 1).unwrap().desc.width, 128);
+        assert!(files.layout_at(&key, 10).is_none());
+        assert!(Arc::ptr_eq(&full, &files.layout(&key).unwrap()));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn release_before_upload_is_charged_once_and_reuse_is_safe() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).unwrap();
+        let key = described(3, 256, 256, 1, 9, 98);
+        let layout = tiles::layout(&key).unwrap();
+        let name = Name { path: 7, index: 5, first: 0 };
+        let tex = Tex::new(&card, &key, &layout, 0);
+        let mut store = Store::default();
+        assert!(store.enter(name, key, &tex));
+        store.leave(name, &tex);
+        store.charge_pending();
+        assert_eq!((store.kept_bytes, store.pending.len()), (0, 1));
+        assert!(Arc::ptr_eq(&store.find(name, &key).unwrap(), &tex));
+        store.leave(name, &tex);
+        let made = tex.there().unwrap();
+        store.charge_pending();
+        store.charge_pending();
+        assert!(tex.bytes() > 0);
+        assert_eq!((store.kept_bytes, store.pending.len()), (tex.bytes(), 0));
+        assert!(store.find(name, &key).is_some());
+        assert_eq!((store.kept_bytes, store.trim(0)), (0, 0));
+        store.leave(name, &tex);
+        assert_eq!(store.trim(0), 1);
+        assert!(Arc::ptr_eq(&made, &tex.there().unwrap()), "an upload or a view still owns the resource");
+        let later = Tex::new(&card, &key, &layout, 0);
+        assert!(store.enter(name, key, &later));
+        store.leave(name, &later);
+        assert_eq!(store.trim(0), 1, "even a pending zero-byte entry must leave");
+        store.charge_pending();
+        assert!(store.pending.is_empty());
+    }
+}

@@ -7,6 +7,7 @@
 //!
 //! Somebody else may have been first all the same (an overlay, a mod). So one program is kept with the others that reads through every sampler of the
 //! list, and has to read what it should before any kept pipeline is used ([`hold`]).
+use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::path::Path;
 
@@ -16,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::bindings::StaticSampler;
+use super::compiled;
 use crate::d3d::err;
 
 /// The parts of a [`StaticSampler`] one after the other, the decimals as their words.
@@ -59,8 +61,62 @@ const READS: [f32; 27] = [
     0.5, 0.75, 1.0, 0.5, 0.75, 0.75, 0.25, 1.0, 0.5, 0.75, 0.75, 1.0, 0.75, 0.75, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 0.75, 0.25, 0.25, 1.0, 0.5, 0.5, 1.0,
 ];
 const PROBE: &[u8] = include_bytes!("../../shaders/sampler_places.dxil");
-/// The program that is kept: a number, and what the driver made of it.
+/// This small probe used to be just a number and a driver blob. Even a torn five-byte
+/// file was passed to CreateComputePipelineState. Check it before the driver sees it.
 const FILE: &str = "places.bin";
+const TAG: &[u8; 8] = b"HPCPLAC2";
+const MAX_FILE: u64 = 16 << 20;
+
+// Include the probe program and its root signature in the checksum. Changing either
+// would otherwise send a well-formed blob for a different pipeline to the driver.
+fn checksum(data: &[u8]) -> blake3::Hash {
+    let mut sum = blake3::Hasher::new();
+    sum.update(PROBE);
+    for word in ORDER.iter().flatten() {
+        sum.update(&word.to_le_bytes());
+    }
+    sum.update(data).finalize()
+}
+
+fn record(head: &[u8; compiled::HEAD], number: u32, blob: &[u8]) -> Vec<u8> {
+    let mut bytes = [&TAG[..], head, &number.to_le_bytes(), blob].concat();
+    bytes.extend_from_slice(checksum(&bytes).as_bytes());
+    bytes
+}
+
+fn checked<'a>(bytes: &'a [u8], head: &[u8; compiled::HEAD]) -> Option<(u32, &'a [u8])> {
+    let (data, sum) = bytes.split_last_chunk::<32>()?;
+    let (number, blob) = data.strip_prefix(TAG)?.strip_prefix(head)?.split_first_chunk::<4>()?;
+    (!blob.is_empty() && checksum(data).as_bytes() == sum).then_some((u32::from_le_bytes(*number), blob))
+}
+
+fn load(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    match std::fs::File::open(path) {
+        Ok(file) => {
+            file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_FILE {
+                tracing::warn!("PC renderer: oversized sampler probe in {}", path.display());
+                bytes.clear();
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(bytes)
+}
+
+fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(std::io::Error::other("compiled sampler probe too large to keep"));
+    }
+    let beside = path.with_extension("new");
+    let mut file = std::fs::File::create(&beside)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(beside, path)
+}
 
 fn words(s: &StaticSampler) -> Words {
     let [u, v, w] = s.address;
@@ -258,32 +314,46 @@ fn read(device: &ID3D12Device, queue: &ID3D12CommandQueue, signature: &ID3D12Roo
 /// compiles it. An error: nothing that is kept there may be used now.
 pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &Path) -> Result<(), String> {
     let path = folder.join(FILE);
-    let kept = std::fs::read(&path).unwrap_or_default();
-    let kept = kept.split_first_chunk().map(|(number, blob)| (u32::from_le_bytes(*number), blob)).filter(|(_, blob)| !blob.is_empty());
-    // (Refused: by another driver, and then the others begin anew, too.)
-    let kept = kept.and_then(|(number, blob)| probe(device, number, blob).ok());
-    let new = kept.is_none();
-    let (signature, state) = match kept {
-        Some(made) => made,
-        None => {
-            // (A number of its own: the driver finds this in none of its own files, unless it was compiled with these very places.)
-            let number = std::time::UNIX_EPOCH.elapsed().map_or(1, |t| (t.as_nanos() / 100) as u32);
-            let made = probe(device, number, &[])?;
-            // SAFETY: a plain query, read within its size.
-            let blob = unsafe {
-                let blob = made.1.GetCachedBlob().map_err(err("what was compiled"))?;
-                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
-            };
-            std::fs::write(&path, [&number.to_le_bytes()[..], &blob].concat()).map_err(|e| format!("{}: {e}", path.display()))?;
-            made
+    let io = |e: std::io::Error| format!("{}: {e}", path.display());
+    let head = compiled::card(device)?;
+    let bytes = load(&path).map_err(io)?;
+    let kept = checked(&bytes, &head);
+    let (signature, state, new) = if let Some((number, blob)) = kept {
+        let (signature, state) = probe(device, number, blob)?;
+        (signature, state, None)
+    } else {
+        // No unverified bytes go to the driver, including during migration. For a cache
+        // with existing PSOs only an identical freshly compiled legacy probe can vouch
+        // for the original sampler order. A new probe alone proves nothing about it.
+        let populated = match std::fs::metadata(folder.join(compiled::LIST)) {
+            Ok(m) => m.len() > compiled::HEAD as u64,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(io(e)),
+        };
+        let legacy = bytes.split_first_chunk::<4>().filter(|(_, blob)| !bytes.starts_with(TAG) && !blob.is_empty());
+        let unverified = |why| format!("{why} for existing pipelines in {}. Clear the pipeline cache once with LARP_PC_RENDER_AGAIN=clear to rebuild it", folder.display());
+        let number = if populated {
+            let (number, _) = legacy.ok_or_else(|| unverified("missing or damaged sampler probe"))?;
+            u32::from_le_bytes(*number)
+        } else {
+            std::time::UNIX_EPOCH.elapsed().map_or(1, |t| (t.as_nanos() / 100) as u32)
+        };
+        let (signature, state) = probe(device, number, &[])?;
+        let blob = super::pipelines::blob(&state).filter(|b| !b.is_empty()).ok_or("no compiled sampler probe")?;
+        if populated && !legacy.is_some_and(|(_, old)| old == blob) {
+            return Err(unverified("could not verify the old sampler probe"));
         }
+        (signature, state, Some(record(&head, number, &blob)))
     };
     let read = read(device, queue, &signature, &state)?;
     if read == READS {
+        if let Some(new) = new {
+            save(&path, &new).map_err(io)?;
+        }
         return Ok(());
     }
     let wrong = read.iter().zip(&READS).filter(|(a, b)| a != b).count();
-    Err(if new {
+    Err(if new.is_some() {
         format!("{wrong} of {} samplers in a new program do not read what they should: {read:?}", READS.len())
     } else {
         format!("another part of this process (an overlay? a mod?) had samplers before the game's: {wrong} of {} would be others", READS.len())
@@ -301,6 +371,22 @@ mod tests {
     const ASKED: &str = "TEQUILA_TEST_PLACES";
     /// Somebody else's samplers.
     const OTHERS: [Words; 2] = [[0x15, 1, 1, 1, 0, 1, 1, 0, 0, 0x4000_0000], [0x15, 4, 4, 4, 0, 1, 1, 0, 0, 0x4000_0000]];
+
+    #[test]
+    fn only_complete_probes_for_this_device_reach_the_driver() {
+        let head = [13; compiled::HEAD];
+        let blob = b"cached probe";
+        let bytes = record(&head, 17, blob);
+        assert_eq!(checked(&bytes, &head), Some((17, &blob[..])));
+        assert!(checked(&bytes, &[14; compiled::HEAD]).is_none());
+        assert!(checked(&record(&head, 17, &[]), &head).is_none());
+        for i in 0..bytes.len() {
+            assert!(checked(&bytes[..i], &head).is_none());
+            let mut damaged = bytes.clone();
+            damaged[i] ^= 1;
+            assert!(checked(&damaged, &head).is_none());
+        }
+    }
 
     #[test]
     fn no_sampler_stands_in_the_list_twice() {
@@ -347,9 +433,7 @@ mod tests {
         let began = std::time::Instant::now();
         let held = hold(&gpu.device, &gpu.queue, Path::new(folder));
         println!("HELD {held:?} after {:.1} ms", began.elapsed().as_secs_f64() * 1000.0);
-        // (Direct3D says itself that it cannot do anything with nonsense.)
-        let complaints: Vec<_> = gpu.complaints().into_iter().filter(|c| others != "nonsense" || !c.contains("could not be understood")).collect();
-        assert_eq!(complaints, Vec::<String>::new());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
@@ -373,6 +457,30 @@ mod tests {
         };
         assert!(run("none").starts_with("Ok"), "compiled");
         assert!(run("none").starts_with("Ok"), "kept");
+        let file = folder.join(FILE);
+        let saved = std::fs::read(&file).unwrap();
+        // Migrate a real run's old headerless probe without passing its bytes to D3D12.
+        let legacy = &saved[TAG.len() + compiled::HEAD..saved.len() - 32];
+        std::fs::write(&file, legacy).unwrap();
+        let list = folder.join(compiled::LIST);
+        std::fs::write(&list, [0; compiled::HEAD + 48]).unwrap();
+        let migrated = run("none");
+        if migrated.starts_with("Ok") {
+            assert_eq!(std::fs::read(&file).unwrap(), saved);
+        } else {
+            // Driver blobs need not be deterministic. An unverifiable pair must stay intact.
+            assert!(migrated.contains("could not verify the old sampler probe"), "{migrated}");
+            assert_eq!(std::fs::read(&file).unwrap(), legacy);
+        }
+        std::fs::write(&file, &legacy[..5]).unwrap();
+        assert!(run("truncated").contains("could not verify the old sampler probe"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(run("unpaired").contains("LARP_PC_RENDER_AGAIN=clear"));
+        std::fs::write(&file, &saved[..saved.len() - 1]).unwrap();
+        assert!(run("torn").contains("damaged sampler probe"));
+        assert_eq!(std::fs::read(&file).unwrap(), &saved[..saved.len() - 1]);
+        std::fs::remove_file(list).unwrap();
+        std::fs::write(&file, saved).unwrap();
         // (Other makers' cards have no such table, and it holds there, too.)
         let mixed = run("first");
         assert!(mixed.contains("had samplers before the game's") || mixed.starts_with("Ok"), "{mixed}");

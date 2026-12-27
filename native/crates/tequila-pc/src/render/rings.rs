@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::dlss_inputs::says;
 use super::{hooks, sheet};
 use crate::title::get;
 
@@ -28,7 +29,8 @@ pub(super) fn alone(count: u32, stride: u16, bind: u16) -> bool {
 struct Going {
     list: usize,
     place: usize,
-    object: usize,
+    /// None cancels CPU delivery. A recorded CopyBufferRegion still owns the place until its list finishes.
+    object: Option<usize>,
     to: usize,
     len: usize,
 }
@@ -38,20 +40,34 @@ struct Places {
     going: Vec<Going>,
 }
 
+/// A negative test for the many unrelated releases and list completions. Only the places lock's owner changes
+/// these masks. Collisions and stale bits merely cause a locked lookup. Never clear a bit for just one entry.
+#[derive(Default)]
+struct Pending {
+    objects: AtomicU64,
+    lists: AtomicU64,
+}
+
+fn bit(key: usize) -> u64 {
+    1 << (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+}
+
 pub(super) struct Rings {
     /// Memory the card copies into and the processor reads.
     buffer: Option<ID3D12Resource>,
     seen: usize,
     places: Mutex<Places>,
+    pending: Option<Pending>,
+    reuse: bool,
     back: AtomicU64,
     /// Those that had no place, or do not fit in one: the engine keeps what it had.
     left_out: AtomicU64,
 }
 
 impl Rings {
-    fn over(buffer: Option<ID3D12Resource>, seen: usize) -> Self {
+    fn over(buffer: Option<ID3D12Resource>, seen: usize, filter: bool, reuse: bool) -> Self {
         let places = Mutex::new(Places { free: (0..PLACES).rev().collect(), going: Vec::new() });
-        Self { buffer, seen, places, back: AtomicU64::new(0), left_out: AtomicU64::new(0) }
+        Self { buffer, seen, places, pending: filter.then(Pending::default), reuse, back: AtomicU64::new(0), left_out: AtomicU64::new(0) }
     }
 
     fn new(device: &ID3D12Device) -> Result<Self, String> {
@@ -59,40 +75,82 @@ impl Rings {
         let mut seen = std::ptr::null_mut();
         // SAFETY: a buffer of ours in memory the processor reads; it stays mapped as long as it lives.
         unsafe { buffer.Map(0, None, Some(&mut seen)) }.map_err(crate::d3d::err("what the card wrote, for the processor"))?;
-        Ok(Self::over(Some(buffer), seen as usize))
+        Ok(Self::over(Some(buffer), seen as usize, says("LARP_PC_BUFFER_RING_FILTER"), says("LARP_PC_BUFFER_RING_REUSE")))
     }
 
     fn places(&self) -> MutexGuard<'_, Places> {
         self.places.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A place for the bytes of `object` that list number `list` copies, as an offset. (An older copy of the same memory in the same list goes.)
+    /// A place for the bytes of `object` that list number `list` copies, as an offset. The engine keeps the object
+    /// alive through recording. Only the same list can reuse a place before completion: bytes_back orders its copies
+    /// with Wait::COPIED. Deliver the latest copy in recording order, including for overlapping destinations.
     fn take(&self, list: usize, object: usize, to: usize, len: usize) -> Option<usize> {
         let mut p = self.places();
-        let place = if len <= PLACE { p.free.pop() } else { None };
+        let old = p.going.iter().rposition(|g| g.list == list && g.to == to);
+        let place = if len > PLACE || (!self.reuse && p.free.is_empty()) {
+            None
+        } else if let Some(i) = old && self.reuse {
+            Some(p.going.remove(i).place)
+        } else {
+            if let Some(i) = old {
+                p.going[i].object = None;
+            }
+            p.free.pop()
+        };
         let Some(place) = place else {
             self.left_out.fetch_add(1, Relaxed);
             return None;
         };
-        if let Some(n) = p.going.iter().position(|g| g.list == list && g.to == to) {
-            let old = p.going.swap_remove(n);
-            p.free.push(old.place);
+        p.going.push(Going { list, place, object: Some(object), to, len });
+        if let Some(pending) = &self.pending {
+            pending.objects.fetch_or(bit(object), Release);
+            pending.lists.fetch_or(bit(list), Release);
         }
-        p.going.push(Going { list, place, object, to, len });
         Some(place * PLACE)
     }
 
-    /// Those of a list, or of an object, are over; `ran`: the card has written them.
-    fn over_with(&self, which: impl Fn(&Going) -> bool, ran: bool) {
-        let mut p = self.places();
-        while let Some(n) = p.going.iter().position(&which) {
-            let g = p.going.remove(n);
-            if ran {
-                // SAFETY: the place's bytes, which the card is through with; the memory of an object that still lives ([`gone`]).
+    fn gone(&self, object: usize) {
+        if self.pending.as_ref().is_some_and(|p| p.objects.load(Acquire) & bit(object) == 0) {
+            return;
+        }
+        for g in &mut self.places().going {
+            if g.object == Some(object) {
+                g.object = None;
+            }
+        }
+    }
+
+    /// Keep the lock through delivery so gone() cannot return while a CPU write into the object's memory is in flight.
+    /// Publish the remaining bits only after all such writes. There are at most PLACES entries.
+    fn finish(&self, list: usize, ran: bool) {
+        if self.pending.as_ref().is_some_and(|p| p.lists.load(Acquire) & bit(list) == 0) {
+            return;
+        }
+        let mut places = self.places();
+        let Places { free, going } = &mut *places;
+        let (mut objects, mut lists) = (0, 0);
+        going.retain(|g| {
+            if g.list != list {
+                if self.pending.is_some() {
+                    lists |= bit(g.list);
+                    if let Some(object) = g.object {
+                        objects |= bit(object);
+                    }
+                }
+                return true;
+            }
+            if ran && g.object.is_some() {
+                // SAFETY: the card is through with the place and the destination still lives (see gone).
                 unsafe { std::ptr::copy_nonoverlapping((self.seen + g.place * PLACE) as *const u8, g.to as *mut u8, g.len) };
                 self.back.fetch_add(1, Relaxed);
             }
-            p.free.push(g.place);
+            free.push(g.place);
+            false
+        });
+        if let Some(pending) = &self.pending {
+            pending.objects.store(objects, Release);
+            pending.lists.store(lists, Release);
         }
     }
 }
@@ -114,21 +172,21 @@ pub(super) fn place(device: &ID3D12Device, list: usize, object: usize, to: u64, 
 /// The card is through with a list of ours.
 pub(super) fn landed(list: usize) {
     if let Some(r) = rings() {
-        r.over_with(|g| g.list == list, true);
+        r.finish(list, true);
     }
 }
 
 /// A list of ours never ran.
 pub(super) fn wasted(list: usize) {
     if let Some(r) = rings() {
-        r.over_with(|g| g.list == list, false);
+        r.finish(list, false);
     }
 }
 
 /// A buffer object is gone, or gets other memory: nothing is written there any more.
 pub(super) fn gone(object: usize) {
     if let Some(r) = rings() {
-        r.over_with(|g| g.object == object, false);
+        r.gone(object);
     }
 }
 
@@ -184,8 +242,8 @@ mod tests {
 
     #[test]
     fn bytes_come_back_when_their_list_is_through_and_only_then() {
-        let card = vec![0u8; PLACE * PLACES];
-        let r = Rings::over(None, card.as_ptr() as usize);
+        let mut card = vec![0u8; PLACE * PLACES];
+        let r = Rings::over(None, card.as_mut_ptr() as usize, true, true);
         let write = |at: usize, value: u8| unsafe { std::ptr::write_bytes((r.seen + at) as *mut u8, value, 16) };
         let mut memory = [[0u8; 16]; 4];
         let to = memory.each_mut().map(|m| m.as_mut_ptr() as usize);
@@ -193,19 +251,19 @@ mod tests {
         // Two lists are on their way at once, and one of them ends.
         write(r.take(7, 1, to[0], 16).unwrap(), 1);
         write(r.take(8, 2, to[1], 16).unwrap(), 2);
-        r.over_with(|g| g.list == 7, true);
+        r.finish(7, true);
         assert_eq!((read(0), read(1)), ([1; 16], [0; 16]));
         // A list that never ran, and a buffer that went before the card was through: nothing is written.
         write(r.take(9, 3, to[2], 16).unwrap(), 3);
         write(r.take(10, 4, to[3], 16).unwrap(), 4);
-        r.over_with(|g| g.list == 9, false);
-        r.over_with(|g| g.object == 4, false);
-        (8..=10).for_each(|list| r.over_with(|g| g.list == list, true));
+        r.finish(9, false);
+        r.gone(4);
+        (8..=10).for_each(|list| r.finish(list, true));
         assert_eq!([1, 2, 3].map(read), [[2; 16], [0; 16], [0; 16]]);
         // The same buffer twice in a list: the later one counts.
         write(r.take(7, 1, to[0], 16).unwrap(), 5);
         write(r.take(7, 1, to[0], 16).unwrap(), 6);
-        r.over_with(|g| g.list == 7, true);
+        r.finish(7, true);
         assert_eq!((read(0), r.back.load(Relaxed)), ([6; 16], 3));
         // Every place is free again. What finds none, or is too large, is left out.
         assert_eq!(r.places().free.len(), PLACES);
@@ -214,5 +272,160 @@ mod tests {
             assert!(r.take(n, 1, to[0], PLACE).is_some());
         }
         assert_eq!((r.take(PLACES, 1, to[0], 16), r.left_out.load(Relaxed)), (None, 2));
+    }
+
+    #[test]
+    fn cancelling_delivery_does_not_recycle_a_gpu_destination() {
+        for filter in [false, true] {
+            for reuse in [false, true] {
+                let mut card = vec![0u8; PLACE * PLACES];
+                let r = Rings::over(None, card.as_mut_ptr() as usize, filter, reuse);
+                let mut out = [0u8; 4];
+                let to = out.as_mut_ptr() as usize;
+                let old = r.take(1, 7, to, 4).unwrap();
+                r.gone(7);
+                // Both the object and address have been recycled. The old list can still write its own slot last.
+                let new = r.take(2, 7, to, 4).unwrap();
+                assert_ne!(new, old);
+                card[new..new + 4].fill(2);
+                card[old..old + 4].fill(1);
+                r.finish(2, true);
+                r.finish(1, true);
+                assert_eq!(out, [2; 4]);
+                assert_eq!((r.back.load(Relaxed), r.places().free.len()), (1, PLACES));
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_preserves_order_and_only_delivers_the_last_range() {
+        for reuse in [false, true] {
+            let mut card = vec![0u8; PLACE * PLACES];
+            let r = Rings::over(None, card.as_mut_ptr() as usize, true, reuse);
+            let mut out = [0u8; 8];
+            let to = out.as_mut_ptr() as usize;
+            let first = r.take(1, 1, to, 8).unwrap();
+            card[first..first + 8].fill(1);
+            let middle = r.take(1, 2, to + 2, 4).unwrap();
+            card[middle..middle + 4].fill(2);
+            let next = r.take(1, 3, to, 8).unwrap();
+            card[next..next + 8].fill(3);
+            let last = r.take(1, 4, to, 4).unwrap();
+            assert_eq!(first == last, reuse);
+            card[last..last + 4].fill(4);
+            assert!(r.take(1, 4, to, PLACE + 1).is_none());
+            r.gone(1);
+            r.finish(1, true);
+            assert_eq!(out, [4, 4, 4, 4, 2, 2, 0, 0]);
+            assert_eq!((r.back.load(Relaxed), r.places().free.len()), (2, PLACES));
+        }
+    }
+
+    #[test]
+    fn collisions_cannot_hide_a_live_object_or_list() {
+        let mut card = vec![8u8; PLACE * PLACES];
+        let r = Rings::over(None, card.as_mut_ptr() as usize, true, true);
+        let other = (2..1024).find(|&i| bit(i) == bit(1)).unwrap();
+        let mut out = [0u8; 3];
+        let to = out.as_mut_ptr() as usize;
+        r.take(1, 1, to, 1).unwrap();
+        r.take(other, other, to + 1, 1).unwrap();
+        r.take(other, 3, to + 2, 1).unwrap();
+        r.finish(1, true);
+        r.gone(other);
+        r.finish(other, true);
+        assert_eq!(out, [8, 0, 8]);
+        let pending = r.pending.as_ref().unwrap();
+        assert_eq!((pending.objects.load(Acquire), pending.lists.load(Acquire)), (0, 0));
+        // A full pool can still accept a later copy to the same destination in the same list.
+        for list in 0..PLACES {
+            assert!(r.take(list, 7, to, 1).is_some());
+        }
+        assert!(r.take(0, 8, to, 1).is_some());
+        (0..PLACES).for_each(|list| r.finish(list, false));
+        assert_eq!((r.places().free.len(), r.left_out.load(Relaxed)), (PLACES, 0));
+    }
+
+    #[test]
+    fn eight_recorders_cancel_and_land_disjoint_lists_concurrently() {
+        for filter in [false, true] {
+            let mut card = vec![0u8; PLACE * PLACES];
+            let r = Rings::over(None, card.as_mut_ptr() as usize, filter, true);
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for thread in 0..8 {
+                    let (r, start) = (&r, &start);
+                    scope.spawn(move || {
+                        let mut out = [0u8; 64];
+                        let object = (thread + 1) << 8;
+                        start.wait();
+                        for i in 0..256 {
+                            let list = 8 * i + thread;
+                            let slot = r.take(list, object, out.as_mut_ptr() as usize, out.len()).unwrap();
+                            let value = (i % 251 + 1) as u8;
+                            // SAFETY: the list exclusively owns this slot until finish. Each recorder has its own output.
+                            unsafe { std::ptr::write_bytes((r.seen + slot) as *mut u8, value, out.len()) };
+                            if i % 4 == 1 {
+                                r.gone(object);
+                            }
+                            r.finish(list, i % 4 != 2);
+                            assert_eq!(out, [if matches!(i % 4, 1 | 2) { 0 } else { value }; 64]);
+                            out.fill(0);
+                        }
+                    });
+                }
+            });
+            assert_eq!((r.back.load(Relaxed), r.left_out.load(Relaxed)), (1024, 0));
+            let p = r.places();
+            assert!(p.going.is_empty());
+            assert_eq!(p.free.iter().copied().collect::<std::collections::BTreeSet<_>>(), (0..PLACES).collect());
+        }
+    }
+
+    #[test]
+    fn release_racing_completion_is_a_barrier_to_further_writes() {
+        for filter in [false, true] {
+            let card = vec![7u8; PLACE * PLACES];
+            let r = Rings::over(None, card.as_ptr() as usize, filter, true);
+            let sync = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for list in 0..256 {
+                        sync.wait();
+                        r.finish(list, true);
+                        sync.wait();
+                    }
+                });
+                let mut out = vec![0u8; PLACE];
+                for list in 0..256 {
+                    assert!(r.take(list, 1, out.as_mut_ptr() as usize, PLACE).is_some());
+                    sync.wait();
+                    r.gone(1);
+                    // As soon as gone returns, the engine may overwrite or free the entire allocation.
+                    out.fill(3);
+                    sync.wait();
+                    assert!(out.iter().all(|&b| b == 3));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn mapped_readback_is_delivered_after_the_gpu_copy() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let r = Rings::new(&gpu.device).unwrap();
+        let mut out = [0u8; 64];
+        let to = out.as_mut_ptr() as usize;
+        let first = r.take(7, 1, to, 64).unwrap();
+        let last = r.take(7, 1, to, 64).unwrap();
+        assert_eq!(first == last, r.reuse);
+        let buffer = r.buffer.as_ref().unwrap();
+        gpu.write_buffer(buffer, first as u64, &[1; 64]);
+        gpu.write_buffer(buffer, last as u64, &[2; 64]);
+        assert_eq!(out, [0; 64]);
+        r.finish(7, true);
+        assert_eq!(out, [2; 64]);
+        assert_eq!(r.back.load(Relaxed), 1);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

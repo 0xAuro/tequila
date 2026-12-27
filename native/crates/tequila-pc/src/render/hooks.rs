@@ -35,6 +35,44 @@ use super::turns::{Card, Turns};
 use super::views::TITLE;
 use crate::title::get;
 
+pub(super) fn opt2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_HOOKS_OPT2"))
+}
+
+// Assign a worker once. Collisions after wrap are safe, and reporting doesn't
+// depend on workers flushing thread-local counters at frame boundaries.
+#[derive(Default)]
+#[repr(align(64))]
+struct Shard(AtomicU64);
+
+#[derive(Default)]
+pub(super) struct Ready([Shard; 32]);
+
+impl Ready {
+    #[inline]
+    fn written(&self) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! { static WORKER: usize = NEXT.fetch_add(1, Relaxed); }
+        WORKER.with(|&i| self.0[i % self.0.len()].0.fetch_add(1, Relaxed));
+    }
+
+    pub(super) fn total(&self) -> u64 {
+        self.0.iter().map(|s| s.0.load(Relaxed)).sum()
+    }
+}
+
+#[test]
+fn reporting_includes_workers_that_have_exited() {
+    let counts = Ready::default();
+    std::thread::scope(|s| {
+        for _ in 0..40 {
+            s.spawn(|| (0..100).for_each(|_| counts.written()));
+        }
+    });
+    assert_eq!(counts.total(), 4000);
+}
+
 /// What we keep for a context of the engine's, for good.
 struct Context {
     ctx: usize,
@@ -74,7 +112,6 @@ struct State {
     lists: Arc<Submission>,
     screen: Arc<Screen>,
     device: &'static Device,
-    buffers: Buffers,
     pool: Pool,
     left: Left,
     given_back: GivenBack,
@@ -93,6 +130,30 @@ static STATE: OnceLock<State> = OnceLock::new();
 /// Where the engine's program is mapped, once its functions are ours.
 pub(super) fn base() -> Option<usize> {
     STATE.get().map(|s| s.base)
+}
+
+// Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
+pub(super) fn pt_renderer() -> Option<&'static Renderer> {
+    STATE.get().map(|s| s.r.as_ref())
+}
+
+pub(super) fn pt_heap() -> Option<usize> {
+    let s = STATE.get()?;
+    // SAFETY: the persistent heap base is a title global installed with the renderer.
+    let base = unsafe { get::<usize>(s.base + place::VIEWS) };
+    (base != 0).then_some(base)
+}
+
+pub(super) fn pt_slot(handle: u64) -> Option<u32> {
+    let base = pt_heap()?;
+    let offset = (handle as usize).checked_sub(base)?;
+    (base != 0 && offset % 32 == 0 && offset / 32 < TITLE as usize).then_some((offset / 32) as u32)
+}
+
+pub(super) fn pt_structure(handle: u64) -> Option<u64> {
+    pt_slot(handle)?;
+    // SAFETY: a live record in this frame's persistent heap, on the recording thread.
+    super::records::structure_of(&unsafe { get(handle as usize) })
 }
 
 pub(super) fn pipelines_waiting() -> u64 {
@@ -201,7 +262,7 @@ pub(super) fn recording(token: usize, f: impl FnOnce(&mut Recorder)) {
 
 /// The card's work on a buffer that the engine's processor reads later is recorded, all of it ([`super::rings`]).
 pub(super) fn ring_written(ctx: usize, object: usize) {
-    if let Some((address, len)) = STATE.get().and_then(|s| s.buffers.on_card(object)) {
+    if let Some((address, len)) = STATE.get().and_then(|s| s.r.buffers.on_card(object)) {
         // SAFETY: a call of the engine's: its context, which this thread has.
         with(ctx, false, "ring_written", |r| unsafe { r.bytes_back(object, address, len) });
     }
@@ -325,6 +386,8 @@ enum Goes {
     Behind,
     /// The engine goes on with another list for the same segment, and nothing else comes between the two.
     Splits,
+    /// A graphics queue wait consumes a word but does not publish any of this queue's work.
+    Waits,
     /// The segment ends.
     Ends,
 }
@@ -351,7 +414,7 @@ static PASSED: [Passed; 11] = {
         p("a list's split", 0, false, Splits),
         p("a write behind the work", G, false, Behind),
         p("a word's write behind the work", G, false, Behind),
-        p("a wait", G, false, Behind),
+        p("a wait", G, false, Waits),
         p("an async segment's end", C, true, Ends),
         p("an async context's end", C, true, Ends),
         p("an async write behind the work", C, true, Behind),
@@ -359,6 +422,15 @@ static PASSED: [Passed; 11] = {
         p("an async wait", C, true, Behind),
     ]
 };
+
+#[test]
+fn only_the_graphics_wait_can_continue_a_list() {
+    assert!(PASSED[5].goes == Goes::Waits && !PASSED[5].compute);
+    assert_eq!(PASSED.iter().filter(|p| p.goes == Goes::Waits).count(), 1);
+    for i in [3, 4, 8, 9, 10] {
+        assert!(PASSED[i].goes == Goes::Behind);
+    }
+}
 
 /// Our list ends in front of what the engine puts into its own. (`second` and `third`: what the engine's function gets besides, if it does.)
 extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
@@ -368,7 +440,11 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
     }
     with(first.wrapping_sub(p.back), p.compute, p.name, |r| {
         r.says_end(p.name);
-        if p.goes == Goes::Splits { r.split() } else { r.end() }
+        match p.goes {
+            Goes::Splits => r.split(),
+            Goes::Waits if opt2() => r.before_wait(),
+            _ => r.end(),
+        }
         // SAFETY: a call of the engine's with a context this thread has.
         unsafe { r.barriers() };
         if p.goes == Goes::Ends {
@@ -625,7 +701,11 @@ extern "system" fn table_constants(records: usize, entry: u32, object: usize) ->
 impl State {
     /// Bits 16 to 25 of what a layout says of an entry are its place among the table's records.
     fn entry(&self, records: usize, entry: u32) {
-        self.r.counts.ready_written.fetch_add(1, Relaxed);
+        if opt2() {
+            self.r.ready_written.written();
+        } else {
+            self.r.counts.ready_written.fetch_add(1, Relaxed);
+        }
         let record = records + 32 * (entry as usize >> 16 & 0x3ff);
         if let Some(slot) = self.place(record) {
             // SAFETY: a record of the engine's persistent heap it has just written.
@@ -844,19 +924,19 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     let result = original!(O_CREATE, fn(usize, *const Init) -> u64, object, init);
     if result & 0xff != 0 {
         // SAFETY: the buffer the engine has just made.
-        listening("a buffer's creation", |s| unsafe { s.buffers.created(object) });
+        listening("a buffer's creation", |s| unsafe { s.r.buffers.created(object) });
     }
     result
 }
 
 extern "system" fn unlocked(lock: usize) -> u64 {
     // SAFETY: the engine's lock, still open.
-    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock) });
+    listening("an unlock", |s| unsafe { s.r.buffers.unlocked(lock) });
     original!(O_UNLOCK, fn(usize) -> u64, lock)
 }
 
 extern "system" fn released(object: usize) -> u64 {
-    listening("a buffer's end", |s| s.buffers.released(object));
+    listening("a buffer's end", |s| s.r.buffers.released(object));
     original!(O_RELEASE, fn(usize) -> u64, object)
 }
 
@@ -869,7 +949,7 @@ extern "system" fn view_given_back(record: u64) -> u64 {
 
 /// Streamed memory goes back to the pager.
 pub(super) fn streamed_out(address: usize, bytes: usize) {
-    listening("streamed memory's end", |s| s.buffers.streamed_out(address as u64, bytes as u64));
+    listening("streamed memory's end", |s| s.r.buffers.streamed_out(address as u64, bytes as u64));
 }
 
 /// The engine fills the vertices of a mesh it changes (a car's dents, say) in three functions, and without a lock. The mesh keeps its copy of now at
@@ -884,7 +964,7 @@ fn vertices(as_it_was: &AtomicUsize, mesh: usize, b: u64, c: u64, d: u64) -> u64
             let copy = get::<usize>(mesh + 32);
             let buffer = if copy == 0 { 0 } else { get::<usize>(copy + 32) };
             if buffer != 0 {
-                s.buffers.filled(buffer);
+                s.r.buffers.filled(buffer);
             }
         }
     });
@@ -950,7 +1030,7 @@ extern "system" fn frame_ends() -> u64 {
         with(ctx, false, "the frame's end", |r| unsafe {
             r.rows_in_place();
             if super::listing::on() {
-                super::listing::lay("-buffers.txt".into(), s.buffers.all().into_bytes());
+                super::listing::lay("-buffers.txt".into(), s.r.buffers.all().into_bytes());
                 if labels::on() {
                     super::listing::lay("-labels.txt".into(), labels::text(s.base).into_bytes());
                 }
@@ -958,6 +1038,9 @@ extern "system" fn frame_ends() -> u64 {
             s.sheets.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
+        if super::pt::retiring() {
+            super::pt::frame(&s.r);
+        }
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         s.r.views.settle();
         // SAFETY: the engine's image, with its pool, and records it gave back.
@@ -1007,7 +1090,7 @@ impl State {
     fn say(&self) {
         let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
         let r = &self.r;
-        for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), r.rays.line(), self.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()] {
+        for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), r.rays.line(), r.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()] {
             tracing::info!("PC renderer: {line}");
         }
         // SAFETY: the engine's image.
@@ -1192,6 +1275,12 @@ pub(super) fn places() -> Vec<(usize, &'static [u8], bool)> {
     all
 }
 
+/// Share the same buffer book between engine hooks and GPU command recorders.
+pub(super) fn buffers(space: Arc<super::space::Space>) -> Buffers {
+    let moved = |address, len| listening("a buffer's views", |s| s.r.views.moved(address, len));
+    Buffers::new(space, Box::new(|record| listening("constants' record", |s| s.view(record, 0))), Box::new(moved))
+}
+
 /// Puts everything in place. On an error the engine is not fit to run: it must not be started.
 ///
 /// # Safety
@@ -1205,9 +1294,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
     }) {
         return Err(format!("the engine's function for {} at {:#x} does not begin as it should (another change of it?)", h.name, h.rva));
     }
-    let moved = |address, len| listening("a buffer's views", |s| s.r.views.moved(address, len));
-    let buffers = Buffers::new(r.space.clone(), Box::new(|record| listening("constants' record", |s| s.view(record, 0))), Box::new(moved));
-    let state = State { base, r, lists, screen, device, buffers, pool: Pool::default(), left: Left::new(base), given_back: GivenBack::new(base + rva::VIEW_POOL), stock: Stock::new(base), turns: Turns::new(base), contexts: RwLock::default(), frame_end: FrameEnd::new(), unsaid: Mutex::default(), sheets: Mutex::default(), panics: AtomicU64::new(0) };
+    let state = State { base, r, lists, screen, device, pool: Pool::default(), left: Left::new(base), given_back: GivenBack::new(base + rva::VIEW_POOL), stock: Stock::new(base), turns: Turns::new(base), contexts: RwLock::default(), frame_end: FrameEnd::new(), unsaid: Mutex::default(), sheets: Mutex::default(), panics: AtomicU64::new(0) };
     if STATE.set(state).is_err() {
         return Err("the PC renderer is installed already".into());
     }

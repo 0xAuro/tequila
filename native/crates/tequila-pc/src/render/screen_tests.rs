@@ -159,10 +159,9 @@ fn a_window_gets_its_own_queue_and_loses_it() {
 }
 
 fn shown_by(apart: fn() -> bool) {
-    // Both queue modes use the same panel callback. Keep its frame sequence intact
-    // from the reset of ASKED through the last per-flight panel readback.
-    static PANEL_RUN: Mutex<()> = Mutex::new(());
-    let _run = lock(&PANEL_RUN);
+    // Both queue variants reset and advance the same panel sequence. Own it for the whole capture.
+    static CAPTURE: Mutex<()> = Mutex::new(());
+    let _capture = lock(&CAPTURE);
     let Some(gpu) = Gpu::get() else { return };
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());
     let every = Every::default();
@@ -1101,16 +1100,25 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     generate::ask_generator(Some(1));
     generate::ask(each);
     assert_eq!(generate::wanted(), Ok(each));
-    // (With new buffers one is alone; behind a menu two more are.)
-    right(shows(Round { what: "with a menu in between", frames: 50, empty: 20..30, ..one.clone() }), 13, 2);
-    right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), 1, 2);
-    right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), 1, 2);
-    right(shows(Round { what: "behind another for a while", frames: 50, away: 10..20, ..one.clone() }), 1, 14);
+    // The one-time startup settle is longer than the first round. Measure the per-resume delay separately.
+    while !streamline::settled(true) {
+        std::thread::sleep(EVERY);
+    }
+    let safe = streamline::safe_resume();
+    let new = if safe { 3 } else { 1 };
+    // The four-frame pause at the end of each round also crosses the hitch threshold.
+    let pause = if safe { 3 } else { 0 };
+    let menu = if safe { 3 } else { 2 };
+    right(shows(Round { what: "with a menu in between", frames: 50, empty: 20..30, ..one.clone() }), new + 10 + menu, 2);
+    right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), new, 2);
+    right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), new, 2);
+    // Focus recovery counts the first good frame as Anew, separately from the two remaining waits.
+    right(shows(Round { what: "behind another for a while", frames: 50, away: 10..20, ..one.clone() }), new + if safe { 12 } else { 0 }, 14);
     warp::ask(true);
     TO_THE_RIGHT.store(1, Relaxed);
-    right(shows(Round { what: "with Frame Warp", turned: true, ..one.clone() }), 0, 2);
+    right(shows(Round { what: "with Frame Warp", turned: true, ..one.clone() }), pause, 2);
     // (There it stands aside.)
-    right(shows(Round { what: "with both", wide: true, ..one.clone() }), 1, 2);
+    right(shows(Round { what: "with both", wide: true, ..one.clone() }), new, 2);
     TO_THE_RIGHT.store(0, Relaxed);
     warp::ask(false);
     // Off for longer than anything of them is kept, and on again.
@@ -1118,7 +1126,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let off = shows(Round { what: "off", frames: 40, ..one.clone() });
     assert!(off.told.is_none_or(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
     generate::ask(each);
-    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { 0 } else { 1 }, 2);
+    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { pause } else { new }, 2);
     let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if named("LARP_FSR_PATH") {
         fsr::install(&gpu.device);
@@ -1137,7 +1145,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     generate::ask_generator(Some(1));
     let last = shows(Round { what: "after the others", ..one.clone() });
     let alone = last.told.map_or(0, |[_, _, alone, _]| alone);
-    assert!(alone <= if changed { 3 } else { 0 }, "{last:?}");
+    assert!((pause..=if changed { 1 + menu } else { pause }).contains(&alone), "{last:?}");
     right(last, alone, 2);
     generate::ask(0);
     shows(Round { what: "the end", frames: FRAMES, ..one });

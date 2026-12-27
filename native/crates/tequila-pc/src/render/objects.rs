@@ -5,7 +5,7 @@
 //! and is closed, waits for a word and writes one; a queue is given lists, signals a fence and shows a picture; a fence says where its word
 //! is. Those are here. A call of any other is said once in the log, with its place in the table and who made it.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
 
 use super::engine;
@@ -118,12 +118,26 @@ pub(super) extern "system" fn kept(this: &Head) -> u32 {
     this.references.fetch_add(1, Relaxed) + 1
 }
 
+/// Alone in its line: the recording threads read it for each draw.
+#[repr(align(64))]
+struct Alone(AtomicU64);
+
+static FREED: Alone = Alone(AtomicU64::new(0));
+
+/// How many of the engine's objects were freed so far. While that stays the same, whatever was found at the address of one that is alive is
+/// still so: the count goes up before the memory can be anything else.
+#[inline]
+pub(super) fn freed() -> u64 {
+    FREED.0.load(Acquire)
+}
+
 /// (`T` is what begins with this head: the last one to let go of it frees it.)
 extern "system" fn let_go<T>(this: *const Head) -> u32 {
     // SAFETY: one of ours, made by [`given`] as a `T`.
     unsafe {
         let left = (*this).references.fetch_sub(1, AcqRel) - 1;
         if left == 0 {
+            FREED.0.fetch_add(1, Release);
             drop(Box::from_raw(this.cast_mut().cast::<T>()));
         }
         left

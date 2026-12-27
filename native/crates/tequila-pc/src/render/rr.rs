@@ -17,23 +17,127 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::dlss::{GONE, held};
+use super::dlss::held;
 use super::dlss_inputs::{self, Masks};
 use super::engine::Pipe;
 use super::layouts::Bound;
-use super::passes::{Is, Pass, plain, texture, turn};
-use super::recorder::{Recorder, Renderer};
+use super::passes::{Batch, Is, Pass, plain, texture, turn_batch};
+use super::recorder::{Lists, Recorder, Renderer};
 use super::records::Says;
 use super::textures::Tex;
 use crate::title::get;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 static THERE: AtomicBool = AtomicBool::new(false);
-static GIVEN_UP: AtomicBool = AtomicBool::new(false);
+static BACKOFF: Backoff = Backoff::new(30);
+
+pub(super) fn recover() -> bool {
+    static RECOVER: OnceLock<bool> = OnceLock::new();
+    *RECOVER.get_or_init(|| dlss_inputs::says("LARP_PC_RAW_RECOVER"))
+}
+
+pub(super) fn now_ms() -> u64 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// RR and raw reflections retry independently. Draws only read the deadline, and only
+/// consult the clock during a pause. The streak is shared by concurrent recorders.
+pub(super) struct Backoff {
+    limit: u32,
+    until: AtomicU64,
+    streak: Mutex<Streak>,
+}
+
+#[derive(Default)]
+struct Streak {
+    failed: u32,
+    level: usize,
+}
+
+impl Backoff {
+    pub(super) const fn new(limit: u32) -> Self {
+        Self { limit, until: AtomicU64::new(0), streak: Mutex::new(Streak { failed: 0, level: 0 }) }
+    }
+
+    /// Only the rollback switch retains the old permanent refusal.
+    pub(super) fn permanent(&self) -> bool {
+        self.until.load(Relaxed) == u64::MAX
+    }
+
+    #[inline]
+    pub(super) fn waiting(&self, clock: impl FnOnce() -> u64) -> bool {
+        let until = self.until.load(Acquire);
+        if until == 0 || until == u64::MAX {
+            return until != 0;
+        }
+        let now = clock();
+        if now < until {
+            return true;
+        }
+        // A concurrent toggle or a new pause takes precedence over the expired one.
+        self.until.compare_exchange(until, 0, AcqRel, Acquire).is_err_and(|other| now < other)
+    }
+
+    /// Seconds until the next attempt if this failure started a pause. Ignore late
+    /// failures from lists already being recorded during the pause.
+    pub(super) fn fail(&self, now: u64, recover: bool) -> Option<u64> {
+        const SECONDS: [u64; 3] = [10, 30, 60];
+        let mut streak = self.streak.lock().unwrap_or_else(|e| e.into_inner());
+        if self.until.load(Relaxed) != 0 {
+            return None;
+        }
+        streak.failed += 1;
+        if streak.failed < self.limit {
+            return None;
+        }
+        streak.failed = 0;
+        let seconds = SECONDS[streak.level];
+        streak.level = (streak.level + 1).min(SECONDS.len() - 1);
+        self.until.store(if recover { now + seconds * 1000 } else { u64::MAX }, Release);
+        Some(seconds)
+    }
+
+    /// Resuming the opaque passes starts a fresh count. Only success resets the delay.
+    pub(super) fn restart_count(&self) {
+        self.streak.lock().unwrap_or_else(|e| e.into_inner()).failed = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn failed(&self) -> u32 {
+        self.streak.lock().unwrap().failed
+    }
+
+    /// A successful picture or an explicit change of setting. Whether we recovered.
+    pub(super) fn reset(&self) -> bool {
+        let mut streak = self.streak.lock().unwrap_or_else(|e| e.into_inner());
+        if self.permanent() {
+            return false;
+        }
+        let retried = streak.level != 0;
+        *streak = Streak::default();
+        self.until.store(0, Release);
+        retried
+    }
+}
+
+#[inline]
+pub(super) fn backing_off() -> bool {
+    BACKOFF.waiting(now_ms)
+}
 
 /// The player wants it, or not any more.
 pub(crate) fn ask(on: bool) {
     ASKED.store(on, Relaxed);
+    if recover() {
+        BACKOFF.reset();
+        if on {
+            super::raw::reset_backoff();
+        }
+    }
+    if !on {
+        held(&PRESSURE).short_since = None;
+    }
 }
 
 static MODEL: AtomicU32 = AtomicU32::new(0);
@@ -62,22 +166,39 @@ pub(super) fn asked() -> bool {
     ASKED.load(Relaxed)
 }
 
+/// Whether to prepare it at startup. A temporary budget pause is reversible.
+pub(super) fn enabled() -> bool {
+    asked() && THERE.load(Relaxed) && !BACKOFF.permanent()
+}
+
+#[inline]
+pub(super) fn no_room_active() -> bool {
+    NO_ROOM.load(Relaxed)
+}
+
 /// Whether it is to make the pictures.
 #[inline]
 pub(super) fn on() -> bool {
-    ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed) && !NO_ROOM.load(Relaxed)
+    enabled() && !no_room_active() && !backing_off()
 }
 
 /// The card has too little memory for it just now.
 static NO_ROOM: AtomicBool = AtomicBool::new(false);
 /// On a card with less than this what it needs does not fit beside generated pictures, nor while memory is short. (One of 10 GB has some 9.3 GiB for us.)
 const NEEDS_CARD: u64 = 19 << 29;
-/// So long after that was so last it stays away: it is not to come and go.
+/// Keep the long hold after exhaustion or Frame Generation. The card's early warning
+/// (less than 768 MiB free) gets a grace period and a shorter hold of its own.
 const STAYS_AWAY_MS: u64 = 15_000;
+const GRACE_MS: u64 = 250;
+const RECOVER_MS: u64 = 2_000;
+
+fn forced(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
 
 pub(super) fn force_enabled() -> bool {
     static FORCED: OnceLock<bool> = OnceLock::new();
-    *FORCED.get_or_init(|| std::env::var("LARP_RR_FORCE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")))
+    *FORCED.get_or_init(|| std::env::var("LARP_RR_FORCE").is_ok_and(|v| forced(&v)))
 }
 
 // Ememas07/tequila (GPL-3.0-or-later). A one-shot raw title patch must not outlive its denoiser.
@@ -85,38 +206,71 @@ pub(super) fn enough_card_for_raw(room: u64, force: bool) -> bool {
     force || room == 0 || room >= NEEDS_CARD
 }
 
-/// Whether there is no room for it: `was` and `last` (when that was so last, in milliseconds) from the look before.
-fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u64) -> (bool, u64) {
-    if room != 0 && room < NEEDS_CARD && (generates || short) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
+/// The hard safety hold and the time it was last necessary, in milliseconds.
+fn no_room(room: u64, generates: bool, exhausted: bool, was: bool, now: u64, last: u64) -> (bool, u64) {
+    if room != 0 && room < NEEDS_CARD && (generates || exhausted) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
+}
+
+#[derive(Default)]
+struct Pressure {
+    hard: Option<u64>,
+    short_since: Option<u64>,
+    soft_until: u64,
+}
+
+static PRESSURE: Mutex<Pressure> = Mutex::new(Pressure { hard: None, short_since: None, soft_until: 0 });
+
+impl Pressure {
+    fn update(&mut self, room: u64, generates: bool, short: bool, now: u64, memory: impl FnOnce() -> Option<[u64; 2]>) -> bool {
+        if room == 0 {
+            // A failed query establishes neither sustained pressure nor recovery.
+            self.short_since = None;
+            return self.hard.is_some() || self.soft_until != 0;
+        }
+        let warning = room < NEEDS_CARD && short;
+        // card::look gives us the budget alone. Only re-query usage on a small
+        // card's warning, when it matters whether the budget is already spent.
+        let exhausted = warning && !generates && memory().is_some_and(|[used, budget]| budget != 0 && used >= budget);
+        let (hard, last) = no_room(room, generates, exhausted, self.hard.is_some(), now, self.hard.unwrap_or_default());
+        self.hard = hard.then_some(last);
+        if warning {
+            if now.saturating_sub(*self.short_since.get_or_insert(now)) >= GRACE_MS || self.soft_until != 0 {
+                self.soft_until = now.saturating_add(RECOVER_MS);
+            }
+        } else {
+            self.short_since = None;
+            if now >= self.soft_until {
+                self.soft_until = 0;
+            }
+        }
+        hard || self.soft_until != 0
+    }
 }
 
 /// A frame ended, and so much of the card's memory is ours to use. On a small card Super Resolution and the engine's own filters take its place while
 /// pictures are generated or memory is short. (`LARP_RR_FORCE=1`: never.) From Tequila's `rr.rs` (GPL-3.0-or-later).
 pub(super) fn has_room(room: u64, short: bool) {
-    static BEGAN: OnceLock<Instant> = OnceLock::new();
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    if !ASKED.load(Relaxed) || !THERE.load(Relaxed) || room == 0 {
+    // card::look calls us once per engine frame, including after a switch away from DLSS.
+    // Poll even when RR is disabled, forced, unavailable or the budget query failed.
+    poll(short);
+    if !enabled() {
         return;
     }
     if force_enabled() {
         return;
     }
-    let now = BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    let was = NO_ROOM.load(Relaxed);
-    if room >= NEEDS_CARD && !was {
-        return;
-    }
-    let generates = super::generate::wanted().is_ok_and(|n| n > 0);
-    let (is, last) = no_room(room, generates, short, was, now, LAST.load(Relaxed));
-    LAST.store(last, Relaxed);
-    NO_ROOM.store(is, Relaxed);
+    let generates = room != 0 && room < NEEDS_CARD && super::generate::wanted().is_ok_and(|n| n > 0);
+    let mut pressure = held(&PRESSURE);
+    let is = pressure.update(room, generates, short, now_ms(), super::card::memory_used);
+    let was = NO_ROOM.swap(is, Relaxed);
+    drop(pressure);
     match (was, is) {
         (false, true) => tracing::info!(
             "Ray Reconstruction: {} MiB of the card's memory are less than it needs while {}: Super Resolution takes its place (LARP_RR_FORCE=1: it does not)",
             room >> 20,
             if generates { "pictures are generated" } else { "memory is short" }
         ),
-        (true, false) => tracing::info!("Ray Reconstruction: there has been room for it for {} s: it is back", STAYS_AWAY_MS / 1000),
+        (true, false) => tracing::info!("Ray Reconstruction: there is room for it again"),
         _ => {}
     }
 }
@@ -348,7 +502,9 @@ pub(super) struct Found {
     pub(super) view: Option<View>,
     surfaces: [Arc<Tex>; 3],
     /// How far mirrored light went: ours, at home.
-    mirrored: Option<(ID3D12Resource, DXGI_FORMAT, [u32; 2])>,
+    mirrored: Option<(Arc<ID3D12Resource>, DXGI_FORMAT, [u32; 2])>,
+    /// Both the conversion and a possible second, overlapping list borrow these.
+    guides: OnceLock<Arc<Made5>>,
     pub(super) depth: Arc<Tex>,
 }
 
@@ -394,7 +550,12 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, Missing> {
     if w.vectors_at_output || size(w.vectors).iter().zip(w.render).any(|(s, r)| *s < r) {
         return Err("what the engine says of movement is of another size".into());
     }
-    let surfaces = told.surfaces.iter().find(|s| s.depth == w.depth.id).ok_or("the engine's surfaces are not found")?;
+    let surfaces = told.surfaces.iter().find(|s| s.depth == w.depth.id).ok_or_else(|| {
+        // A menu can switch depth targets as well as stop drawing surfaces.
+        // A different depth still being drawn is not evidence of a menu.
+        let since = told.surfaces.iter().map(|s| now.abs_diff(s.frame)).min().filter(|&age| age > FRESH);
+        Missing { why: "the engine's surfaces are not found".into(), since }
+    })?;
     if surfaces.size != w.render {
         return Err(format!("the engine's surfaces are {:?}, the picture is {:?}", surfaces.size, w.render).into());
     }
@@ -408,7 +569,7 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, Missing> {
     if view.is_none() {
         without("the engine's camera is not found: it goes on with the surfaces");
     }
-    Ok(Found { view, surfaces: textures, mirrored: super::rr_hit::kept(w.depth.id, now), depth: w.depth.clone() })
+    Ok(Found { view, surfaces: textures, mirrored: super::rr_hit::kept(w.depth.id, now), guides: OnceLock::new(), depth: w.depth.clone() })
 }
 
 /// The last frame in which the engine drew surfaces.
@@ -417,7 +578,6 @@ pub(super) fn surfaces_drawn() -> Option<u64> {
 }
 
 static USED: AtomicU64 = AtomicU64::new(0);
-static FAILED: AtomicU32 = AtomicU32::new(0);
 
 /// What there is for a picture. Not enough: the log says why.
 pub(super) fn find(r: &Renderer, wanted: &Wanted) -> Result<Found, Missing> {
@@ -435,17 +595,23 @@ fn without(why: &str) {
 
 /// It made a picture.
 pub(super) fn made() {
-    FAILED.store(0, Relaxed);
+    if BACKOFF.reset() {
+        tracing::info!("Ray Reconstruction: active again");
+    }
     if USED.fetch_add(1, Relaxed) == 0 {
         tracing::info!("Ray Reconstruction: makes the pictures now");
     }
 }
 
-/// It refused one. After thirty in a row it is not asked any more.
+/// Thirty consecutive refusals give the library time to recover.
 pub(super) fn refused(why: &str) {
     without(why);
-    if FAILED.fetch_add(1, Relaxed) + 1 >= 30 && !GIVEN_UP.swap(true, Relaxed) {
-        tracing::warn!("Ray Reconstruction: given up until the game ends");
+    if let Some(seconds) = BACKOFF.fail(now_ms(), recover()) {
+        if recover() {
+            tracing::warn!("Ray Reconstruction: temporarily stepped aside after repeated failures; retrying in {seconds}s");
+        } else {
+            tracing::warn!("Ray Reconstruction: given up until the game ends");
+        }
     }
 }
 
@@ -461,16 +627,16 @@ const FORMATS: [DXGI_FORMAT; 5] =
 type Made5 = [ID3D12Resource; 5];
 
 /// What Ray Reconstruction is given beside the picture. All of them are at home.
-pub(super) struct Guides {
+pub(super) struct Guides<'a> {
     /// The first four of [`FORMATS`].
-    pub(super) surfaces: [ID3D12Resource; 4],
-    pub(super) mask: Option<ID3D12Resource>,
+    pub(super) surfaces: [&'a ID3D12Resource; 4],
+    pub(super) mask: Option<&'a ID3D12Resource>,
 }
 
-impl Guides {
+impl Guides<'_> {
     /// The first four as programs see them.
     pub(super) fn seen(&self) -> [super::passes::Seen<'_>; 4] {
-        [0, 1, 2, 3].map(|i| (&self.surfaces[i], FORMATS[i]))
+        [0, 1, 2, 3].map(|i| (self.surfaces[i], FORMATS[i]))
     }
 }
 
@@ -483,44 +649,115 @@ pub(super) struct Beside<'a> {
     pub(super) inverted: bool,
 }
 
-#[derive(Default)]
-struct Made {
-    pass: Option<Pass>,
-    guides: Option<([u32; 2], Made5)>,
-    /// Those that lists on their way may still use.
-    left: Vec<(Instant, Made5)>,
+const WARM: u32 = 300;
+
+/// The current generation is the only one recorders can acquire. A lease spans the
+/// entire recording, including any gap *before* opening a list. Once detached,
+/// a generation gets its cutoff only when no recorder can still open another list.
+pub(super) struct Cache<K, T> {
+    pub(super) current: Option<(K, Arc<T>)>,
+    idle: u32,
+    left: Vec<(Option<Instant>, Arc<T>)>,
 }
 
-// SAFETY: D3D12's objects are free-threaded.
-unsafe impl Send for Made {}
-
-static MADE: Mutex<Option<Made>> = Mutex::new(None);
-
-/// Nobody makes guides any more: their memory goes back.
-pub(super) fn forget_guides() {
-    if let Some(all) = held(&MADE).as_mut() {
-        all.left.retain(|(since, _)| since.elapsed() < GONE);
-        all.left.extend(all.guides.take().map(|g| (Instant::now(), g.1)));
+impl<K, T> Cache<K, T> {
+    pub(super) const fn new() -> Self {
+        Self { current: None, idle: 0, left: Vec::new() }
     }
+
+    pub(super) fn acquire(&mut self, fits: impl FnOnce(&K) -> bool) -> Option<Arc<T>> {
+        let (_, resource) = self.current.as_ref().filter(|(key, _)| fits(key))?;
+        self.idle = 0;
+        Some(resource.clone())
+    }
+
+    fn detach(&mut self) {
+        if let Some((_, resource)) = self.current.take() {
+            self.left.push((None, resource));
+        }
+    }
+
+    pub(super) fn install(&mut self, key: K, resource: T) -> Arc<T> {
+        self.detach();
+        let resource = Arc::new(resource);
+        self.current = Some((key, resource.clone()));
+        self.idle = 0;
+        resource
+    }
+
+    /// Return the completed generations to the caller to drop *after* unlocking.
+    /// Resizes always need the same GPU safety, even with idle retirement disabled.
+    pub(super) fn poll(&mut self, retire: bool, pressure: bool, through: impl Fn(Instant) -> bool) -> Vec<Arc<T>> {
+        if retire && self.current.is_some() {
+            self.idle = self.idle.saturating_add(1);
+            if pressure || self.idle >= WARM {
+                self.detach();
+            }
+        }
+        self.left.extract_if(.., |(cutoff, resource)| {
+            if cutoff.is_none() && Arc::get_mut(resource).is_some() {
+                *cutoff = Some(Instant::now());
+            }
+            cutoff.is_some_and(&through)
+        }).map(|(_, resource)| resource).collect()
+    }
+}
+
+static PASS: Mutex<Option<Pass>> = Mutex::new(None);
+static GUIDES: Mutex<Cache<[u32; 2], Made5>> = Mutex::new(Cache::new());
+// The renderer and its Submission are installed once for the life of the process.
+static LISTS: OnceLock<Arc<dyn Lists>> = OnceLock::new();
+
+pub(super) fn watch(renderer: &Renderer) {
+    LISTS.get_or_init(|| renderer.lists.clone());
+}
+
+/// Postpone aging out scratch if a list as old as the grace period is still in flight.
+fn prune_due(frame: u64, trim: bool, through: impl FnOnce(Instant) -> bool) -> bool {
+    trim && frame.is_multiple_of(60) && Instant::now().checked_sub(super::dlss::GONE).is_some_and(through)
+}
+
+fn poll(short: bool) {
+    static RETIRE: OnceLock<bool> = OnceLock::new();
+    // This also runs before DLSS has installed LISTS and after switching away.
+    if prune_due(super::frames::now(), dlss_inputs::vram_trim(), |at| LISTS.get().is_none_or(|lists| lists.through(at))) {
+        super::overlap::prune();
+        super::raw::prune();
+        dlss_inputs::prune();
+    }
+    let Some(lists) = LISTS.get() else { return };
+    let retire = *RETIRE.get_or_init(|| dlss_inputs::says("LARP_PC_RR_GUIDE_RETIRE"));
+    let pressure = short && !(on() && super::dlss::has_dlss());
+    // Submission::through covers open, delayed and submitted pairs on every queue.
+    // Device removal can signal all fence values without completing any work.
+    let through = |when| lists.through(when) && super::card::get().is_some_and(|card| {
+        // SAFETY: a plain query of the installed device.
+        unsafe { card.device.GetDeviceRemovedReason() }.is_ok()
+    });
+    let done = held(&GUIDES).poll(retire, pressure, through);
+    drop(done);
+    super::rr_hit::poll(retire, pressure, through);
+    super::dlss::sweep(through);
 }
 
 /// Makes the program before a picture needs it.
 pub(super) fn ahead(device: &ID3D12Device) -> Result<(), String> {
-    let mut all = held(&MADE);
-    let all = all.get_or_insert_default();
-    if all.pass.is_none() {
-        all.pass = Some(Pass::new(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32)?);
+    let mut pass = held(&PASS);
+    if pass.is_none() {
+        *pass = Some(Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32)?);
     }
     Ok(())
 }
 
-// What the program is told is there ([`words`]'s last but one word).
+// Flags in word 15 of [`words`].
 const HAS_DISTANCE: u32 = 1;
 const HAS_MASK: u32 = 1 << 1;
 const HAS_DEPTH: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
 const HAS_LIGHT: u32 = 1 << 4;
 const HAS_THROUGH: u32 = 1 << 5;
+const SKIP_HIT: u32 = 1 << 6;
+const ROUGH_IN_NORMAL: u32 = 1 << 7;
 /// Two pixels each way lie over one of how far mirrored light went.
 const HALF: u32 = 1 << 10;
 
@@ -545,20 +782,34 @@ fn words(render: [u32; 2], view: Option<&View>, flags: u32, distance: [u32; 2], 
     w
 }
 
-/// Records what makes the guides of what was found, whose textures are at home. The guides are too, before and after.
-pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found, render: [u32; 2], beside: &Beside) -> Result<Guides, String> {
+#[cfg(test)]
+fn guides<'a>(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &'a Found, render: [u32; 2], beside: &Beside<'a>) -> Result<Guides<'a>, String> {
+    guides_in(device, &Batch::new(list), found, render, beside, None)
+}
+
+/// Records the guides and any replacement distance together. All textures are at home before and after.
+pub(super) fn guides_in<'a>(
+    device: &ID3D12Device,
+    batch: &Batch,
+    found: &'a Found,
+    render: [u32; 2],
+    beside: &Beside<'a>,
+    raw: Option<super::raw::Distance>,
+) -> Result<Guides<'a>, String> {
     ahead(device)?;
-    let mut all = held(&MADE);
-    let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < GONE);
-    if all.guides.as_ref().is_some_and(|g| g.0 != render) {
-        all.left.extend(all.guides.take().map(|g| (Instant::now(), g.1)));
+    if found.guides.get().is_none() {
+        let cached = held(&GUIDES).acquire(|size| *size == render);
+        let lease = match cached {
+            Some(lease) => lease,
+            None => {
+                let [a, b, c, d, e] = FORMATS.map(|f| texture(device, render, f));
+                let made = [a?, b?, c?, d?, e?];
+                held(&GUIDES).install(render, made)
+            }
+        };
+        let _ = found.guides.set(lease);
     }
-    if all.guides.is_none() {
-        let [a, b, c, d, e] = FORMATS.map(|f| texture(device, render, f));
-        all.guides = Some((render, [a?, b?, c?, d?, e?]));
-    }
-    let (Some(pass), Some((_, guides))) = (&mut all.pass, &all.guides) else { return Err("no guides".into()) };
+    let guides = found.guides.get().ok_or("no guides")?.as_ref();
     let seen = |t: &'_ Arc<Tex>, format: u32| t.view_format(format, false, 0).map(|f| DXGI_FORMAT(f as i32)).unwrap_or_else(|| plain(DXGI_FORMAT(t.format as i32)));
     let [colour, facing, head_on] = &found.surfaces;
     let planes = near_and_far(beside.planes);
@@ -568,7 +819,7 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     // (One of the engine's that our program cannot read goes to the model as it is.)
     let unread = beside.masks[0].filter(|_| light.is_none());
     let masked = unread.is_none() && (light.is_some() || through.is_some() || policy.by_brightness());
-    let distance = found.mirrored.as_ref();
+    let distance = found.mirrored.as_ref().filter(|_| raw.is_none());
     let size = distance.map_or([0; 2], |d| d.2);
     let flags = [
         (distance.is_some(), HAS_DISTANCE),
@@ -577,30 +828,318 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         (beside.inverted, DEPTH_INVERTED),
         (light.is_some(), HAS_LIGHT),
         (through.is_some(), HAS_THROUGH),
+        (raw.is_some(), SKIP_HIT),
         (distance.is_some() && size.map(|s| 2 * s) == render, HALF),
     ];
-    let flags = flags.into_iter().filter(|(on, _)| *on).map(|(_, bit)| bit).sum();
+    let mut flags: u32 = flags.into_iter().filter(|(on, _)| *on).map(|(_, bit)| bit).sum();
+    let normal = Some((&facing.resource, seen(facing, NUMBERS)));
     let reads = [
         Some((&colour.resource, seen(colour, COLOUR))),
-        Some((&facing.resource, seen(facing, NUMBERS))),
-        Some((&facing.resource, seen(facing, NUMBERS))),
+        normal,
+        normal,
         Some((&head_on.resource, seen(head_on, NUMBERS))),
-        distance.map(|d| (&d.0, d.1)),
+        distance.map(|d| (d.0.as_ref(), d.1)),
         Some((&beside.color.resource, plain(DXGI_FORMAT(beside.color.format as i32)))),
         depth,
         light,
         through,
     ];
+    // Only identical resource AND format allow t1's red channel to stand in for t2.
+    if reads[1] == reads[2] {
+        flags |= ROUGH_IN_NORMAL;
+    }
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    guides.iter().for_each(|g| turn(list, g, Is::Home, Is::Written));
+    turn_batch(batch.list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
     let words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
-    pass.run(device, list, &words, &reads, &writes, render.map(|s| s.div_ceil(8)));
-    guides.iter().for_each(|g| turn(list, g, Is::Written, Is::Home));
-    let [a, b, c, d, mask] = guides.clone();
-    let mask = if masked { Some(mask) } else { unread.map(|t| t.resource.clone()) };
+    held(&PASS).as_mut().expect("made ahead").run_with(device, batch, &words, &reads, &writes, &[], render.map(|s| s.div_ceil(8)));
+    let mut home = guides.each_ref().map(|g| (g, Is::Written, Is::Home));
+    let done = raw.map(|raw| {
+        home[2].1 = Is::Read;
+        raw.record(device, batch, writes[2], writes[3])
+    });
+    turn_batch(batch.list, &home);
+    done.transpose()?;
+    let [a, b, c, d, mask] = guides;
+    let mask = if masked { Some(mask) } else { unread.map(|t| &t.resource) };
     Ok(Guides { surfaces: [a, b, c, d], mask })
 }
 
 #[cfg(test)]
 #[path = "rr_tests.rs"]
 mod tests;
+
+#[test]
+fn refusals_retry_after_a_pause_or_immediately_on_request() {
+    let was = asked();
+    let there = THERE.swap(true, Relaxed);
+    let used = USED.load(Relaxed);
+    ask(true);
+    for _ in 0..29 {
+        refused("temporary failure");
+        assert!(on());
+    }
+    refused("temporary failure");
+    assert!(!on());
+    if recover() {
+        assert!(enabled());
+        let until = BACKOFF.until.load(Relaxed);
+        assert!(BACKOFF.waiting(|| until - 1));
+        assert!(!BACKOFF.waiting(|| until));
+        assert!(on());
+        assert_eq!(BACKOFF.failed(), 0);
+        made();
+        assert_eq!(BACKOFF.streak.lock().unwrap().level, 0);
+        for _ in 0..30 {
+            refused("temporary failure");
+        }
+        assert!(!on());
+        ask(true);
+        assert!(on());
+        assert_eq!(BACKOFF.failed(), 0);
+        assert_eq!(BACKOFF.streak.lock().unwrap().level, 0);
+    } else {
+        ask(true);
+        assert!(BACKOFF.permanent() && !on());
+        BACKOFF.until.store(0, Relaxed);
+        BACKOFF.reset();
+    }
+    THERE.store(there, Relaxed);
+    ASKED.store(was, Relaxed);
+    USED.store(used, Relaxed);
+}
+
+#[test]
+fn raw_hit_skip_preserves_sky_and_surface_texels_and_independent_roughness() {
+    use super::testgpu::{Gpu, committed};
+
+    let Some(gpu) = Gpu::get() else { return };
+    let device = &gpu.device;
+    let size = [2, 1]; // partial group with one sky pixel and one surface
+    let buffer = committed(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+    let fill = |t, f, data: &[u8]| {
+        gpu.write_buffer(&buffer, 0, data);
+        gpu.copy_rows(t, &buffer, f, size, 256, true);
+    };
+    let input = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let [normal, rough] = [(); 2].map(|_| texture(device, size, input).unwrap());
+    fill(&normal, input, &[0, 0, 0, 0, 255, 255, 15, 128]);
+    fill(&rough, input, &[0; 8]);
+    let guides = FORMATS.map(|f| texture(device, size, f).unwrap());
+    let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
+    let mut pass = Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32).unwrap();
+    let read = |i: usize, len| {
+        gpu.copy_rows(&guides[i], &buffer, FORMATS[i], size, 256, false);
+        gpu.read_buffer(&buffer, 0, len)
+    };
+    for flags in [SKIP_HIT | HALF, SKIP_HIT | ROUGH_IN_NORMAL, ROUGH_IN_NORMAL] {
+        let marker = [1, 2, 3, 4];
+        fill(&guides[3], FORMATS[3], &marker);
+        let mut reads = [None; READS as usize];
+        reads[1] = Some((&normal, input));
+        reads[2] = Some((if flags & ROUGH_IN_NORMAL == 0 { &rough } else { &normal }, input));
+        gpu.run(|list| {
+            turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
+            pass.run(device, list, &words(size, None, flags, [1, 1], [0.1, 100.0]), &reads, &writes, [1, 1]);
+            turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
+        });
+        let hits = read(3, 4);
+        assert_eq!(hits, if flags & SKIP_HIT != 0 { marker } else { [0, 0x54, 0, 0x54] });
+        let face = read(2, 16);
+        assert_eq!(&face[14..16], if flags & ROUGH_IN_NORMAL == 0 { &[0, 0x3c] } else { &[0, 0] });
+    }
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{complaints:?}");
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    const ROOM: u64 = 7 << 30;
+    fn short() -> Option<[u64; 2]> {
+        Some([ROOM - (512 << 20), ROOM])
+    }
+
+    #[test]
+    fn bypassing_the_budget_guard_requires_an_explicit_opt_in() {
+        assert!(["1", " On ", "TRUE", "yes"].into_iter().all(forced));
+        assert!(!["", "0", "off", "no", "auto"].into_iter().any(forced));
+    }
+
+    #[test]
+    fn isolated_warnings_never_disable_rr_or_accumulate() {
+        let mut p = Pressure::default();
+        for start in [0, 1_000, 12_000, 14_000] {
+            assert!(!p.update(ROOM, false, true, start, short));
+            assert!(!p.update(ROOM, false, true, start + GRACE_MS - 1, short));
+            assert!(!p.update(ROOM, false, false, start + GRACE_MS, || panic!("no warning")));
+        }
+    }
+
+    #[test]
+    fn sustained_warning_requires_stable_headroom_to_resume() {
+        let mut p = Pressure::default();
+        assert!(!p.update(ROOM, false, true, 0, short));
+        assert!(p.update(ROOM, false, true, GRACE_MS, short));
+        assert!(p.update(ROOM, false, false, GRACE_MS + 100, short));
+        assert!(p.update(ROOM, false, true, 500, short));
+        assert!(p.update(ROOM, false, false, 500 + RECOVER_MS - 1, short));
+        assert!(!p.update(ROOM, false, false, 500 + RECOVER_MS, short));
+        assert!(!p.update(ROOM, false, true, 501 + RECOVER_MS, short));
+    }
+
+    #[test]
+    fn exhausted_budget_and_generated_frames_pause_immediately() {
+        for (generates, used) in [(false, ROOM), (false, ROOM + 1), (true, 0)] {
+            let mut p = Pressure::default();
+            assert!(p.update(ROOM, generates, !generates, 0, || Some([used, ROOM])));
+            assert!(p.update(ROOM, generates, !generates, 500, || Some([used, ROOM])));
+            assert!(p.update(ROOM, false, false, 499 + STAYS_AWAY_MS, short));
+            assert!(!p.update(ROOM, false, false, 500 + STAYS_AWAY_MS, short));
+        }
+    }
+
+    #[test]
+    fn missing_budget_neither_starts_a_pause_nor_clears_one() {
+        let mut p = Pressure::default();
+        assert!(!p.update(0, true, true, 0, || panic!("no budget")));
+        assert!(!p.update(NEEDS_CARD, true, true, 1, || panic!("large card")));
+        assert!(!p.update(ROOM, false, true, 2, short));
+        assert!(!p.update(0, false, false, 3, short));
+        assert!(!p.update(ROOM, false, true, 500, short));
+        assert!(p.update(ROOM, true, false, 501, short));
+        assert!(p.update(0, false, false, 502 + STAYS_AWAY_MS, short));
+        assert!(!p.update(ROOM, false, false, 503 + STAYS_AWAY_MS, short));
+    }
+}
+
+#[cfg(test)]
+mod retirement {
+    use super::*;
+    use crate::render::mapper::Mapper;
+    use crate::render::submit::{Order, Submission, Word};
+    use crate::render::testgpu::Gpu;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    #[test]
+    fn pruning_checks_completion_only_once_per_sixty_frames() {
+        let mut calls = 0;
+        for frame in 1..=180 {
+            assert!(!prune_due(frame, false, |_| panic!("disabled")));
+            let due = prune_due(frame, true, |at| {
+                calls += 1;
+                assert!(at.elapsed() >= super::super::dlss::GONE);
+                frame != 120
+            });
+            assert_eq!(due, frame == 60 || frame == 180);
+        }
+        assert_eq!(calls, 3);
+    }
+
+    struct Resource<'a>(&'a AtomicUsize);
+
+    impl Drop for Resource<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[test]
+    fn disable_then_grace_then_all_five_are_released_after_completion() {
+        let drops = AtomicUsize::new(0);
+        let mut cache = Cache::new();
+        drop(cache.install([3840, 2160], [(); 5].map(|_| Resource(&drops))));
+        for _ in 1..WARM {
+            assert!(cache.poll(true, false, |_| true).is_empty());
+            assert!(cache.current.is_some());
+        }
+        assert!(cache.poll(true, false, |_| false).is_empty());
+        assert!(cache.current.is_none());
+        let cutoff = cache.left[0].0.unwrap();
+        for _ in 0..2 * WARM {
+            assert!(cache.poll(true, false, |when| when < cutoff).is_empty());
+        }
+        let done = cache.poll(true, false, |when| when == cutoff);
+        assert!(cache.left.is_empty());
+        assert_eq!(drops.load(Relaxed), 0, "the caller must be free to unlock first");
+        drop(done);
+        assert_eq!(drops.load(Relaxed), 5);
+    }
+
+    #[test]
+    fn toggling_back_during_grace_reuses_the_same_generation() {
+        let mut cache = Cache::new();
+        let first = cache.install(1080, 1);
+        for _ in 0..3 {
+            for _ in 1..WARM {
+                assert!(cache.poll(true, false, |_| true).is_empty());
+            }
+            assert!(Arc::ptr_eq(&first, &cache.acquire(|&size| size == 1080).unwrap()));
+        }
+        drop(first);
+        assert!(cache.poll(false, true, |_| true).is_empty());
+        assert_eq!(cache.poll(true, true, |_| true), [Arc::new(1)]);
+    }
+
+    #[test]
+    fn resize_waits_for_the_overlapping_evaluation_and_keeps_the_new_size() {
+        let mut cache = Cache::new();
+        let old = cache.install(1080, 1);
+        assert!(cache.acquire(|&size| size == 2160).is_none());
+        drop(cache.install(2160, 2));
+        assert!(cache.poll(false, false, |_| panic!("a second list can still open")).is_empty());
+        let opened = Instant::now();
+        drop(old);
+        assert!(cache.poll(false, false, |when| when < opened).is_empty());
+        assert_eq!(cache.poll(false, false, |_| true), [Arc::new(1)]);
+        assert_eq!(*cache.acquire(|&size| size == 2160).unwrap(), 2);
+    }
+
+    #[test]
+    fn submission_protects_a_late_list_until_it_lands_or_is_discarded() {
+        let Some(gpu) = Gpu::get() else { return };
+        let lists = Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap();
+        let through = |when| lists.through(when);
+        let submit = |which, open| {
+            let word = Arc::new(Word::default());
+            lists.go(which, vec![Order::Run(open)]);
+            lists.signal(which, &word, 1);
+            let began = Instant::now();
+            while word.now() == 0 {
+                assert!(began.elapsed() < Duration::from_secs(5), "queue {which} did not complete");
+                lists.land();
+                std::thread::yield_now();
+            }
+        };
+        for discard in [false, true] {
+            let mut cache = Cache::new();
+            let size = [32, 16];
+            let source = texture(&gpu.device, size, FORMATS[3]).unwrap();
+            let lease = cache.install((), texture(&gpu.device, size, FORMATS[3]).unwrap());
+            let graphics = lists.open(false).unwrap();
+            assert!(cache.poll(true, true, through).is_empty());
+            let compute = lists.open(true).unwrap();
+            // SAFETY: the cache owns the distance texture, source is live for both
+            // lists, and the graphics write completes before the compute read.
+            unsafe {
+                crate::render::rr_hit::copy(&graphics.list, &source, &lease, size);
+                graphics.list.Close().unwrap();
+                crate::render::rr_hit::copy(&compute.list, &lease, &source, size);
+                compute.list.Close().unwrap();
+            }
+            drop(lease);
+            assert!(cache.poll(true, false, through).is_empty());
+            submit(0, graphics);
+            assert!(cache.poll(true, false, through).is_empty(), "compute is still unsubmitted");
+            if discard {
+                lists.forgotten(vec![Order::Run(compute)]);
+            } else {
+                submit(1, compute);
+            }
+            assert_eq!(cache.poll(true, false, through).len(), 1);
+        }
+        let complaints = gpu.complaints();
+        assert!(complaints.is_empty(), "{complaints:#?}");
+    }
+}

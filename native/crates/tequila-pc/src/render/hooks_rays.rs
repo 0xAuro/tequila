@@ -133,7 +133,12 @@ impl State {
         let rays = &self.r.rays;
         // SAFETY: the caller's.
         unsafe {
-            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 || rays.holds(get(entry + 0x20)) {
+            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 {
+                return;
+            }
+            // Fidelity-Hustler via Nerr 5bf70b4 (GPL-3.0-or-later). A gap can still be a streamed address.
+            let address = get(entry + 0x20);
+            if rays.known(address) {
                 return;
             }
             let record = get::<usize>(entry + 0x28);
@@ -232,6 +237,11 @@ pub(super) fn hooks() -> Vec<Hook> {
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: the caller's: the image's table of imports, and a call in its code.
     unsafe {
+        if super::super::dlss_inputs::says("LARP_RT_ROOM")
+            && let Err(why) = super::super::rays::room::install(base)
+        {
+            tracing::warn!("PC renderer: retaining the engine's BVH budget: {why}");
+        }
         let was: [u8; 8] = get(base + place::SIZES);
         larp_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
         larp_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)

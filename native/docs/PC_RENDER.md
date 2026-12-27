@@ -667,6 +667,20 @@ The settings count from the next frame on; their variables are `LARP_AMBIENT`, `
 `light estimate: follows the engine's program that Resolves, 2560x1440, at 0.8`; if something is not where it is looked for, the reason is among those
 of the line of counts and the engine's light stays.
 
+## Fog and smoke filter
+
+F1 > Screen effects > Fog and smoke filter takes effect on the next matching dispatch. The default is off. While off, `Recorder::smooth`
+returns after a relaxed flag load. The first matching dispatch with valid inputs creates the compute pipeline and two intermediate textures.
+After a resize, the renderer keeps the previous textures until the GPU has finished all lists that could use them.
+
+The engine reconstructs fog from one fresh sample in four and the previous frames. Moving light can reveal the repeating sample pattern.
+After `db967f7b25eba39a` or `e1a4af1d3785a7ab`, `smooth/fog.rs` reads depth, light and transmittance at entries 14, 21 and 24 in table 1.
+The last tiled pass (`982f3cccd5c04294`) shifts each entry by one. The earlier tile pass runs unchanged.
+
+`Recorder::aside` runs `fog_even.hlsl` horizontally and vertically with weights (1, 2, 2, 2, 1) / 8. Depth rejection keeps edges sharp.
+The shader preserves the confidence bits and changes only the current image. The engine keeps its original history for the next frame.
+If the textures are missing or incompatible, the engine's output stays intact and the log records the first failure.
+
 ## Copies
 
 `transfer.rs`: clears with the values the engine keeps for them, copies between textures, buffers and rows of texels in memory, and queries with
@@ -1073,6 +1087,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
 | `LARP_RRB=1` | textures of the files that the card has no room for lie in the PC's memory |
 | `LARP_PIPELINE_RELEASE=0` | no pipeline state is taken away while the game runs, however many there are |
+| `LARP_FOG_FILTER=1` | smooth fog and smoke after reconstruction. Defaults to `0`. `DARNER_FOG_FILTER` is the fallback when the primary variable is absent or empty. |
 | `LARP_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LARP_D3D_BG_WORK=0`, `1`, `fixed` | whether the driver may compile programs anew beside the game: not on NVIDIA's cards, by default. Windows forbids it only on a PC in developer mode (`driver.rs`) |

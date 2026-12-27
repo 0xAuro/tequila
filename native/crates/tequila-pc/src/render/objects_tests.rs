@@ -125,3 +125,34 @@ fn the_engine_finds_its_way_through_the_tables() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
+/// The engine makes an object and lets go of it: only the last one to do so counts as its end.
+pub(in super::super) fn free_one() {
+    let object = thing();
+    assert_eq!((call!(object, 0x8) as u32, call!(object, 0x10) as u32), (2, 1));
+    let before = freed();
+    assert_eq!(call!(object, 0x10) as u32, 0);
+    // (Other tests free theirs meanwhile.)
+    assert!(freed() > before);
+}
+
+#[test]
+fn an_object_is_counted_before_its_address_can_be_anothers() {
+    /// Looks at the count as its memory is about to go.
+    #[repr(C)]
+    struct Last {
+        head: Head,
+        before: u64,
+        seen: Arc<AtomicBool>,
+    }
+    impl Drop for Last {
+        fn drop(&mut self) {
+            self.seen.store(freed() > self.before, Relaxed);
+        }
+    }
+    static LASTS: Table<20> = Table(object::<Last, 20>(none!(THING: 0 1)));
+    let seen = Arc::new(AtomicBool::new(false));
+    let one = given(Last { head: Head::new(&LASTS), before: freed(), seen: seen.clone() });
+    assert_eq!(call!(one, 0x10) as u32, 0);
+    assert!(seen.load(Relaxed));
+}

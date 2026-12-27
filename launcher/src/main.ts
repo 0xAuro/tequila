@@ -90,6 +90,7 @@ import type {
   Tab,
   UpdateInfo,
   UpdateProgress,
+  PathTracing,
   Values,
   VodkaImportOptions,
   VodkaImportReport as BaseImportReport,
@@ -406,10 +407,16 @@ function getFieldDimState(key: string): DimState {
   if (key === 'frame_warp_reach' && settingValue('frame_warp') !== 'on') {
     return { disabled: true, offHint: 'Turn on Frame Warp to adjust its reach.' }
   }
-  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
+  if (key === 'dlssPreset' || key === 'rrPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
     }
+  }
+  if ((key === 'path_tracing' || key === 'standalone_rtao') && config.launch.engine !== 'native') {
+    return { disabled: true, offHint: 'Select Native to use this DXR 1.1 feature.' }
+  }
+  if (key === 'path_tracing' && !isNvidiaGpu()) {
+    return { disabled: true, offHint: 'Requires DLSS Ray Reconstruction and DXR 1.1 hardware.' }
   }
   if (key === 'beer_rr' && !isNvidiaGpu()) {
     return { disabled: true, offHint: 'Needs a GeForce RTX card: it runs on DLSS Ray Reconstruction.' }
@@ -743,17 +750,21 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
 
-  // Beer RR runs on DLSS Ray Reconstruction: one click turns on all three. Without either of
-  // the two it does nothing, so turning one off turns Beer RR off as well.
-  if (key === 'beer_rr' && nextValue === 'on') {
+  // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
+  const ptMode: PathTracing = nextValue === 'lite' || nextValue === 'full' ? nextValue : 'off'
+  const enablePT = key === 'path_tracing' && ptMode !== 'off'
+  if (enablePT) values.standalone_rtao = pendingSettingWrites.standalone_rtao = 'off'
+  const losesRR = (key === 'ray_reconstruction' && nextValue !== 'on') ||
+    (key === 'upscaler' && nextValue !== 'default' && nextValue !== 'dlss')
+  if ((key === 'standalone_rtao' && nextValue === 'on') ||
+      (config.launch.engine === 'native' && losesRR && ['lite', 'full'].includes(settingValue('path_tracing')))) {
+    values.path_tracing = pendingSettingWrites.path_tracing = 'off'
+  }
+  if (enablePT || (key === 'beer_rr' && nextValue === 'on')) {
     const up = settingValue('upscaler')
     if (up !== 'default' && up !== 'dlss') values.upscaler = pendingSettingWrites.upscaler = 'dlss'
     values.ray_reconstruction = pendingSettingWrites.ray_reconstruction = 'on'
-  } else if (
-    settingValue('beer_rr') === 'on' &&
-    ((key === 'ray_reconstruction' && nextValue !== 'on') ||
-      (key === 'upscaler' && nextValue !== 'default' && nextValue !== 'dlss'))
-  ) {
+  } else if (settingValue('beer_rr') === 'on' && losesRR) {
     values.beer_rr = pendingSettingWrites.beer_rr = 'off'
   }
 
@@ -2054,7 +2065,7 @@ function presetActive(presetValues: Values | null): boolean {
   const preset = Object.entries(presetValues)
   // A PS5 Pro file from before Beer RR has no line for it: that is off.
   return preset.length > 0 && preset.every(([key, value]) =>
-    values[key] === value || (key === 'beer_rr' && value === 'off' && (values[key] ?? 'default') === 'default'))
+    values[key] === value || (['beer_rr', 'path_tracing', 'standalone_rtao'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
 }
 
 function renderPs5ProPill(): string {

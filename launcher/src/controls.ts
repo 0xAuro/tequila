@@ -364,10 +364,17 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dlssPreset',
-    label: 'DLSS Render Preset',
-    description: 'Transformer / CNN render preset for DLSS Super Resolution. Default requests Preset M (DLSS 4.5; RTX 20/30: K) and falls back to K on DLSS runtimes older than 310.4. Ray Reconstruction uses its own presets (F, or LARP_RR_PRESET).',
+    label: 'DLSS Super Resolution Preset',
+    description: 'Applies when Ray Reconstruction is off. Default requests M, or K on RTX 20/30 cards and DLSS runtimes older than 310.4.',
     control: 'select',
     choices: [['default', 'Default (M · RTX 20/30: K)'], ...pairChoices('O', 'N', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+  },
+  {
+    key: 'rrPreset',
+    label: 'DLSS Ray Reconstruction Preset',
+    description: 'Applies when Ray Reconstruction is on. Auto keeps your in-game choice. With no override, DLSS uses E and requests F for Performance and Ultra Performance where supported.',
+    control: 'select',
+    choices: [['default', 'Auto (E · Perf: F)'], ...pairChoices('F', 'E', 'D')],
   },
   {
     key: 'dlssInt8',
@@ -645,6 +652,9 @@ export const upscalingTabFields: string[] = [
   'upscaler_mode',
   'dlssPreset',
   'ray_reconstruction',
+  'rrPreset',
+  'path_tracing',
+  'standalone_rtao',
   'neural_rendering',
   'neural_rendering_scale',
   'dlssInt8',
@@ -739,6 +749,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   frame_rate: [
     { value: 'default', label: 'Auto' },
     { value: '20', label: '20' },
+    { value: '25', label: '25' },
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
@@ -776,6 +787,15 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '2.5', label: '2.5°' },
     { value: '3.0', label: '3°' },
     { value: '4.0', label: '4°' },
+  ],
+  path_tracing: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'lite', label: 'Lite' },
+    { value: 'full', label: 'Full' },
+  ],
+  standalone_rtao: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
   ],
   ray_reconstruction: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },

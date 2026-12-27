@@ -468,6 +468,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MFG_UNLOCKER",
     "LARP_FG_CAMERA",
     "LARP_DLSS_PRESET",
+    "LARP_DLSS_RR_PRESET",
+    "LARP_RR_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
     "LARP_OWNED",
@@ -694,6 +696,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
+    }
+    if launch.rr_preset != DEFAULT {
+        child.env("LARP_DLSS_RR_PRESET", &launch.rr_preset).env("LARP_RR_PRESET", &launch.rr_preset);
     }
     if launch.dlss_int8 != "off" {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
@@ -2248,6 +2253,37 @@ mod tests {
                 async_off.then(|| OsStr::new("0")),
                 "{profile}"
             );
+        }
+    }
+
+    #[test]
+    fn play_overrides_both_rr_presets_only_for_an_explicit_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: root.into(),
+                larp_exe: root.join("tequila.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.dlss_preset = "K".into();
+        for engine in [config::ENGINE_CLASSIC, config::ENGINE_NATIVE] {
+            config.launch.engine = engine.into();
+            for preset in [DEFAULT, "F", "E", "D"] {
+                config.launch.rr_preset = preset.into();
+                let child = prepare_command(&config, root, Kind::Play).unwrap();
+                let value = |name: &str| child.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v?.to_str());
+                assert_eq!(value("LARP_DLSS_PRESET"), Some("K"));
+                for key in ["LARP_DLSS_RR_PRESET", "LARP_RR_PRESET"] {
+                    assert!(is_managed_larp_env(key));
+                    assert_eq!(value(key), (preset != DEFAULT).then_some(preset), "{engine} {key}");
+                }
+            }
         }
     }
 

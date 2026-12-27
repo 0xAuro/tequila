@@ -1,4 +1,4 @@
-//! The rows "Memory" and "Advanced" of the imported menu, by their keys there: what the native program does with each (`docs/F1_MENU.md`).
+//! Live settings and fixed rows of the imported menu, indexed by their keys in `docs/F1_MENU.md`.
 //!
 //! The menu asks [`about`] whether a row can be changed, and calls [`set`] with Darner's key and value. Only rows that change something here take one: the
 //! others say why not, so that none pretends to work. At the start the same come from the environment ([`begins`]), under the names in [`ROWS`].
@@ -47,6 +47,7 @@ pub static ROWS: &[Row] = &[
     now("what_limits_fps", "LARP_WHAT_LIMITS_FPS", &["0", "1"]),
     now("advisor", "LARP_ADVISOR", &["1", "0"]),
     now("fps_line", "LARP_FPS_LINE", &["0", "1"]),
+    now("fog_filter", "LARP_FOG_FILTER", &["0", "1"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
     always("inplace_view", "The card reads the game's memory where it is; nothing is copied for it first."),
@@ -134,6 +135,7 @@ pub fn set(key: &str, value: &str) -> bool {
             crate::panels::changed();
         }
         "advisor" => ADVICE.store(on, Relaxed),
+        "fog_filter" => render::smooth::ask_fog(on),
         "fps_line" => {
             FPS_LINE.store(on, Relaxed);
             crate::panels::changed();
@@ -171,6 +173,7 @@ pub(crate) fn begins(base: usize, bytes: usize) {
     let _ = TITLE.set((base, bytes));
     for row in ROWS {
         let (Some(var), Does::Now(values)) = (row.var, row.does) else { continue };
+        let var = crate::settings::variable(var);
         // (Tequila's own name for this one is another than the menu's.)
         let asked = std::env::var(var).ok().or_else(|| (row.key == "audio_heap_lock").then(|| std::env::var("LARP_AUDIO_LOCK").ok()).flatten());
         if let Some(asked) = asked.as_deref().filter(|text| !set(row.key, text)) {

@@ -8,12 +8,12 @@
 //!
 //! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker), ordinary memory that the card reads over the bus
 //! stands in only with `LARP_PC_RENDER_SHARED=1` (slower the more of it a frame reads: players had 7 to 15 a second). Otherwise the classic version draws.
-//! A heap that NVIDIA's driver refuses comes from ordinary memory as well. (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where
-//! it is what every such card gets.)
+//! If Windows or NVIDIA refuses an individual local allocation, ordinary memory also stands in for it.
+//! (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where it is what every such card gets.)
 //!
 //! `LARP_PC_RENDER_GPU_UPLOAD=0` does as if Windows had none, to try this on a card that has both.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, Ordering::*};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -66,7 +66,7 @@ pub(super) fn requested() -> bool {
     ASKED.load(Relaxed) || probe::driver_allowed(std::env::var("LARP_CVV").ok().as_deref())
 }
 
-/// A provider of local heaps. Individual NVAPI requests may still fall back to L0.
+/// A provider of local heaps. Individual allocations may still fall back to L0.
 pub(super) fn on_card(device: &ID3D12Device) -> bool {
     creator(device).is_some() || by_windows(device)
 }
@@ -84,7 +84,7 @@ pub(super) fn tried(device: &ID3D12Device) {
 }
 
 /// Ordinary memory that the processor writes in place and the card reads.
-const BESIDE: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
+pub(super) const BESIDE: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
     Type: D3D12_HEAP_TYPE_CUSTOM,
     CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
     MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
@@ -99,6 +99,26 @@ fn windows_own(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12He
     heap.ok_or_else(|| "no heap".into())
 }
 
+#[cfg(test)]
+thread_local! {
+    // Exercise the real fallback on any adapter, without exhausting VRAM or issuing an invalid D3D12 call.
+    pub(super) static REFUSE_UPLOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// None means no Windows provider. A refusal affects only the current allocation.
+fn windows_upload<T>(device: &ID3D12Device, make: impl FnOnce() -> Result<T, String>) -> Option<Result<T, String>> {
+    #[cfg(test)]
+    if REFUSE_UPLOAD.replace(false) {
+        return Some(Err("injected GPU_UPLOAD refusal".into()));
+    }
+    by_windows(device).then(make)
+}
+
+fn fallback<T>(why: String, bytes: u64, make: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    tracing::warn!("PC renderer: {why}; trying {bytes} bytes of CPU-visible system memory (L0)");
+    make().map_err(|other| format!("{why}; L0 fallback failed: {other}"))
+}
+
 /// A heap for buffers in memory of the card's that the processor writes in place: `desc` is one of Windows' own kind.
 pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12Heap, String> {
     heap_with_location(device, desc).map(|(heap, _)| heap)
@@ -106,21 +126,48 @@ pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D
 
 /// Whether this particular allocation is local. NVAPI uses a custom L0 descriptor even on success.
 pub(super) fn heap_with_location(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<(ID3D12Heap, bool), String> {
-    if by_windows(device) {
-        return windows_own(device, desc).map(|heap| (heap, true));
-    }
-    let desc = D3D12_HEAP_DESC { Properties: BESIDE, ..*desc };
-    let Some(makes) = creator(device) else {
-        return if probe::shared() { windows_own(device, &desc).map(|heap| (heap, false)) } else { Err("there is no CPU-visible heap provider for this adapter".into()) };
+    // The placed alias in Space needs COMMON and UAV writes. A plain UPLOAD heap cannot provide those.
+    let beside = D3D12_HEAP_DESC { Properties: BESIDE, ..*desc };
+    let shared = || windows_own(device, &beside).map(|heap| (heap, false));
+    let local = if let Some(result) = windows_upload(device, || windows_own(device, desc)) {
+        result.map_err(|why| format!("GPU_UPLOAD CreateHeap: {why}"))
+    } else if let Some(makes) = creator(device) {
+        by_nvidia(makes, device, &beside)
+    } else {
+        return if probe::shared() { shared() } else { Err("there is no CPU-visible heap provider for this adapter".into()) };
     };
-    by_nvidia(makes, device, &desc).map(|heap| (heap, true)).or_else(|why| {
-        // (What the processor sees of the card may be used up. The game goes on, slower.)
-        static SAID: AtomicUsize = AtomicUsize::new(0);
-        if SAID.fetch_add(1, Relaxed) < 8 {
-            tracing::warn!("PC renderer: {why}: {} MiB of ordinary memory instead", desc.SizeInBytes >> 20);
-        }
-        windows_own(device, &desc).map(|heap| (heap, false))
-    })
+    local.map(|heap| (heap, true)).or_else(|why| fallback(why, desc.SizeInBytes, shared))
+}
+
+/// Persistent, CPU-written buffers are read-only on the GPU. Standard UPLOAD must
+/// stay in GENERIC_READ, including when a table doubles as a copy source.
+pub(super) fn committed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Result<ID3D12Resource, String> {
+    let create = |kind, state| {
+        let props = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+        let mut resource = None;
+        // SAFETY: a buffer description and an independent output for each attempt.
+        unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut resource) }
+            .map_err(crate::d3d::err("CreateCommittedResource for a mapped buffer"))?;
+        resource.ok_or_else(|| "no mapped buffer".to_string())
+    };
+    if let Some(local) = windows_upload(device, || create(D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_STATE_COMMON)) {
+        return local.or_else(|why| fallback(format!("GPU_UPLOAD {why}"), desc.Width, || create(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)));
+    }
+
+    // NVAPI supplies heaps only. Preserve the selected adapter's placed-resource path.
+    let alignment = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    let heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: desc.Width.next_multiple_of(alignment),
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+        Alignment: alignment,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let backing = heap(device, &heap_desc)?;
+    let mut resource = None;
+    // SAFETY: the placed buffer holds the heap for the lifetime of the resource.
+    unsafe { device.CreatePlacedResource(&backing, 0, desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource) }
+        .map_err(crate::d3d::err("a mapped buffer"))?;
+    resource.ok_or_else(|| "no mapped buffer".into())
 }
 
 /// `desc` is of [`BESIDE`]: the flag is what makes it the card's.
@@ -139,9 +186,53 @@ fn by_nvidia(makes: CreateHeap, device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -
 #[cfg(test)]
 mod tests {
     use super::super::testgpu::Gpu;
+    use super::super::views::Mapped;
     use super::*;
     use std::ffi::c_void;
     use windows::core::GUID;
+
+    fn test_gpu() -> Option<Gpu> {
+        let gpu = Gpu::get();
+        if std::env::var("TEQUILA_D3D_DEBUG").is_ok_and(|v| v == "1") {
+            assert!(gpu.as_ref().is_some_and(|g| g.device.cast::<ID3D12InfoQueue>().is_ok()), "D3D12 debug layer unavailable");
+        }
+        gpu
+    }
+
+    #[test]
+    fn mapped_tables_survive_a_windows_upload_refusal() {
+        let Some(gpu) = test_gpu() else { return };
+        let bytes = (1 << 20) + 4;
+        REFUSE_UPLOAD.set(true);
+        let table = Mapped::new(&gpu.device, bytes).unwrap();
+        assert!(!REFUSE_UPLOAD.get());
+        let mut props = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: the mapped resource is live and the properties are an output.
+        unsafe { table.resource.GetHeapProperties(Some(&mut props), None) }.unwrap();
+        assert_eq!(props.Type, D3D12_HEAP_TYPE_UPLOAD);
+        assert_ne!(table.va, 0);
+        assert_ne!(table.cpu, 0);
+        assert_eq!((table.bytes, table.short), (bytes, 0));
+        for (at, word) in [(0, 0xabcd_1234), (bytes - 4, 0x1357_2468), (0, 0x8765_4321)] {
+            table.put((at / 4) as u32, word);
+            assert_eq!(gpu.read_buffer(&table.resource, at, 4), word.to_le_bytes());
+        }
+        // A refusal must not disable a working local provider for later allocations.
+        if by_windows(&gpu.device) {
+            let next = Mapped::new(&gpu.device, 65536).unwrap();
+            // SAFETY: as above.
+            unsafe { next.resource.GetHeapProperties(Some(&mut props), None) }.unwrap();
+            assert_eq!(props.Type, D3D12_HEAP_TYPE_GPU_UPLOAD);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_failed_fallback_reports_both_attempts() {
+        let result = fallback::<()>("GPU_UPLOAD refused".into(), 65536, || Err("out of commit".into()));
+        let why = result.unwrap_err();
+        assert!(why.contains("GPU_UPLOAD refused") && why.contains("out of commit"));
+    }
 
     #[test]
     fn a_creator_is_bound_to_the_validated_adapter() {
@@ -156,7 +247,7 @@ mod tests {
     /// Ordinary memory in a heap of the kind that stands in for the card's: written by the processor at its mapping, copied by the card.
     #[test]
     fn ordinary_memory_can_stand_in_for_the_cards() {
-        let Some(gpu) = Gpu::get() else { return };
+        let Some(gpu) = test_gpu() else { return };
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: 1 << 20,
             Properties: BESIDE,
@@ -168,7 +259,22 @@ mod tests {
         }
         let refuses: CreateHeap = refuses;
         assert!(by_nvidia(refuses, &gpu.device, &desc).unwrap_err().contains("-5"));
-        let heap = windows_own(&gpu.device, &desc).unwrap();
+        let request = D3D12_HEAP_DESC {
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Flags: desc.Flags | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            ..desc
+        };
+        REFUSE_UPLOAD.set(true);
+        let (heap, local) = heap_with_location(&gpu.device, &request).unwrap();
+        assert!(!REFUSE_UPLOAD.get() && !local);
+        // SAFETY: a query on the returned heap.
+        let actual = unsafe { heap.GetDesc() };
+        assert_eq!((actual.SizeInBytes, actual.Alignment), (request.SizeInBytes, request.Alignment));
+        // GetDesc can omit the CREATE_NOT_ZEROED creation hint. The buffer restriction must survive.
+        assert_eq!(actual.Flags & D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+        assert_eq!(actual.Properties.Type, D3D12_HEAP_TYPE_CUSTOM);
+        assert_eq!(actual.Properties.CPUPageProperty, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE);
+        assert_eq!(actual.Properties.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
         // SAFETY: plain creations over a live heap; the mapping is as long as the buffer.
         unsafe {
             let plain = D3D12_RESOURCE_DESC {

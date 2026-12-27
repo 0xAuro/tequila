@@ -12,6 +12,40 @@ use serde::Serialize;
 mod title;
 pub use title::{Page, SETTINGS};
 
+// Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
+// Native-only INI choices share the parser, writer, presets and import validation.
+// Only the original registry supplies Classic launch variables.
+struct FileSetting {
+    key: &'static str,
+    page: Page,
+    label: &'static str,
+    about: &'static str,
+    choices: title::TitleChoices,
+    default_detail: Option<&'static str>,
+    at_launch: bool,
+}
+
+fn file_settings() -> impl Iterator<Item = FileSetting> {
+    use title::{Choice, TitleChoices};
+    SETTINGS.iter().filter(|s| !s.ini_only()).map(|s| FileSetting {
+        key: s.key, page: s.page, label: s.label, about: s.about, choices: s.choices,
+        default_detail: s.target.layer_default(), at_launch: s.at_launch(),
+    }).chain([
+        FileSetting {
+            key: "path_tracing", page: Page::Picture, label: "Path Tracing",
+            about: "Lite traces contact shadows and fills reflection guides. Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.",
+            choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "lite", value: 1.0 }, Choice { text: "full", value: 2.0 }]),
+            default_detail: Some("off"), at_launch: false,
+        },
+        FileSetting {
+            key: "standalone_rtao", page: Page::Picture, label: "Standalone RTAO",
+            about: "Trace ambient occlusion while Path Tracing is off. Requires Native, DXR 1.1 and DLSS, FSR or XeSS.",
+            choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
+            default_detail: Some("off"), at_launch: false,
+        },
+    ])
+}
+
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
@@ -21,6 +55,8 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("upscaler", "dlss"),
     ("upscaler_mode", "quality"),
     ("ray_reconstruction", "on"),
+    ("path_tracing", "off"),
+    ("standalone_rtao", "off"),
     // Max Ray Tracing goes with Ray Reconstruction (`ps5_pro_values_for`): without it the
     // edges of car windows fray and reflections smear while the camera turns.
     ("beer_rr", "on"),
@@ -102,17 +138,15 @@ pub struct Definition {
 }
 
 pub fn definitions() -> Vec<Definition> {
-    SETTINGS
-        .iter()
-        .filter(|def| !def.ini_only())
+    file_settings()
         .map(|def| Definition {
             key: def.key,
             label: def.label,
             description: def.about,
             choices: def.choices.iter().map(|choice| choice.text).collect(),
-            default_detail: def.target.layer_default(),
+            default_detail: def.default_detail,
             advanced: def.page == Page::Untested,
-            launch_only: def.at_launch(),
+            launch_only: def.at_launch,
         })
         .collect()
 }
@@ -126,7 +160,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.split([';', '#']).next()?.trim()))
 }
 
-fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
+fn parse_value(def: &FileSetting, value: &str) -> Option<&'static str> {
     if value.eq_ignore_ascii_case(DEFAULT) {
         return Some(DEFAULT);
     }
@@ -149,10 +183,9 @@ fn parse(text: &str) -> Values {
         .lines()
         .filter_map(entry)
     {
-        if let Some(def) = SETTINGS
-            .iter()
-            .find(|def| !def.at_launch() && !def.ini_only() && def.key == key)
-            && let Some(value) = parse_value(def, value)
+        if let Some(def) = file_settings()
+            .find(|def| !def.at_launch && def.key == key)
+            && let Some(value) = parse_value(&def, value)
         {
             if value == DEFAULT {
                 values.remove(key);
@@ -375,6 +408,8 @@ const PICTURE_QUALITY: &[&str] = &[
     "upscaler",
     "upscaler_mode",
     "ray_reconstruction",
+    "path_tracing",
+    "standalone_rtao",
     "rr_mode",
     "rr_preset",
     "beer_rr",
@@ -407,9 +442,8 @@ fn without_native_quality(text: &str) -> String {
 /// preset or card. Every other line of the file is the player's and is kept.
 fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
     let own = load(data_dir)?;
-    let mut values: Values = SETTINGS
-        .iter()
-        .filter(|def| !def.ini_only() && !def.at_launch())
+    let mut values: Values = file_settings()
+        .filter(|def| !def.at_launch)
         .filter(|def| def.page == Page::Untested || PICTURE_QUALITY.contains(&def.key))
         .map(|def| (def.key.into(), DEFAULT.into()))
         .collect();
@@ -421,14 +455,13 @@ fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> R
 /// Keys a settings file may carry between PCs: every key the launcher
 /// writes, except the ones set at launch.
 pub fn shareable_keys() -> impl Iterator<Item = &'static str> {
-    SETTINGS.iter().filter(|def| !def.ini_only() && !def.at_launch()).map(|def| def.key)
+    file_settings().filter(|def| !def.at_launch).map(|def| def.key)
 }
 
 /// Whether `value` is one of `key`'s choices (or `default`).
 pub fn valid_choice(key: &str, value: &str) -> bool {
-    SETTINGS
-        .iter()
-        .find(|def| def.key == key && !def.ini_only() && !def.at_launch())
+    file_settings()
+        .find(|def| def.key == key && !def.at_launch)
         .is_some_and(|def| value == DEFAULT || def.choices.iter().any(|choice| choice.text == value))
 }
 
@@ -475,6 +508,8 @@ fn console_values(console: &str) -> Values {
         .filter(|(key, _)| *key != "upscaler" && !PLAYERS_OWN.contains(key))
         .map(|&(key, _)| (key.into(), DEFAULT.into()))
         .collect();
+    values.insert("path_tracing".into(), "off".into());
+    values.insert("standalone_rtao".into(), "off".into());
     if console == "series-x" {
         values.insert("upscaler_mode".into(), "quality".into());
         values.extend(SERIES_X_TEXTURES.iter().map(|&(key, value)| (key.into(), value.into())));
@@ -533,12 +568,12 @@ fn comment_only(line: &str) -> Option<String> {
 }
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
-    let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
+    let defs: HashMap<_, _> = file_settings().map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
-        ensure!(!def.at_launch(), "{key} is a launch setting");
+        ensure!(!def.at_launch, "{key} is a launch setting");
         ensure!(
             value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
             "Invalid value for {}",
@@ -603,7 +638,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
-        } else if def.at_launch()
+        } else if def.at_launch
             || explicit_defaults.contains(key)
             || value.eq_ignore_ascii_case(DEFAULT)
         {
@@ -616,8 +651,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     }
 
     for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
-        let additions: Vec<_> = SETTINGS
-            .iter()
+        let additions: Vec<_> = file_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
                 (def.page == page && value != DEFAULT && !written.contains(def.key))
@@ -669,6 +703,19 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn native_tracing_round_trips_and_every_preset_clears_it() {
+        for mode in ["off", "lite", "full"] {
+            let changes = Values::from([("path_tracing".into(), mode.into())]);
+            assert_eq!(parse(&rewrite("[picture]\npath_tracing = full # keep\n", &changes).unwrap()), changes);
+        }
+        assert!(!valid_choice("path_tracing", "on"));
+        for preset in [ps5_pro_values(), console_values("series-s"), console_values("series-x")] {
+            assert_eq!(preset["path_tracing"], "off");
+            assert_eq!(preset["standalone_rtao"], "off");
+        }
+    }
+
+    #[test]
     fn console_presets_reset_quality_and_keep_display_choices() {
         let values = console_values("series-s");
         assert_eq!(values["upscaler_mode"], "balanced");
@@ -719,7 +766,7 @@ mod tests {
         assert_eq!(changes["tree_tessellation_enabled"], "off");
         assert_eq!(changes["volumetrics_raymarch_resolution_unclamped"], "off");
         for &(key, value) in PS5_PRO_PRESET {
-            let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
+            let def = file_settings().find(|def| def.key == key).unwrap();
             assert!(
                 def.choices.iter().any(|choice| choice.text == value),
                 "{key} = {value}"
@@ -882,9 +929,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         // One line for every option that is no graphics quality, none of them the preset's own.
-        let own: Values = SETTINGS
-            .iter()
-            .filter(|def| !def.ini_only() && !def.at_launch())
+        let own: Values = file_settings()
+            .filter(|def| !def.at_launch)
             .filter(|def| def.page == Page::Picture && !PICTURE_QUALITY.contains(&def.key))
             .map(|def| {
                 let preset = PS5_PRO_PRESET.iter().find(|(key, _)| *key == def.key).map(|&(_, value)| value);
@@ -944,7 +990,7 @@ mod tests {
         assert!(!text.contains("alpha_transmission"));
         let (picture, untested) = text.split_once("[untested]").unwrap();
         for (key, value) in &expected {
-            let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
+            let def = file_settings().find(|def| def.key == key).unwrap();
             let section = if def.page == Page::Picture { picture } else { untested };
             assert!(section.lines().filter_map(entry).any(|line| line == (key.as_str(), value.as_str())), "{key}");
         }

@@ -231,9 +231,26 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
     }
 }
 
+/// Use the same environment name at startup and when F1 shows what fixed a row.
+fn variable_for(name: &'static str, set: impl Fn(&str) -> bool) -> &'static str {
+    let fallback = match name {
+        "LARP_DLSS_RR_PRESET" => "LARP_RR_PRESET",
+        "LARP_FOG_FILTER" => "DARNER_FOG_FILTER",
+        _ => return name,
+    };
+    if !set(name) && set(fallback) { fallback } else { name }
+}
+
+pub(crate) fn variable(name: &'static str) -> &'static str {
+    variable_for(name, |key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+}
+
 fn environment(of: &Setting) -> Option<f64> {
-    let name = of.env?;
+    let name = variable(of.env?);
     let text = std::env::var(name).ok()?;
+    if of.target == Target::PathTracing {
+        return Some(crate::render::pt::boot_profile_mode() as u8 as f64);
+    }
     let value = meant(of, &text);
     if value.is_none() {
         tracing::warn!("settings: {name}={text} is nothing {} can be; the file counts", of.key);
@@ -474,6 +491,17 @@ fn tell(o: &Opt) {
         Target::DlssPreset => crate::render::dlss::ask_model(value.map(|v| v as u32)),
         Target::RrPreset => crate::render::rr::ask_model(value.map_or(0, |v| v as u32)),
         Target::Fsr4Int8 => crate::render::fsr::ask_own(value == Some(1.0)),
+        Target::PathTracing => {
+            let mode = crate::render::pt::ProfileMode::from_u8(value.unwrap_or_default() as u8);
+            if let Err(why) = crate::render::pt::ask_mode(mode as u8) {
+                tracing::warn!(why, ?mode, "Path Tracing unavailable");
+            }
+        }
+        Target::StandaloneRtao => {
+            if let Err(why) = crate::render::pt::ask_rtao(value == Some(1.0)) {
+                tracing::warn!(why, "Standalone RTAO unavailable");
+            }
+        }
         Target::RayReconstruction => crate::render::rr::ask(value == Some(1.0)),
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
@@ -617,7 +645,7 @@ pub(crate) fn shown() -> Vec<Shown> {
         // The camera can change just for this session while an F7 save is pending.
         pick: if o.def.target == Target::FirstPerson { o.running } else { o.pick },
         running: o.running,
-        fixed: o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default())),
+        fixed: o.env.map(|v| (o.text(v), variable(o.def.env.unwrap_or_default()))),
     });
     all.collect()
 }
@@ -668,7 +696,7 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let s = guard.as_mut().ok_or("there are no settings")?;
     let o = s.opts.iter_mut().find(|o| o.def.key == key).ok_or("nobody knows it")?;
     if let Some(by) = o.def.env.filter(|_| o.env.is_some()) {
-        return Err(format!("{by} in the environment says it"));
+        return Err(format!("{} in the environment says it", variable(by)));
     }
     if pick.is_some_and(|i| i >= o.def.choices.len()) {
         return Err("it has no such choice".into());
@@ -705,17 +733,29 @@ pub(crate) fn first_person_session() {
     crate::panels::brief(if on { "First person" } else { "Third person" });
 }
 
+fn f7_pick(o: &mut Opt, on: bool) -> Result<(), &'static str> {
+    if o.env.is_some() {
+        return Err("Set by LARP_FIRST_PERSON");
+    }
+    o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
+    Ok(())
+}
+
 /// The player looks through the eyes of the person played, or does not any more; the file keeps it.
 pub fn change_first_person() {
-    let on = !engine::first_person::on();
-    engine::first_person::set(on);
+    let (path, def, on) = {
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else { return };
+        let Some(o) = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson) else { return };
+        let on = !engine::first_person::on();
+        if let Err(why) = f7_pick(o, on) {
+            drop(guard);
+            return crate::panels::brief(why);
+        }
+        tell(o);
+        (s.path.clone(), o.def, on)
+    };
     crate::panels::brief(if on { "First person" } else { "Third person" });
-    let path = state().as_mut().and_then(|s| {
-        let o = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)?;
-        o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
-        Some((s.path.clone(), o.def))
-    });
-    let Some((path, def)) = path else { return };
     // (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
     let written = move || match keep_chosen(&path, def) {
         Ok(()) => tracing::info!("settings: {} = {}", def.key, if on { "on" } else { "off" }),
@@ -1138,6 +1178,32 @@ mod tests {
 
     fn setting(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|s| s.key == key).unwrap()
+    }
+
+    #[test]
+    fn tracing_profiles_default_off_and_change_at_reset() {
+        use crate::render::pt::{ProfileMode, profile_vars};
+        for key in ["path_tracing", "standalone_rtao"] {
+            let def = setting(key);
+            assert_eq!(def.target.layer_default(), Some("off"));
+            assert_eq!(when_of(def), When::Reset);
+            assert!(file::default_text().contains(&format!("{key} = default")));
+            assert_eq!(named(key, "default"), Ok(None));
+        }
+        assert_eq!(profile_vars(ProfileMode::Off), None);
+        for mode in [ProfileMode::Off, ProfileMode::Lite, ProfileMode::Full] {
+            let mut all = opts(&format!("[picture]\npath_tracing = {}\nstandalone_rtao = on", mode.as_str()));
+            let value = opt(&mut all, "path_tracing").value().unwrap();
+            assert_eq!(ProfileMode::from_u8(value as u8), mode);
+            assert_eq!(opt(&mut all, "standalone_rtao").value(), Some(1.0));
+            if let Some(vars) = profile_vars(mode) {
+                let full = mode == ProfileMode::Full;
+                assert!(vars.contains(&("LARP_PT_LITE", "1")));
+                assert!(vars.contains(&("LARP_PT_ENABLE_SUN", if full { "1" } else { "0" })));
+                assert!(vars.contains(&("LARP_PT_GI_BOUNCE_STRENGTH", if full { "0.75" } else { "0" })));
+            }
+        }
+        assert!(named("path_tracing", "ultra").is_err());
     }
 
     #[test]
@@ -1624,6 +1690,40 @@ mod tests {
         turn(&mut s);
         assert_eq!((get("lod_scale"), get("small_cull_threshold")), (1.0, 1.0));
         assert!(s.changed.is_empty());
+    }
+
+    #[test]
+    fn f7_leaves_a_forced_camera_and_its_saved_choice_alone() {
+        let mut all = opts("first_person = on");
+        let camera = opt(&mut all, "first_person");
+        let saved = camera.pick;
+        for forced in [1.0, 0.0] {
+            camera.env = Some(forced);
+            assert_eq!(f7_pick(camera, forced == 0.0), Err("Set by LARP_FIRST_PERSON"));
+            assert_eq!((camera.pick, camera.running, camera.value()), (saved, saved, Some(forced)));
+        }
+        camera.env = None;
+        f7_pick(camera, false).unwrap();
+        assert_ne!(camera.pick, saved);
+        assert_eq!(camera.value(), Some(0.0));
+    }
+
+    #[test]
+    fn native_fog_filter_takes_precedence_over_darner() {
+        let native = "LARP_FOG_FILTER";
+        let darner = "DARNER_FOG_FILTER";
+        assert_eq!(variable_for(native, |_| false), native);
+        assert_eq!(variable_for(native, |key| key == darner), darner);
+        assert_eq!(variable_for(native, |_| true), native);
+    }
+
+    #[test]
+    fn native_rr_override_takes_precedence_over_classic() {
+        let native = setting("rr_preset").env.unwrap();
+        let classic = "LARP_RR_PRESET";
+        assert_eq!(variable_for(native, |_| true), "LARP_DLSS_RR_PRESET");
+        assert_eq!(variable_for(native, |name| name == classic), classic);
+        assert_eq!(variable_for("LARP_DLSS_PRESET", |name| name == classic), "LARP_DLSS_PRESET");
     }
 
     #[test]

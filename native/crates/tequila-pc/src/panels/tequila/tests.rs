@@ -101,6 +101,15 @@ fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
     max_rt_panel("Active: Ray Reconstruction gets the raw reflection rays.", "on", "active");
     max_rt_panel("Ready, not used in this picture.", "on", "ready");
     max_rt_panel("Waiting for Ray Reconstruction: turn it on to use Max Ray Tracing.", "Saved on", "inactive");
+    max_rt_panel(render::raw::LOW_VRAM, "Saved on", "paused");
+    let mut menu = menu::Menu::default();
+    menu.cursor[menu::PICTURE_PAGE] = menu.rows().iter().position(|&key| key == "ray_reconstruction").unwrap();
+    menu.scroll();
+    let panel = menu.panel(render::raw::LOW_VRAM);
+    let selected = panel.rows.iter().find(|r| r.band == overlay::Band::Selected).unwrap();
+    assert_eq!(selected.spans[1].text, "Paused");
+    assert_eq!(selected.spans[2].text, "low VRAM");
+    assert!(panel.rows.iter().flat_map(|row| &row.spans).any(|s| s.text == render::raw::LOW_VRAM));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
 
     let blocked = original.replace("reconstruction = on", "reconstruction = off");
@@ -108,6 +117,55 @@ fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
     settings::load(file.clone());
     max_rt_panel("Not active: turn on DLSS and Ray Reconstruction, then restart the game.", "Saved on", "inactive");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), blocked);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn exit_game_needs_a_second_press_and_never_writes_a_setting() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("exit-game");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nsomebodys_own = 7\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut menu = menu::Menu::default();
+    let press = |menu: &mut menu::Menu, key| {
+        menu.poll(key, &[]);
+        menu.poll(0, &[]);
+    };
+    press(&mut menu, f1::TOGGLE);
+    press(&mut menu, menu::LEFT);
+    assert_eq!(menu.page, menu::NATIVE_PAGE);
+    press(&mut menu, menu::UP);
+    assert_eq!(menu.rows()[menu.cursor[menu.page]], "exit_game");
+    let value = |menu: &mut menu::Menu| {
+        let panel = menu.panel("");
+        let selected = panel.rows.iter().find(|r| r.band == overlay::Band::Selected).unwrap();
+        assert_eq!(selected.spans[0].text, "Exit Game");
+        selected.spans[1].text.clone()
+    };
+    assert_eq!(value(&mut menu), "To desktop");
+    menu.poll(menu::CONFIRM, &[]);
+    menu.poll(menu::CONFIRM, &[]);
+    menu.poll(0, &[]);
+    assert_eq!(value(&mut menu), "Confirm exit?");
+    if pictures().is_some() {
+        seen("f10-exit-confirm", [1600, 900]);
+    }
+    press(&mut menu, menu::BACK);
+    assert!(menu.open);
+    assert_eq!(value(&mut menu), "To desktop");
+    for (away, back) in [(menu::DOWN, menu::UP), (menu::RIGHT, menu::LEFT), (f1::TOGGLE, f1::TOGGLE)] {
+        press(&mut menu, menu::CONFIRM);
+        press(&mut menu, away);
+        press(&mut menu, back);
+        assert_eq!(value(&mut menu), "To desktop");
+    }
+    press(&mut menu, menu::CONFIRM);
+    let mut requested = false;
+    menu.exit_action(menu::CONFIRM, |_| requested = true);
+    assert!(requested && !menu.open && !overlay::menu_shown());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -258,6 +316,50 @@ fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
 }
 
 #[test]
+fn tracing_cycles_from_off_without_duplicate_defaults() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("tracing");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nunchanged = 7\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut m = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut m, f1::TOGGLE);
+    let page = menu::PICTURE_PAGE;
+    assert_eq!(m.page, page);
+    for (key, values) in [
+        ("path_tracing", &["lite", "full", "off"][..]),
+        ("standalone_rtao", &["on", "off"][..]),
+    ] {
+        assert_eq!(pick(key), None);
+        m.cursor[page] = m.rows().iter().position(|&k| k == key).unwrap();
+        m.scroll();
+        m.show();
+        press(&mut m, menu::CONFIRM);
+        press(&mut m, menu::RIGHT);
+        press(&mut m, menu::BACK);
+        assert_eq!(pick(key), None);
+        for &value in values {
+            press(&mut m, menu::CONFIRM);
+            press(&mut m, menu::RIGHT);
+            press(&mut m, menu::CONFIRM);
+            assert_eq!(pick(key), settings::named(key, value).unwrap());
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(saved.contains(&format!("{key} = {value}")));
+            assert!(saved.contains("unchanged = 7"));
+        }
+    }
+    press(&mut m, f1::TOGGLE);
+    std::fs::write(&file, original).unwrap();
+    settings::load(file);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn native_visual_controls_preview_cancel_and_save_independently() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let folder = folder("native-visuals");
@@ -363,6 +465,16 @@ fn the_mouse_turns_pages_and_changes_rows() {
     assert_ne!(pick(key), was, "{key}: the next one");
     own.clicked(Click { at: first, right: true });
     assert_eq!(pick(key), was, "{key}: and back");
+    let native = find(overlay::MenuHit::Tab(menu::NATIVE_PAGE)).expect("Native tab");
+    own.clicked(Click { at: native, right: false });
+    own.input(menu::UP, &[]);
+    own.input(0, &[]);
+    let at = find(overlay::MenuHit::Row(menu::VISIBLE - 1)).expect("Exit Game");
+    own.clicked(Click { at, right: false });
+    let confirms = |own: &mut Tequila| own.menu.panel("").rows.iter().flat_map(|row| &row.spans).any(|s| s.text == "Confirm exit?");
+    assert!(confirms(&mut own));
+    own.clicked(Click { at, right: true });
+    assert!(!confirms(&mut own) && own.menu.open);
     own.input(f1::TOGGLE, &[]);
     own.input(0, &[]);
     assert!(!overlay::menu_shown());

@@ -10,6 +10,38 @@ fn rays() -> Option<(Gpu, Rays)> {
 }
 
 #[test]
+fn structures_compaction_and_retired_scratch_stay_bounded_for_a_long_session() {
+    let Some((gpu, r)) = rays() else { return };
+    let frames = super::super::field::FRAMES;
+    let (structures, pool) = (r.structures.bytes(), r.pool.bytes());
+    let scratch = own_buffer(&gpu.device, 4096).unwrap();
+    let built = Built { flags: ALLOW_COMPACTION, sum: 1, small: false };
+    // Model counted ends, including stretches with no allocations. The GPU build and
+    // queue ordering themselves are exercised by the recorder and submission suites.
+    for frame in 0..100_000 {
+        if frame % 10 == 0 {
+            let (a, b) = (r.take(4096).unwrap(), r.take(2048).unwrap());
+            assert_ne!(r.built(a, built, 256, false), NOWHERE);
+            r.made_small(a, b);
+            assert!(r.given_back(a, "source") && r.given_back(b, "compacted"));
+        }
+        r.no_longer(scratch.clone());
+        r.frame();
+        let retired = r.old.lock().unwrap().len() as u64;
+        assert_eq!(retired, (frame + 1).min(frames - 1));
+        assert!(r.structures.bytes().0 <= structures.0 + 6144);
+        assert!(r.pool.bytes().0 <= pool.0 + 256);
+    }
+    for _ in 0..frames {
+        r.frame();
+    }
+    assert!(r.old.lock().unwrap().is_empty());
+    assert_eq!((r.structures.bytes(), r.pool.bytes()), (structures, pool));
+    assert_eq!(r.counts.taken.load(Relaxed), r.counts.given_back.load(Relaxed));
+    assert!(gpu.complaints().is_empty());
+}
+
+#[test]
 fn memory_goes_to_who_gives_it_back() {
     let Some((gpu, r)) = rays() else { return };
     let quiet = r.structures.bytes().0;
@@ -63,6 +95,48 @@ fn with_ray_tracing_off_only_who_can_go_on_without_memory_gets_none() {
     assert!(least > 0 && at != 0 && r.at(at) == Some((least, None)));
     assert!(r.given_back(at, ""), "the engine's own heap does not hear of it");
     assert_eq!([r.room_for(1000, true), r.room_for(1000, false)], [Some(1000); 2], "structures of instances have a size");
+}
+
+/// Recorders and the engine's other threads change the books at once: every place in the pool has one owner, and all of it comes back.
+#[test]
+fn places_beside_a_structure_are_not_lost_between_threads() {
+    let Some((gpu, r)) = rays() else { return };
+    let quiet = r.pool.bytes().0;
+    let is = Built { flags: ALLOW_UPDATE, sum: 7, small: false };
+    let shared = r.take(4096).unwrap();
+    std::thread::scope(|scope| {
+        for n in 0..4u64 {
+            let r = &r;
+            scope.spawn(move || {
+                for i in 0..200 {
+                    // One structure for all of them, that needs another size each time; and one of its own that comes and goes.
+                    r.built(shared, is, 1000 << ((i + n) % 5), false);
+                    let own = r.take(512).unwrap();
+                    let place = r.built(own, is, 5000, i % 2 == 0);
+                    assert_eq!(r.beside(own), Some(u64::from(place)));
+                    assert!(r.given_back(own, ""));
+                    assert_eq!(r.built(own, is, 5000, false), NOWHERE, "nobody's: nothing is kept for it");
+                }
+            });
+        }
+    });
+    assert!(r.given_back(shared, ""));
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(r.pool.bytes().0, quiet);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn lent_lists_come_back_empty_and_bounded() {
+    thread_local!(static LIST: Cell<Vec<u32>> = const { Cell::new(Vec::new()) });
+    let first = lend(&LIST, true, |v| {
+        v.extend([1, 2, 3]);
+        v.as_ptr()
+    });
+    lend(&LIST, true, |v| assert!(v.is_empty() && v.as_ptr() == first));
+    lend(&LIST, false, |v| assert_eq!(v.capacity(), 0));
+    lend(&LIST, true, |v| v.reserve(4 * LENT));
+    lend(&LIST, true, |v| assert_eq!(v.capacity(), 0, "a big one is not kept"));
 }
 
 /// The API's description of a geometry of triangles with the engine's formats in it.

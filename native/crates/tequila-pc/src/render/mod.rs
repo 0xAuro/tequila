@@ -51,6 +51,7 @@ pub mod joined;
 pub mod pack;
 pub mod pipelines;
 pub mod plan;
+pub mod pt;
 pub(crate) mod pool;
 pub mod rootsig;
 pub(crate) mod rr;
@@ -121,6 +122,7 @@ mod sampler_places;
 pub(crate) mod samplers;
 mod sizes;
 pub(crate) mod slow;
+pub(crate) mod smooth;
 pub(crate) mod space;
 mod sides;
 mod start;
@@ -251,6 +253,10 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
 /// Whether the card's memory is short, or some of it was refused lately.
 pub(crate) fn card_memory_short() -> bool {
     card::short()
+}
+
+pub(crate) fn card_memory_pressure() -> (bool, bool) {
+    match limit::pressure() { limit::Pressure::Normal => (false, false), limit::Pressure::Small => (true, false), limit::Pressure::Tight => (false, true) }
 }
 
 /// The card's name.

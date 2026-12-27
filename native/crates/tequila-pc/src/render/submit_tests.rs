@@ -3,6 +3,55 @@ use super::super::testgpu::Gpu;
 use super::*;
 
 #[test]
+fn repeated_word_wakes_keep_one_fence_wait_until_any_queue_advances() {
+    let mut wait = FenceWait::default();
+    let mut done = [0; CARDS];
+    let mut calls = 0;
+    for i in 0..100_000 {
+        if i % 100 == 0 {
+            done[i / 100 % CARDS] += 1;
+        }
+        wait.arm(done, true, |next| {
+            calls += 1;
+            assert_eq!(*next, done.map(|d| d + 1));
+            Ok::<_, ()>(())
+        }).unwrap();
+    }
+    assert_eq!(calls, 1000);
+    // Failure leaves the next poll responsible for registering the very same targets.
+    done[LAST] += 1;
+    assert!(wait.arm(done, true, |_| Err(())).is_err());
+    assert!(wait.arm(done, true, |_| Err(())).is_err());
+    wait.arm(done, true, |_| Ok::<_, ()>(())).unwrap();
+    assert!(wait.arm(done, true, |_| Err(())).is_ok());
+    assert!(wait.arm(done, false, |_| Err(())).is_err());
+}
+
+#[test]
+fn an_auto_reset_cpu_wake_and_timeout_leave_the_gpu_wait_armed() {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    let Some(b) = Bench::new() else { return };
+    let fences = std::array::from_fn(|i| Some(b.s.cards[i].done.clone()));
+    let event = b.s.signals.wake.0;
+    let mut wait = FenceWait::default();
+    for which in (0..CARDS).cycle().take(2 * CARDS) {
+        let done = b.s.land();
+        wait.arm(done, true, |next| b.s.register_wait(&fences, next)).unwrap();
+        // SAFETY: a private auto-reset event and queues, all kept alive by the bench.
+        unsafe {
+            SetEvent(event).unwrap();
+            assert_eq!(WaitForSingleObject(event, 1000), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+            wait.arm(b.s.land(), true, |_| Err(())).expect("the existing registration must suffice");
+            b.s.cards[which].signal(done[which] + 1, true);
+            assert_eq!(WaitForSingleObject(event, 5000), WAIT_OBJECT_0, "queue {which} did not wake the follower");
+        }
+        assert_eq!(b.s.land()[which], done[which] + 1);
+    }
+    assert!(b.gpu.complaints().is_empty());
+}
+
+#[test]
 fn the_cpu_profile_can_turn_async_dispatches_off() {
     for text in ["0", " off ", "FALSE", "no", "OFF", "false", "NO"] {
         assert_eq!(dispatch_type(Some(text)), D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -621,7 +670,7 @@ fn the_lights_measure_is_brought_when_a_frame_has_no_end() {
         let Order::Run(mut open) = b.copy(false, 0, 7) else { unreachable!() };
         let mut touch = Box::new(overlap::Touch { program: overlap::MEASURES, ..Default::default() });
         touch.bytes(va + to, 16, true);
-        touch.later = Some(overlap::Later { buffer: b.places.clone(), from: to, va: va + to, place: 0, at });
+        touch.later = Some(overlap::Later { buffer: b.places.clone(), from: to, va: va + to, place: 0, at, address: to, buffers: std::sync::Weak::new() });
         open.touch = Some(touch);
         Order::Run(open)
     };

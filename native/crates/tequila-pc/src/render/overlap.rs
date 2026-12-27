@@ -104,18 +104,35 @@ pub(super) fn says() -> bool {
 /// Whether the player's settings are such that it is worth it: Ray Reconstruction, and beside the next frame no more than pictures DLSS generates. (They
 /// are made on a queue of their own, behind the end.)
 pub(super) fn wanted() -> bool {
-    super::rr::on() && would_be() && !super::sides::before("overlap")
+    super::rr::on() && configured() && !super::sides::before("overlap")
 }
 
-/// The same as far as the player's settings say: before the game runs nobody knows whether Ray Reconstruction is to be had.
-pub(super) fn would_be() -> bool {
+/// The settings alone. The screen needs this to choose its queue, so it must not depend on that queue already being ready.
+fn configured() -> bool {
     let (each, who) = super::generate::asked();
     let generates = each == 0 || who == super::generate::Generator::Dlss && with_generated() && super::screen::makes_beside();
     allowed() && super::rr::asked() && generates && (!super::neural::asked() || with_neural() && super::screen::makes_beside())
 }
 
+/// Should the title give up its compute queue? Recording threads are fixed before NGX even probes the driver.
+/// Keep the five-thread option open until a DLSS context and a compatible window actually exist. A Streamline
+/// window belongs to the engine queue, so it cannot pass the recorder's checks (`ready` and `watches`).
+pub(super) fn would_be() -> bool {
+    static POLICY: OnceLock<bool> = OnceLock::new();
+    if !*POLICY.get_or_init(|| is_on("LARP_PC_ASYNC_POLICY", true)) {
+        return configured();
+    }
+    ready() && super::dlss::has_dlss() && watches()
+}
+
 fn is_on(name: &str, by_itself: bool) -> bool {
     std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()).map_or(by_itself, |v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Keep all dependency tests and queue waits. Avoid locking for lists that cannot run ahead and republishing unchanged copies.
+fn optimize() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| is_on("LARP_PC_OVERLAP_OPT", true))
 }
 
 /// `LARP_PC_RENDER_OVERLAP_GENERATED=0`: not with generated pictures.
@@ -309,6 +326,12 @@ impl Touch {
     /// No program and no work of our own was in it so far.
     fn is_plain(&self) -> bool {
         !self.programs && !self.ours && !self.looks_up && self.writes.is_empty() && self.instead.is_empty() && self.later.is_none() && self.reads.iter().all(|r| r.1 == By::Copy)
+    }
+
+    /// Only a rejection is final here. A candidate still needs the locked end's texture, byte and frame-heap checks. Diagnostics also
+    /// want to see rejected lists, so leave them on the full path.
+    pub(super) fn may_go_ahead(&self) -> bool {
+        !optimize() || self.is_plain() || says()
     }
 
     /// There are only copies in it, or only the card's clock (`asks`) and the like: the other of the two is to go into another list, for one that does
@@ -571,6 +594,8 @@ const MEASURE: u64 = 16;
 
 /// Where a list writes the measure.
 pub(super) struct Later {
+    pub(super) address: u64,
+    pub(super) buffers: Weak<super::buffers::Buffers>,
     pub(super) buffer: ID3D12Resource,
     pub(super) from: u64,
     /// The card's address, as in [`Bytes`].
@@ -591,6 +616,14 @@ struct Small {
     n: u64,
 }
 
+struct MeasurePlace {
+    buffer: ID3D12Resource,
+    from: u64,
+    va: u64,
+    address: u64,
+    buffers: Weak<super::buffers::Buffers>,
+}
+
 /// Nearly every draw of the next frame can read the measure, and would wait for the end that writes it. So the end writes it into memory of ours, and
 /// just before the next end begins, when the frame's draws are through, it is brought to its place. Until then those draws find there what it had
 /// before. (As the title has it their measure is one frame newer than that of the lights, of everything behind them and of the frame's end, which all
@@ -599,7 +632,7 @@ struct Small {
 #[derive(Default)]
 pub(super) struct Light {
     own: Option<ID3D12Resource>,
-    places: [Option<(ID3D12Resource, u64, u64)>; 2],
+    places: [Option<MeasurePlace>; 2],
     /// Which place has the last one,
     latest: usize,
     /// or will have it: it lies in our own memory.
@@ -634,7 +667,7 @@ impl Light {
     /// A list of the end is about to go that writes it: into our own memory, if that is to be.
     pub(super) fn leaves(&mut self, device: &ID3D12Device, later: &Later) -> bool {
         let other = 1 - self.latest;
-        if !self.ready || self.places[other].as_ref().is_none_or(|p| p.2 != later.va) {
+        if !self.ready || self.places[other].as_ref().is_none_or(|p| p.va != later.va) {
             return false;
         }
         let Some(own) = &self.own else { return false };
@@ -653,11 +686,14 @@ impl Light {
 
     /// The list writes it in its place.
     pub(super) fn wrote(&mut self, later: &Later) {
-        let which = match self.places.iter().position(|p| p.as_ref().is_some_and(|p| p.2 == later.va)) {
+        let which = match self.places.iter().position(|p| p.as_ref().is_some_and(|p| p.va == later.va)) {
             Some(which) => which,
             None => {
                 let which = 1 - self.latest;
-                self.places[which] = Some((later.buffer.clone(), later.from, later.va));
+                self.places[which] = Some(MeasurePlace {
+                    buffer: later.buffer.clone(), from: later.from, va: later.va,
+                    address: later.address, buffers: later.buffers.clone(),
+                });
                 which
             }
         };
@@ -695,7 +731,10 @@ impl Light {
             };
             let small = &mut self.lists[i];
             super::rays::barrier(&small.list);
-            small.list.CopyBufferRegion(&latest.0, latest.1, &own, 0, MEASURE);
+            if let Some(buffers) = latest.buffers.upgrade() {
+                buffers.invalidate(latest.address, MEASURE);
+            }
+            small.list.CopyBufferRegion(&latest.buffer, latest.from, &own, 0, MEASURE);
             super::rays::barrier(&small.list);
             small.list.Close().map_err(err("the list's end"))?;
             queue.ExecuteCommandLists(&[Some(small.list.cast().map_err(err("the list"))?)]);
@@ -741,13 +780,22 @@ pub(super) struct Twin {
 }
 
 /// The copies there are, and who reads them. Made anew when something is added.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Known {
     pub(super) twins: HashMap<u32, Arc<Twin>>,
     readers: HashSet<(u32, u64)>,
 }
 
 impl Known {
+    fn has_orphans(&self) -> bool {
+        self.twins.values().any(|t| t.of.strong_count() == 0)
+    }
+
+    fn discard_orphans(&mut self) {
+        self.twins.retain(|_, t| t.of.strong_count() > 0);
+        self.readers.retain(|r| self.twins.contains_key(&r.0));
+    }
+
     pub(super) fn twin(&self, texture: u32, program: u64) -> Option<&Arc<Twin>> {
         self.twins.get(&texture).filter(|_| self.readers.contains(&(texture, program)))
     }
@@ -782,6 +830,23 @@ static NEVER: Mutex<Option<HashSet<(u32, u64)>>> = Mutex::new(None);
 
 pub(super) fn known() -> Arc<Known> {
     KNOWN.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+/// Resizing need not teach us any new readers. Retire dead copies even then.
+pub(crate) fn prune() {
+    prune_known(&KNOWN, &VERSION);
+}
+
+fn prune_known(known: &RwLock<Option<Arc<Known>>>, version: &AtomicU64) {
+    if !known.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.has_orphans()) {
+        return;
+    }
+    // A concurrent add may have already replaced the snapshot. Existing recorders
+    // keep their own generation until they next check the version.
+    let mut state = known.write().unwrap_or_else(|e| e.into_inner());
+    let Some(current) = state.as_mut().filter(|k| k.has_orphans()) else { return };
+    Arc::make_mut(current).discard_orphans();
+    version.fetch_add(1, AcqRel);
 }
 
 /// The copies as of now, if they are others than those of `version`.
@@ -827,11 +892,17 @@ fn add(device: &ID3D12Device, textures: &Textures) {
         return;
     }
     let met = std::mem::take(&mut *held(&MET));
-    let before = known.take().unwrap_or_default();
+    // A wait to settle the light measure can leave no textures to learn. A descriptor restored to its original texture can also
+    // report a reader we already know. Keep the version only if every reader and copy still matches, including the side of the present.
+    if optimize() && known.as_ref().is_some_and(|old| {
+        !old.has_orphans()
+            && met.iter().all(|&(texture, program, late)| old.twin(texture, program).is_some_and(|t| t.late == late))
+    }) {
+        return;
+    }
+    let mut now = known.take().map(Arc::unwrap_or_clone).unwrap_or_default();
     // (Those of textures that are gone go with them.)
-    let twins: HashMap<_, _> = before.twins.iter().filter(|(_, t)| t.of.strong_count() > 0).map(|(id, t)| (*id, t.clone())).collect();
-    let readers = before.readers.iter().filter(|r| twins.contains_key(&r.0)).copied().collect();
-    let mut now = Known { twins, readers };
+    now.discard_orphans();
     for (texture, program, late) in met {
         match one(device, textures, &now, texture, late) {
             Ok(twin) => {
@@ -1044,6 +1115,28 @@ mod tests {
     }
 
     #[test]
+    fn the_unlocked_check_can_only_reject_lists_the_end_would_keep_behind() {
+        let mut end = End::default();
+        end.add(Some(&touch(&[(6, View(1))], &[7], &[], &[[100, 120, 9]])));
+        for t in [
+            touch(&[(8, By::Copy)], &[], &[], &[]),
+            touch(&[(6, By::Copy)], &[], &[], &[]),
+            touch(&[(7, By::Copy)], &[], &[], &[]),
+            touch(&[(8, View(2))], &[], &[], &[]),
+            touch(&[], &[8], &[[100, 120, 0]], &[]),
+            touch(&[], &[], &[[110, 130, 0]], &[]),
+            Touch { looks_up: true, ..Default::default() },
+            Touch { asks: true, ..Default::default() },
+        ] {
+            let allowed = end.leaves_alone(&t);
+            assert_eq!(t.may_go_ahead() && allowed, allowed);
+            if optimize() && !says() {
+                assert_eq!(t.may_go_ahead(), t.is_plain());
+            }
+        }
+    }
+
+    #[test]
     fn only_copies_of_what_the_end_leaves_alone_go_ahead_of_it() {
         let mut end = End::default();
         end.add(Some(&touch(&[(6, View(0x53bf))], &[414], &[[0x1000, 0x1100, 8]], &[[0x2000, 0x2010, 9]])));
@@ -1117,7 +1210,7 @@ mod tests {
         // SAFETY: a plain creation and a plain question.
         let heap: ID3D12DescriptorHeap = unsafe { gpu.device.CreateDescriptorHeap(&desc) }.expect("a heap");
         let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
-        let later = |from: u64| Later { buffer: buffer.clone(), from, va: 0x1000 + from, place: 0, at };
+        let later = |from: u64| Later { buffer: buffer.clone(), from, va: 0x1000 + from, place: 0, at, address: from, buffers: Weak::new() };
         let has = || [0, 64].map(|from| gpu.read_buffer(&buffer, from, 16)[0]);
         gpu.write_buffer(&buffer, 0, &[1; 16]);
         gpu.write_buffer(&buffer, 64, &[2; 16]);
@@ -1144,6 +1237,33 @@ mod tests {
         light.settles(&gpu.device, &gpu.queue);
         assert_eq!((has(), light.is_pending()), ([3, 4], false));
         assert!(!light.leaves(&gpu.device, &later(0)), "no end is running");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn pruning_retires_only_orphaned_twins_and_their_readers_once() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let live = textures.of(0x100, &[3, 0, 0, 0, 16, 0, 16, 1 | 1 << 16, 10, 1, 0, 0, 5, 0]).unwrap();
+        let twin = |of| Arc::new(Twin { of, twin: like(&gpu.device, &live).unwrap(), bytes: live.bytes, late: false });
+        let snapshot = Arc::new(Known {
+            twins: HashMap::from([(1, twin(Arc::downgrade(&live))), (2, twin(Weak::new()))]),
+            readers: HashSet::from([(1, RAYS), (2, RAYS), (2, 7)]),
+        });
+        let state = RwLock::new(Some(snapshot.clone()));
+        let orphan = Arc::downgrade(&snapshot.twins[&2]);
+        let version = AtomicU64::new(4);
+        prune_known(&state, &version);
+        let current = state.read().unwrap().clone().unwrap();
+        assert!(current.twin(1, RAYS).is_some());
+        assert_eq!(current.readers.len(), 1);
+        assert_eq!(current.twins.len(), 1);
+        assert!(snapshot.twin(2, RAYS).is_some());
+        drop(snapshot);
+        assert!(orphan.upgrade().is_none());
+        prune_known(&state, &version);
+        assert_eq!(version.load(Acquire), 5);
+        assert!(Arc::ptr_eq(&current, state.read().unwrap().as_ref().unwrap()));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

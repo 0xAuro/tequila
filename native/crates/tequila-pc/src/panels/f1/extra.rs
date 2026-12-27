@@ -620,15 +620,17 @@ pub(super) const STARTS: &[Start] = &[
     // Shown by default, unlike the rows above: off (`LARP_NO_HEAT_HAZE=1`) leaves out the
     // shimmer alone, where the Lighting tab's `leave_out` also skips the heap defrag.
     Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_HEAT_HAZE") },
+    Start { key: "fog_filter", store: Store::Menu, values: OFF_ON, first: Some("LARP_FOG_FILTER") },
+    Start { key: "path_tracing", store: Store::Menu, values: &[("off", "menu.choice.off"), ("lite", "Lite"), ("full", "Full")], first: Some("LARP_PT_LITE") },
+    Start { key: "standalone_rtao", store: Store::Menu, values: OFF_ON, first: Some("LARP_STANDALONE_RTAO") },
     // DLSS Ray Reconstruction (`LARP_RR=1`): off by default, at the next start.
     Start { key: "ray_reconstruction", store: Store::Menu, values: OFF_ON, first: Some("LARP_RR") },
-    // Its model (`LARP_RR_PRESET`): NGX's own pick by default, shown as F (what it picks on a
-    // current driver; E on one older than 580), or the transformer presets D and E.
+    // Native accepts the Classic LARP_RR_PRESET when its own override is absent.
     Start {
         key: "rr_preset",
         store: Store::Menu,
-        values: &[("", "Auto (F)"), ("d", "D"), ("e", "E")],
-        first: Some("LARP_RR_PRESET"),
+        values: &[("auto", "Auto (E · Perf: F)"), ("f", "F"), ("e", "E"), ("d", "D")],
+        first: Some("LARP_DLSS_RR_PRESET"),
     },
     Start {
         key: "weather",
@@ -828,7 +830,7 @@ pub(super) fn fixed(i: usize) -> bool {
         // These environment values supply defaults. The controls file wins.
         return false;
     }
-    match super::base::at_once::variable(STARTS[i].key).or(STARTS[i].first) {
+    match super::base::at_once::variable(STARTS[i].key).or(STARTS[i].first).map(crate::settings::variable) {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         // Set by the user, or because of the Controls choice (a DualSense picked
         // fixes its pads and prompts), not from the menu's own row.
@@ -846,7 +848,7 @@ pub(super) fn shown(s: &State, i: usize) -> usize {
     let kept = super::picture::current(s, i);
     let o = &STARTS[i];
     let var = o.first.filter(|first| !first.starts_with("--") && !ours::is(o.key));
-    let value = var.filter(|_| fixed(i)).and_then(|var| std::env::var(var).ok());
+    let value = var.filter(|_| fixed(i)).and_then(|var| std::env::var(crate::settings::variable(var)).ok());
     shown_of(o, value.as_deref(), kept)
 }
 
@@ -859,6 +861,15 @@ fn shown_of(o: &Start, value: Option<&str>, kept: usize) -> usize {
         .and_then(|value| token_of(o, value))
         .and_then(|token| o.values.iter().position(|(v, _)| *v == token))
         .unwrap_or(kept)
+}
+
+#[test]
+fn rr_row_shows_explicit_f_and_distinguishes_it_from_auto() {
+    let row = &STARTS[start("rr_preset").unwrap()];
+    assert_eq!(row.first, Some("LARP_DLSS_RR_PRESET"));
+    for (value, token) in [("0", "auto"), ("D", "d"), ("5", "e"), (" F ", "f"), ("6", "f")] {
+        assert_eq!(row.values[shown_of(row, Some(value), usize::MAX)].0, token);
+    }
 }
 
 /// The row token a launcher's `value` for the row's variable means.
@@ -887,10 +898,11 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
     match var {
         "LARP_DLSS_PRESET" => Some(crate::panels::f1::base::gpu::dlss::preset_label(v).to_ascii_lowercase()),
         // NGX's default (0) is the row's Auto; an unknown preset also asks the default.
-        "LARP_RR_PRESET" => match crate::panels::f1::base::gpu::dlss::rr_preset_of(Some(v)).unwrap_or(0) {
-            0 => Some(String::new()),
+        "LARP_DLSS_RR_PRESET" | "LARP_RR_PRESET" => match crate::panels::f1::base::gpu::dlss::rr_preset_of(Some(v)).unwrap_or(0) {
+            0 => Some("auto".to_owned()),
             4 => Some("d".to_owned()),
             5 => Some("e".to_owned()),
+            6 => Some("f".to_owned()),
             _ => None,
         },
         // The variable's words (`crate::panels::f1::base::gpu::slfg`) as the row's.

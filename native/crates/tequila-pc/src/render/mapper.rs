@@ -6,16 +6,20 @@
 //!
 //! To ask the queue takes 20 to 40 microseconds, for one tile or for a hundred, and to be told when it is done as long again. When a street comes into sight
 //! a thousand buffers do, all at once. So what is asked for is only written down ([`Mapper::map`]), and goes to the queue in one go: a moment later, by a
-//! thread that does nothing else ([`Mapper::work`]), or at the latest when lists are submitted.
+//! thread that does nothing else ([`Mapper::work`]). Whoever submits lists does not stand still for that thread: a queue may wait for a value of the fence
+//! that nobody has asked for yet. So it only wakes the thread. (It did it itself before that, or stood behind the thread's calls. 7 of 100 long
+//! frames on players' PCs had more than 5 ms in handing lists over, which was that and the driver's own call.)
 use std::cmp::Reverse;
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL};
 use windows::core::Interface;
 
 use crate::d3d::err;
+use crate::engine::placement;
 
 /// Tiles in a row: where they lie in the buffer, which of the heap's they are, and how many.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,23 +29,52 @@ pub(super) struct Row {
     pub(super) tiles: u32,
 }
 
-/// So long others may come with the first, before the thread goes to the queue with them.
+/// So long others may come with the first, before the thread goes to the queue with them, unless lists are submitted ([`Pending::wanted`]).
 const GATHER: Duration = Duration::from_micros(200);
 
-/// A row as it was asked for.
-struct Asked {
-    buffer: ID3D12Resource,
-    heap: Option<ID3D12Heap>,
-    row: Row,
+/// All rows of one map request share a pair of COM references through Signal.
+#[derive(Default)]
+struct Batch {
+    sources: Vec<(ID3D12Resource, Option<ID3D12Heap>)>,
+    rows: Vec<(usize, Row)>,
 }
 
 /// What the queue has not been told yet.
 struct Pending {
-    rows: Vec<Asked>,
+    batch: Batch,
     /// The fence is given this behind them.
     value: u64,
     /// The thread that goes to the queue sleeps until somebody wakes it.
     asleep: bool,
+    /// The card waits for them: the thread goes at once.
+    wanted: bool,
+}
+
+/// Only the thread issuing the next signal uses these. No COM references survive a batch here.
+#[derive(Default)]
+struct Scratch {
+    /// Swap an empty allocation into Pending while the previous batch is being submitted.
+    pending_rows: Vec<(usize, Row)>,
+    rows: Vec<(usize, usize, Row)>,
+    groups: Groups,
+    args: Arguments,
+}
+
+type Tile = (usize, u32, Reverse<usize>, u32);
+
+#[derive(Default)]
+struct Groups {
+    order: Vec<usize>,
+    tiles: Vec<Tile>,
+    spans: Vec<Row>,
+}
+
+#[derive(Default)]
+struct Arguments {
+    starts: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+    sizes: Vec<D3D12_TILE_REGION_SIZE>,
+    offsets: Vec<u32>,
+    lengths: Vec<u32>,
 }
 
 /// See the module.
@@ -52,12 +85,29 @@ pub(crate) struct Mapper {
     /// There is something for the thread.
     some: Condvar,
     /// (One batch after the other, and the fence's values go up.)
-    telling: Mutex<()>,
+    telling: Mutex<Scratch>,
+    ranges: bool,
+    reuse: bool,
+    shared_refs: bool,
+    release_after_unlock: bool,
+    stream: bool,
+    /// A successful queue Wait orders all later submissions to that same queue. Keep the COM reference
+    /// with its high-water mark so a new queue at a recycled address cannot inherit it.
+    ordered: [OnceLock<(ID3D12CommandQueue, AtomicU64)>; 4],
+    completed: AtomicU64,
+    repeated: AtomicU64,
+    /// Somebody is in [`Mapper::work`].
+    works: AtomicBool,
     /// The last value the queue was asked for.
     told: AtomicU64,
     calls: AtomicU64,
     asked: AtomicU64,
     waits: AtomicU64,
+    row_batches: AtomicU64,
+    tiles_saved: AtomicU64,
+    retries: AtomicU64,
+    lock_us: AtomicU64,
+    submit_us: AtomicU64,
 }
 
 // SAFETY: D3D12 queues and fences are free-threaded.
@@ -67,22 +117,80 @@ unsafe impl Sync for Mapper {}
 
 /// The calls that come to the same as `rows` one after the other, each a buffer (by some number), a heap (0: none) and the row: of each place in a buffer
 /// only what it shows in the end, and all of one buffer and one heap in one call. With each call the number of one of its rows.
-fn calls(rows: &[(usize, usize, Row)]) -> Vec<(usize, Vec<Row>)> {
+fn calls(rows: &[(usize, usize, Row)], groups: &mut Groups, mut issue: impl FnMut(usize, &[Row])) {
+    let Groups { tiles, spans, .. } = groups;
     // Tile by tile: the buffer, the place in it, which row it is of (the later first), and which of the heap's it is.
     let tiles_of = |(n, &(buffer, _, r)): (usize, &(usize, usize, Row))| (0..r.tiles).map(move |i| (buffer, r.to + i, Reverse(n), r.from + i));
-    let mut tiles: Vec<_> = rows.iter().enumerate().flat_map(tiles_of).collect();
+    tiles.clear();
+    tiles.extend(rows.iter().enumerate().flat_map(tiles_of));
     tiles.sort_unstable();
     tiles.dedup_by_key(|t| (t.0, t.1));
-    let heap = |t: &(usize, u32, Reverse<usize>, u32)| rows[t.2.0].1;
-    // (Places stay in their order.)
-    tiles.sort_by_key(|t| (t.0, heap(t)));
+    let heap = |t: &Tile| rows[t.2.0].1;
+    // Each destination is now unique. Sorting explicitly by place avoids stable sort's scratch allocation.
+    tiles.sort_unstable_by_key(|t| (t.0, heap(t), t.1));
     let of_a_call = tiles.chunk_by(|a, b| a.0 == b.0 && heap(a) == heap(b));
-    let whole = |some: &[(usize, u32, Reverse<usize>, u32)]| {
+    for some in of_a_call {
         let nothing = heap(&some[0]) == 0;
         let in_a_row = some.chunk_by(|a, b| a.1 + 1 == b.1 && (nothing || a.3 + 1 == b.3));
-        (some[0].2.0, in_a_row.map(|r| Row { to: r[0].1, from: if nothing { 0 } else { r[0].3 }, tiles: r.len() as u32 }).collect())
-    };
-    of_a_call.map(whole).collect()
+        spans.clear();
+        spans.extend(in_a_row.map(|r| Row { to: r[0].1, from: if nothing { 0 } else { r[0].3 }, tiles: r.len() as u32 }));
+        issue(some[0].2.0, spans);
+    }
+}
+
+fn enabled(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn priority(threads: usize, lower: bool) -> THREAD_PRIORITY {
+    if !lower && threads > 12 { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_HIGHEST }
+}
+
+/// If two requests touch the same destination tile we need the usual last-writer rule.
+/// Otherwise sort the original rows, one index per row rather than a tuple per tile.
+/// Preserve the exact call order, representative indices and grouping used by calls().
+fn disjoint(rows: &[(usize, usize, Row)], groups: &mut Groups, mut issue: impl FnMut(usize, &[Row])) -> Option<()> {
+    let Groups { order, spans, .. } = groups;
+    order.clear();
+    order.extend(0..rows.len());
+    for &(_, _, r) in rows {
+        if r.tiles == 0 {
+            return None;
+        }
+        r.to.checked_add(r.tiles)?;
+        r.from.checked_add(r.tiles)?;
+    }
+    order.sort_unstable_by_key(|&i| (rows[i].0, rows[i].2.to));
+    for pair in order.windows(2) {
+        let (buffer, _, prev) = rows[pair[0]];
+        let (other, _, next) = rows[pair[1]];
+        if buffer == other && prev.to + prev.tiles > next.to {
+            return None;
+        }
+    }
+    order.sort_unstable_by_key(|&i| (rows[i].0, rows[i].1, rows[i].2.to));
+    let batches = order.chunk_by(|&a, &b| rows[a].0 == rows[b].0 && rows[a].1 == rows[b].1);
+    // No call until every row has passed the overlap check.
+    for batch in batches {
+        let nothing = rows[batch[0]].1 == 0;
+        spans.clear();
+        for &index in batch {
+            let mut row = rows[index].2;
+            if let Some(prev) = spans.last_mut()
+                && prev.to + prev.tiles == row.to
+                && (nothing || prev.from + prev.tiles == row.from)
+            {
+                prev.tiles += row.tiles;
+            } else {
+                if nothing {
+                    row.from = 0;
+                }
+                spans.push(row);
+            }
+        }
+        issue(batch[0], spans);
+    }
+    Some(())
 }
 
 impl Mapper {
@@ -96,13 +204,27 @@ impl Mapper {
         let made = Arc::new(Mapper {
             queue,
             fence,
-            pending: Mutex::new(Pending { rows: Vec::new(), value: 1, asleep: false }),
+            pending: Mutex::new(Pending { batch: Batch::default(), value: 1, asleep: false, wanted: false }),
             some: Condvar::new(),
-            telling: Mutex::new(()),
+            telling: Mutex::default(),
+            works: AtomicBool::new(false),
+            ranges: enabled("LARP_PC_MAP_RANGES"),
+            reuse: enabled("LARP_PC_MAP_SCRATCH"),
+            shared_refs: enabled("LARP_PC_MAP_REFS"),
+            release_after_unlock: enabled("LARP_PC_MAP_RELEASE"),
+            stream: super::files::stream_opt(),
+            ordered: Default::default(),
+            completed: AtomicU64::new(0),
+            repeated: AtomicU64::new(0),
             told: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             waits: AtomicU64::new(0),
+            row_batches: AtomicU64::new(0),
+            tiles_saved: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
+            lock_us: AtomicU64::new(0),
+            submit_us: AtomicU64::new(0),
         });
         #[cfg(test)]
         tests::ALL.lock().unwrap_or_else(|e| e.into_inner()).push((Interface::as_raw(device) as usize, Arc::downgrade(&made)));
@@ -119,8 +241,19 @@ impl Mapper {
         if rows.is_empty() {
             return;
         }
+        let source = (buffer.clone(), heap.cloned());
+        // Even the per-row rollback does all AddRefs before entering the producer lock.
+        let mut extra = if self.shared_refs { Vec::new() } else { (1..rows.len()).map(|_| source.clone()).collect() };
         let mut p = self.pending();
-        p.rows.extend(rows.iter().map(|&row| Asked { buffer: buffer.clone(), heap: heap.cloned(), row }));
+        let batch = &mut p.batch;
+        let first = batch.sources.len();
+        batch.sources.push(source);
+        if extra.is_empty() {
+            batch.rows.extend(rows.iter().map(|&row| (first, row)));
+        } else {
+            batch.sources.append(&mut extra);
+            batch.rows.extend((first..).zip(rows.iter().copied()));
+        }
         let asleep = std::mem::take(&mut p.asleep);
         drop(p);
         self.asked.fetch_add(rows.len() as u64, Relaxed);
@@ -132,35 +265,92 @@ impl Mapper {
     /// Everything mapped so far is so once the fence has come to this value ([`Self::done`]).
     pub(super) fn sent(&self) -> u64 {
         let p = self.pending();
-        p.value - u64::from(p.rows.is_empty())
+        p.value - u64::from(p.batch.rows.is_empty())
     }
 
     /// Tells the queue of what it does not know yet.
     pub(super) fn tell(&self) -> Result<(), String> {
-        let _one = self.telling.lock().unwrap_or_else(|e| e.into_inner());
+        // An empty pending list can mean another thread is still issuing mappings. Always
+        // serialize through its Signal before settle() or a synchronous fallback samples told.
+        let mut scratch = match self.telling.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let since = Instant::now();
+                let held = self.telling.lock().unwrap_or_else(|e| e.into_inner());
+                self.lock_us.fetch_max(since.elapsed().as_micros() as u64, Relaxed);
+                held
+            }
+        };
         let (asked, value) = {
             let mut p = self.pending();
-            if p.rows.is_empty() {
+            if p.batch.rows.is_empty() {
                 return Ok(());
             }
             p.value += 1;
-            (std::mem::take(&mut p.rows), p.value - 1)
+            p.wanted = false;
+            let batch = std::mem::take(&mut p.batch);
+            p.batch.rows = std::mem::take(&mut scratch.pending_rows);
+            (batch, p.value - 1)
         };
-        let heap = |a: &Asked| a.heap.as_ref().map_or(0, |h| h.as_raw() as usize);
-        let rows: Vec<_> = asked.iter().map(|a| (a.buffer.as_raw() as usize, heap(a), a.row)).collect();
-        for (n, rows) in calls(&rows) {
-            self.call(&asked[n].buffer, asked[n].heap.as_ref(), &rows);
+        let acquired = Instant::now();
+        if self.stream && let [(source, row)] = &asked.rows[..] && row.tiles > 0 {
+            // A single row cannot overlap another writer. No expansion, sorts or temporary span vectors.
+            let (buffer, heap) = &asked.sources[*source];
+            self.call(buffer, heap.as_ref(), std::slice::from_ref(row), &mut scratch.args);
+        } else {
+            self.batch(&asked, &mut scratch);
+        }
+        if self.reuse {
+            scratch.pending_rows = asked.rows;
+            scratch.pending_rows.clear();
+        } else {
+            *scratch = Scratch::default();
         }
         // SAFETY: our queue and fence.
         let done = unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the mapping's signal"));
         self.told.store(value, Release);
+        // The next submitter need not wait for the potentially long list of COM releases.
+        if !self.release_after_unlock {
+            drop(asked.sources);
+        }
+        drop(scratch);
+        self.submit_us.fetch_max(acquired.elapsed().as_micros() as u64, Relaxed);
         done
     }
 
-    fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
-        let starts: Vec<_> = rows.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.to, ..Default::default() }).collect();
-        let sizes: Vec<_> = rows.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() }).collect();
-        let (from, tiles): (Vec<u32>, Vec<u32>) = rows.iter().map(|r| (r.from, r.tiles)).unzip();
+    fn batch(&self, asked: &Batch, scratch: &mut Scratch) {
+        let Scratch { rows, groups, args, .. } = scratch;
+        rows.clear();
+        rows.extend(asked.rows.iter().map(|&(source, row)| {
+            let (buffer, heap) = &asked.sources[source];
+            (buffer.as_raw() as usize, heap.as_ref().map_or(0, |h| h.as_raw() as usize), row)
+        }));
+        let mut issue = |n: usize, spans: &[Row]| {
+            let (buffer, heap) = &asked.sources[asked.rows[n].0];
+            self.call(buffer, heap.as_ref(), spans, args);
+        };
+        if self.ranges && rows.iter().any(|r| r.2.tiles >= 8) {
+            if disjoint(rows, groups, &mut issue).is_some() {
+                self.row_batches.fetch_add(1, Relaxed);
+                self.tiles_saved.fetch_add(rows.iter().map(|r| u64::from(r.2.tiles - 1)).sum(), Relaxed);
+                return;
+            }
+            self.retries.fetch_add(1, Relaxed);
+        }
+        calls(rows, groups, issue);
+    }
+
+    fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row], args: &mut Arguments) {
+        let Arguments { starts, sizes, offsets: from, lengths: tiles } = args;
+        starts.clear();
+        sizes.clear();
+        from.clear();
+        tiles.clear();
+        starts.extend(rows.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.to, ..Default::default() }));
+        sizes.extend(rows.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() }));
+        from.extend(rows.iter().map(|r| r.from));
+        tiles.extend(rows.iter().map(|r| r.tiles));
         let (nothing, all) = (D3D12_TILE_RANGE_FLAG_NULL, tiles.iter().sum::<u32>());
         let (ranges, flags, from, tiles) = match heap {
             Some(_) => (rows.len() as u32, None, Some(from.as_ptr()), tiles.as_ptr()),
@@ -187,15 +377,33 @@ impl Mapper {
     /// Goes to the queue with what is asked for, a moment after the first, until the process ends. (Where nobody is in here that happens when lists are
     /// submitted.)
     pub(crate) fn work(&self) {
+        /// (Whoever submits lists does it again if the thread ends after all.)
+        struct Works<'a>(&'a AtomicBool);
+        impl Drop for Works<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Release);
+            }
+        }
+        let rank = priority(placement::frame_threads(), enabled("LARP_PC_MAPPER_PRIO"));
+        // SAFETY: this thread. Leave time-critical render workers runnable during bursts.
+        if let Err(why) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(placement::at_most(rank.0))) } {
+            tracing::warn!(%why, "PC renderer: could not raise the mapping thread's priority");
+        }
+        self.works.store(true, Release);
+        let _works = Works(&self.works);
         loop {
             let mut p = self.pending();
-            while p.rows.is_empty() {
+            while p.batch.rows.is_empty() {
+                // Tests share a D3D device while any queue remains alive. Let the test join its worker.
+                #[cfg(test)]
+                if !self.works.load(Acquire) {
+                    return;
+                }
                 p.asleep = true;
                 p = self.some.wait(p).unwrap_or_else(|e| e.into_inner());
             }
             p.asleep = false;
-            drop(p);
-            std::thread::sleep(GATHER);
+            drop(self.some.wait_timeout_while(p, GATHER, |p| !p.wanted).unwrap_or_else(|e| e.into_inner()));
             if let Err(why) = self.tell() {
                 // (The device is gone. Whoever submits lists says so.)
                 tracing::warn!(why, "PC renderer: no memory is put behind the card's addresses");
@@ -220,21 +428,73 @@ impl Mapper {
         }
     }
 
+    // Darner 6decdd9 (GPL-3.0-or-later).
+    /// The fence's value behind all that was asked for before, which is on its way to the queue.
+    fn hurried(&self) -> Result<u64, String> {
+        if !self.works.load(Acquire) {
+            self.tell()?;
+            return Ok(self.told.load(Acquire));
+        }
+        let mut p = self.pending();
+        if p.batch.rows.is_empty() {
+            return Ok(p.value - 1);
+        }
+        // (Awake it may be in its moment, or on its way with those before.)
+        let first = !std::mem::replace(&mut p.wanted, true);
+        p.asleep = false;
+        let n = p.value;
+        drop(p);
+        if first {
+            self.some.notify_one();
+        }
+        Ok(n)
+    }
+
     /// Lists sent to `queue` from now on find all memory that was asked for before.
     pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
-        self.tell()?;
-        let n = self.told.load(Acquire);
-        if self.done() >= n {
+        let n = self.hurried()?;
+        if self.stream && self.completed.load(Relaxed) >= n {
+            return Ok(());
+        }
+        let done = self.done();
+        if done >= n {
+            if self.stream {
+                self.completed.fetch_max(done, Relaxed);
+            }
+            return Ok(());
+        }
+        // Bounded to the regular queues. Any others still wait normally. Racing callers may both wait,
+        // but none can observe an order until the driver's Wait has succeeded on this exact queue.
+        let ordered = if self.stream {
+            self.ordered.iter().find_map(|entry| {
+                let (known, value) = entry.get_or_init(|| (queue.clone(), AtomicU64::new(0)));
+                (known.as_raw() == queue.as_raw()).then_some(value)
+            })
+        } else {
+            None
+        };
+        if ordered.is_some_and(|v| v.load(Acquire) >= n) {
+            self.repeated.fetch_add(1, Relaxed);
             return Ok(());
         }
         self.waits.fetch_add(1, Relaxed);
-        // SAFETY: a queue of the same device; the signal for the value is on ours already.
-        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))
+        // SAFETY: a queue of the same device; the signal for the value is on ours already, or the thread that puts it there is on its way. (A device that
+        // is gone lets nobody wait.)
+        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))?;
+        if let Some(value) = ordered {
+            value.fetch_max(n, Release);
+        }
+        Ok(())
     }
 
     pub(crate) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
-        format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits))
+        let line = format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits));
+        format!(
+            "{line}; ranges={} scratch={} release_after_unlock={} range_batches={} avoided_entries={} range_fallbacks={} lock_max_us={} submit_max_us={} repeated_waits_avoided={}",
+            self.ranges, self.reuse, self.release_after_unlock, n(&self.row_batches), n(&self.tiles_saved), n(&self.retries),
+            self.lock_us.swap(0, Relaxed), self.submit_us.swap(0, Relaxed), n(&self.repeated)
+        )
     }
 }
 
@@ -256,6 +516,111 @@ pub(super) mod tests {
         for m in all.iter().filter(|(d, _)| *d == device.as_raw() as usize).filter_map(|(_, m)| m.upgrade()) {
             m.before(queue).expect("a wait");
         }
+    }
+
+    #[test]
+    fn mapper_stays_below_time_critical_unless_the_old_priority_is_requested() {
+        for n in [4, 12, 13, 24] {
+            assert_eq!(priority(n, true), THREAD_PRIORITY_HIGHEST);
+            assert_eq!(priority(n, false), if n > 12 { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_HIGHEST });
+        }
+    }
+
+    fn calls(rows: &[(usize, usize, Row)]) -> Vec<(usize, Vec<Row>)> {
+        let mut commands = Vec::new();
+        super::calls(rows, &mut Groups::default(), |n, spans| commands.push((n, spans.to_vec())));
+        commands
+    }
+
+    fn disjoint(rows: &[(usize, usize, Row)]) -> Option<Vec<(usize, Vec<Row>)>> {
+        let mut commands = Vec::new();
+        super::disjoint(rows, &mut Groups::default(), |n, spans| commands.push((n, spans.to_vec())))?;
+        Some(commands)
+    }
+
+    #[test]
+    fn overlap_fallback_reuses_storage_and_never_submits_a_partial_batch() {
+        let rows = [(1, 7, Row { to: 0, from: 4, tiles: 32 }), (1, 0, Row { to: 12, from: 0, tiles: 2 })];
+        let mut groups = Groups::default();
+        let mut previous = None;
+        for _ in 0..3 {
+            assert!(super::disjoint(&rows, &mut groups, |_, _| panic!("overlap")).is_none());
+            let mut commands = Vec::new();
+            super::calls(&rows, &mut groups, |n, spans| commands.push((n, spans.to_vec())));
+            assert_eq!(commands, [
+                (1, vec![Row { to: 12, from: 0, tiles: 2 }]),
+                (0, vec![Row { to: 0, from: 4, tiles: 12 }, Row { to: 14, from: 18, tiles: 18 }]),
+            ]);
+            let buffers = (groups.order.as_ptr(), groups.tiles.as_ptr(), groups.spans.as_ptr());
+            if let Some(before) = previous.replace(buffers) {
+                assert_eq!(buffers, before);
+            }
+            super::calls(&[], &mut groups, |_, _| panic!("stale tiles"));
+        }
+    }
+
+    #[test]
+    fn range_batches_match_expanded_tile_order_and_merged_spans() {
+        let row = |to, from, tiles| Row { to, from, tiles };
+        let mut asked = [
+            (1, 7, row(8, 32, 8)),
+            (1, 7, row(0, 24, 8)),
+            (1, 8, row(16, 4, 6)),
+            (2, 7, row(5, 1, 1)),
+            (1, 0, row(24, 12, 9)),
+            (1, 0, row(22, 0, 2)),
+            (1, 7, row(33, 0, 6)),
+            (1, 7, row(39, 14, 12)),
+            (3, 0, row(0, 3, 32)),
+        ];
+        for _ in 0..asked.len() {
+            assert_eq!(disjoint(&asked).unwrap(), calls(&asked));
+            asked.rotate_left(1);
+        }
+        assert_eq!(disjoint(&[]).unwrap(), calls(&[]));
+        assert_eq!(disjoint(&asked[8..]).unwrap(), calls(&asked[8..]));
+    }
+
+    #[test]
+    fn overlapping_tile_updates_require_the_reference_last_writer() {
+        let row = |to, from, tiles| Row { to, from, tiles };
+        let base = (1, 7, row(10, 0, 16));
+        for overlay in [(1, 0, row(12, 0, 3)), (1, 7, row(10, 0, 16)), (1, 9, row(25, 0, 9)), (1, 9, row(9, 2, 9))] {
+            assert!(disjoint(&[base, overlay]).is_none());
+            assert!(disjoint(&[overlay, base]).is_none());
+        }
+        assert!(disjoint(&[(1, 7, row(0, 0, 0))]).is_none());
+        assert!(disjoint(&[(1, 7, row(u32::MAX, 0, 1))]).is_none());
+        assert!(disjoint(&[(1, 7, row(0, u32::MAX, 1))]).is_none());
+    }
+
+    #[test]
+    fn disjoint_mapping_is_exact_for_disordered_and_sparse_batches() {
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state >> 8
+        };
+        for len in 1..=128 {
+            let mut rows = Vec::new();
+            for n in 0..len {
+                let row = Row { to: n * 32, from: next() % 128, tiles: 1 + next() % 32 };
+                rows.push(((next() % 5) as usize, (next() % 4) as usize, row));
+                let i = next() as usize % rows.len();
+                rows.swap(n as usize, i);
+            }
+            assert_eq!(disjoint(&rows).unwrap(), calls(&rows));
+        }
+    }
+
+    #[test]
+    fn large_disjoint_walk_matches_expansion() {
+        let rows: Vec<_> = (0..128u32).rev().map(|i| {
+            (1, 2, Row { to: i * 128, from: i * 128, tiles: 128 })
+        }).collect();
+        let batch = disjoint(&rows).unwrap();
+        assert_eq!(batch, calls(&rows));
+        assert_eq!(batch, [(127, vec![Row { to: 0, from: 0, tiles: 16_384 }])]);
     }
 
     #[test]
@@ -294,12 +659,22 @@ pub(super) mod tests {
         // Tiles 0..3 at 40, 8 and 9 at 2, and tile 1 a second time at 63.
         let row = |to, from, tiles| Row { to, from, tiles };
         m.map(&buffer, Some(&heap), &[row(40, 0, 3), row(2, 8, 2), row(63, 1, 1)]);
+        {
+            let p = m.pending();
+            assert_eq!(p.batch.sources.len(), if m.shared_refs { 1 } else { 3 });
+            assert_eq!(p.batch.rows.len(), 3);
+        }
         let n = m.sent();
         assert_eq!((n, m.done(), m.told.load(Relaxed)), (1, 0, 0), "it is only written down");
         for (tile, byte) in [(40u64, 1u8), (41, 2), (42, 3), (2, 4), (3, 5)] {
             gpu.write_buffer(&buffer, tile * TILE + 100, &[byte; 4]);
         }
         assert!(m.done() >= n && m.sent() == n, "lists have run since");
+        {
+            let scratch = m.telling.lock().unwrap();
+            assert!(scratch.pending_rows.is_empty());
+            assert_eq!(scratch.pending_rows.capacity() >= 3, m.reuse);
+        }
         let seen = |tile: u64| gpu.read_buffer(&buffer, tile * TILE + 100, 4)[0];
         assert_eq!([40, 41, 42, 2, 3, 63, 0].map(seen), [1, 2, 3, 4, 5, 2, 0]);
         m.map(&buffer, None, &[row(41, 0, 2), row(2, 0, 1)]);
@@ -313,9 +688,19 @@ pub(super) mod tests {
         m.settle();
         assert_eq!((m.done(), m.sent(), m.calls.load(Relaxed) - before), (n, n, 2));
         assert_eq!([40, 41, 3].map(seen), [0, 5, 5]);
+        // Exercise both routing decisions on the actual mapping queue.
+        m.map(&buffer, Some(&heap), &[row(24, 8, 8), row(16, 0, 8)]);
+        m.settle();
+        assert_eq!([16, 17, 18, 24, 25].map(seen), [1, 2, 3, 4, 5]);
+        assert_eq!(m.row_batches.load(Relaxed), u64::from(m.ranges));
+        m.map(&buffer, None, &[row(16, 0, 16)]);
+        m.map(&buffer, Some(&heap), &[row(17, 9, 1)]);
+        m.settle();
+        assert_eq!([16, 17, 18, 24, 25].map(seen), [0, 5, 0, 0, 0]);
+        assert_eq!(m.retries.load(Relaxed), u64::from(m.ranges));
         // A thread that does nothing else takes it there soon.
         let worker = m.clone();
-        std::thread::spawn(move || worker.work());
+        let worker = std::thread::spawn(move || worker.work());
         for tile in 0..20 {
             m.map(&buffer, Some(&heap), &[row(10, tile % 4, 1)]);
             let (n, since) = (m.sent(), std::time::Instant::now());
@@ -324,6 +709,32 @@ pub(super) mod tests {
                 std::thread::yield_now();
             }
         }
+        // While it goes, lists are submitted without standing behind it, and find what they should. (All of it, whether it was told already or not.)
+        assert!(m.works.load(Relaxed));
+        // SAFETY: another independent queue on the same device.
+        let other: ID3D12CommandQueue = unsafe { gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
+        for turn in 0..50u32 {
+            let telling = m.telling.lock().unwrap();
+            m.map(&buffer, Some(&heap), &[row(10, turn % 4, 1)]);
+            let n = m.sent();
+            let before = m.waits.load(Relaxed);
+            m.before(&gpu.queue).expect("a wait");
+            m.before(&gpu.queue).expect("same queue, same pending signal");
+            m.before(&other).expect("a different queue needs its own wait");
+            assert_eq!(m.waits.load(Relaxed) - before, if m.stream { 2 } else { 3 });
+            assert!(m.sent() == n && m.done() < n, "nobody could go to the queue");
+            drop(telling);
+            gpu.write_buffer(&buffer, 10 * TILE + 200, &[turn as u8 + 1; 4]);
+            assert!(m.done() >= n);
+            m.map(&buffer, Some(&heap), &[row(11, turn % 4, 1)]);
+            assert_eq!(gpu.read_buffer(&buffer, 11 * TILE + 200, 4)[0], turn as u8 + 1);
+        }
+        {
+            let _pending = m.pending();
+            m.works.store(false, Release);
+            m.some.notify_one();
+        }
+        worker.join().unwrap();
         println!("{}", m.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");

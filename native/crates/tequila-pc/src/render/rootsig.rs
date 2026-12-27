@@ -11,11 +11,9 @@
 //! * What changes with nearly every draw comes first (words, then constants, then vertex and other raw buffers), what stays for a
 //!   material next (tables of views, samplers), and the shared table, set once, last. Drivers keep the front of a signature closest.
 //!
-//! **What the signature promises the driver.** Everything is volatile (it may change until the list is executed, its data any time),
-//! which is always right, but for two things that hold by how the recorder works: the four shared descriptors are written once and stay,
-//! and the words behind a constant view are written to memory of their own before the list is executed and never after. The promise that
-//! other data stays as it is "while set" would not hold: a table set for one draw is still set when a compute pass or a copy between two
-//! draws writes what it shows, and the recorder does not set it again when it is the same one.
+//! The four shared descriptors stay put and spilled words have an immutable upload. Other data is volatile by default. With
+//! `LARP_PC_ROOTSIG_STATIC_CBV=1` the recorder rebinds root CBVs before writes so their data can be static while set at execute.
+//! SRVs, UAVs and table data remain volatile, including across copies and compute passes.
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -33,6 +31,12 @@ const WORDS_SPACE: u32 = 0;
 const ADDRESS_SPACE: u32 = 1;
 const TABLE_SPACE: u32 = 2;
 
+/// Signature creation and every recorder must agree for the lifetime of the process.
+pub(super) fn static_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_ROOTSIG_STATIC_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// A root signature as D3D12 takes it, and what to set in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signature {
@@ -44,7 +48,11 @@ pub struct Signature {
 /// The root signature for `stages` (their binding data, in the order of the pipeline: compute alone, or the first stage and at most one
 /// pixel program). `inputs`: the vertex program reads vertex buffers. An error for programs whose bindings do not fit, with the reason.
 pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, String> {
-    let mut params = Params::default();
+    build_with_cbvs(stages, inputs, static_cbv())
+}
+
+fn build_with_cbvs(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Result<Signature, String> {
+    let mut params = Params { items: Vec::new(), static_cbv };
     let mut plans: Vec<StagePlan> = stages.iter().map(|&(stage, b)| empty(stage, b)).collect();
 
     // One kind of parameter after the other, each for all stages: the order is that of the module's notes.
@@ -206,13 +214,15 @@ enum Param {
 }
 
 /// The parameters in the order they are added, and who sees each. Every method that adds one says its number.
-#[derive(Default)]
-struct Params(Vec<(D3D12_SHADER_VISIBILITY, Param)>);
+struct Params {
+    items: Vec<(D3D12_SHADER_VISIBILITY, Param)>,
+    static_cbv: bool,
+}
 
 impl Params {
     fn add(&mut self, seen: D3D12_SHADER_VISIBILITY, param: Param) -> u32 {
-        self.0.push((seen, param));
-        self.0.len() as u32 - 1
+        self.items.push((seen, param));
+        self.items.len() as u32 - 1
     }
 
     fn constants(&mut self, stage: Stage, count: u32) -> u32 {
@@ -227,7 +237,12 @@ impl Params {
 
     /// An address of the engine's data.
     fn view(&mut self, stage: Stage, kind: D3D12_ROOT_PARAMETER_TYPE, register: u8) -> u32 {
-        self.add(visibility(stage), Param::View { kind, register: u32::from(register), space: ADDRESS_SPACE, flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE })
+        let flags = if self.static_cbv && kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        } else {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        };
+        self.add(visibility(stage), Param::View { kind, register: u32::from(register), space: ADDRESS_SPACE, flags })
     }
 
     fn root_views(&mut self, stage: Stage, kind: D3D12_ROOT_PARAMETER_TYPE, slots: &[u8]) -> Vec<RootView> {
@@ -244,7 +259,8 @@ impl Params {
     fn run(&mut self, stage: Stage, kind: D3D12_DESCRIPTOR_RANGE_TYPE, views: &[(u8, TableView)]) -> Run {
         let first = u32::from(views[0].0);
         let count = u32::from(views[views.len() - 1].0) - first + 1;
-        Run { param: self.table(stage, kind, first, count), count, views: views.iter().map(|&(register, view)| (u32::from(register) - first, view)).collect() }
+        let views = views.iter().map(|&(register, view)| (u32::from(register) - first, view)).collect();
+        Run::new(self.table(stage, kind, first, count), count, views)
     }
 
     /// The shared table. Its descriptors stay as they are; with that alone a driver may take the view of a buffer for a plain address, and a
@@ -255,7 +271,7 @@ impl Params {
     }
 
     fn words(&self) -> u32 {
-        self.0
+        self.items
             .iter()
             .map(|(_, p)| match p {
                 Param::Constants { count } => *count,
@@ -269,7 +285,7 @@ impl Params {
 fn serialize(params: &Params, samplers: &[D3D12_STATIC_SAMPLER_DESC], flags: D3D12_ROOT_SIGNATURE_FLAGS) -> Result<Vec<u8>, String> {
     // All ranges first: the parameters point at them.
     let ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = params
-        .0
+        .items
         .iter()
         .map(|(_, p)| match *p {
             Param::Table { kind, register, count, space, flags } => {
@@ -279,7 +295,7 @@ fn serialize(params: &Params, samplers: &[D3D12_STATIC_SAMPLER_DESC], flags: D3D
         })
         .collect();
     let described: Vec<D3D12_ROOT_PARAMETER1> = params
-        .0
+        .items
         .iter()
         .zip(&ranges)
         .map(|(&(seen, ref param), range)| {
@@ -341,6 +357,10 @@ pub(crate) mod tests {
     }
 
     fn read_back(bytes: &[u8]) -> (Vec<Read>, Vec<(i32, u32)>, D3D12_ROOT_SIGNATURE_FLAGS) {
+        read_with_cbvs(bytes, static_cbv())
+    }
+
+    fn read_with_cbvs(bytes: &[u8], static_cbv: bool) -> (Vec<Read>, Vec<(i32, u32)>, D3D12_ROOT_SIGNATURE_FLAGS) {
         let mut reader: Option<ID3D12VersionedRootSignatureDeserializer> = None;
         // SAFETY: the bytes and the reader outlive the description read from them; the unions' members are those the types name.
         unsafe {
@@ -351,7 +371,12 @@ pub(crate) mod tests {
             let samplers = if desc.NumStaticSamplers == 0 { &[][..] } else { std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize) };
             let read = |p: &D3D12_ROOT_PARAMETER1| {
                 let seen = p.ShaderVisibility.0;
-                let view = |kind| { let d = p.Anonymous.Descriptor; Read { seen, kind, register: d.ShaderRegister, space: d.RegisterSpace, count: 1 } };
+                let view = |kind| {
+                    let d = p.Anonymous.Descriptor;
+                    let fixed = p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && (d.RegisterSpace == WORDS_SPACE || static_cbv);
+                    assert_eq!(d.Flags, if fixed { D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE } else { D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE });
+                    Read { seen, kind, register: d.ShaderRegister, space: d.RegisterSpace, count: 1 }
+                };
                 match p.ParameterType {
                     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => { let c = p.Anonymous.Constants; Read { seen, kind: "constants", register: c.ShaderRegister, space: c.RegisterSpace, count: c.Num32BitValues } }
                     D3D12_ROOT_PARAMETER_TYPE_CBV => view("b"),
@@ -360,6 +385,9 @@ pub(crate) mod tests {
                     _ => {
                         assert_eq!(p.Anonymous.DescriptorTable.NumDescriptorRanges, 1);
                         let r = *p.Anonymous.DescriptorTable.pDescriptorRanges;
+                        if r.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER {
+                            assert!(r.Flags.contains(D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE));
+                        }
                         let kind = match r.RangeType { D3D12_DESCRIPTOR_RANGE_TYPE_SRV => "t..", D3D12_DESCRIPTOR_RANGE_TYPE_UAV => "u..", _ => "s.." };
                         Read { seen, kind, register: r.BaseShaderRegister, space: r.RegisterSpace, count: r.NumDescriptors }
                     }
@@ -418,6 +446,7 @@ pub(crate) mod tests {
                     let (here, rest) = left.split_at(run.views.len());
                     let first = u32::from(here[0].0);
                     assert_eq!(run.views, here.iter().map(|v| (u32::from(v.0) - first, v.1)).collect::<Vec<_>>());
+                    assert!(here.iter().all(|(_, v)| run.uses_slot(v.slot)));
                     assert_eq!(run.views.last().unwrap().0 + 1, run.count);
                     is(run.param, seen, kind, first, 2, run.count);
                     left = rest;
@@ -439,6 +468,28 @@ pub(crate) mod tests {
         let words: u32 = params.iter().map(|p| match p.kind { "constants" => p.count, "b" | "t" | "u" => 2, _ => 1 }).sum();
         assert_eq!(made.plan.dwords, words);
         assert!(words <= MOST_WORDS);
+    }
+
+    #[test]
+    fn static_cbvs_only_change_engine_cbv_flags() {
+        let mut data = full();
+        data.words.push([63, 0, 0, 0]); // Force a spilled word block too.
+        let b = data.read().unwrap();
+        let stages = [(Stage::Pixel, &b)];
+        let plain = build_with_cbvs(&stages, false, false).unwrap();
+        let fixed = build_with_cbvs(&stages, false, true).unwrap();
+        assert_ne!(plain.bytes, fixed.bytes);
+        assert_eq!(plain.plan, fixed.plan);
+        assert_eq!(read_with_cbvs(&plain.bytes, false), read_with_cbvs(&fixed.bytes, true));
+        let requested = std::env::var("LARP_PC_ROOTSIG_STATIC_CBV").is_ok_and(|v| v.trim() == "1");
+        assert_eq!(build(&stages, false).unwrap(), if requested { fixed } else { plain });
+    }
+
+    /// A pair of adjacent CBVs and an output UAV for the recorder's write/rebind test.
+    pub(crate) fn static_compute() -> Signature {
+        let data = Data { roots: [vec![128, 129], vec![], vec![3]], cbvs: vec![[128, 1, 0], [129, 1, 1]], ..Data::of(COMPUTE) };
+        let b = data.read().unwrap();
+        build_with_cbvs(&[(Stage::Compute, &b)], false, true).unwrap()
     }
 
     #[test]
@@ -704,6 +755,7 @@ pub(crate) mod tests {
             );
             assert!(refused.is_empty());
         }
+        assert_eq!(crate::d3d::tests::complaints(&device), Vec::<String>::new());
         println!("done after {:?}", began.elapsed());
     }
 }

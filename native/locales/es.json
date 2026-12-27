@@ -2279,6 +2279,8 @@
         "online.done.lan_found": "Found {0} on your network.",
         "online.done.scanning": "Looking for lobbies...",
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
-        "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys"
+        "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
+        "look.start.fog_filter.about": "Activado: suaviza el patrón fino que el juego deja en la niebla y el humo cuando la luz se mueve en ellos. En cada fotograma el juego calcula uno de cada cuatro puntos de su niebla y toma los demás de fotogramas anteriores. Cuesta muy poco. Desactivado por defecto. Se aplica al momento.",
+        "look.start.fog_filter.label": "Filtro de niebla y humo"
     }
 }

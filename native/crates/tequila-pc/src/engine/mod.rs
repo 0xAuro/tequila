@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use larp_game::hooks::{Function, Hooks};
 
 mod audio_cmd_ring;
+mod beside;
 pub mod budget;
 mod buffer_deadline;
 mod bvh_pool;
@@ -36,6 +37,7 @@ pub mod placement;
 mod poolfull;
 #[cfg(test)]
 pub(crate) mod program_tests;
+pub(crate) mod pt;
 pub mod rain;
 mod rain_range;
 mod ranges;
@@ -60,6 +62,7 @@ pub mod view_angle;
 mod view_guard;
 mod view_watch;
 mod watchdog_table;
+mod water_order;
 mod weather;
 mod weathers;
 pub mod wide;
@@ -117,6 +120,9 @@ pub(crate) fn thread_block() -> usize {
 /// # Safety
 /// As [`install`], and nothing else is put in after it.
 pub unsafe fn finish(base: usize, info: &larp_pe::ImageInfo) {
+    // Join wake and jobs have checked the original scheduler. The scan's hash
+    // includes QueuePop at +0x70, which the spin fix replaces next.
+    hotspots::install_priority_scan(base, info);
     spins::install(base);
     hotspots::install(base, info);
     // (The thread this runs on is the one the program begins on.)
@@ -131,6 +137,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
     // SAFETY: by contract.
     unsafe {
+        threads::activate(base)?;
         audio_cmd_ring::start(crate::title::BUILD, base)?;
         buffer_deadline::install(crate::title::BUILD, base)?;
         bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
@@ -144,10 +151,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         jobs::install(base)?;
         draw_distance::install(base, hooks)?;
         view_watch::install(base);
-        // (The lighting in parts comes with an order of its own.)
-        if !split::active() {
-            order::install(base, hooks)?;
-        }
+        order::install(base, hooks)?;
         effects::install(base)?;
         finer::install(base)?;
         first_person::install(base, hooks)?;
@@ -182,6 +186,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     watchdog_table::install(crate::title::BUILD, base);
     // SAFETY: by contract.
     unsafe { view_guard::install(crate::title::BUILD, base) };
+    // (Foam and ripples of small waters, on unless `LARP_WATER_DISTURBER_ORDER=0`. It compares the lock `spins` replaces in `finish`.)
+    // SAFETY: by contract.
+    unsafe { water_order::install(crate::title::BUILD, base) };
     // (On unless `LARP_WEATHER_FIX=0`, `LARP_RAIN_FIX=0`.)
     weather::install(base);
     rain::install(base, image::BYTES, weather::installed());

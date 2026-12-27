@@ -330,14 +330,32 @@ fn keep<T>(q: &mut VecDeque<T>, value: T, most: usize) {
     }
 }
 
+/// The queues are bounded by `keep`. Only populated entries count, including when some needs are unknown.
+fn sorted<const N: usize>(values: impl Iterator<Item = i64>, read: impl FnOnce(&[i64]) -> Option<i64>) -> Option<i64> {
+    static STACK: OnceLock<bool> = OnceLock::new();
+    let (mut stack, mut heap);
+    let samples = if *STACK.get_or_init(|| by_default("LARP_PC_TICKHOLD_OPT")) {
+        stack = [0; N];
+        let mut used = 0;
+        for value in values {
+            stack[used] = value;
+            used += 1;
+        }
+        &mut stack[..used]
+    } else {
+        heap = values.collect::<Vec<_>>();
+        &mut heap[..]
+    };
+    samples.sort_unstable();
+    read(samples)
+}
+
 /// The middle one of the last [`PERIODS`].
 fn middle(of: &VecDeque<i64>) -> Option<i64> {
     if of.len() < PERIODS {
         return None;
     }
-    let mut p: Vec<i64> = of.iter().copied().collect();
-    p.sort_unstable();
-    Some(p[p.len() / 2])
+    sorted::<PERIODS>(of.iter().copied(), |p| Some(p[p.len() / 2]))
 }
 
 impl Hold {
@@ -423,10 +441,10 @@ impl Hold {
         if self.periods.len() < PERIODS {
             return None;
         }
-        let mut p: Vec<i64> = self.periods.iter().copied().collect();
-        p.sort_unstable();
-        let p = &p[2..PERIODS - 2];
-        Some(p.iter().sum::<i64>() / p.len() as i64)
+        sorted::<PERIODS>(self.periods.iter().copied(), |p| {
+            let p = &p[2..PERIODS - 2];
+            Some(p.iter().sum::<i64>() / p.len() as i64)
+        })
     }
 
     /// `at` for the tick of `frame`, or as near to it as a frame's time after
@@ -468,10 +486,10 @@ impl Hold {
 
     /// The largest of the last needs but a long frame's.
     fn need(&self) -> Option<i64> {
-        let mut needs: Vec<i64> = self.needs.iter().flatten().copied().collect();
-        needs.sort_unstable();
-        let usual = *needs.get(needs.len().saturating_sub(1 + STRAYS))?;
-        needs.into_iter().rev().find(|&n| n <= usual + STRAY)
+        sorted::<WINDOW>(self.needs.iter().flatten().copied(), |needs| {
+            let usual = *needs.get(needs.len().saturating_sub(1 + STRAYS))?;
+            needs.iter().rev().copied().find(|&n| n <= usual + STRAY)
+        })
     }
 
     /// When the tick of `frame` is to begin; `None` if at once.
@@ -495,10 +513,10 @@ impl Hold {
             return None;
         }
         // The smallest but a long tick's, as in [`Hold::need`].
-        let mut rooms: Vec<i64> = self.rooms.iter().copied().collect();
-        rooms.sort_unstable();
-        let usual = rooms[STRAYS];
-        let least = rooms.into_iter().find(|&r| r + STRAY >= usual)?;
+        let least = sorted::<WINDOW>(self.rooms.iter().copied(), |rooms| {
+            let usual = rooms[STRAYS];
+            rooms.iter().copied().find(|&r| r + STRAY >= usual)
+        })?;
         Some(took + least - ready)
     }
 
@@ -1041,6 +1059,17 @@ fn spread(mut of: Vec<i64>) -> [f64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_needs_count_even_when_negative() {
+        let mut hold = Hold::new(0);
+        hold.needs.extend([None; WINDOW]);
+        assert_eq!(hold.need(), None);
+        for n in [-9000, -8000, -7000, 9000, 12000] {
+            keep(&mut hold.needs, Some(n), WINDOW);
+        }
+        assert_eq!(hold.need(), Some(-7000));
+    }
 
     /// What a queue of the card's was given is told in its order, with when it was sent and when the card was done with it.
     #[test]

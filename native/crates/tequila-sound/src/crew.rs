@@ -1,14 +1,14 @@
 //! The threads that decode.
 //!
-//! The engine's mixer must never wait for a decoder, so the decoding happens on two or three threads of our own, at the priority of the mixer's
-//! own thread: what they do is due within a few of its steps (5 ms each). They take orders from one list, the most urgent kind first: a block of
+//! The engine's mixer must never wait for a decoder, so the decoding happens on two or three threads of our own, a little above normal priority.
+//! What they do is due within a few mixer steps (5 ms each). They take orders from one list, the most urgent kind first: a block of
 //! reverb is asked for in the very next step, a voice has some steps' worth of samples in hand, a stream tens of milliseconds.
 //!
 //! An order only says where to look. What there is to do is found there, under that place's own lock: an order too many does no harm, and no
 //! voice ever waits for another one's decoding. The threads run as long as the program does.
 //!
-//! Tequila's options for them: `LARP_AUDIO_PRIORITY=0` leaves them at the usual priority, `LARP_XMA_PRIORITY=highest`, `above_normal` or `normal` puts them
-//! at that one. (There these are for its decoder of waves alone, whose own is `highest`.)
+//! `LARP_XMA_PRIORITY` selects `time_critical`, `highest`, `above_normal` (the default) or `normal`. `LARP_AUDIO_PRIORITY=0` takes precedence and
+//! leaves them at normal priority. The mixer has its own scheduling policy.
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -128,10 +128,11 @@ fn priority(raised: Option<&str>, which: Option<&str>) -> (THREAD_PRIORITY, bool
         return (THREAD_PRIORITY_NORMAL, true);
     }
     match which.map(str::trim) {
+        Some("time_critical") => (THREAD_PRIORITY_TIME_CRITICAL, true),
         Some("highest") => (THREAD_PRIORITY_HIGHEST, true),
         Some("above_normal") => (THREAD_PRIORITY_ABOVE_NORMAL, true),
         Some("normal") => (THREAD_PRIORITY_NORMAL, true),
-        _ => (THREAD_PRIORITY_TIME_CRITICAL, false),
+        _ => (THREAD_PRIORITY_ABOVE_NORMAL, false),
     }
 }
 
@@ -150,8 +151,7 @@ impl Sound {
                 tracing::error!("sound: thread {n} of {count} did not begin: {e}");
             }
         }
-        let at = if asked { format!("at the priority {}, as asked", priority.0) } else { "at the mixer's priority".into() };
-        tracing::info!("sound: {count} threads decode, {at}");
+        tracing::info!("sound: {count} threads decode at priority {}{}", priority.0, if asked { ", as asked" } else { "" });
     }
 
     fn run(&self, priority: THREAD_PRIORITY) {
@@ -205,10 +205,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_threads_have_the_mixers_priority_unless_another_is_asked_for() {
-        assert_eq!(priority(None, None), (THREAD_PRIORITY_TIME_CRITICAL, false));
-        assert_eq!(priority(Some("1"), Some("nonsense")), (THREAD_PRIORITY_TIME_CRITICAL, false));
+    fn decoders_default_to_above_normal_unless_another_priority_is_asked_for() {
+        assert_eq!(priority(None, None), (THREAD_PRIORITY_ABOVE_NORMAL, false));
+        assert_eq!(priority(Some("1"), Some("nonsense")), (THREAD_PRIORITY_ABOVE_NORMAL, false));
+        assert_eq!(priority(None, Some("time_critical")), (THREAD_PRIORITY_TIME_CRITICAL, true));
         assert_eq!(priority(None, Some(" highest ")), (THREAD_PRIORITY_HIGHEST, true));
+        assert_eq!(priority(None, Some("above_normal")), (THREAD_PRIORITY_ABOVE_NORMAL, true));
+        assert_eq!(priority(None, Some("normal")), (THREAD_PRIORITY_NORMAL, true));
+        assert_eq!(priority(Some("0"), Some("time_critical")), (THREAD_PRIORITY_NORMAL, true));
         assert_eq!(priority(Some("off"), Some("highest")), (THREAD_PRIORITY_NORMAL, true));
     }
 

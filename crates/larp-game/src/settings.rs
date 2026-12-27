@@ -760,10 +760,11 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply. Above 60 the title still asks for a 60 Hz device
         // clock; the layer's frame clock runs at the cap instead (larp-gpu
-        // frame.rs effective_interval_us), as for 40.
+        // frame.rs effective_interval_us), as for 25 and 40.
         target: field(0x660, Kind::U32),
         choices: TitleChoices::Fixed(&[
             c("20", 20.0),
+            c("25", 25.0),
             c("30", 30.0),
             c("40", 40.0),
             c("60", 60.0),
@@ -1278,6 +1279,16 @@ pub const SETTINGS: &[Setting] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_rate_cap_offers_the_rates_the_launcher_does() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        let rates: Vec<f64> = def.choices.iter().map(|c| c.value).collect();
+        assert_eq!(rates, [20.0, 25.0, 30.0, 40.0, 60.0, 80.0, 100.0, 120.0, 144.0, 240.0]);
+        for c in def.choices {
+            assert_eq!(c.text.parse::<f64>().unwrap(), c.value);
+        }
+    }
 
     #[test]
     fn taa_zero_follows_the_live_upscaler_without_changing_the_saved_pick() {

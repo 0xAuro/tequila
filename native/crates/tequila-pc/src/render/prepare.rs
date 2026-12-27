@@ -15,14 +15,14 @@
 //!
 //! Whether something is missing takes two seconds to find out. So once nothing is, that is written down with all it depends on ([`Ready`]).
 use std::cmp::Reverse;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
@@ -32,7 +32,7 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentThread, OpenProcess, PROCESS_SYNCHRONIZE, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentThread, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
 };
 
 use super::ahead::{OFTEN, Wanted, in_order, often};
@@ -41,7 +41,7 @@ use super::desc::{Pipeline, Stage};
 use super::driver::Place;
 use super::finished::Finished;
 use super::pack::Pack;
-use super::pipelines::{Missing, Pipelines};
+use super::pipelines::{Missing, Pipelines, Scan, pair_key};
 use super::start::{Places, folder, kept, known};
 use super::{card, created, driver, raw, raw_shadows, theirs, trial};
 use crate::panels::waiting::{self, Wish};
@@ -55,6 +55,41 @@ const LOOKS: &str = "LARP_PC_RENDER_PREPARE";
 const RESTS: &str = "LARP_PC_RENDER_REST";
 /// For the process that compiles: handles of the sheet and of the game's process.
 const SHARED: &str = "TEQUILA_SHARED";
+
+/// Only the standalone compiler owns the extra tables and write buffers. In
+/// particular, the game can be compiling beside play with the same environment.
+const FAST: &str = "LARP_PC_PREPARE_FAST";
+
+pub(super) fn fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says(FAST) && only_compiles().is_some())
+}
+
+/// Keep the original mutex in the game and for cold-compile comparisons.
+pub(super) enum Access<T> {
+    Exclusive(Mutex<T>),
+    Shared(RwLock<T>),
+}
+
+impl<T> Access<T> {
+    pub(super) fn new(value: T, concurrent: bool) -> Self {
+        if concurrent { Self::Shared(RwLock::new(value)) } else { Self::Exclusive(Mutex::new(value)) }
+    }
+
+    pub(super) fn read<U>(&self, read: impl FnOnce(&T) -> U) -> U {
+        match self {
+            Self::Exclusive(m) => read(&lock(m)),
+            Self::Shared(m) => read(&m.read().unwrap_or_else(PoisonError::into_inner)),
+        }
+    }
+
+    pub(super) fn write<U>(&self, write: impl FnOnce(&mut T) -> U) -> U {
+        match self {
+            Self::Exclusive(m) => write(&mut lock(m)),
+            Self::Shared(m) => write(&mut m.write().unwrap_or_else(PoisonError::into_inner)),
+        }
+    }
+}
 
 /// With less to do than this there is no window: it would be gone before anybody had read it. (See [`Far::work`]; here that is four seconds.)
 const SEEN: u32 = 60_000;
@@ -559,7 +594,8 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     let sheet = Shared::new()?;
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
-    other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0);
+    let priority = if super::dlss_inputs::says(FAST) { NORMAL_PRIORITY_CLASS } else { BELOW_NORMAL_PRIORITY_CLASS };
+    other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(priority.0);
     let mut other = other.spawn().map_err(|e| format!("another process: {e}"))?;
     let ((mut still, mut last), mut stopped) = ((Duration::ZERO, Far::default()), None::<Instant>);
     let (mut looked, stands) = (Instant::now(), stands());
@@ -712,11 +748,22 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
 }
 
-fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>) -> Result<(), String> {
-    let (said, whole) = all(&pipelines, pack, lists, drawn, threads, When::Before, &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
+fn work(mut pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>) -> Result<(), String> {
+    let guarded = guard_enabled(std::env::var("LARP_PC_PREPARE_MEM_GUARD").ok().as_deref());
+    tracing::info!("preparation: {threads} workers requested, LARP_PC_PREPARE_MEM_GUARD={guarded}, {FAST}={}", fast());
+    let result = all(&pipelines, pack, lists, drawn, threads, When::Before, &|far| game.as_ref().is_none_or(|g| g.goes_on(far)));
+    report_peak();
+    let (said, whole) = result?;
     // (While they are open.)
     let files = driver::files();
-    // Behind this all of it is on disk.
+    // Do not let a late write failure leave a ready marker that would
+    // suppress the next scan. Keep driver::quiet and the device lifetime intact.
+    let whole = if fast() && !pipelines.finish_writes() {
+        tracing::warn!("PC renderer: incomplete pipeline writes, the next start will check again");
+        false
+    } else {
+        whole
+    };
     drop(pipelines);
     if let Some(game) = &game {
         game.sheet.write(&files);
@@ -726,6 +773,20 @@ fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>
     let end = if whole { "every pipeline is compiled and there is nothing else to do" } else { "not every pipeline is compiled" };
     tracing::info!("PC renderer: {end}: {said}");
     Ok(())
+}
+
+/// Windows accounts driver allocations to the process. Shared driver workers
+/// make a per-thread peak unreliable, so log the process high-water marks.
+fn report_peak() {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: the current process, writable counters of the stated size.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) }.as_bool() {
+        tracing::info!("preparation: peak process commit {} MiB, peak working set {} MiB", counters.PeakPagefileUsage >> 20, counters.PeakWorkingSetSize >> 20);
+    } else {
+        tracing::warn!("preparation: could not query process memory: {}", std::io::Error::last_os_error());
+    }
 }
 
 /// Compiles every pipeline the engine is known to create (`lists`: [`created`]; one that is not there is passed over) that is not kept on disk yet.
@@ -755,25 +816,76 @@ fn all(
     }
     // (Behind this PC's own. What fades elsewhere has its form for that compiled here, too.)
     let others = often(OFTEN, &listed, &drawn);
-    let wanted = in_order(listed, [drawn, others].concat());
-    let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
+    let fast = when == When::Before && fast();
+    let wanted = if fast {
+        let mut drawn = drawn;
+        drawn.extend(others);
+        super::ahead::in_order_fast(listed, drawn)
+    } else {
+        in_order(listed, [drawn, others].concat())
+    };
+    let many = wanted.len();
+    let failed = Mutex::new(Vec::<String>::new());
     let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });
-    let looked = each(wanted.len(), threads, &mut looks, &|i| {
-        when.begins(pipelines);
-        match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
-            Ok(Missing::Nothing) => {}
-            Ok(what) => lock(&missing).push((i, what)),
-            Err(why) => lock(&failed).push(why),
+    let mut checked = Vec::new();
+    let (looked, missing) = if fast && pack.stable() {
+        // One slot per description. No global push lock or sort, and no second
+        // lookup of the name, driver cache, bindings or selected shader pair.
+        let scan = Scan::default();
+        let slots: Vec<_> = (0..many).map(|_| OnceLock::new()).collect();
+        let looked = batch(many, threads, when, None, &mut looks, &|i| {
+            let (of, quad) = &wanted[i].1;
+            let _ = slots[i].get_or_init(|| scan.check(pipelines, of, *quad));
+        })?;
+        drop(scan);
+        let mut missing = Vec::new();
+        let mut drawn_names = HashSet::new();
+        for (i, slot) in slots.into_iter().enumerate() {
+            match slot.into_inner() {
+                Some(Ok(Some(job))) => {
+                    missing.push((i, job.missing));
+                    // in_order deduplicates all but the explicit drawn list.
+                    // If an extra compute form was already drawn, retain the
+                    // ordinary late check for that second request only.
+                    let unique = wanted[i].0 != 0 || drawn_names.insert(job.name);
+                    checked.push(unique.then_some(job));
+                }
+                Some(Err(why)) => lock(&failed).push(why),
+                _ => {}
+            }
         }
-    });
-    let mut missing = missing.into_inner().unwrap_or_else(PoisonError::into_inner);
-    missing.sort_unstable_by_key(|(i, _)| *i);
-    let (many, there) = (wanted.len(), wanted.len() - missing.len() - lock(&failed).len());
-    // (Of the others nothing is kept: beside the game this may take hours.)
-    let turn: Vec<(Wanted, u32)> = {
+        (looked, missing)
+    } else {
+        let missing = Mutex::new(Vec::<(usize, Missing)>::new());
+        let looked = batch(many, threads, when, None, &mut looks, &|i| {
+            when.begins(pipelines);
+            match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
+                Ok(Missing::Nothing) => {}
+                Ok(what) => lock(&missing).push((i, what)),
+                Err(why) => lock(&failed).push(why),
+            }
+        })?;
+        let mut missing = missing.into_inner().unwrap_or_else(PoisonError::into_inner);
+        missing.sort_unstable_by_key(|(i, _)| *i);
+        (looked, missing)
+    };
+    let there = many - missing.len() - lock(&failed).len();
+    // Only the missing states survive the scan. In the fast path these stay
+    // in input order, with the scheduler referring to them by compact index.
+    let (turn, pairs): (Vec<(Wanted, u32)>, _) = if fast {
+        let (costs, gate) = PairGate::new(&wanted, &missing, threads, &|of| pipelines.work(of));
+        let mut jobs = missing.into_iter().zip(costs).peekable();
+        // Filter the large descriptions in place instead of building a second
+        // full vector for the cold start.
+        let turn = wanted.into_iter().enumerate().filter_map(|(i, (_, of))| {
+            jobs.next_if(|((index, _), _)| *index == i).map(|(_, work)| (of, work))
+        }).collect();
+        debug_assert!(jobs.next().is_none());
+        (turn, Some(gate))
+    } else {
         let turn = in_turn(&wanted, &missing, &|of| pipelines.work(of));
         let mut wanted: Vec<_> = wanted.into_iter().map(|(_, of)| Some(of)).collect();
-        turn.into_iter().map(|(i, work)| (wanted[i].take().expect("each stands there once"), work)).collect()
+        (turn.into_iter().map(|(i, work)| (wanted[i].take().expect("each stands there once"), work)).collect(), None)
     };
     let work: u32 = turn.iter().map(|(_, work)| work).sum();
     let leads = || turn.iter().filter(|(of, _)| first(&of.0));
@@ -807,11 +919,15 @@ fn all(
         look(far) && pipelines.not_kept() < LOST
     };
     let whole = looked
-        && each(turn.len(), threads, &mut looks, &|k| {
+        && batch(turn.len(), threads, when, pairs.as_ref(), &mut looks, &|k| {
             when.begins(pipelines);
             let ((of, quad), work) = &turn[k];
             let began = Instant::now();
-            if let Err(why) = pipelines.keep(of, *quad) {
+            let result = match checked.get(k).and_then(Option::as_ref) {
+                Some(job) => job.keep(pipelines, of, *quad),
+                None => pipelines.keep(of, *quad),
+            };
+            if let Err(why) = result {
                 lock(&failed).push(why);
             }
             took.fetch_add(began.elapsed().as_millis() as u32, Relaxed);
@@ -819,7 +935,7 @@ fn all(
             if first(of) {
                 first_left.fetch_sub(1, Release);
             }
-        });
+        })?;
     if whole && !turn.is_empty() && when == When::Before {
         // (What it gives Windows it betters behind everybody's back.)
         let since = Instant::now();
@@ -847,7 +963,7 @@ fn in_turn(wanted: &[(u8, Wanted)], missing: &[(usize, Missing)], work: &dyn Fn(
     let mut known = HashSet::new();
     let costs = |&(i, what): &(usize, Missing)| {
         let (of, quad) = &wanted[i].1;
-        let new = known.insert(([of.compute, of.mesh, of.vertex, of.pixel], of.form, *quad));
+        let new = known.insert(pair_key(of, *quad));
         let whole = if new { work(of).max(AGAIN) } else { AGAIN };
         (i, if what == Missing::Rest { whole.div_ceil(REST) } else { whole })
     };
@@ -856,35 +972,418 @@ fn in_turn(wanted: &[(u8, Wanted)], missing: &[(usize, Missing)], work: &dyn Fn(
     turn
 }
 
+/// All indices are in exactly one seed queue or one seed's private list.
+/// Only the worker that popped a seed can publish its list, and only after
+/// does(seed) returns. Thus each index can be popped once, and an empty
+/// queue with jobs left always has an in-flight producer (no dependency cycle).
+struct PairGate(Mutex<PairQueues>);
+
+#[derive(Default)]
+struct PairQueues {
+    compute: VecDeque<usize>,
+    early: usize,
+    seeds: VecDeque<usize>,
+    ready: VecDeque<usize>,
+    siblings: HashMap<usize, Vec<usize>>,
+}
+
+impl PairGate {
+    fn new(wanted: &[(u8, Wanted)], missing: &[(usize, Missing)], threads: usize, work: &dyn Fn(&Pipeline) -> u32) -> (Vec<u32>, Self) {
+        let mut groups = HashMap::new();
+        let mut costs = vec![AGAIN; missing.len()];
+        let mut queues = PairQueues::default();
+        let mut seeds = Vec::new();
+        for (k, &(i, what)) in missing.iter().enumerate() {
+            let (of, quad) = &wanted[i].1;
+            queues.early += usize::from(first(of));
+            let (seed, others) = groups.entry(pair_key(of, *quad)).or_insert_with(|| (k, Vec::new()));
+            if k != *seed {
+                // A whole compile warms the shaders even when the first
+                // description encountered only needs its driver half restored.
+                if what == Missing::Whole && missing[*seed].1 == Missing::Rest {
+                    others.push(std::mem::replace(seed, k));
+                } else {
+                    others.push(k);
+                }
+            }
+        }
+        let of = |k: usize| &wanted[missing[k].0];
+        for (seed, others) in groups.into_values() {
+            seeds.push(seed);
+            costs[seed] = work(&of(seed).1.0).max(AGAIN);
+            if !others.is_empty() {
+                queues.siblings.insert(seed, others);
+            }
+        }
+        for (cost, &(_, what)) in costs.iter_mut().zip(missing) {
+            if what == Missing::Rest {
+                *cost = cost.div_ceil(REST);
+            }
+        }
+        seeds.sort_unstable_by_key(|&k| (Reverse(costs[k]), of(k).0, k));
+
+        // Give the heaviest available seed the earliest free position. Reserve
+        // a worker-width gap before reusing either shader. Empty positions
+        // disappear when there are no independent seeds to fill them.
+        let width = threads.clamp(1, 64);
+        let (mut mesh, mut pixel, mut occupied) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let (mut next, mut spread) = (0, Vec::new());
+        for seed in seeds {
+            let p = &of(seed).1.0;
+            if first(p) {
+                queues.compute.push_back(seed);
+                continue;
+            }
+            let mut slot = next;
+            if let Some(until) = p.mesh.and_then(|h| mesh.get(&h)) {
+                slot = slot.max(*until);
+            }
+            if let Some(until) = p.pixel.and_then(|h| pixel.get(&h)) {
+                slot = slot.max(*until);
+            }
+            while !occupied.insert(slot) {
+                slot += 1;
+            }
+            while occupied.contains(&next) {
+                next += 1;
+            }
+            if let Some(h) = p.mesh {
+                mesh.insert(h, slot + width);
+            }
+            if let Some(h) = p.pixel {
+                pixel.insert(h, slot + width);
+            }
+            spread.push((slot, seed));
+        }
+        spread.sort_unstable();
+        queues.seeds.extend(spread.into_iter().map(|(_, seed)| seed));
+        (costs, Self(Mutex::new(queues)))
+    }
+
+    /// The flag asks for a completion callback. No worker waits on a pair
+    /// while independent work is runnable.
+    fn take(&self) -> Option<(usize, bool)> {
+        let mut q = lock(&self.0);
+        if q.early != 0 {
+            return q.compute.pop_front().map(|k| (k, true));
+        }
+        q.seeds.pop_front().map(|k| (k, true)).or_else(|| q.ready.pop_front().map(|k| (k, false)))
+    }
+
+    fn finished(&self, k: usize) {
+        let mut q = lock(&self.0);
+        let siblings = q.siblings.remove(&k).unwrap_or_default();
+        if q.early != 0 {
+            q.early -= 1;
+            q.compute.extend(siblings);
+        } else {
+            q.ready.extend(siblings);
+        }
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Does something for every number below `n`, on so many threads. Meanwhile `look` gets how many are done and says whether to go on; if not, what
-/// is begun is brought to its end. Whether all were done.
+/// The old 256 MiB/thread estimate came from one 3.2 GB, 14-thread run. It
+/// doesn't bound a driver's peak. Keep room for a second such burst per worker
+/// and sample again throughout both the cache scan and the actual compiles.
+const PER_WORKER: u64 = 512 << 20;
+const COMMIT_RESERVE: u64 = 3 << 30;
+const RAM_RESERVE: u64 = 2 << 30;
+const CRITICAL_TIMEOUT: Duration = Duration::from_secs(30);
+const RECOVERY: Duration = Duration::from_millis(500);
+
+fn guard_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[derive(Clone, Copy)]
+struct Headroom {
+    commit: u64,
+    ram: u64,
+}
+
+impl Headroom {
+    fn now() -> Option<Self> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: writable MEMORYSTATUSEX with the required length.
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(Self { commit: m.ullAvailPageFile, ram: m.ullAvailPhys })
+    }
+
+    fn slots(self, max: usize) -> usize {
+        // A single worker can still make progress under moderate pressure.
+        // Below this floor even a single driver call risks exhausting commit.
+        if self.commit < 1 << 30 || self.ram < PER_WORKER {
+            return 0;
+        }
+        let room = self.commit.saturating_sub(COMMIT_RESERVE).min(self.ram.saturating_sub(RAM_RESERVE));
+        ((room / PER_WORKER) as usize).clamp(1, max)
+    }
+}
+
+struct Gate {
+    max: usize,
+    active: usize,
+    recovering: Option<Instant>,
+    paused: Option<Instant>,
+    unknown: bool,
+}
+
+impl Gate {
+    fn new(max: usize) -> Self {
+        Self { max, active: max, recovering: None, paused: None, unknown: false }
+    }
+
+    fn sample(&mut self, now: Instant, free: Option<Headroom>) -> Result<usize, String> {
+        let target = match free {
+            Some(free) => free.slots(self.max),
+            None => {
+                if !self.unknown {
+                    tracing::warn!("preparation: GlobalMemoryStatusEx failed, limiting compilation to one worker");
+                    self.unknown = true;
+                }
+                // A failed query must not release a pause under critical pressure.
+                self.active.min(1)
+            }
+        };
+        let old = self.active;
+        if target <= old {
+            self.active = target;
+            self.recovering = None;
+        } else if now.duration_since(*self.recovering.get_or_insert(now)) >= RECOVERY {
+            self.active += 1;
+            self.recovering = None;
+        }
+        if old != self.active && let Some(free) = free {
+            let (commit, ram) = (free.commit >> 20, free.ram >> 20);
+            if self.active < old {
+                tracing::warn!("preparation: {} of {} workers allowed, {commit} MiB free commit, {ram} MiB free RAM", self.active, self.max);
+            } else {
+                tracing::info!("preparation: resumed {} of {} workers, {commit} MiB free commit, {ram} MiB free RAM", self.active, self.max);
+            }
+        }
+        if self.active != 0 {
+            self.paused = None;
+        } else if now.duration_since(*self.paused.get_or_insert(now)) >= CRITICAL_TIMEOUT {
+            return Err("preparation paused for 30 s without enough free system commit or RAM. Close other applications or check the Windows page file. Completed pipelines are kept for the next start".into());
+        }
+        Ok(self.active)
+    }
+}
+
+fn batch(n: usize, threads: usize, when: When, pairs: Option<&PairGate>, look: &mut dyn FnMut(usize) -> bool, does: &(dyn Fn(usize) + Sync)) -> Result<bool, String> {
+    if when == When::Beside || !guard_enabled(std::env::var("LARP_PC_PREPARE_MEM_GUARD").ok().as_deref()) {
+        return dispatch(n, threads.max(1), pairs, look, does, || Ok(threads.max(1)));
+    }
+    // Bound even an explicit LARP_PC_RENDER_COMPILE count before spawning.
+    let mut gate = Gate::new(threads.clamp(1, 64).min(n.max(1)));
+    let max = gate.max;
+    dispatch(n, max, pairs, look, does, || gate.sample(Instant::now(), Headroom::now()))
+}
+
+/// Fixed budget used by the scheduling tests and measurements.
+#[cfg(test)]
 fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(dyn Fn(usize) + Sync)) -> bool {
-    let (next, done, goes_on) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(true));
+    dispatch(n, threads.max(1), None, look, does, || Ok(threads.max(1))).expect("fixed worker count")
+}
+
+/// Run every index once. On cancellation, finish only jobs already in flight.
+fn dispatch(
+    n: usize,
+    threads: usize,
+    pairs: Option<&PairGate>,
+    look: &mut dyn FnMut(usize) -> bool,
+    does: &(dyn Fn(usize) + Sync),
+    mut budget: impl FnMut() -> Result<usize, String>,
+) -> Result<bool, String> {
+    if n == 0 {
+        look(0);
+        return Ok(true);
+    }
+    let (next, done, allowed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
-        let work = || {
-            while goes_on.load(Relaxed) {
-                let i = next.fetch_add(1, Relaxed);
-                if i >= n {
+        // Wake parked workers on every exit, including a thread creation failure
+        // or unwinding in the progress callback. The scope joins them afterwards.
+        struct Stop<'a>(&'a AtomicUsize);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(usize::MAX, Relaxed);
+            }
+        }
+        let _stop = Stop(&allowed);
+        let work = |worker| {
+            while next.load(Relaxed) < n {
+                let slots = allowed.load(Relaxed);
+                if slots == usize::MAX {
                     break;
                 }
+                // Park before claiming an index. A smaller budget cannot lose work.
+                if worker >= slots {
+                    std::thread::sleep(LOOK);
+                    continue;
+                }
+                let (i, seed) = if let Some(pairs) = pairs {
+                    let Some(job) = pairs.take() else {
+                        // Only in-flight seeds can unblock more work. Never hold
+                        // a job or a lock while waiting for them or for memory.
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    };
+                    next.fetch_add(1, Relaxed);
+                    job
+                } else {
+                    let i = next.fetch_add(1, Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    (i, false)
+                };
                 does(i);
+                if seed && let Some(pairs) = pairs {
+                    pairs.finished(i);
+                }
                 done.fetch_add(1, Relaxed);
             }
         };
-        let all: Vec<_> = (0..threads.max(1)).map(|_| s.spawn(work)).collect();
-        while all.iter().any(|t| !t.is_finished()) {
+        let mut all = Vec::<std::thread::ScopedJoinHandle<'_, ()>>::new();
+        loop {
             if !look(done.load(Relaxed)) {
-                goes_on.store(false, Relaxed);
+                break;
+            }
+            if next.load(Relaxed) < n {
+                // A worker can only exit early by unwinding. Let scope propagate
+                // the panic even if the only other workers are parked.
+                if all.iter().any(|t| t.is_finished()) {
+                    break;
+                }
+                let slots = budget()?.min(threads).min(n);
+                allowed.store(slots, Relaxed);
+                // Don't even allocate a thread's stack until there's room for it.
+                for worker in all.len()..slots {
+                    let thread = std::thread::Builder::new().name(format!("prepare {worker}")).spawn_scoped(s, move || work(worker))
+                        .map_err(|e| format!("starting preparation worker {worker}: {e}"))?;
+                    all.push(thread);
+                }
+            } else if all.iter().all(|t| t.is_finished()) {
+                break;
             }
             std::thread::sleep(LOOK);
         }
-    });
+        Ok::<_, String>(())
+    })?;
     look(done.load(Relaxed));
-    done.load(Relaxed) == n
+    Ok(done.load(Relaxed) == n)
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    const HEALTHY: Headroom = Headroom { commit: 20 << 30, ram: 12 << 30 };
+    const LOW: Headroom = Headroom { commit: COMMIT_RESERVE - 1, ..HEALTHY };
+    const CRITICAL: Headroom = Headroom { ram: PER_WORKER - 1, ..HEALTHY };
+
+    #[test]
+    fn memory_guard_defaults_on_and_either_limit_can_throttle() {
+        assert!(guard_enabled(None));
+        for value in ["", "1", "on", "unknown"] {
+            assert!(guard_enabled(Some(value)));
+        }
+        for value in ["0", " Off ", "FALSE", "no"] {
+            assert!(!guard_enabled(Some(value)));
+        }
+        assert_eq!(HEALTHY.slots(8), 8);
+        assert_eq!(HEALTHY.slots(1), 1);
+        assert_eq!(LOW.slots(32), 1);
+        assert_eq!(Headroom { ram: RAM_RESERVE - 1, ..HEALTHY }.slots(32), 1);
+        assert_eq!(Headroom { commit: COMMIT_RESERVE + 2 * PER_WORKER, ..HEALTHY }.slots(32), 2);
+        assert_eq!(Headroom { ram: RAM_RESERVE + 3 * PER_WORKER, ..HEALTHY }.slots(32), 3);
+        assert_eq!(CRITICAL.slots(32), 0);
+        assert_eq!(Headroom { commit: (1 << 30) - 1, ..HEALTHY }.slots(32), 0);
+        assert_eq!(Headroom { commit: 1 << 30, ram: PER_WORKER }.slots(32), 1);
+    }
+
+    #[test]
+    fn a_short_recovery_does_not_release_the_whole_pool() {
+        let mut gate = Gate::new(16);
+        let start = Instant::now();
+        let mut tick = |n, free| gate.sample(start + RECOVERY * n, free).unwrap();
+        assert_eq!(tick(0, Some(HEALTHY)), 16);
+        assert_eq!(tick(1, Some(LOW)), 1);
+        assert_eq!(tick(2, Some(HEALTHY)), 1);
+        assert_eq!(tick(3, Some(LOW)), 1);
+        assert_eq!(tick(4, Some(HEALTHY)), 1);
+        assert_eq!(tick(5, Some(HEALTHY)), 2);
+        assert_eq!(tick(6, None), 1);
+        assert_eq!(tick(7, Some(CRITICAL)), 0);
+        assert_eq!(tick(8, None), 0);
+        assert_eq!(tick(9, Some(HEALTHY)), 0);
+        assert_eq!(tick(10, Some(HEALTHY)), 1);
+    }
+
+    #[test]
+    fn persistent_pressure_is_a_recoverable_error_not_false_completion() {
+        let mut gate = Gate::new(4);
+        let start = Instant::now();
+        assert_eq!(gate.sample(start, Some(CRITICAL)), Ok(0));
+        let why = gate.sample(start + CRITICAL_TIMEOUT, Some(CRITICAL)).unwrap_err();
+        assert!(why.contains("commit") && why.contains("next start"));
+        let mut first = true;
+        let result = dispatch(5, 4, None, &mut |_| true, &|_| panic!("no memory"), || {
+            if std::mem::take(&mut first) { Ok(0) } else { Err(why.clone()) }
+        });
+        assert_eq!(result, Err(why));
+    }
+
+    #[test]
+    fn a_pause_finishes_in_flight_jobs_and_can_still_be_cancelled() {
+        let began = Instant::now();
+        let started = AtomicUsize::new(0);
+        let release = AtomicBool::new(false);
+        let run = |_| {
+            started.fetch_add(1, Relaxed);
+            while !release.load(Acquire) {
+                assert!(began.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let mut paused = false;
+        let budget = || {
+            if paused {
+                release.store(true, Release);
+            }
+            paused |= started.load(Relaxed) == 2;
+            Ok(if paused { 0 } else { 2 })
+        };
+        let mut progress = 0;
+        let mut look = |done| {
+            progress = done;
+            done < 2 && began.elapsed() < Duration::from_secs(5)
+        };
+        assert_eq!(dispatch(100, 4, None, &mut look, &run, budget), Ok(false));
+        assert_eq!((started.load(Relaxed), progress), (2, 2));
+    }
+
+    #[test]
+    fn parked_workers_can_cancel_or_resume_without_losing_indices() {
+        let calls = AtomicUsize::new(0);
+        let mut progress = 99;
+        assert!(!dispatch(20, 3, None, &mut |n| { progress = n; false }, &|_| { calls.fetch_add(1, Relaxed); }, || Ok(0)).unwrap());
+        assert_eq!((progress, calls.load(Relaxed)), (0, 0));
+        let completed = Mutex::new(Vec::new());
+        let mut samples = 0;
+        let mut limit = || {
+            samples += 1;
+            Ok(if samples <= 2 { 0 } else { 1 })
+        };
+        let run = |index| lock(&completed).push(index);
+        assert!(dispatch(1000, 4, None, &mut |n| { progress = n; true }, &run, &mut limit).unwrap());
+        assert_eq!(progress, 1000);
+        assert_eq!(*lock(&completed), (0..1000).collect::<Vec<_>>());
+    }
 }
 
 #[cfg(test)]

@@ -8,9 +8,16 @@
 //! After a picture that came late, though, the next one is not due at the old tick, which may be a moment away: a long frame would have a very short one
 //! behind it, and that is a second jolt. Its ticks are counted from the late one on (`LARP_FLIP_REBASE`; 0: from the start for good). From Tequila's
 //! `crates/larp-gpu/src/frame.rs` (GPL-3.0-or-later), as is how long a thread stays awake at the end of a wait (`LARP_ADAPTIVE_SPIN`).
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::ptr::null;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SYNCHRONIZATION_SYNCHRONIZE, SetWaitableTimerEx, TIMER_MODIFY_STATE, WaitForSingleObject,
+};
 
 /// What a wait of the engine's is for: that one counts its frames.
 const FRAME: u32 = 0;
@@ -21,6 +28,7 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows wakes a thread somewhat late: the end of a wait is not slept. So much of it at first, then as much as it was late lately, between these two.
 const AWAKE: Duration = Duration::from_micros(1500);
 const LEAST: Duration = Duration::from_micros(500);
+const HIRES_LEAST: Duration = Duration::from_micros(200);
 const MOST: Duration = Duration::from_millis(2);
 /// While more than this is left of a wait, it is looked every so often whether the player is back ([`super::idle`]).
 const LONG: Duration = Duration::from_millis(40);
@@ -223,9 +231,46 @@ impl Pace {
     }
 }
 
+fn timer(hires: bool) -> Option<OwnedHandle> {
+    if !hires {
+        return None;
+    }
+    // SAFETY: unnamed auto-reset timer. Each thread owns and closes its handle.
+    unsafe {
+        let handle = CreateWaitableTimerExW(null(), null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, SYNCHRONIZATION_SYNCHRONIZE | TIMER_MODIFY_STATE);
+        (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle))
+    }
+}
+
+/// Negative for a relative deadline, rounded up to units of 100 ns.
+fn due(time: Duration) -> i64 {
+    -i64::try_from(time.as_nanos().div_ceil(100)).unwrap_or(i64::MAX)
+}
+
+fn wait_timer(timer: &OwnedHandle, time: Duration) -> bool {
+    let handle = timer.as_raw_handle();
+    // SAFETY: the thread owns the timer through the wait. No callback, period or coalescing delay.
+    unsafe {
+        SetWaitableTimerEx(handle, &due(time), 0, None, null(), null(), 0) != 0 && WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0
+    }
+}
+
+/// Whether the high-resolution timer did the sleeping. Older Windows versions can reject the flag.
+fn sleep_most(time: Duration) -> bool {
+    thread_local! {
+        static TIMER: Option<OwnedHandle> = timer(on("LARP_PC_PACE_HIRES"));
+    }
+    let precise = TIMER.try_with(|t| t.as_ref().is_some_and(|t| wait_timer(t, time))).unwrap_or(false);
+    if !precise {
+        std::thread::sleep(time);
+    }
+    precise
+}
+
 /// How long the thread stays awake at the end of the next wait for it, if it slept so much longer than it wanted at this one.
-fn awake_next(awake: Duration, late: Duration) -> Duration {
-    (late + Duration::from_micros(100)).max(awake - awake / 8).clamp(LEAST, MOST)
+fn awake_next(awake: Duration, late: Duration, precise: bool) -> Duration {
+    let least = if precise { HIRES_LEAST } else { LEAST };
+    (late + Duration::from_micros(100)).max(awake - awake / 8).clamp(least, MOST)
 }
 
 fn sleep(time: Duration, event: usize) {
@@ -249,8 +294,8 @@ fn sleep(time: Duration, event: usize) {
     let awake = Duration::from_micros(AWAKES[event].load(Relaxed));
     let began = Instant::now();
     if let Some(most) = until.saturating_duration_since(began).checked_sub(awake).filter(|m| !m.is_zero()) {
-        std::thread::sleep(most);
-        AWAKES[event].store(awake_next(awake, began.elapsed().saturating_sub(most)).as_micros() as u64, Relaxed);
+        let precise = sleep_most(most);
+        AWAKES[event].store(awake_next(awake, began.elapsed().saturating_sub(most), precise).as_micros() as u64, Relaxed);
     }
     sleep_to(until, MOST);
 }
@@ -258,8 +303,8 @@ fn sleep(time: Duration, event: usize) {
 /// Sleeps until then; the last `awake` of it the thread does not sleep.
 pub(super) fn sleep_to(until: Instant, awake: Duration) {
     let time = until.saturating_duration_since(Instant::now());
-    if let Some(most) = time.checked_sub(awake) {
-        std::thread::sleep(most);
+    if let Some(most) = time.checked_sub(awake).filter(|m| !m.is_zero()) {
+        sleep_most(most);
     }
     while Instant::now() < until {
         std::hint::spin_loop();
@@ -305,6 +350,16 @@ mod tests {
         assert_eq!((of(8_333, None), of(8_333, Some(60))), (8_333, 16_666));
         // What it wants longer stays; a player who wants fewer gets fewer.
         assert_eq!([None, Some(240), Some(20)].map(|cap| of(33_333, cap)), [33_333, 33_333, 50_000]);
+    }
+
+    #[test]
+    fn a_25_fps_cap_takes_exactly_40_ms_and_keeps_slower_requests() {
+        let us = Duration::from_micros;
+        for asked in [SIXTIETH, us(33_333), us(40_000)] {
+            assert_eq!(length(asked, Some(25)), us(40_000));
+        }
+        assert_eq!(length(us(50_000), Some(25)), us(50_000));
+        assert_eq!(length(us(33_333), Some(60)), us(33_333));
     }
 
     #[test]
@@ -363,12 +418,30 @@ mod tests {
     }
 
     #[test]
+    fn frame_timer_is_relative_and_can_be_rearmed_or_disabled() {
+        assert!(timer(false).is_none());
+        assert_eq!([1, 99, 100, 101, 1_000_000].map(|n| due(Duration::from_nanos(n))), [-1, -1, -1, -2, -10_000]);
+        assert_eq!(due(Duration::MAX), -i64::MAX);
+        if let Some(timer) = timer(true) {
+            for _ in 0..3 {
+                assert!(wait_timer(&timer, MS));
+            }
+        }
+        let until = Instant::now() + 2 * MS;
+        sleep_to(until, Duration::from_micros(200));
+        assert!(Instant::now() >= until);
+    }
+
+    #[test]
     fn it_stays_awake_as_long_as_windows_is_late() {
         let us = Duration::from_micros;
-        assert_eq!(awake_next(us(1500), us(1700)), us(1800));
-        assert_eq!(awake_next(us(1500), us(9000)), MOST);
-        assert_eq!(awake_next(us(800), us(200)), us(700));
-        assert_eq!((0..40).fold(AWAKE, |awake, _| awake_next(awake, us(50))), LEAST);
+        for precise in [false, true] {
+            assert_eq!(awake_next(us(1500), us(1700), precise), us(1800));
+            assert_eq!(awake_next(us(1500), us(9000), precise), MOST);
+            assert_eq!(awake_next(us(800), us(200), precise), us(700));
+            assert_eq!((0..40).fold(AWAKE, |awake, _| awake_next(awake, us(50), precise)), if precise { HIRES_LEAST } else { LEAST });
+        }
+        assert_eq!(awake_next(HIRES_LEAST, us(50), false), LEAST);
         // Never early, whatever it learned.
         for _ in 0..20 {
             let began = Instant::now();

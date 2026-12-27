@@ -367,6 +367,7 @@ const DARNERS: &[Setting] = &[
         // value, so 0 is not one). The game clock's least step follows the cap, so the title
         // keeps time at any of them.
         choices: &[
+            c("25", 25.0),
             c("30", 30.0),
             c("40", 40.0),
             c("60", 60.0),
@@ -803,3 +804,11 @@ pub static SETTINGS: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::ne
     }
     all
 });
+
+#[test]
+fn frame_rate_lists_25_before_30_in_both_the_base_and_live_menu() {
+    for settings in [DARNERS, SETTINGS.as_slice()] {
+        let rate = settings.iter().find(|s| s.key == "frame_rate").unwrap();
+        assert!(rate.choices.windows(2).any(|pair| pair == [c("25", 25.0), c("30", 30.0)]));
+    }
+}

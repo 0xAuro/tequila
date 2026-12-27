@@ -191,10 +191,21 @@ fn whole(folder: &Path) -> Io<Option<Saved>> {
     if folder.parent().and_then(Path::file_name).zip(of.file_name()).is_none_or(|(is, should)| !is.eq_ignore_ascii_case(should)) {
         return Ok(None);
     }
+    // A version written here can never exceed the whole store. Reject it before
+    // exposing its sizes to the title or allocating for a read, so latest can
+    // still find the previous whole version.
+    let mut left = LIMIT;
     let mut sized = Vec::with_capacity(parts.len());
     for (n, part) in parts.into_iter().enumerate() {
         match itself(&folder.join(n.to_string()))? {
-            Some(meta) if meta.is_file() => sized.push((part, meta.len())),
+            Some(meta) if meta.is_file() && meta.len() <= left => {
+                left -= meta.len();
+                sized.push((part, meta.len()));
+            }
+            Some(meta) if meta.is_file() => {
+                tracing::warn!("saves: {} exceeds the store limit of {LIMIT} bytes", folder.display());
+                return Ok(None);
+            }
             _ => return Ok(None),
         }
     }
@@ -489,7 +500,8 @@ fn read(root: &Path, name: &str, wanted: Option<Vec<String>>) -> Result<Vec<(Str
     };
     let read = |n: usize| {
         let (part, size) = &saved.parts[n];
-        let mut bytes = Vec::with_capacity(*size as usize + 1);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(*size as usize + 1).map_err(Error::other)?;
         std::fs::File::open(saved.folder.join(n.to_string()))?.take(size + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != *size {
             return Err(Error::new(ErrorKind::InvalidData, "a part changed while it was read"));
@@ -1074,6 +1086,24 @@ mod tests {
         // Saves of before the count.
         std::fs::remove_file(version.join("blobs")).unwrap();
         assert_eq!(all(root, "SARC0015").len(), 2);
+    }
+
+    #[test]
+    fn a_version_larger_than_the_whole_store_cannot_displace_a_good_save() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = slot_folder(root, "Player");
+        write(root, "Player", None, &vec![new("one", b"last good")]).unwrap();
+        write(root, "Player", None, &vec![new("one", b"x"), new("two", b"y")]).unwrap();
+        let part = slot.join("v2/0");
+        let size = |n| std::fs::File::options().write(true).open(&part).unwrap().set_len(n).unwrap();
+        size(LIMIT - 1);
+        assert_eq!(latest(&slot).unwrap().unwrap().bytes(), LIMIT);
+        size(LIMIT);
+        assert_eq!(latest(&slot).unwrap().unwrap().number, 1);
+        size(LIMIT + 1);
+        assert_eq!(all(root, "Player"), [("one".into(), b"last good".to_vec())]);
+        assert_eq!(versions(&slot).unwrap(), [2, 1]);
     }
 
     #[test]

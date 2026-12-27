@@ -605,6 +605,9 @@ impl Native<'_> {
         tether.tie(&mut run);
         let mut running = run.spawn().with_context(|| format!("starting {}", program.display()))?;
         println!("native         {} (its log: {})", program.display(), log.display());
+        if self.beside.join("dxgi.dll").is_file() && !self.folder.join("dxgi.dll").is_file() {
+            println!("native         For Native mode, install ReShade or other DXGI overlays directly to {} (DirectX 12).", program.display());
+        }
         let code = match watch(&mut running, &log)? {
             Watched::Runs => tether.follow(running, program)?,
             Watched::Over => 0,

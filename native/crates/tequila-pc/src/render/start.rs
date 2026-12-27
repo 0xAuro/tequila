@@ -118,7 +118,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).drawn_stay(!evicts);
     let workers = Instant::now();
     let space = Arc::new(Space::new(&device)?);
-    let textures = Arc::new(Textures::new(&device)?);
+    // SAFETY: the image and its tracker globals stay mapped for the renderer's lifetime.
+    let engine = unsafe { Engine::at(base) };
+    let textures = Arc::new(unsafe { Textures::with_trackers(&device, engine.trackers) }?);
     let tables = Arc::new(space.near(TABLES)?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
@@ -132,12 +134,21 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     super::clock::start(&device);
     {
         let space = space.clone();
-        super::crash::ask(Box::new(move |va| space.what_is(va)));
+        // Darner 667a533 (GPL-3.0-or-later). Snapshot the heap ranges, without
+        // retaining the descriptor books or querying a device after removal.
+        let heaps = views.heaps().map(|heap| {
+            let heap = heap.expect("a shader-visible descriptor heap");
+            // SAFETY: plain queries on the renderer's live heaps and device.
+            unsafe {
+                let desc = heap.GetDesc();
+                let what = if desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER { "samplers" } else { "views" };
+                (heap.GetGPUDescriptorHandleForHeapStart().ptr, u64::from(device.GetDescriptorHandleIncrementSize(desc.Type)), desc.NumDescriptors, what)
+            }
+        });
+        super::crash::ask(Box::new(move |va| space.what_is(va).or_else(|| super::crash::beside(va, &heaps))));
     }
     let lists = Arc::new(Submission::new(&device, graphics.clone(), space.mapper().clone())?);
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
-    // SAFETY: the caller's.
-    let engine = unsafe { Engine::at(base) };
     let met = Arc::new(Met::new(pack.clone()));
     let made: &'static Device = Box::leak(Device::new(Parts {
         objects: Objects::new(lists.clone(), screen.clone(), base),
@@ -274,6 +285,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
     // SAFETY: as above, and no code of the title runs yet.
+    #[cfg(retail_pt_hooks)]
+    unsafe { super::pt::backend::register(base)?; }
+    // Resolve an explicit request even on a build where the verified title
+    // bridge is unavailable. Do not keep requesting a reset for a missing hook.
+    if super::pt::switch_pending() {
+        super::pt::on_frame_reset(super::rr::on() && super::upscaler::who() == super::upscaler::Who::Dlss);
+    }
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
     tracing::info!("PC renderer: it is in the engine's place");
     Ok(())

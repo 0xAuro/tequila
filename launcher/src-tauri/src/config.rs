@@ -76,6 +76,7 @@ pub struct LaunchOptions {
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
+    pub rr_preset: String,
     pub dlss_int8: String,
     pub rt: String,
     // The profile importer constructs and reads this numeric override directly.
@@ -223,6 +224,7 @@ impl Default for LaunchOptions {
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
+            rr_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
@@ -525,6 +527,9 @@ impl Config {
         if !dlss_preset_supported(&launch.dlss_preset) {
             launch.dlss_preset = defaults.dlss_preset;
         }
+        if !rr_preset_supported(&launch.rr_preset) {
+            launch.rr_preset = defaults.rr_preset;
+        }
         if !dlss_int8_supported(&launch.dlss_int8) {
             launch.dlss_int8 = defaults.dlss_int8;
         }
@@ -569,6 +574,7 @@ impl Config {
         ensure!(console_supported(&options.console), "Choose a console");
         ensure!(resolution_supported(&options.resolution), "Choose a supported resolution");
         ensure!(dlss_preset_supported(&options.dlss_preset), "Choose a supported DLSS preset");
+        ensure!(rr_preset_supported(&options.rr_preset), "Choose a supported Ray Reconstruction preset");
         ensure!(dlss_int8_supported(&options.dlss_int8), "Choose a supported DLSS INT8 mode");
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
@@ -663,6 +669,10 @@ fn resolution_supported(value: &str) -> bool {
 
 fn dlss_preset_supported(value: &str) -> bool {
     matches!(value, "default" | "O" | "N" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A")
+}
+
+fn rr_preset_supported(value: &str) -> bool {
+    matches!(value, DEFAULT | "D" | "E" | "F")
 }
 
 fn dlss_int8_supported(value: &str) -> bool {
@@ -1193,6 +1203,24 @@ mod tests {
         }
         config.launch.fg_camera = "synced".into();
         assert_eq!(config.validate().unwrap_err().to_string(), "Choose a supported Frame Generation camera");
+    }
+
+    #[test]
+    fn rr_preset_defaults_and_repairs_independently_of_super_resolution() {
+        let mut cfg: Config = serde_json::from_str(r#"{"launch":{"dlssPreset":"K"}}"#).unwrap();
+        assert_eq!(cfg.launch.rr_preset, DEFAULT);
+        for value in [DEFAULT, "D", "E", "F"] {
+            cfg.launch.rr_preset = value.into();
+            cfg.validate().unwrap();
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["launch"]["rrPreset"], value);
+            assert_eq!(serde_json::from_value::<Config>(json).unwrap(), cfg);
+        }
+        cfg.launch.rr_preset = "M".into();
+        assert!(cfg.validate().is_err());
+        assert!(cfg.repair_values());
+        assert_eq!(cfg.launch.rr_preset, DEFAULT);
+        assert_eq!(cfg.launch.dlss_preset, "K");
     }
 
     #[test]

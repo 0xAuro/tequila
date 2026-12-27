@@ -10,6 +10,8 @@
 //!
 //! `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
+//! `LARP_PC_JOB_ADAPTIVE=1` keeps that budget for the first workers looking for a job. Once several are idle the rest may sleep after 15 us.
+//! `LARP_PC_JOB_PHASE_PARK=1` lets idle workers sleep without spinning during render phases once the world is drawn.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -94,6 +96,13 @@ struct Look {
 
 const USUAL: Look = Look { micros: 30, at_once: ALL };
 const ALL: u32 = 64;
+const SHORT_US: u32 = 15;
+
+/// The first workers to run out of work can pick up a new burst without a wake. On a smaller affinity mask leave more time for the threads
+/// feeding them. The two pools already look in each other's queues, so they share this allowance.
+fn full_looks(processors: usize) -> u32 {
+    if processors <= 12 { 1 } else { 2 }
+}
 
 /// So many of them can take turns, and each has so long.
 const MOST: usize = 4;
@@ -123,8 +132,10 @@ enum What {
     /// Workers woken, and how long that held the caller up.
     Woke,
     Waking,
+    /// Looks cut short because enough others were still looking.
+    Short,
 }
-const WHATS: usize = What::Waking as usize + 1;
+const WHATS: usize = What::Short as usize + 1;
 
 /// Every thread has one of these, by turn: a count they shared would cost them more than what it counts.
 #[repr(align(128))]
@@ -186,6 +197,9 @@ static FRAMES: [Frames; MOST + 1] = [const { Frames::new() }; MOST + 1];
 
 struct State {
     looks: Vec<Look>,
+    /// How many keep the full polling budget. None for fixed polling.
+    full: Option<u32>,
+    phase_park: bool,
     /// Of the processor's clock, in a microsecond.
     ticks: u64,
     base: usize,
@@ -237,11 +251,21 @@ impl State {
             std::hint::spin_loop();
         }
         let ticks = (ticks() - from) as f64 / (at.elapsed().as_secs_f64() * 1e6);
-        State { looks, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)) }
+        State { looks, full: None, phase_park: false, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)) }
     }
 
     fn look(&self, turn: usize) -> Look {
         self.looks[if turn == LOADING { 0 } else { turn }]
+    }
+
+    fn budget(&self, micros: u32, ahead: u32) -> u32 {
+        if self.phase_park && self.now.load(Relaxed) != LOADING && super::threads::in_run_phases() {
+            return 0;
+        }
+        match self.full {
+            Some(full) if ahead >= full && self.now.load(Relaxed) != LOADING => micros.min(SHORT_US),
+            _ => micros,
+        }
     }
 
     /// What has been taken out of each queue of the two pools so far.
@@ -288,7 +312,7 @@ impl State {
         let each = |n: u64| n as f64 / frames as f64;
         let micros = |all: u64, n: u64| all as f64 / self.ticks as f64 / n.max(1) as f64;
         (frames > 0 && of(What::Slept) + of(What::Found) > 0).then(|| {
-            format!(
+            let mut line = format!(
                 "jobs: {} look on for {} us: {}each with {:.0} jobs; {:.0} found so, {:.0} looks for nothing, {:.2} ms of looking; {:.0} times asleep, up {:.1} us after \
                  the call; {:.0} calls of {:.1} us, {:.2} ms",
                 if look.at_once >= ALL { "all".to_string() } else { look.at_once.to_string() },
@@ -308,7 +332,11 @@ impl State {
                 each(of(What::Woke)),
                 micros(of(What::Waking), of(What::Woke)),
                 micros(of(What::Waking), 1000 * frames),
-            )
+            );
+            if self.full.is_some() && turn != LOADING {
+                line.push_str(&format!(", {:.0} looks cut short at {SHORT_US} us", each(of(What::Short))));
+            }
+            line
         })
     }
 }
@@ -362,10 +390,13 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         return 0;
     }
     let mut found = 0;
-    if state.looking.0.fetch_add(1, Relaxed) < look.at_once {
+    let ahead = state.looking.0.fetch_add(1, Relaxed);
+    if ahead < look.at_once {
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
-        let (begun, most) = (ticks(), u64::from(look.micros) * state.ticks);
+        let full = u64::from(look.micros) * state.ticks;
+        let mut most = u64::from(state.budget(look.micros, ahead)) * state.ticks;
+        let begun = ticks();
         let gone = loop {
             for from in [Some(pool), second].into_iter().flatten() {
                 if from.has_some() {
@@ -377,8 +408,20 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
                 }
             }
             let gone = ticks().saturating_sub(begun);
-            if found != 0 || gone >= most || pool.runs.load(Relaxed) == 0 {
+            if found != 0 || pool.runs.load(Relaxed) == 0 {
                 break gone;
+            }
+            if gone >= most {
+                if gone >= full {
+                    break gone;
+                }
+                // Check once more at the short deadline. The others may have found work in the meantime.
+                let others = state.looking.0.load(Relaxed).saturating_sub(1);
+                if state.budget(look.micros, others) < look.micros {
+                    count(What::Short, 1);
+                    break gone;
+                }
+                most = full;
             }
             for _ in 0..PAUSES {
                 _mm_pause();
@@ -445,7 +488,16 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         vec![USUAL]
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
-    let _ = STATE.set(State::new(base, looks));
+    let mut state = State::new(base, looks);
+    state.phase_park = std::env::var("LARP_PC_JOB_PHASE_PARK").is_ok_and(|v| v.trim() == "1");
+    if state.looks.iter().any(|l| l.micros > SHORT_US)
+        && std::env::var("LARP_PC_JOB_ADAPTIVE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    {
+        let full = full_looks(super::placement::frame_threads());
+        state.full = Some(full);
+        tracing::info!("the engine: adaptive polling, {full} workers keep the full budget, others up to {SHORT_US} us while idle");
+    }
+    let _ = STATE.set(state);
     // (Or they sleep at a word of ours, and are woken there: then these two calls are not theirs any more.)
     let at_a_word = super::futex::install(crate::title::BUILD, base);
     // (With a mod: it may change these places itself.)
@@ -485,6 +537,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn phase_parking_only_overrides_polling_while_recording_in_play() {
+        use crate::engine::threads::{enter_run_phases, in_run_phases};
+
+        let mut state = State::new(0, vec![USUAL]);
+        let recording = enter_run_phases();
+        state.phase_park = true;
+        assert_eq!(state.budget(30, 0), 30, "loading");
+        state.now.store(0, Relaxed);
+        assert_eq!(state.budget(30, 0), 0);
+        state.full = Some(2);
+        let nested = enter_run_phases();
+        drop(recording);
+        assert!(in_run_phases());
+        assert_eq!([0, 3].map(|n| state.budget(30, n)), [0, 0]);
+        state.phase_park = false;
+        assert_eq!([0, 3].map(|n| state.budget(30, n)), [30, 15]);
+        drop(nested);
+        assert!(!in_run_phases());
+        state.phase_park = true;
+        assert_eq!([0, 3].map(|n| state.budget(30, n)), [30, 15]);
+    }
+
+    #[test]
+    fn adaptive_polling_only_shortens_redundant_looks_in_play() {
+        let mut state = State::new(0, vec![USUAL]);
+        state.now.store(0, Relaxed);
+        assert_eq!(state.budget(30, 12), 30, "fixed control");
+        state.full = Some(full_looks(16));
+        assert_eq!([0, 1, 2, 12, 1].map(|n| state.budget(30, n)), [30, 30, 15, 15, 30]);
+        assert_eq!([0, 7, 15, 20, 100].map(|us| state.budget(us, 5)), [0, 7, 15, 15, 15]);
+        state.full = Some(full_looks(12));
+        assert_eq!([0, 1].map(|n| state.budget(30, n)), [30, 15]);
+        state.now.store(LOADING, Relaxed);
+        assert_eq!(state.budget(30, 12), 30);
+    }
+
+    #[test]
+    fn shorter_looks_still_observe_the_worker_limit_and_the_other_pool() {
+        let mut state = State::new(0, vec![USUAL]);
+        state.full = Some(2);
+        state.now.store(0, Relaxed);
+        state.looking.0.store(3, Relaxed);
+        let pools = pools([8, 5]);
+        pools[1].queues()[2].put.store(1, Release);
+        assert_eq!(look_for(&state, Look { micros: 30, at_once: 3 }, &pools[0]), (0, [0; WHATS]));
+        assert_eq!(look_for(&state, USUAL, &pools[0]).0, 3000);
+        // Leave a generous upper bound for a preempted test worker. The idle ones are still looking at the short deadline.
+        let (job, counts) = look_for(&state, Look { micros: 2_000_000, at_once: 4 }, &pools[0]);
+        assert_eq!((job, counts[What::Nothing as usize], counts[What::Short as usize]), (0, 1, 1));
+        assert!(counts[What::Looked as usize] >= u64::from(SHORT_US) * state.ticks);
+        assert_eq!(state.looking.0.load(Relaxed), 3);
+    }
+
     /// Two pools as the engine has them, each the other's second.
     fn pools(counts: [u32; 2]) -> &'static [Pool; 2] {
         let queues = || -> &'static [Queue] { Vec::leak((0..7).map(|_| Queue { put: AtomicU32::new(0), taken: AtomicU32::new(0), _places: [const { AtomicU32::new(0) }; 0x1800] }).collect()) };
@@ -518,8 +624,8 @@ mod tests {
         0
     }
 
-    fn look_for(state: &State, look: Look, pool: &Pool) -> (usize, [u64; 3]) {
-        let counted = [const { std::cell::Cell::new(0) }; 3];
+    fn look_for(state: &State, look: Look, pool: &Pool) -> (usize, [u64; WHATS]) {
+        let counted = [const { std::cell::Cell::new(0) }; WHATS];
         let job = unsafe { look_on(state, look, pool, take, |what, n| counted[what as usize].set(counted[what as usize].get() + n)) };
         (job, counted.map(|n| n.get()))
     }
@@ -565,8 +671,8 @@ mod tests {
         let (state, pools) = (State::new(0, vec![USUAL]), pools([8, 5]));
         pools[0].queues()[2].put.store(1, Relaxed);
         state.looking.0.store(4, Relaxed);
-        assert_eq!(look_for(&state, Look { micros: 100, at_once: 4 }, &pools[0]), (0, [0; 3]));
-        assert_eq!(look_for(&state, Look { micros: 0, at_once: ALL }, &pools[0]), (0, [0; 3]));
+        assert_eq!(look_for(&state, Look { micros: 100, at_once: 4 }, &pools[0]), (0, [0; WHATS]));
+        assert_eq!(look_for(&state, Look { micros: 0, at_once: ALL }, &pools[0]), (0, [0; WHATS]));
         assert_eq!(state.looking.0.load(Relaxed), 4);
         assert_eq!(look_for(&state, Look { micros: 100, at_once: 5 }, &pools[0]).0, 3000);
     }

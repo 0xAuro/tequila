@@ -10,9 +10,9 @@
 //! version has the same in `larp-gpu/src/pipeline/meshtrim.rs`, where it is off by itself.)
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Pairs that hold fewer groups at a time than this take part. `LARP_MESH_TRIM`: those below [`ENOUGH`] unset or with `1`, none with `0`, every
@@ -59,8 +59,92 @@ fn groups(vertices: u32, primitives: u32, components: u32) -> u32 {
     49152 / (vertices * components * 4 + primitives * 3).max(1)
 }
 
+type Marks = ([u8; 16], [u8; 16]);
+type RewriteKey = (Marks, u32, bool);
+type Pair = [Vec<u8>; 2];
+type Rewrite = Option<Arc<Pair>>;
+
+fn marks(mesh: &[u8], pixel: &[u8]) -> Option<Marks> {
+    // Just as for pipeline names, an absent/unsigned digest is not an identity.
+    fn mark(code: &[u8]) -> Option<[u8; 16]> {
+        let digest = *code.strip_prefix(b"DXBC")?.first_chunk::<16>()?;
+        (digest != [0; 16]).then_some(digest)
+    }
+    Some((mark(mesh)?, mark(pixel)?))
+}
+
+#[derive(Default)]
+struct Analysis {
+    room: OnceLock<Option<u32>>,
+    may: OnceLock<bool>,
+}
+
+#[derive(Default)]
+struct Rewrites {
+    by_key: HashMap<RewriteKey, Arc<OnceLock<Rewrite>>>,
+    finished: VecDeque<(RewriteKey, usize)>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Cache {
+    analysis: RwLock<HashMap<Marks, Arc<Analysis>>>,
+    rewrites: Mutex<Rewrites>,
+}
+
+static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
+const PAIRS: usize = 32_768;
+const REWRITE_BYTES: usize = 32 << 20;
+
+impl Cache {
+    fn analysis(&self, key: Marks) -> Arc<Analysis> {
+        if let Some(a) = self.analysis.read().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return a.clone();
+        }
+        let mut all = self.analysis.write().unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= PAIRS {
+            all.clear();
+        }
+        all.entry(key).or_default().clone()
+    }
+
+    fn rewrite(&self, mesh: &[u8], pixel: &[u8], below: u32, vertices: bool) -> Rewrite {
+        let make = || rewrite(mesh, pixel, below, vertices).map(Arc::new);
+        let Some(pair) = marks(mesh, pixel) else { return make() };
+        let key = (pair, below, vertices);
+        let cell = self.rewrites.lock().unwrap_or_else(PoisonError::into_inner).by_key.entry(key).or_default().clone();
+        cell.get_or_init(|| {
+            // Only this pair waits for the bitcode reader. Charge capacity,
+            // including spare bytes, and evict only completed entries.
+            let result = make();
+            let bytes = result.as_ref().map_or(0, |pair| pair.iter().map(Vec::capacity).sum());
+            let mut all = self.rewrites.lock().unwrap_or_else(PoisonError::into_inner);
+            all.finished.push_back((key, bytes));
+            all.bytes += bytes;
+            while all.bytes > REWRITE_BYTES || all.finished.len() > PAIRS {
+                let (old, size) = all.finished.pop_front().expect("a completed rewrite");
+                all.by_key.remove(&old);
+                all.bytes -= size;
+            }
+            result
+        }).clone()
+    }
+}
+
+fn analysis(mesh: &[u8], pixel: &[u8]) -> Option<Arc<Analysis>> {
+    if !super::prepare::fast() {
+        return None;
+    }
+    Some(CACHE.analysis(marks(mesh, pixel)?))
+}
+
 /// How many groups the card holds at a time of a pair whose unread outputs are left out; `None` where the two do not read.
 pub(super) fn room(mesh: &[u8], pixel: &[u8]) -> Option<u32> {
+    let get = || room_of(mesh, pixel);
+    analysis(mesh, pixel).map_or_else(get, |a| *a.room.get_or_init(get))
+}
+
+fn room_of(mesh: &[u8], pixel: &[u8]) -> Option<u32> {
     let (mesh, pixel) = (Container::parse(mesh)?, Container::parse(pixel)?);
     let (outputs, inputs) = (rows(part(&mesh, OSG1)?)?, rows(part(&pixel, ISG1)?)?);
     let (read, holds) = reads(&mesh, &outputs, &pixel, &inputs)?;
@@ -86,22 +170,48 @@ pub(super) fn may(mesh: &[u8], pixel: &[u8]) -> bool {
         let (outputs, inputs) = (rows(part(&mesh, OSG1)?)?, rows(part(&pixel, ISG1)?)?);
         gain(&mesh, &outputs, &pixel, &inputs, below()).map(|_| ())
     };
-    says_vertices() || below() != 0 && may().is_some()
+    let get = || says_vertices() || below() != 0 && may().is_some();
+    analysis(mesh, pixel).map_or_else(get, |a| *a.may.get_or_init(get))
 }
 
-/// The mesh and the pixel program without the outputs the latter never reads; `None` for the pixel program where nothing changes there, and for
-/// both if they are as they were: they do not take part, the card would not hold more groups or something in them is not known.
-pub(super) fn trim(mesh: &[u8], pixel: &[u8]) -> Option<[Vec<u8>; 2]> {
-    if says_vertices() {
+/// A driver call borrows both containers until it returns, even after eviction.
+pub(super) enum Trimmed {
+    Owned(Pair),
+    Shared(Arc<Pair>),
+}
+
+impl std::ops::Deref for Trimmed {
+    type Target = Pair;
+
+    fn deref(&self) -> &Pair {
+        match self {
+            Self::Owned(pair) => pair,
+            Self::Shared(pair) => pair,
+        }
+    }
+}
+
+pub(super) fn trim(mesh: &[u8], pixel: &[u8]) -> Option<Trimmed> {
+    let (below, vertices) = (below(), says_vertices());
+    let result = if super::prepare::fast() {
+        Trimmed::Shared(CACHE.rewrite(mesh, pixel, below, vertices)?)
+    } else {
+        Trimmed::Owned(rewrite(mesh, pixel, below, vertices)?)
+    };
+    if !vertices {
+        TRIMMED.fetch_add(1, Relaxed);
+    }
+    Some(result)
+}
+
+fn rewrite(mesh: &[u8], pixel: &[u8], below: u32, vertices: bool) -> Option<Pair> {
+    if vertices {
         return Some([vertices_said(mesh)?, pixel.to_vec()]);
     }
-    let below = below();
     if below == 0 {
         return None;
     }
-    let trimmed = trimmed(mesh, pixel, below)?;
-    TRIMMED.fetch_add(1, Relaxed);
-    Some(trimmed)
+    trimmed(mesh, pixel, below)
 }
 
 /// The program with its number of vertices for that of its primitives ([`says_vertices`]).
@@ -158,7 +268,14 @@ fn taken(pixel: &Container, inputs: &[Row]) -> Vec<u8> {
         Some(taken)
     };
     let mark = *pixel.raw[4..].first_chunk().expect("a container's digest");
-    let told = TOLD.lock().unwrap_or_else(|e| e.into_inner()).entry(mark).or_insert_with(told).clone();
+    let told = if super::prepare::fast() {
+        type Columns = Arc<OnceLock<Option<Vec<u8>>>>;
+        static BY_PIXEL: Mutex<BTreeMap<[u8; 16], Columns>> = Mutex::new(BTreeMap::new());
+        let cell = BY_PIXEL.lock().unwrap_or_else(PoisonError::into_inner).entry(mark).or_default().clone();
+        cell.get_or_init(told).clone()
+    } else {
+        TOLD.lock().unwrap_or_else(PoisonError::into_inner).entry(mark).or_insert_with(told).clone()
+    };
     // (One that does not read: all of it, then.)
     told.unwrap_or_else(|| inputs.iter().map(Row::mask).collect())
 }
@@ -1586,6 +1703,29 @@ mod tests {
             let (name, index, system, register, mask, _) = OUTPUTS[i];
             (name, index, system, register, mask, read[i])
         })
+    }
+
+    #[test]
+    fn simultaneous_rewrites_share_bit_exact_containers_and_negative_results() {
+        let (mesh, pixel) = (program(1, &OUTPUTS, Vec::new()), program(0, &inputs(READ), Vec::new()));
+        let cache = Cache::default();
+        let expected = trimmed(&mesh, &pixel, ENOUGH).unwrap();
+        let get = || cache.rewrite(&mesh, &pixel, ENOUGH, false).unwrap();
+        let pairs = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..16).map(|_| s.spawn(get)).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(*pairs[0], expected);
+        assert!(pairs.iter().all(|p| Arc::ptr_eq(p, &pairs[0])));
+        for _ in 0..2 {
+            assert!(cache.rewrite(&mesh, &pixel, 0, false).is_none());
+            assert_eq!(cache.rewrite(&mesh, &pixel, ENOUGH, true).as_deref(), rewrite(&mesh, &pixel, ENOUGH, true).as_ref());
+        }
+        assert_eq!(cache.rewrites.lock().unwrap().finished.len(), 3);
+        let mut unsigned = mesh.clone();
+        unsigned[4..20].fill(0);
+        assert!(marks(&unsigned, &pixel).is_none());
+        assert_eq!(cache.rewrite(&unsigned, &pixel, ENOUGH, false).as_deref(), trimmed(&unsigned, &pixel, ENOUGH).as_ref());
     }
 
     #[test]

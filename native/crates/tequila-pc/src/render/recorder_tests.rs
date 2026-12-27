@@ -1058,6 +1058,59 @@ impl Desk {
     }
 }
 
+#[test]
+fn buffer_shadows_are_invalidated_by_recorded_copies_and_timestamps() {
+    let Some(mut d) = Desk::new("shadow-invalidation", &[], &[]) else { return };
+    let len = 32 << 10;
+    let address = d.m.take(len) as u64;
+    let object = d.m.take(0x48);
+    put(object + 8, len as u32);
+    put(object + 0xc, 1u16);
+    put(object + 0xe, 0x10u16);
+    put(object + 0x10, 0x8du16);
+    put(object + 0x18, address);
+    let lock = d.m.take(64);
+    put(lock, address);
+    put(lock + 0x30, object);
+    put(lock + 0x3c, 2u8);
+    let q = d.m.take(0x68);
+    put(q + 0x58, address);
+    let buffers = d.r.buffers.clone();
+    let space = d.r.space.clone();
+    let written = || space.counts.written.load(Relaxed);
+    // SAFETY: live simulated engine objects and an exclusive recorder. Desk
+    // submits synchronously before the next CPU unlock of the same bytes.
+    unsafe {
+        buffers.created(object);
+        d.write(HIGH, &[0x12345678]);
+        for clock in [false, true] {
+            buffers.unlocked(lock);
+            buffers.unlocked(lock);
+            let before = written();
+            buffers.unlocked(lock);
+            let enabled = super::super::dlss_inputs::says("LARP_PC_BUFFER_DIFF");
+            assert_eq!(written() - before, if enabled { 0 } else { len as u64 });
+            let stamp = space.stamp(address, len as u64);
+            if clock {
+                d.rec.end_time(q, 0);
+                assert_ne!(d.memory(address, 2), [0, 0]);
+            } else {
+                assert!(d.rec.begin());
+                d.rec.copy_bytes(address + 4, HIGH, 4).unwrap();
+                assert_eq!(d.memory(address, 2), [0, 0x12345678]);
+            }
+            assert_eq!(space.stamp(address, len as u64), stamp);
+            let before = written();
+            buffers.unlocked(lock);
+            assert_eq!(written() - before, len as u64);
+            assert_eq!(d.memory(address, 2), [0, 0]);
+        }
+    }
+    buffers.released(object);
+    assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
+    assert_eq!(d.gpu.complaints(), Vec::<String>::new());
+}
+
 /// Clears, copies of every kind and queries.
 #[test]
 fn clears_copies_and_queries_do_what_the_engine_asks() {
@@ -1675,6 +1728,9 @@ mod structures;
 
 #[path = "estimate_tests.rs"]
 mod estimate;
+
+#[path = "smooth_hook_tests.rs"]
+mod smooth;
 
 #[path = "prove_tests.rs"]
 mod prove;

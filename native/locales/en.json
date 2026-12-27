@@ -2278,6 +2278,12 @@
         "online.done.lan_found": "Found {0} on your network.",
         "online.done.scanning": "Looking for lobbies...",
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
-        "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys"
+        "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
+        "look.start.fog_filter.about": "On: evens out the fine pattern the game leaves in fog and smoke where light moves in them. In each frame the game works out one point in four of its fog and takes the others from earlier frames. Costs very little. Default off. Counts at once.",
+        "look.start.fog_filter.label": "Fog and smoke filter",
+        "look.start.path_tracing.label": "Path Tracing",
+        "look.start.path_tracing.about": "Requires DLSS Ray Reconstruction and DXR 1.1. Lite adds contact shadows and reflection guides. Full adds sun shadows and diffuse bounce. Restart after first enabling tracing. Later changes apply on frame reset.",
+        "look.start.standalone_rtao.label": "Standalone RTAO",
+        "look.start.standalone_rtao.about": "Trace ambient occlusion while Path Tracing is off. Requires DXR 1.1 and DLSS, FSR or XeSS. Restart after first enabling tracing. Later changes apply on frame reset."
     }
 }

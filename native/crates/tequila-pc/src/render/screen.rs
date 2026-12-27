@@ -199,9 +199,9 @@ impl Screen {
         }
         // SAFETY: the caller's.
         let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) }, lists);
+        slow::screen(began.elapsed(), matches!(done, Ok(true)), frames::shown);
         s.has_pacer(&self.0);
         s.microseconds += began.elapsed().as_micros() as u64;
-        slow::spent(On::Screen, began.elapsed());
         if let Err(why) = done {
             super::neural::not_run();
             // (A device that is gone does not come back.)
@@ -298,6 +298,24 @@ enum Hands {
     Streamlines,
 }
 
+/// DXGI or an overlay can still hold the retired HWND chain briefly. Retry with a fresh
+/// factory before giving up on Streamline. If neither path works, let the next frame try again.
+fn make_chain<T>(hands: Hands, mut make: impl FnMut(Hands) -> Result<T, String>, leave: impl FnOnce(&str)) -> Result<T, String> {
+    match make(hands) {
+        Err(_) if matches!(hands, Hands::Intels(_)) => make(Hands::Windows),
+        Err(why) if hands == Hands::Streamlines => {
+            tracing::warn!("Streamline: retrying creation of the window's buffers ({why})");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            make(hands).or_else(|again| {
+                let ordinary = make(Hands::Windows).map_err(|other| format!("Streamline retry failed ({again}), Windows buffers failed ({other})"))?;
+                leave(&format!("the window has no buffers through Streamline after retry ({again})"));
+                Ok(ordinary)
+            })
+        }
+        made => made,
+    }
+}
+
 /// The queue the window's buffers belong to.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Whose {
@@ -345,7 +363,8 @@ impl State {
         self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])
     }
 
-    fn show(&mut self, planes: &[Plane], lists: Option<&Submission>) -> Result<(), String> {
+    /// Whether a frame was handed over, including one handed to the generator.
+    fn show(&mut self, planes: &[Plane], lists: Option<&Submission>) -> Result<bool, String> {
         let frame = frames::so_far() + 1;
         let turn = self.turn.clone();
         // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
@@ -387,7 +406,8 @@ impl State {
             (_, true) => Hands::Streamlines,
             _ => Hands::Windows,
         };
-        // (What Intel's and Streamline take of a frame is recorded in the engine's queue, whose the buffers are then.)
+        // Streamline's VALID_UNTIL_PRESENT tags rely on this ordering on the engine direct queue:
+        // generate::copied, the window list and Present, then the next frame's writes.
         let wanted = Whose::is_to_be((self.apart)() && hands == Hands::Windows, request.0 > 0 || super::neural::asked());
         let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || intel && (c.size, c.format) != (size, shown);
         // The frame's end stays beside the next frame, unless the window changes.
@@ -418,15 +438,8 @@ impl State {
                 self.presents = if wanted == Whose::Engines { None } else { quick(&self.device, wanted) };
                 self.ends = overlap::queue(&self.device).filter(|q| self.presents.as_ref() != Some(q));
                 let queue = self.presents.as_ref().unwrap_or(&self.queue);
-                let ordinary = || Chain::new(&self.device, queue, window, size, shown, Hands::Windows);
-                let made = match Chain::new(&self.device, queue, window, size, shown, hands) {
-                    // (It said why; the window has ordinary ones then.)
-                    Err(_) if intel => ordinary(),
-                    // (Right behind the last ones there may be none for a moment, whoever asks: then the next present asks again.)
-                    Err(why) if proxied => ordinary().inspect(|_| streamline::leave(&format!("the window has no buffers of its ({why})"))),
-                    made => made,
-                };
-                self.chain = Some(made?);
+                let make = |owner| Chain::new(&self.device, queue, window, size, shown, owner);
+                self.chain = Some(make_chain(hands, make, streamline::leave)?);
                 window
             }
         };
@@ -438,7 +451,7 @@ impl State {
         if !window::lives(window) {
             self.lost = true;
             system::end("its window is gone");
-            return Ok(());
+            return Ok(false);
         }
         self.generated.worked = None;
         self.catch_up()?;
@@ -464,8 +477,7 @@ impl State {
         if made {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
-            frames::shown();
-            return Ok(());
+            return Ok(true);
         }
         let _its = lock(&turn);
         self.waits_for_what_it_shows()?;
@@ -607,8 +619,7 @@ impl State {
         done?;
         frames::given_with(more);
         self.shown += 1;
-        frames::shown();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1003,8 +1014,12 @@ impl Chain {
     /// notification so they can release their buffer references before the next chain is made.
     fn retire(mut self) {
         self.targets.clear();
-        // Dropping Through notifies Streamline of the resize and releases its views.
-        drop(self.streamline.take());
+        if let Some(through) = self.streamline.take() {
+            // Drop disables and frees DLSS-G while the proxy is still alive. A
+            // dummy resize here would ask the proxy to allocate another set.
+            drop(through);
+            return;
+        }
         if self.composition.is_none() {
             // SAFETY: the present turn is locked and no list of ours still uses a back buffer.
             if let Err(e) = unsafe { self.swap.ResizeBuffers(self.count, 8, 8, self.format, flags(self.tears)) } {
@@ -1593,6 +1608,23 @@ fn dimmed(c: [f64; 3], white: f64, bend: bool) -> [f64; 3] {
     // BT.2020 to BT.709.
     const NARROW: [[f64; 3]; 3] = [[1.6604910, -0.5876411, -0.0728499], [-0.1245505, 1.1328999, -0.0083494], [-0.0181508, -0.1005789, 1.1187297]];
     NARROW.map(|row| (row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white).max(0.0)).map(|light| if bend { bent(light) } else { light }.min(1.0).powf(1.0 / 2.2))
+}
+
+#[test]
+fn a_transient_hwnd_failure_keeps_streamline_and_a_broken_window_can_retry() {
+    use Hands::{Streamlines, Windows};
+
+    for failures in 0..=3 {
+        let mut tried = Vec::new();
+        let mut left = false;
+        let made = make_chain(Streamlines, |owner| {
+            tried.push(owner);
+            if tried.len() <= failures { Err("unavailable".into()) } else { Ok(owner) }
+        }, |_| left = true);
+        assert_eq!(tried, [Streamlines, Streamlines, Windows][..(failures + 1).min(3)]);
+        assert_eq!(made.ok(), [Some(Streamlines), Some(Streamlines), Some(Windows), None][failures]);
+        assert_eq!(left, failures == 2);
+    }
 }
 
 #[test]

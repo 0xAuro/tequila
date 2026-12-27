@@ -2281,6 +2281,8 @@
         "online.done.lan_found": "Found {0} on your network.",
         "online.done.scanning": "Looking for lobbies...",
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
-        "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys"
+        "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
+        "look.start.fog_filter.about": "开启：消除光线在雾和烟中移动时游戏留下的细小图案。游戏每帧只计算雾中四分之一的点，其余取自之前的帧。开销很小。默认关闭。立即生效。",
+        "look.start.fog_filter.label": "雾与烟过滤"
     }
 }

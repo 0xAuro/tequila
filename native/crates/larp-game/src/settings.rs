@@ -64,6 +64,8 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    PathTracing,
+    StandaloneRtao,
     /// DLSS's model, as NGX's number for it (11 K, 13 M); not chosen: M, and K at the full size.
     DlssPreset,
     /// Ray Reconstruction's (4 D, 5 E); not chosen: the library's own choice.
@@ -194,7 +196,7 @@ impl Target {
             Target::NrColorTone => Some("100%"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
-            Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
+            Target::RayReconstruction | Target::PathTracing | Target::StandaloneRtao | Target::Fsr4Int8 => Some("off"),
             Target::DlssPreset => Some("m, k on RTX 20 and 30"),
             Target::RrPreset => Some("auto"),
             Target::NeuralRendering => Some("off"),
@@ -248,6 +250,8 @@ impl Target {
             | Target::NvapiCvv
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::PathTracing
+            | Target::StandaloneRtao
             | Target::DlssPreset
             | Target::RrPreset
             | Target::Fsr4Int8
@@ -828,6 +832,7 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x660, Kind::U32),
         choices: &[
             c("20", 20.0),
+            c("25", 25.0),
             c("30", 30.0),
             c("40", 40.0),
             c("60", 60.0),
@@ -1338,6 +1343,27 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
     // Rows of this program alone: Tequila's settings have none of these.
+    // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
+    Setting {
+        key: "path_tracing",
+        page: Page::Picture,
+        label: "Path Tracing",
+        about: "Requires DLSS Ray Reconstruction and DXR 1.1. Lite adds contact shadows and reflection guides. Full adds sun shadows and diffuse bounce. Restart after first enabling tracing. Later changes apply on frame reset.",
+        target: Target::PathTracing,
+        choices: &[c("off", 0.0), c("lite", 1.0), c("full", 2.0)],
+        when: When::Reset,
+        env: Some("LARP_PT_LITE"),
+    },
+    Setting {
+        key: "standalone_rtao",
+        page: Page::Picture,
+        label: "Standalone RTAO",
+        about: "Trace ambient occlusion while Path Tracing is off. Requires DXR 1.1 and DLSS, FSR or XeSS. Restart after first enabling tracing. Later changes apply on frame reset.",
+        target: Target::StandaloneRtao,
+        choices: SWITCH,
+        when: When::Reset,
+        env: Some("LARP_STANDALONE_RTAO"),
+    },
     Setting {
         key: "rr_preset",
         page: Page::Picture,
@@ -1894,7 +1920,7 @@ mod tests {
     fn the_frame_rate_cap_offers_the_rates_the_launcher_does() {
         let def = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
         let rates: Vec<f64> = def.choices.iter().map(|c| c.value).collect();
-        assert_eq!(rates, [20.0, 30.0, 40.0, 60.0, 80.0, 100.0, 120.0, 144.0, 240.0]);
+        assert_eq!(rates, [20.0, 25.0, 30.0, 40.0, 60.0, 80.0, 100.0, 120.0, 144.0, 240.0]);
         for c in def.choices {
             assert_eq!(c.text.parse::<f64>().unwrap(), c.value);
         }

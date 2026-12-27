@@ -2277,6 +2277,8 @@
         "online.done.lan_found": "Found {0} on your network.",
         "online.done.scanning": "Looking for lobbies...",
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
-        "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys"
+        "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
+        "look.start.fog_filter.about": "Ligado: suaviza o padrão fino que o jogo deixa na névoa e na fumaça onde a luz se move nelas. Em cada quadro, o jogo calcula um em cada quatro pontos da névoa e pega os outros de quadros anteriores. Custa muito pouco. Desligado por padrão. Vale na hora.",
+        "look.start.fog_filter.label": "Filtro de névoa e fumaça"
     }
 }

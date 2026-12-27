@@ -1,3 +1,4 @@
+export type PathTracing = 'off' | 'lite' | 'full'
 export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Trophies' | 'Console'
 
@@ -33,6 +34,7 @@ export interface LaunchOptions {
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
+  rrPreset: 'default' | 'D' | 'E' | 'F'
   dlssInt8: string
   rt: string
   mipBias: number | null

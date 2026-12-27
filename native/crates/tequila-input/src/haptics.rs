@@ -1,4 +1,8 @@
 // Ported from larp-more-better v0.8.1, GPL-3.0-or-later
+//! Controller haptics. Xbox trigger rumble starts at 60% unless already tuned in
+//! controls.ini or with `LARP_IMPULSE_GAIN`. `LARP_TRIGGER_RUMBLE_GAIN` scales
+//! the saved trigger strength at startup (0 = silent, 1 = unchanged).
+//!
 //! DualSense haptics (`LARP_DS_HAPTICS`, default on when a PlayStation
 //! controller is detected; `0` disables): the PS5 build's haptic sounds,
 //! played on the controller's actuators. Windows HID haptics output (GPL-3.0-or-later).
@@ -953,6 +957,27 @@ fn ps5_feel_enabled(
     mode != crate::playstation::Mode::Off && crate::feel::wanted(setting, sony_present)
 }
 
+/// Wheelspin can hold the right trigger at 0.55 for the whole burnout. Scale
+/// after the impulse model's motor floor, using the same control as the F1
+/// slider. The player can still adjust it live without compounding the gain.
+fn trigger_gain(setting: Option<&str>, tuned: bool) -> f32 {
+    setting
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|g| g.is_finite())
+        .map_or(if tuned { 1.0 } else { 0.6 }, |g| g.clamp(0.0, 1.0))
+}
+
+fn start_trigger_rumble() {
+    use crate::vibration::{TRIGGER_KEY, parse, set_strength, trigger_strength};
+
+    // Input installation has already loaded controls.ini. Respect even an
+    // explicit 100%, which has the same numeric value as the old default.
+    let tuned = crate::controls_ini::kept(TRIGGER_KEY).as_deref().and_then(parse).is_some()
+        || std::env::var("LARP_IMPULSE_GAIN").is_ok_and(|s| s.trim().parse::<f32>().is_ok_and(f32::is_finite));
+    let gain = trigger_gain(std::env::var("LARP_TRIGGER_RUMBLE_GAIN").ok().as_deref(), tuned);
+    set_strength(TRIGGER_KEY, trigger_strength() * gain);
+}
+
 /// Puts the hook in front of the mixer's output step and starts the player
 /// when enabled (on by default when a PlayStation controller is detected or
 /// connects later; `LARP_DS_HAPTICS=0` disables it).
@@ -960,6 +985,8 @@ fn ps5_feel_enabled(
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 pub(super) unsafe fn install(base: usize, size: usize) {
+    // Independent of the DualSense hooks, including when a mod owns them.
+    start_trigger_rumble();
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
     ENABLED.store(setting != HapticsSetting::Off, Ordering::Release);
     if yields_to_mod() {
@@ -968,10 +995,10 @@ pub(super) unsafe fn install(base: usize, size: usize) {
         );
         return;
     }
-    let mut sony_at_boot = None;
-    let mut sony_present = || *sony_at_boot.get_or_insert_with(crate::playstation::present);
+    let mut dualsense_at_boot = None;
+    let mut dualsense_present = || *dualsense_at_boot.get_or_insert_with(crate::playstation::dualsense_present);
     let pad_mode = crate::playstation::mode();
-    let ps5_feel = ps5_feel_enabled(pad_mode, std::env::var("LARP_DS_PS5_FEEL").ok().as_deref(), &mut sony_present);
+    let ps5_feel = ps5_feel_enabled(pad_mode, std::env::var("LARP_DS_PS5_FEEL").ok().as_deref(), &mut dualsense_present);
     let feel = if ps5_feel {
         // SAFETY: the title is mapped and has yet to start.
         unsafe { crate::feel::install(base, size) }
@@ -1020,7 +1047,7 @@ pub(super) unsafe fn install(base: usize, size: usize) {
         );
     }
     HOOKED.store(true, Ordering::Release);
-    if setting == HapticsSetting::ForceOn || (setting != HapticsSetting::Off && sony_present()) {
+    if setting == HapticsSetting::ForceOn || (setting != HapticsSetting::Off && dualsense_present()) {
         start_player();
     } else {
         tracing::info!(
@@ -2117,6 +2144,59 @@ mod tests {
         assert!(close(gain_from_text(Some("0")), 1.0));
         for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
             assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn trigger_gain_respects_existing_tuning_and_rejects_nonfinite_levels() {
+        for raw in [None, Some(""), Some("bad"), Some("NaN"), Some("inf"), Some("-inf")] {
+            assert_eq!(trigger_gain(raw, false), 0.6);
+            assert_eq!(trigger_gain(raw, true), 1.0);
+        }
+        for tuned in [false, true] {
+            for (value, gain) in [("-1", 0.0), ("0", 0.0), (" 0.25 ", 0.25), ("1", 1.0), ("2", 1.0)] {
+                assert_eq!(trigger_gain(Some(value), tuned), gain);
+            }
+        }
+    }
+
+    #[test]
+    fn startup_gain_reaches_both_impulse_triggers_only() {
+        use crate::vibration;
+        if !crate::alone(concat!(module_path!(), "::startup_gain_reaches_both_impulse_triggers_only"), &[("LARP_TRIGGER_RUMBLE_GAIN", &"0.5")]) {
+            return;
+        }
+        vibration::set_strength(vibration::STRENGTH_KEY, 50.0);
+        vibration::set_strength(vibration::TRIGGER_KEY, 80.0);
+        start_trigger_rumble();
+        assert_eq!(vibration::trigger_strength(), 40.0);
+        assert!((vibration::vehicle_trigger(0.55) - 0.22).abs() < 1e-6);
+        assert_eq!(vibration::vehicle_trigger(0.0), 0.0);
+        assert_eq!(vibration::game_levels([1.0, 0.5, 1.0, 0.5]), [0.5, 0.25, 0.4, 0.2]);
+        assert_eq!(vibration::haptics_scale(), 0.5);
+        vibration::set_strength(vibration::TRIGGER_KEY, 0.0);
+        assert_eq!(vibration::vehicle_trigger(1.0), 0.0);
+    }
+
+    #[test]
+    fn nonzero_title_strength_and_trigger_gain_do_not_rescale_game_rumble_or_dualsense_audio() {
+        use crate::{Feedback, feedback, vibration};
+
+        if !crate::alone(concat!(module_path!(), "::nonzero_title_strength_and_trigger_gain_do_not_rescale_game_rumble_or_dualsense_audio"), &[]) {
+            return;
+        }
+        // The title has already scaled these samples. Only the F1 grips slider
+        // applies here, independently of the synthetic Xbox trigger motors.
+        vibration::set_strength(vibration::STRENGTH_KEY, 50.0);
+        let held = Feedback::current().motors(123, 456);
+        for strength in 1..=10 {
+            feedback::set_strength(strength);
+            vibration::set_strength(vibration::TRIGGER_KEY, (10 - strength) as f32 * 10.0);
+            assert_eq!(held.speeds(), (123, 456));
+            let mut audio = [[0.75, -0.25]];
+            at_strength(&mut audio, vibration::haptics_scale());
+            assert_eq!(audio, [[0.375, -0.125]]);
+            assert_eq!(vibration::game_levels([0.75, 0.25, 0.0, 0.0]), [0.375, 0.125, 0.0, 0.0]);
         }
     }
 

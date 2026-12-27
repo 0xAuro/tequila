@@ -183,6 +183,147 @@ fn what_is_wanted_most_goes_first_and_the_same_programs_not_at_once() {
     assert_eq!(in_turn(&wanted, &some, &work), [(6, 60), (5, 11), (7, AGAIN)]);
 }
 
+#[test]
+fn fast_is_default_only_in_the_compiler_and_zero_restores_the_original_path() {
+    const CHILD: &str = "TEQUILA_TEST_PREPARE_FAST";
+    if let Ok(expected) = std::env::var(CHILD) {
+        assert_eq!(fast(), expected == "1");
+        // Exercise the selected scheduler, pack, writer and scan together.
+        without_a_list_the_compute_programs_are_compiled();
+        return;
+    }
+    for (compiler, setting, expected) in [(true, None, "1"), (true, Some("1"), "1"), (true, Some("0"), "0"), (false, Some("1"), "0")] {
+        let mut run = Command::new(std::env::current_exe().unwrap());
+        run.args(["--exact", "render::prepare::tests::fast_is_default_only_in_the_compiler_and_zero_restores_the_original_path", "--nocapture"])
+            .env(CHILD, expected).env_remove(FAST).env_remove(COMPILES);
+        if compiler {
+            run.env(COMPILES, "one");
+        }
+        if let Some(setting) = setting {
+            run.env(FAST, setting);
+        }
+        let child = run.output().unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        print!("{output}");
+        eprint!("{}", String::from_utf8_lossy(&child.stderr));
+        assert!(child.status.success() && output.contains("1 passed"), "{output}");
+    }
+}
+
+fn paired_jobs(groups: usize, count: usize) -> (PairGate, Vec<(u8, Wanted)>) {
+    let mut wanted = Vec::with_capacity(count);
+    for i in 0..count {
+        let g = i % groups;
+        let p = if g == 0 {
+            Pipeline::compute(42, 0)
+        } else {
+            Pipeline { compute: None, mesh: Some((g / 4) as u64), vertex: None, pixel: Some((g / 20) as u64),
+                graphics: None, form: (g % 2) as u8 }
+        };
+        wanted.push(((g % 5) as u8, (p, g % 4 >= 2)));
+    }
+    let missing: Vec<_> = (0..wanted.len()).map(|i| (i, if i % 7 == 0 { Missing::Rest } else { Missing::Whole })).collect();
+    (PairGate::new(&wanted, &missing, 22, &|_| 900).1, wanted)
+}
+
+#[test]
+fn every_index_once_after_its_own_seed_even_with_a_slow_tail() {
+    const GROUPS: usize = 257;
+    const COUNT: usize = 114_493;
+    let (gate, wanted) = paired_jobs(GROUPS, COUNT);
+    let done: Vec<_> = (0..wanted.len()).map(|_| AtomicU8::new(0)).collect();
+    let computes = AtomicUsize::new(0);
+    let start = Instant::now();
+    let run = |i: usize| {
+        let first_index = i % GROUPS;
+        let seed = if first_index % 7 == 0 { first_index + GROUPS } else { first_index };
+        assert_eq!(done[i].swap(1, Acquire), 0, "duplicate {i}");
+        if first(&wanted[i].1.0) {
+            computes.fetch_add(1, Relaxed);
+        } else {
+            assert_eq!(computes.load(Relaxed), COUNT.div_ceil(GROUPS));
+        }
+        if i != seed {
+            assert_eq!(done[seed].load(Acquire), 2, "overlap {seed} and {i}");
+        } else if i % 7 == 1 {
+            std::thread::sleep(Duration::from_millis(2));
+        } else {
+            std::thread::yield_now();
+        }
+        done[i].store(2, Release);
+    };
+    let mut progress = 0;
+    assert!(dispatch(wanted.len(), 22, Some(&gate), &mut |n| {
+        progress = n;
+        start.elapsed() < Duration::from_secs(15)
+    }, &run, || Ok(22)).unwrap());
+    assert_eq!(progress, wanted.len());
+    assert!(done.iter().all(|d| d.load(Acquire) == 2));
+    assert!(gate.take().is_none());
+}
+
+#[test]
+fn seeds_spread_both_stages_and_unrelated_siblings_are_ready_at_once() {
+    let draw = |m, p| (0, (Pipeline { mesh: Some(m), pixel: Some(p), compute: None, vertex: None, graphics: None, form: 0 }, false));
+    let wanted = [draw(9, 9), draw(9, 8), draw(8, 9), draw(4, 4), draw(3, 3), draw(9, 9), draw(4, 4)];
+    let missing: Vec<_> = (0..wanted.len()).map(|i| (i, Missing::Whole)).collect();
+    let (costs, gate) = PairGate::new(&wanted, &missing, 3, &|p| (p.mesh.unwrap() + p.pixel.unwrap()) as u32);
+    assert_eq!(costs, [18, 17, 17, 8, 6, AGAIN, AGAIN]);
+    assert_eq!(gate.take(), Some((0, true)));
+    assert_eq!(gate.take(), Some((3, true)));
+    gate.finished(3);
+    for k in [4, 1, 2] {
+        assert_eq!(gate.take(), Some((k, true)));
+        gate.finished(k);
+    }
+    assert_eq!(gate.take(), Some((6, false)));
+    assert_eq!(gate.take(), None);
+    gate.finished(0);
+    assert_eq!(gate.take(), Some((5, false)));
+    assert_eq!(gate.take(), None);
+}
+
+#[test]
+fn pair_queue_can_cancel_or_recover_while_all_workers_are_parked() {
+    for cancel in [false, true] {
+        let (pairs, wanted) = paired_jobs(32, 128);
+        let started = AtomicUsize::new(0);
+        let release = AtomicBool::new(false);
+        let start = Instant::now();
+        let mut guard = Gate::new(4);
+        let healthy = Headroom { commit: 12 << 30, ram: 8 << 30 };
+        let mut samples = 0;
+        let mut budget = || {
+            samples += 1;
+            let free = match samples {
+                1 => healthy,
+                2 | 3 => Headroom { ram: 0, ..healthy },
+                _ => healthy,
+            };
+            if samples == 3 {
+                release.store(true, Release);
+            }
+            guard.sample(start + RECOVERY * samples, Some(free))
+        };
+        let mut progress = 0;
+        let mut look = |n| {
+            progress = n;
+            start.elapsed() < Duration::from_secs(10) && !(cancel && n > 0)
+        };
+        let run = |_| {
+            started.fetch_add(1, Relaxed);
+            while !release.load(Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+        };
+        let whole = dispatch(wanted.len(), 4, Some(&pairs), &mut look, &run, &mut budget).unwrap();
+        assert_eq!(whole, !cancel);
+        assert_eq!(progress, if cancel { 1 } else { wanted.len() });
+        assert_eq!(started.load(Relaxed), progress);
+    }
+}
+
 /// A first start: nobody has a list. What a program alone makes is compiled, under the name it has when the engine creates it, and nobody is told that
 /// nothing is missing.
 #[test]

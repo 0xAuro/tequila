@@ -241,6 +241,11 @@ pub fn menu_shown() -> bool {
     SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
 }
 
+/// F9 can already be open while its worker is still preparing the first panel.
+pub fn any_visible() -> bool {
+    shown() || perf::panel_open()
+}
+
 /// Whether anybody sees how busy the card is: the F9 panel, the settings menu, or the advisor's bar that is always there. (Its alerts are of memory and
 /// of pipelines alone.)
 pub fn shows_busy() -> bool {

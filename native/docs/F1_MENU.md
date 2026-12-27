@@ -154,6 +154,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Lens flare | menu `lens_flare` | works |
 | Depth of field | menu `depth_of_field` | works |
 | Heat haze | menu `heat_haze` | works |
+| Fog and smoke filter | menu `fog_filter` | works immediately, off by default. F1 saves the choice in `menu_style.ini`. An explicit `LARP_FOG_FILTER` or, if unset, `DARNER_FOG_FILTER` overrides the saved choice. |
 | Weather | menu `weather` | works |
 
 ### Motion blur

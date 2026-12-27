@@ -2281,6 +2281,8 @@
         "online.done.lan_found": "Found {0} on your network.",
         "online.done.scanning": "Looking for lobbies...",
         "look.text_box.pad": "D-pad: move · A: type · X: delete · Y: space · LB: caps · RB: done · B: cancel",
-        "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys"
+        "look.text_box.keys": "Type · Enter: done · Esc: cancel · Backspace: delete · Ctrl+V: paste · or click the keys",
+        "look.start.fog_filter.about": "Activé : lisse le motif fin que le jeu laisse dans le brouillard et la fumée quand la lumière y bouge. À chaque image, le jeu calcule un point sur quatre de son brouillard et prend les autres dans les images précédentes. Coûte très peu. Désactivé par défaut. Effet immédiat.",
+        "look.start.fog_filter.label": "Filtre du brouillard et de la fumée"
     }
 }
