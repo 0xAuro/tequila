@@ -49,7 +49,7 @@ CHANGED = {"clean_pair", "fog_even", "guides", "neural", "plain", "programs/0e90
            "programs/34fb51b8a0312e82", "programs/7c649c422f6208e4.pixel", "programs/rays_corners4", "raw_energy",
            "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector",
            "rr_objects_take", "rr_objects_ask", "rr_objects_pair", "rr_objects_reset", "rr_objects_keep",
-           "screen_corner", "screen_pane", "screen_texel"}
+           "screen_corner", "screen_pane", "screen_texel", "screen_ui_alpha", "screen_ui_pane"}
 
 # Edits of the `dxc -dumpbin` listing before native/tools/meshes/asm.cpp assembles and signs it.
 MAD = (restore_mad,)
@@ -171,6 +171,8 @@ def others():
     add("screen_corner", "-T vs_6_6 -E corner -Qstrip_reflect", "screen")  # As for wake.
     add("screen_texel", "-T ps_6_6 -E texel", "screen")
     add("screen_pane", "-T ps_6_6 -E pane -Qstrip_reflect", "screen")
+    add("screen_ui_alpha", "-T ps_6_6 -E ui_alpha -O3 -WX", "screen_ui")
+    add("screen_ui_pane", "-T ps_6_6 -E ui_pane -O3 -WX", "screen_ui")
     for entry in ("range", "tile"):
         add(f"sheet_{entry}", f"-T cs_6_6 -E {entry}", "sheet")
     for part in ("turn", "behind", "clear", "reach", "whose", "moved"):
