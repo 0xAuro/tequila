@@ -1,7 +1,9 @@
 //! The light estimate behind programs of the tests' that have the sums of the engine's.
 use larp_game::settings::Light;
 
+use super::super::super::card::{Radeon, TEST_RADEON};
 use super::super::super::records;
+use super::super::super::views::Writer;
 use super::super::estimate::{ROLES, Role, Wanted, set};
 use super::*;
 
@@ -21,6 +23,7 @@ const NOTHING: &str = "[numthreads(1, 1, 1)] void main() {}";
 /// Draws nothing, but has the picture it reads.
 const DRAWS_NOTHING: &str = "Texture2D<float4> colours : register(t0, space2);
     float4 main(float4 at : SV_Position) : SV_Target { if (colours[uint2(at.xy)].x < 2) discard; return 1; }";
+const DRAWS_PLAIN: &str = "float4 main(float4 at : SV_Position) : SV_Target { discard; return 1; }";
 const SHOWS: &str = "Texture2D<uint> whole : register(t0, space2); Texture2D<float4> flat : register(t1, space2); Texture3D<float4> deep : register(t2, space2);
     RWByteAddressBuffer o : register(u4, space1);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) {
@@ -46,9 +49,9 @@ const FAR: usize = 4;
 
 impl Room {
     fn new() -> Option<Room> {
-        let sources = [KEEPS, RESOLVES, MISSES, AIR, NOTHING, SHOWS].map(|s| ("cs_6_0", s)).into_iter().chain([("vs_6_0", PLACES), ("ps_6_0", DRAWS_NOTHING)]);
+        let sources = [KEEPS, RESOLVES, MISSES, AIR, NOTHING, SHOWS].map(|s| ("cs_6_0", s)).into_iter().chain([("vs_6_0", PLACES), ("ps_6_0", DRAWS_NOTHING), ("ps_6_0", DRAWS_PLAIN)]);
         let code: Vec<_> = sources.map_while(|(profile, s)| compiled(profile, s)).collect();
-        let Ok([keeps, resolves, misses, air, nothing, shows, places, draws]) = <[Vec<u8>; 8]>::try_from(code) else { return None };
+        let Ok([keeps, resolves, misses, air, nothing, shows, places, draws, draws_plain]) = <[Vec<u8>; 9]>::try_from(code) else { return None };
         let (scene, written) = (u32::from(SCENE), u32::from(WRITTEN));
         let of = |srvs, uavs| Data { srvs, uavs, ..Data::of(COMPUTE) };
         let sums = |role| ROLES.iter().find(|r| r.1 == role).unwrap().0;
@@ -70,6 +73,10 @@ impl Room {
             all.push((sum, 2, 0, Data { srvs: vec![[0, scene, entry, 2]], ..Data::of(PIXEL) }.written(), draws.clone()));
             objects.push(drawing(3, sum, false));
         }
+        // (The other program of the mask, with its colours by their place in the heap.)
+        let sum = ROLES.iter().filter(|r| r.1 == Role::MirrorColours).nth(1).unwrap().0;
+        all.push((sum, 2, 0, Data { slot_views: vec![[scene, 73]], ..Data::of(PIXEL) }.written(), draws_plain));
+        objects.push(drawing(3, sum, false));
         let mut d = Desk::new("estimate", &all, &objects)?;
         d.r.estimate.without_rays.store(true, Relaxed);
 
@@ -160,6 +167,11 @@ impl Room {
 
 /// A mirror's view: its mask is made from its colours, then its sky is drawn. What is in the picture of its light after that, in a row of it.
 fn mirrored(room: &mut Room, colour: u32) -> Vec<u32> {
+    masked(room, colour, 7)
+}
+
+/// The same with the mask by the program of `mask`.
+fn masked(room: &mut Room, colour: u32, mask: usize) -> Vec<u32> {
     let d = &mut room.d;
     let [colours, target] = [colour, 0].map(|_| api::plain(shape(28, TARGET, 1), 0));
     // (Both begin as what the engine clears them to.)
@@ -210,7 +222,7 @@ fn mirrored(room: &mut Room, colour: u32) -> Vec<u32> {
     d.set(at::VERTEX, buffers);
     d.set(at::VERTEX_COUNT, 2u32);
     d.set(at::VERTEX_PLACE, [8u64, 16]);
-    for object in [7usize, 8] {
+    for object in [mask, 8] {
         let p = d.m.take(0x40);
         put(p + 0x1d, 0x80u8);
         put(p + 0x38, object);
@@ -233,6 +245,14 @@ fn unpacked(v: u32) -> [f32; 3] {
 }
 
 const USUAL: Wanted = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 1.0, mirror: 1.0 };
+
+struct RestoreRadeon(Option<Radeon>);
+
+impl Drop for RestoreRadeon {
+    fn drop(&mut self) {
+        TEST_RADEON.set(self.0);
+    }
+}
 
 static CHOICES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -313,21 +333,23 @@ fn what_rays_would_find_is_estimated() {
     assert!(near(lit[1], 0x8000_0633) && near(lit[6], 0x8000_0000), "{lit:08x?} {}", room.d.r.line());
     choose(Wanted { mirror: 0.0, share: 0.1, ..USUAL });
     assert!(mirrored(&mut room, 28).iter().all(|p| near(*p, 0x8000_0000)));
+    // On AMD's cards too a mask's colours are what a register has: the entries looked at for a depth are not taken for them.
+    let _restore = RestoreRadeon(TEST_RADEON.replace(Some(Radeon::Rdna3)));
+    choose(Wanted { share: 0.1, ..USUAL });
+    room.d.r.frame();
+    assert!(masked(&mut room, 28, 9).iter().all(|p| near(*p, 0x8000_0000)));
+    {
+        let mut whys = room.d.r.whys.lock().unwrap();
+        assert_eq!((whys.len(), whys.get("mirror light: a mask without colours")), (2, Some(&1)), "{whys:?}");
+        assert_eq!(whys.get("mirror light: no colours of the view in this frame"), Some(&1), "{whys:?}");
+        whys.clear();
+    }
     choose(USUAL);
     room.d.quiet();
 }
 
 #[test]
 fn amd_light_estimate_finds_heap_indexed_depth_without_touching_nvidia() {
-    use super::super::super::card::{Radeon, TEST_RADEON};
-
-    struct RestoreRadeon(Option<Radeon>);
-    impl Drop for RestoreRadeon {
-        fn drop(&mut self) {
-            TEST_RADEON.set(self.0);
-        }
-    }
-
     let _guard = CHOICES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _restore = RestoreRadeon(TEST_RADEON.replace(None));
 
@@ -341,7 +363,7 @@ fn amd_light_estimate_finds_heap_indexed_depth_without_touching_nvidia() {
     let keeps_sum = ROLES.iter().find(|r| r.1 == Role::Keeps).unwrap().0;
     let resolves_sums: Vec<u64> = ROLES.iter().filter(|r| r.1 == Role::Resolves).map(|r| r.0).take(2).collect();
     // Program 0: Keeps. Program 1: Resolves with depth only in slot_entries (no promoted register SRVs).
-    // Program 2: Resolves with depth only in a Source::Table (no promoted register SRVs or slot_entries).
+    // Program 2: Resolves that is handed the depth's table, but names no entry of it: the pack names every one a program may read.
     // Program 3: Shows.
     let all = [
         (keeps_sum, of(vec![], vec![[0, written, 2, 2]]), keeps),
@@ -438,19 +460,39 @@ fn amd_light_estimate_finds_heap_indexed_depth_without_touching_nvidia() {
         assert_eq!(light_word(&mut d), 0x1234_5678, "non-AMD must not enter fallback for program {program}");
     }
 
-    // AMD: both slot_entries (program 1) and Source::Table (program 2) fallbacks find the depth texture and run the estimate.
+    // AMD: the entry the program names is the depth, and the estimate runs. A table alone is not searched.
     TEST_RADEON.set(Some(Radeon::Rdna3));
-    for program in [1, 2] {
-        run(&mut d, program);
-        let light = unpacked(light_word(&mut d));
-        assert!(light[0] > 0.2 && light[0] <= 2.0, "AMD fallback program {program}: {light:?}");
-        assert!((light[0] / light[1] - 2.0).abs() < 0.1 && (light[1] / light[2] - 2.0).abs() < 0.1, "AMD fallback program {program}: {light:?}");
+    let estimated = |d: &mut Desk, what: &str| {
+        run(d, 1);
+        let light = unpacked(light_word(d));
+        assert!(light[0] > 0.2 && light[0] <= 2.0, "{what}: {light:?}");
+        assert!((light[0] / light[1] - 2.0).abs() < 0.1 && (light[1] / light[2] - 2.0).abs() < 0.1, "{what}: {light:?}");
+    };
+    estimated(&mut d, "a view of the object");
+    run(&mut d, 2);
+    assert_eq!(light_word(&mut d), 0x1234_5678, "a table no entry of which is named");
+    // The same depth by its address: a view to read it is taken, one to write it is not.
+    const PLACE: u64 = 0x7_0000_0000;
+    d.r.textures.made_at(PLACE, pictures[3]);
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&words(41, false, false));
+    (desc[10], desc[11]) = (PLACE as u32, (PLACE >> 32) as u32);
+    let writer = Writer::new(d.r.views.clone(), d.m.take(8));
+    for (slot, unordered) in [(50, false), (51, true)] {
+        writer.placed(d.record(slot) as u64, unordered, &shapes[3], &desc);
+        d.bind(0, 4, d.record(slot));
+        if unordered {
+            run(&mut d, 1);
+            assert_eq!(light_word(&mut d), 0x1234_5678, "a view to write");
+        } else {
+            estimated(&mut d, "a view of the place");
+        }
     }
-    // Only the two non-AMD runs above should have missed depth; both AMD fallback runs succeeded cleanly.
+    // The two runs of another card, the table alone and the view to write.
     {
         let mut whys = d.r.whys.lock().unwrap();
         assert_eq!(whys.len(), 1, "{whys:?}");
-        assert_eq!(whys.get("light estimate: no depth of the picture's size where the engine resolves its light"), Some(&2), "{whys:?}");
+        assert_eq!(whys.get("light estimate: no depth of the picture's size where the engine resolves its light"), Some(&4), "{whys:?}");
         whys.clear();
     }
     choose(USUAL);

@@ -370,7 +370,8 @@ impl Recorder {
         let says = unsafe { self.r.views.read(record)? };
         let (object, words) = match says {
             Says::Shader { resource, desc } => (resource.object, desc),
-            Says::Placed { resource, desc, .. } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+            // (What a program writes is no texture it reads: its view is another kind.)
+            Says::Placed { unordered: false, resource, desc } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
                 let address = self.r.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
                 let object = self.r.textures.target_at(address).or_else(|| self.r.textures.copied_at(address))?;
                 (object, desc[..10].try_into().ok())
@@ -390,20 +391,6 @@ impl Recorder {
         Some(seen)
     }
 
-    /// Number of entries in bound table `i` of pipe `n`.
-    ///
-    /// # Safety
-    /// As [`Self::seen`].
-    unsafe fn table_len(&self, n: usize, i: usize, roots: &Roots) -> u32 {
-        let t = &self.tables[n][i];
-        if t.run == NONE {
-            t.cells.len() as u32
-        } else {
-            // SAFETY: the caller's: the layout is bound now.
-            roots.layout(i).map_or(0, |l| unsafe { l.size() }).min(TITLE.saturating_sub(t.run))
-        }
-    }
-
     /// The first texture a program reads (two dimensions, no whole numbers) that `fits`.
     ///
     /// # Safety
@@ -417,34 +404,23 @@ impl Recorder {
                 return Some(seen);
             }
         }
-        // Darner 5ae6208e1d (#1228, GPL-3.0-or-later): on AMD cards shaders may reach
-        // textures through the descriptor heap by index instead of promoted register SRVs.
-        // Reached only on AMD cards and only when the register SRVs found nothing.
-        if crate::render::card::radeon().is_none() {
-            return None;
-        }
-        for &(slot, entry) in &plan.slot_entries {
-            // SAFETY: the caller's.
-            if let Some(seen) = unsafe { self.seen_read(n, roots, (slot, entry), &fits) } {
-                return Some(seen);
-            }
-        }
-        for stage in &plan.stages {
-            let Some(words) = &stage.words else { continue };
-            for &(_, source) in &words.from {
-                let crate::render::plan::Source::Table { slot, .. } = source else { continue };
-                let Some(i) = roots.table_at(slot) else { continue };
-                // SAFETY: the caller's.
-                let count = unsafe { self.table_len(n, i, roots) };
-                for entry in 0..count {
-                    // SAFETY: the caller's.
-                    if let Some(seen) = unsafe { self.seen_read(n, roots, (slot, entry), &fits) } {
-                        return Some(seen);
-                    }
-                }
-            }
-        }
         None
+    }
+
+    /// The first depth texture a program reads that `fits`. Darner 5ae6208e1d (#1228, GPL-3.0-or-later): on AMD cards a program may reach its textures
+    /// by their place in the heap instead of a register; there, where no register has one, those entries are looked at too. (The pack names each entry
+    /// of a table that a program may read any of.)
+    ///
+    /// # Safety
+    /// As [`Self::seen`].
+    unsafe fn depth_read_by(&mut self, n: usize, roots: &Roots, plan: &Plan, fits: impl Fn(&Seen) -> bool) -> Option<Seen> {
+        // SAFETY: the caller's.
+        let there = unsafe { self.read_by(n, roots, plan, &fits) };
+        if there.is_some() || crate::render::card::radeon().is_none() {
+            return there;
+        }
+        // SAFETY: the caller's.
+        plan.slot_entries.iter().find_map(|&place| unsafe { self.seen_read(n, roots, place, &fits) })
     }
 
     /// (All that the passes read and write is their own, or the engine's program was at it just before, in the same list. The mirror's light says so itself.)
@@ -546,7 +522,7 @@ impl Recorder {
                     self.run_passes(list, &image, image.slot, [wanted.neutral, 0.0], size, &[(Part::Neutral, groups, 1)]);
                 }
                 Role::Resolves => {
-                    let Some(depth) = self.read_by(1, &roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
+                    let Some(depth) = self.depth_read_by(1, &roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
                         return self.r.why("light estimate: no depth of the picture's size where the engine resolves its light");
                     };
                     let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Raise, groups, 1)];
@@ -562,7 +538,7 @@ impl Recorder {
                     // (Its picture is half the scene's.)
                     let twice = |s: &Seen| s.shows_depth(true) && (0..2).all(|i| s.size()[i].abs_diff(2 * size[i]) <= 1);
                     let depth = match self.seen(1, &roots, DEPTH_OF_MISSES).filter(&twice) {
-                        None => self.read_by(1, &roots, plan, twice),
+                        None => self.depth_read_by(1, &roots, plan, twice),
                         there => there,
                     };
                     match depth {
