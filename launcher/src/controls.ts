@@ -144,6 +144,12 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'rrForce',
+    label: 'Force Ray Reconstruction & Max RT',
+    description: 'Keeps Ray Reconstruction and maximum ray tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. Can overfill VRAM and cause stutter (sets LARP_RR_FORCE=1).',
+    control: 'toggle',
+  },
+  {
     key: 'useMfgUnlocker',
     label: 'Built-in MFG-Unlocker',
     description: 'Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.',
@@ -394,7 +400,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'mipBias',
     label: 'Texture Mip Bias',
-    description: 'Stable sharpens upscaled textures without stacking on a negative game bias. Auto-soft uses the render scale alone. Auto sharpens further. Choose off or enter an offset such as -0.6.',
+    description: 'Stable sharpens upscaled textures without stacking on a negative game bias. Auto-soft uses the render scale alone. Auto sharpens further. If fabric or fine patterns show moiré or shimmer, choose Off here and set Upscaler Sharpening to 0 (Off). You can also enter an offset such as -0.6.',
     control: 'bias',
     choices: pairChoices('stable', 'auto-soft', 'auto', 'off'),
   },
@@ -653,6 +659,7 @@ export const upscalingTabFields: string[] = [
   'dlssPreset',
   'ray_reconstruction',
   'rrPreset',
+  'rrForce',
   'path_tracing',
   'standalone_rtao',
   'neural_rendering',
@@ -711,7 +718,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_warp_reach: 'Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction. Requires nvngx_dlssd.dll in Runtimes.',
   beer_rr: 'Beer RR reflections: sharper and cleaner on water, wet roads, glass and cars. Needs a GeForce RTX card, best with 12 GB or more. Turning it on also turns on DLSS and Ray Reconstruction (applies on next launch).',
-  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
+  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR). If fabric or fine patterns show moiré or shimmer, set this to 0 (Off) and Texture Mip Bias (Advanced) to Off.',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',

@@ -38,14 +38,15 @@ mod updater;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
 };
 
 use anyhow::{Context, Result, ensure};
 use config::{Config, LaunchOptions, validate_path};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use settings::Values;
-use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
+use tauri::{AppHandle, Listener, Manager, State, WindowEvent, async_runtime};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 #[derive(Clone)]
 struct Launcher {
@@ -378,11 +379,27 @@ fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
 }
 
 #[tauri::command]
-async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String) -> Reply<Vec<pcsetup::Check>> {
+async fn pc_checks(
+    state: State<'_, Launcher>,
+    config: Config,
+    console: String,
+    texture: String,
+    upscaler: Option<String>,
+    upscaler_mode: Option<String>,
+) -> Reply<Vec<pcsetup::Check>> {
     let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &console, &texture))
-        .await
-        .map_err(|error| error.to_string())
+    async_runtime::spawn_blocking(move || {
+        pcsetup::run_checks(
+            &config,
+            &root,
+            &console,
+            &texture,
+            upscaler.as_deref().unwrap_or(""),
+            upscaler_mode.as_deref().unwrap_or(""),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// The row of PC Setup about the game folder alone: it takes no time, unlike the others.
@@ -729,13 +746,108 @@ fn portable_defaults_use_the_launcher_directory() {
     }
 }
 
+/// `--play` starts the game with the saved settings and without the launcher's window (for a shortcut or Steam).
+fn wants_play(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    // (The first one is the program itself.)
+    args.into_iter().skip(1).any(|arg| arg.eq_ignore_ascii_case("--play"))
+}
+
+#[test]
+fn play_flag_is_found_among_the_arguments_only() {
+    let wants = |args: &[&str]| wants_play(args.iter().map(std::ffi::OsString::from));
+    assert!(wants(&["tequila-launcher.exe", "--play"]));
+    assert!(wants(&["tequila-launcher.exe", "--other", "--PLAY"]));
+    for args in [
+        &[][..],
+        &["tequila-launcher.exe"],
+        &["--play"],
+        &["tequila-launcher.exe", "play"],
+        &["tequila-launcher.exe", "-play"],
+        &["tequila-launcher.exe", "--player"],
+        &["tequila-launcher.exe", "--play=1"],
+    ] {
+        assert!(!wants(args), "{args:?}");
+    }
+}
+
+/// What `--play` needs of the runner's `process-status`.
+#[derive(Deserialize)]
+struct PlayStatus {
+    active: bool,
+    failed: bool,
+    message: String,
+}
+
+/// How the game ended, from a `process-status`; nothing while it runs.
+fn play_ended(payload: &str) -> Option<Result<()>> {
+    let status: PlayStatus = serde_json::from_str(payload).ok()?;
+    match status {
+        PlayStatus { active: true, .. } => None,
+        PlayStatus { failed: true, message, .. } => Some(Err(anyhow::anyhow!(message))),
+        _ => Some(Ok(())),
+    }
+}
+
+#[test]
+fn play_waits_for_the_end_of_the_game_and_keeps_its_failure() {
+    let status = |active, failed| {
+        format!(r#"{{"kind":"play","active":{active},"message":"why","done":null,"total":null,"failed":{failed}}}"#)
+    };
+    assert!(play_ended(&status(true, false)).is_none());
+    assert!(play_ended(&status(false, false)).unwrap().is_ok());
+    assert_eq!(play_ended(&status(false, true)).unwrap().unwrap_err().to_string(), "why");
+    assert!(play_ended("null").is_none());
+}
+
+/// Plays with the saved settings, and returns once the game has ended: its output comes through this process, and
+/// Steam counts the time for as long as this one runs.
+fn play_saved(app: &AppHandle, config: Result<Config>) -> Result<()> {
+    let state = app.state::<Launcher>();
+    let (send, ended) = mpsc::channel();
+    app.listen("process-status", move |event| {
+        if let Some(end) = play_ended(event.payload()) {
+            let _ = send.send(end);
+        }
+    });
+    config
+        .and_then(|config| state.runner.start(app.clone(), &state.base, config, process::Kind::Play, Values::new(), false))
+        .inspect_err(|error| log_play_error(&state.base, error))
+        .context("The game could not be started. Open the launcher without --play to check its settings")?;
+    // (What fails from here on is in the log already.)
+    ended.recv().context("The game is no longer watched")?
+}
+
+fn log_play_error(base: &Path, error: &anyhow::Error) {
+    use std::io::Write;
+    let logs = base.join("logs");
+    let _ = fs::create_dir_all(&logs);
+    if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(logs.join("launcher.log")) {
+        let _ = writeln!(log, "[launcher] --play: {error:#}");
+    }
+}
+
+/// `--play` from start to end, off the main thread, which the message box needs.
+fn play_and_exit(app: AppHandle, config: Result<Config>) {
+    let result = play_saved(&app, config);
+    if let Err(error) = &result {
+        app.dialog()
+            .message(format!("{error:#}"))
+            .title("TEQUILA")
+            .kind(MessageDialogKind::Error)
+            .blocking_show();
+    }
+    app.state::<Launcher>().discord.shutdown();
+    app.exit(i32::from(result.is_err()));
+}
+
 fn main() {
     #[cfg(windows)]
     platform::dll_search::restrict();
     std::hint::black_box(BUILD_ID);
+    let play = wants_play(std::env::args_os());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             updater::recover_installation()?;
             updater::cleanup_old_launcher();
             let user_data = Path::new("F:/UserData");
@@ -752,8 +864,10 @@ fn main() {
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
-            let initial_discord = Config::load(&base)
-                .map(|c| c.discord)
+            let config = Config::load(&base);
+            let initial_discord = config
+                .as_ref()
+                .map(|c| c.discord.clone())
                 .unwrap_or_default();
             let discord = discord_rpc::DiscordRpcService::start(
                 app.handle().clone(),
@@ -767,6 +881,13 @@ fn main() {
                 runner: process::Runner::default(),
                 discord,
             });
+            if play {
+                let app = app.handle().clone();
+                std::thread::Builder::new()
+                    .name("play".into())
+                    .spawn(move || play_and_exit(app, config))?;
+                return Ok(());
+            }
             let window = &app.config().app.windows[0];
             let win = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)

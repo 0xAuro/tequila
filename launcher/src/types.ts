@@ -37,6 +37,7 @@ export interface LaunchOptions {
   rrPreset: 'default' | 'D' | 'E' | 'F'
   dlssInt8: string
   rt: string
+  rrForce: boolean
   mipBias: number | null
   subrenderWorkers: number
   cpuProfile: string

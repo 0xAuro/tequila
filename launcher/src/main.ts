@@ -9,6 +9,7 @@ import { version as packageVersion } from '../package.json'
 import { initLiquidGlass } from './liquid-glass'
 import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, watchDom } from './i18n'
 import { initPicker } from './picker/picker'
+import { recommendedPresetFor } from './preset'
 import { playSignatureSplash } from './splash'
 import {
   advancedEngineFields,
@@ -407,7 +408,7 @@ function getFieldDimState(key: string): DimState {
   if (key === 'frame_warp_reach' && settingValue('frame_warp') !== 'on') {
     return { disabled: true, offHint: 'Turn on Frame Warp to adjust its reach.' }
   }
-  if (key === 'dlssPreset' || key === 'rrPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
+  if (key === 'dlssPreset' || key === 'rrPreset' || key === 'rrForce' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
     }
@@ -788,6 +789,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
     }, debounceMs)
   } else {
     void flushSettingWrites(flashMsg)
+  }
+
+  if (key === 'upscaler' || key === 'upscaler_mode' || key === 'texture_detail') {
+    scheduleSetupRefresh()
   }
 }
 
@@ -4014,6 +4019,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   refreshSettingsViewPreservingFocus()
   if (key === 'engine') void refreshMfgStatus()
   if (key.startsWith('troph') && tab === 'Trophies') trophiesPage.changed(key)
+  if (key === 'resolution' || key === 'console') scheduleSetupRefresh()
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions | 'aspectRatio'): void {
@@ -4243,6 +4249,15 @@ async function resetActiveSettingsTab(): Promise<void> {
 
 let setupChecks: SetupCheck[] = []
 let setupLoading = false
+let setupPending = false
+let setupRefreshTimer = 0
+
+function scheduleSetupRefresh(): void {
+  window.clearTimeout(setupRefreshTimer)
+  setupRefreshTimer = window.setTimeout(() => {
+    void refreshSetup()
+  }, 400)
+}
 let setupBusy: string | null = null
 let setupResults: Record<string, string> = {}
 let saveSources: SaveSource[] | null = null
@@ -4326,17 +4341,21 @@ async function refreshVodkaPreview(): Promise<void> {
   }
 }
 
-/** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
+/** Mirrors `pcsetup::recommended_preset_for_ex` (Rust): console and texture detail by VRAM, resolution, upscaler, and upscaler mode. */
 function recommendedPreset(): { console: string; texture: string } | null {
-  const gb = (hardware?.vramBytes ?? 0) / 2 ** 30
-  if (gb <= 0) return null
-  if (gb < 7) return { console: 'series-s', texture: '2 levels down' }
-  if (gb < 11) return { console: 'series-s', texture: 'default' }
-  return null
+  return recommendedPresetFor(
+    hardware?.vramBytes ?? 0,
+    config.launch.resolution,
+    settingValue('upscaler'),
+    settingValue('upscaler_mode'),
+  )
 }
 
 async function refreshSetup(): Promise<void> {
-  if (setupLoading) return
+  if (setupLoading) {
+    setupPending = true
+    return
+  }
   setupLoading = true
   // (The settings it recommends go by the card.)
   void detectHardware()
@@ -4347,6 +4366,8 @@ async function refreshSetup(): Promise<void> {
         config,
         console: config.launch.console,
         texture: settingValue('texture_detail'),
+        upscaler: settingValue('upscaler'),
+        upscalerMode: settingValue('upscaler_mode'),
       }),
       config.paths.dataDir
         ? invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
@@ -4362,6 +4383,11 @@ async function refreshSetup(): Promise<void> {
     setNotice(error, true)
   } finally {
     setupLoading = false
+    if (setupPending) {
+      setupPending = false
+      void refreshSetup()
+      return
+    }
     if (tab === 'Setup') renderPane()
     updateSetupBadge()
   }
