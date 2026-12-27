@@ -151,9 +151,50 @@ fn add_dll_dir(dir: &Path) {
 #[cfg(not(windows))]
 fn add_dll_dir(_dir: &Path) {}
 
+/// Use the original title's imports. The Windows-facing table omits GameInput.
+fn gameinput_rva(imports: &[larp_pe::ImportModule], size: u32) -> Option<u32> {
+    let slot = imports.iter()
+        .filter(|module| module.dll.eq_ignore_ascii_case("gameinput.dll"))
+        .flat_map(|module| &module.entries)
+        .find(|entry| entry.symbol == larp_pe::ImportSymbol::Ordinal(1))?
+        .iat_slot_rva;
+    (slot != 0 && slot.is_multiple_of(8) && slot.checked_add(8)? <= size).then_some(slot)
+}
+
+/// A mod can chain GameInputCreate in its DLL initializer, before system::install.
+/// Resolve and bind it once, without touching the IAT when no library is loaded.
+#[cfg(windows)]
+fn prepare_gameinput() {
+    let Some(own) = crate::system::program::own() else { return };
+    if blake3::Hash::from_bytes(own.hash).to_hex().as_str() != crate::title::BUILD {
+        tracing::warn!("mods: skipping GameInput binding for an unknown title build");
+        return;
+    }
+    let info = &own.info;
+    let Some(rva) = gameinput_rva(&info.imports, info.size_of_image) else {
+        tracing::warn!("mods: no valid GameInput.dll ordinal 1 import in the title");
+        return;
+    };
+    let base = process_base();
+    if base == 0 || !info.sections.iter().any(|section| {
+        section.characteristics & 0x4000_0000 != 0 && rva >= section.rva
+            && section.rva.checked_add(section.virtual_size).is_some_and(|end| rva + 8 <= end)
+    }) {
+        tracing::warn!("mods: GameInput import outside a readable title section");
+        return;
+    }
+    // SAFETY: the verified program's aligned import lies in its mapped data,
+    // before the first library is loaded and before the title starts.
+    if let Err(error) = unsafe { tequila_input::bind_gameinput((base + rva as usize) as *mut usize) } {
+        tracing::warn!(%error, "mods: could not bind GameInput before loading mods");
+    }
+}
+
 #[cfg(windows)]
 fn load_library_ex(path: &Path, compat: bool) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
+    static GAMEINPUT: std::sync::Once = std::sync::Once::new();
+    GAMEINPUT.call_once(prepare_gameinput);
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
     const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x0000_0400;
@@ -411,6 +452,10 @@ fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+fn is_external_input_mod_name(name: &str) -> bool {
+    tequila_input::EXTERNAL_INPUT_MODS.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
 /// Loads the mods of `folders` (each one's load order and its `.dll` and
 /// `.asi` files, the folders in search order) with `load`, within a folder in
 /// load order and then by file name, a file name already seen in an earlier folder skipped, and tells `event` what
@@ -647,7 +692,13 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     };
     load_from(&dirs, load_one, |event| {
         if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
-            loaded.extend(path.file_name().map(|name| name.to_string_lossy().into_owned()));
+            if let Some(name) = path.file_name() {
+                let name = name.to_string_lossy();
+                if is_external_input_mod_name(&name) {
+                    tequila_input::note_external_input_mod(&name);
+                }
+                loaded.push(name.into_owned());
+            }
         }
         if let ModEvent::Loaded(path) = &event
             && path.file_name().is_some_and(|name| tequila_input::DUALSENSE_MOD.iter().any(|known| name.eq_ignore_ascii_case(known)))
@@ -659,7 +710,15 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     drop(_pe_size_guard);
     if !loaded.is_empty() {
         let said = |name: &str| std::env::var(name).ok();
-        for name in quiet_job_hooks(said, said("LARP_MODS_KEEP_JOB_HOOKS").as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref()) {
+        let keep = said("LARP_MODS_KEEP_JOB_HOOKS");
+        let off = quiet_job_hooks(said, keep.as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref());
+        if !off.is_empty() {
+            tracing::info!(mods = ?loaded, disabled = ?off,
+                "mods: CPU job hooks disabled for compatibility. Set LARP_MODS_KEEP_JOB_HOOKS=1 to keep them");
+        } else if keep.as_deref().is_some_and(|v| v.trim() == "1") {
+            tracing::info!(mods = ?loaded, "mods: CPU job hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
+        }
+        for name in off {
             // SAFETY: Windows guards its environment block; the switches are read later, when our changes go in.
             unsafe { std::env::set_var(name, "0") };
         }
@@ -708,7 +767,6 @@ fn asks_off(value: &str) -> bool {
 /// (`only`). `value` reads a switch.
 fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>) -> Vec<&'static str> {
     if keep.is_some_and(|v| v.trim() == "1") {
-        tracing::info!("mods: our changes to the engine's jobs are kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
         return Vec::new();
     }
     let given = |key: &str| value(key).filter(|v| !v.trim().is_empty());
@@ -725,11 +783,7 @@ fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, o
     }
     let named = named_job_hooks(only);
     let goes = |key: &&'static str| given(key).is_none() && !needed.contains(key) && named.as_ref().is_none_or(|n| n.contains(key));
-    let off: Vec<&'static str> = JOB_HOOKS.iter().copied().filter(goes).collect();
-    if !off.is_empty() {
-        tracing::info!("mods: left out, as they clash with most mods: {} (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them, a name set to 1 that one)", off.join(", "));
-    }
-    off
+    JOB_HOOKS.iter().copied().filter(goes).collect()
 }
 
 /// Logs one mod event.
@@ -793,6 +847,8 @@ mod tests {
         let env = |set: &'static [(&str, &str)]| move |name: &str| set.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
         assert_eq!(quiet_job_hooks(env(&[]), None, None), JOB_HOOKS);
         assert!(quiet_job_hooks(env(&[]), Some(" 1 "), None).is_empty());
+        assert!(quiet_job_hooks(env(&[]), Some("1"), Some("all")).is_empty());
+        assert!(quiet_job_hooks(env(&[]), Some("1"), Some("TTAS_SPINFIX")).is_empty());
         // One that the player set stays as it is set, and empty is not set.
         let off = quiet_job_hooks(env(&[("LARP_JOB_FUTEX", "1"), ("LARP_TTAS_SPINFIX", " ")]), None, None);
         assert!(!off.contains(&"LARP_JOB_FUTEX") && off.contains(&"LARP_TTAS_SPINFIX"));
@@ -813,6 +869,31 @@ mod tests {
     fn what_a_mod_leaves_out_is_there() {
         let read = [include_str!("engine/futex.rs"), include_str!("engine/joinwake.rs"), include_str!("engine/spins.rs"), include_str!("engine/jobs.rs")].concat();
         assert!(JOB_HOOKS.iter().all(|name| read.contains(&format!("var(\"{name}\")"))));
+    }
+
+    #[test]
+    fn external_input_mod_names_match_case_insensitively() {
+        for name in ["native_input.dll", "NATIVE_INPUT.DLL", "TrueKeys.dll", "truekey.dll", "TrueKeys.ASI", "truekey.asi"] {
+            assert!(super::is_external_input_mod_name(name), "expected {name} to match");
+        }
+        assert!(!super::is_external_input_mod_name("worldsmith.dll"));
+    }
+
+    #[test]
+    fn gameinput_lookup_requires_the_exact_ordinal_and_an_aligned_in_image_slot() {
+        use larp_pe::{ImportEntry, ImportModule, ImportSymbol};
+        let lookup = |dll: &str, symbol, iat_slot_rva| {
+            let entries = vec![ImportEntry { symbol, iat_slot_rva }];
+            super::gameinput_rva(&[ImportModule { dll: dll.into(), entries }], 0x2000)
+        };
+        let ordinal = ImportSymbol::Ordinal(1);
+        assert_eq!(lookup("GameInput.DLL", ordinal.clone(), 0x1ff8), Some(0x1ff8));
+        assert_eq!(lookup("notgameinput.dll", ordinal.clone(), 0x1000), None);
+        assert_eq!(lookup("gameinput.dll", ImportSymbol::Ordinal(2), 0x1000), None);
+        assert_eq!(lookup("gameinput.dll", ImportSymbol::Name { hint: 1, name: "#1".into() }, 0x1000), None);
+        for invalid in [0, 0x1001, 0x2000, 0xffff_fff8] {
+            assert_eq!(lookup("gameinput.dll", ordinal.clone(), invalid), None);
+        }
     }
 
     #[test]

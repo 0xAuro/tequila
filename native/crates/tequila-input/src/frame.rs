@@ -447,21 +447,44 @@ pub(crate) fn next() -> Keys {
     if focused && !out {
         strength::frame();
     }
-    let held = keys::frame(passed, if reader.every_press { keys::ALL } else { keys::LAST });
-    menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
+    let (raw, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST });
+    let refused = mnk::refused();
+    if !refused {
+        menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
+    }
     mnk::update_pad_cursor(all.pressed(), !down.is_empty());
+    mnk::update_external_cursor_lock(window);
     let typed = mnk::sample(window.filter(|_| !out), keys::was_unfocused(), held, passed.buttons());
     reader.every_press = typed.as_ref().is_some_and(|typed| typed.retain_taps);
-    let keyboard = held.without(keys::MOUSE);
-    let typed = reader.typed(typed.map(|typed| typed.pad), keyboard);
-    let mut given = Given { pad, typed, keyboard };
+    let raw_keyboard = raw.without(keys::MOUSE);
+    let typed = reader.typed(typed.map(|typed| typed.pad), held.without(keys::MOUSE));
+    let mut given = Given { pad, typed, keyboard: raw_keyboard };
+    // A chained factory reads this frame's host state. Put its answers through
+    // the same confirmation filter as the built-in devices, only once a frame.
+    let hooked = games && crate::gameinput_shim::external_gameinput_hooked();
+    if hooked {
+        crate::gameinput_shim::publish(pad, raw_keyboard);
+        if let Some((keyboard, controller)) = crate::engine::external_readings() {
+            if let Some(keys) = keyboard {
+                given.keyboard = keys.without(keys::MOUSE);
+            }
+            if let Some(controller) = controller {
+                given.pad = controller;
+                given.typed = PadState::REST;
+            }
+        }
+    }
     let in_menu = || crate::mouselook::ui_mode() == menumouse::UiMode::Menu;
-    if reader.look(&mut given, (all, down), games, menumouse::cursor_norm(), in_menu, crate::first_look) == Look::Ours {
+    let look = reader.look(&mut given, (all, down), games, menumouse::cursor_norm(), in_menu, crate::first_look);
+    if look == Look::Ours {
         keys::forget_all();
         THE_GAMES.store(false, Relaxed);
     }
     let Given { pad, typed, keyboard } = given;
-    if !pad.pressed() && (!keyboard.is_empty() || typed.pressed()) {
+    if !hooked || look != Look::Games {
+        crate::gameinput_shim::publish(pad, keyboard);
+    }
+    if !refused && !pad.pressed() && (!keyboard.is_empty() || typed.pressed()) {
         note_input(LastInput::KeyboardMouse);
     }
     lock(&SHOWN).next(with_keys(pad, &typed));
@@ -473,6 +496,7 @@ pub(crate) fn next() -> Keys {
 /// The frame could not be read: nothing is pressed in it.
 pub(crate) fn nothing() -> Keys {
     THE_GAMES.store(false, Relaxed);
+    crate::gameinput_shim::publish(PadState::REST, Keys::default());
     lock(&SHOWN).next(PadState::REST);
     Keys::default()
 }

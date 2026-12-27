@@ -1323,8 +1323,8 @@ fn controller_prompts(b: &Bindings) -> PromptMode {
     }
 }
 
-/// `LARP_MNK=0`, the launcher's switch "Keyboard and mouse": the game is played with a controller only. Then not even the few keys that
-/// stand in for a pad reach it. (Our own menus hear the keys as before.)
+/// `LARP_MNK=0` disables our mouse and keyboard bindings and the fallback pad.
+/// GameInput clients can still read the raw keyboard.
 pub(crate) fn refused() -> bool {
     static REFUSED: OnceLock<bool> = OnceLock::new();
     *REFUSED.get_or_init(|| std::env::var("LARP_MNK").is_ok_and(|v| flag(&v) == Some(false)))

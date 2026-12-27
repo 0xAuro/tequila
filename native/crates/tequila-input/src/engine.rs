@@ -2,18 +2,167 @@
 //!
 //! The engine keeps a book of the pads (who holds which, which are free), four pad objects that read the pads of one player each, and a
 //! keyboard. The book stays the engine's. It is given one entry, the pad that all pads, keys and mouse of this PC are together: it has a name and
-//! no device behind it, which the engine's own code copes with everywhere. Replaced are the functions that would have asked a device, so nothing
-//! of the engine's comes near the library any more ([`imports`](crate::imports) says once if something does).
+//! no device behind it, which the engine's own code copes with everywhere. An external GameInput hook can supply that frame's readings.
 //!
 //! What they answer was read as the frame began ([`crate::frame`]): the keyboard is the first thing the engine asks for in a frame.
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
+use crate::gameinput_shim::{self, GAMEPAD_KIND, GameInputGamepadState, GameInputKeyState, KEYBOARD_KIND, S_OK};
 use crate::keys::Keys;
 use crate::pad;
 use crate::{feedback, frame, rumble, vibration};
+
+/// The resolved IAT address. Zero unless the mod loader bound it before loading libraries.
+static GAME_INPUT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+/// Give mods a real GameInputCreate to chain before the rest of the imports are filled.
+///
+/// # Safety
+/// `slot` is the aligned, readable GameInput.dll ordinal 1 import of the verified
+/// title, mapped for the life of the process. No title or mod code runs yet.
+pub unsafe fn bind_gameinput(slot: *mut usize) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    // SAFETY: the loader verified the slot and no other thread is using it yet.
+    unsafe {
+        if VirtualProtect(slot.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        slot.write(gameinput_shim::game_input_create as *const () as usize);
+        if VirtualProtect(slot.cast(), size_of::<usize>(), old, &mut old) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "input: could not restore GameInput slot protection");
+        }
+    }
+    GAME_INPUT_SLOT.store(slot as usize, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+pub(crate) fn game_input_slot_fn() -> Option<usize> {
+    let addr = GAME_INPUT_SLOT.load(std::sync::atomic::Ordering::Acquire);
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY: bind_gameinput records only a process-lifetime, pointer-aligned
+    // IAT entry. Read it afresh since mods may install their hook later.
+    Some(unsafe { (*(addr as *const AtomicUsize)).load(Relaxed) })
+}
+
+/// The frame thread owns the factory's reference. Cache a failed creation too,
+/// so a broken hook doesn't cause a retry and a warning on every frame.
+fn external_gameinput(factory: usize) -> Option<usize> {
+    thread_local! {
+        static CACHED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+    let (previous, obj) = CACHED.get();
+    if previous == factory {
+        return (obj != 0).then_some(obj);
+    }
+    type Create = unsafe extern "system" fn(*mut usize) -> i32;
+    let mut input = 0;
+    // SAFETY: only the replacement of the verified GameInputCreate slot is called.
+    let hr = unsafe { std::mem::transmute::<usize, Create>(factory)(&mut input) };
+    if hr != S_OK || input == 0 {
+        tracing::warn!(hr, "input: external GameInputCreate failed, using host readings");
+        input = 0;
+    } else {
+        tracing::info!("input: bridging external GameInputCreate hook at {factory:#x}");
+    }
+    CACHED.set((factory, input));
+    if obj != 0 {
+        // SAFETY: the previous factory gave us one reference.
+        unsafe { release(obj) };
+    }
+    (input != 0).then_some(input)
+}
+
+/// # Safety
+/// A live COM interface with the indicated method in its vtable.
+unsafe fn method(object: usize, offset: usize) -> Option<usize> {
+    // SAFETY: each GameInput interface starts with its table of function pointers.
+    let table = unsafe { *(object as *const *const usize) };
+    if table.is_null() {
+        return None;
+    }
+    let function = unsafe { *table.add(offset / size_of::<usize>()) };
+    (function != 0).then_some(function)
+}
+
+unsafe fn release(object: usize) {
+    type Release = unsafe extern "system" fn(usize) -> u32;
+    // SAFETY: IUnknown::Release, on an interface we own a reference to.
+    if let Some(address) = unsafe { method(object, 0x10) } {
+        unsafe { std::mem::transmute::<usize, Release>(address)(object) };
+    }
+}
+
+struct ExternalReading(usize);
+
+impl Drop for ExternalReading {
+    fn drop(&mut self) {
+        // SAFETY: GetCurrentReading gave us one reference.
+        unsafe { release(self.0) };
+    }
+}
+
+impl ExternalReading {
+    unsafe fn current(input: usize, kind: u32) -> Option<Self> {
+        type GetCurrent = unsafe extern "system" fn(usize, u32, usize, *mut usize) -> i32;
+        // SAFETY: IGameInput::GetCurrentReading with no device filter.
+        unsafe {
+            let get: GetCurrent = std::mem::transmute(method(input, 0x20)?);
+            let mut reading = 0;
+            if get(input, kind, 0, &mut reading) == S_OK && reading != 0 {
+                return Some(Self(reading));
+            }
+        }
+        None
+    }
+
+    fn keys(&self) -> Option<Keys> {
+        type Count = unsafe extern "system" fn(usize) -> u32;
+        type GetKeys = unsafe extern "system" fn(usize, u32, *mut GameInputKeyState) -> u32;
+        // SAFETY: IGameInputReading::GetKeyCount and GetKeyState. Bound both
+        // the request and the reported length by the number of virtual keys.
+        unsafe {
+            let count: Count = std::mem::transmute(method(self.0, 0x70)?);
+            let get: GetKeys = std::mem::transmute(method(self.0, 0x78)?);
+            let n = count(self.0).min(256);
+            if n == 0 {
+                return Some(Keys::default());
+            }
+            let mut buf = [GameInputKeyState::default(); 256];
+            let got = get(self.0, n, buf.as_mut_ptr()).min(n);
+            Some(buf[..got as usize].iter().map(|key| key.virtual_key).collect())
+        }
+    }
+
+    fn pad(&self) -> Option<pad::PadState> {
+        type GetPad = unsafe extern "system" fn(usize, *mut GameInputGamepadState) -> bool;
+        // SAFETY: IGameInputReading::GetGamepadState with space for the complete state.
+        unsafe {
+            let get: GetPad = std::mem::transmute(method(self.0, 0xb0)?);
+            let mut state = GameInputGamepadState::default();
+            get(self.0, &mut state).then(|| gameinput_shim::gameinput_to_pad(&state))
+        }
+    }
+}
+
+/// Poll once on the frame thread, before the pause menu takes its share.
+/// A mod may supply only one device. The other keeps its host reading.
+pub(crate) fn external_readings() -> Option<(Option<Keys>, Option<pad::PadState>)> {
+    let factory = game_input_slot_fn().filter(|&f| gameinput_shim::is_external_hook_fn(f))?;
+    let input = external_gameinput(factory)?;
+    // SAFETY: the factory returned a live IGameInput interface.
+    unsafe {
+        let keys = ExternalReading::current(input, KEYBOARD_KIND).and_then(|reading| reading.keys());
+        let pad = ExternalReading::current(input, GAMEPAD_KIND).and_then(|reading| reading.pad());
+        Some((keys, pad))
+    }
+}
 
 /// Where the program is mapped.
 static BASE: AtomicUsize = AtomicUsize::new(0);
