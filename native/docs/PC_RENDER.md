@@ -639,6 +639,7 @@ A program names a structure by a view in a table; it is bound as a root view (`t
 binding data. The setting `ray_tracing` = off (`LARP_RAY_TRACING`; `LARP_PC_RENDER_RAYS=0` does the same) builds nothing: every structure is an empty one,
 and the engine is told that one of geometry takes no memory, so it keeps none for them. (All but its own cubes and quads: they take theirs through
 `+0x56ABF90`, which stops the game at a breakpoint when it gets no address, so each has the least a structure can take.) It counts from the start of the program.
+The engine's own scene for the rays rests then too (`engine/ray_scene.rs`, from COROQ 1.5.1; `LARP_PC_RAY_SCENE_REST=0`: it is prepared in every frame).
 
 **Programs written by hand take a table's word as a view's number** wherever they do not read constants with it. The binding data has to
 name those entries (`slot_views`), or the recorder hands out the short address the other programs understand as well, the program looks up
@@ -843,7 +844,9 @@ even if the saved choice is Off. That choice takes effect again when generation 
 
 `tickhold.rs`: with no generated pictures or one a frame, and presents the screen does not hold, we hold the tick ourselves instead (`LARP_SL_REFLEX_SLEEP`:
 `1` leaves it to the driver). It follows on a fence when the card is done with each submission, and lets a tick begin just so early that its lists come as the card runs out of work.
-`LARP_TICK_HOLD_...` are Tequila's switches for trying.
+`LARP_TICK_HOLD_...` are Tequila's switches for trying. Where presents stand however late the ticks begin, the hold gives up for half a minute, twice as
+long each time. On a loading screen or in the front end that says nothing of the world, so there it ends as the world comes and makes no later one longer
+(`LARP_TICK_HOLD_LOADING=0`: it does not; after COROQ 1.5.1).
 
 When another application holds the old window buffers during a queue or frame generation change, `screen.rs` retires them after the queues settle.
 A resize gives overlays a chance to release their references. If DXGI still cannot attach a new chain to the window, `screen_over.rs` presents the

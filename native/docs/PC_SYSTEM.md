@@ -457,7 +457,7 @@ are tried, each also in plain stereo. The engine looks again only when Windows r
 while there is no sound at all, and when the right output can be had again.
 
 The player may choose (launcher: Settings > Sound; the menu's Sound rows; `settings.ini`; after COROQ 1.5.1). With everything at its default nothing
-stands between the engine and Windows, and no thread of ours runs for it.
+stands between the engine and Windows, and no thread of ours stays for it.
 
 | Key | Variable | Default | What it does |
 | --- | --- | --- | --- |

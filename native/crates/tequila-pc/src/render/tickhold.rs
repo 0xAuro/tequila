@@ -809,9 +809,49 @@ fn steps(value: &str) -> Option<[i64; 2]> {
 }
 
 /// Until when, on [`us`]'s clock in milliseconds, the hold leaves the pacing
-/// to the driver, and how often it did so.
+/// to the driver.
 static REST_UNTIL: AtomicU64 = AtomicU64::new(0);
-static RESTS: AtomicU32 = AtomicU32::new(0);
+
+/// How often the hold gave up, and where. A loading screen and the front end
+/// draw next to nothing, so their presents pile up in front of the screen, and
+/// what that tells says nothing of the world: such a rest ends as the world
+/// comes, and does not make the next one longer. It lasted half a minute of
+/// play and more before. (COROQ 1.5.1 `bc35c60` and `68c7dc7`, whose automatic
+/// mode kept such verdicts too, rad:z4UZCHMaBaq3yLXwHoG1q5DXVQL5U,
+/// GPL-3.0-or-later. `LARP_TICK_HOLD_LOADING=0`: as before.)
+struct Rests {
+    times: u32,
+    /// The world is drawn, and the rest that lasts is not of it.
+    world: bool,
+    elsewhere: bool,
+}
+
+static RESTS: Mutex<Rests> = Mutex::new(Rests { times: 0, world: true, elsewhere: false });
+
+impl Rests {
+    /// Another tick, of the world or not: whether what was found out before
+    /// counts no more.
+    fn seen(&mut self, world: bool) -> bool {
+        let comes = world && !self.world;
+        self.world = world;
+        comes && std::mem::take(&mut self.elsewhere)
+    }
+
+    /// The hold gives up: for how long, in milliseconds.
+    fn begins(&mut self) -> u64 {
+        self.elsewhere = !self.world;
+        let rest = rest_ms(self.times);
+        self.times += u32::from(self.world);
+        rest
+    }
+}
+
+/// Whether the ticks are the world's: neither a loading screen's nor the front
+/// end's.
+fn of_the_world() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !*ON.get_or_init(|| by_default("LARP_TICK_HOLD_LOADING")) || super::frames::world_drawn() && !tequila_input::on_loading_screen()
+}
 
 /// How long the hold gives up for the `n`th time (from 0).
 fn rest_ms(n: u32) -> u64 {
@@ -826,7 +866,7 @@ pub(super) fn given_up() -> bool {
 
 #[cold]
 fn give_up() {
-    let rest = rest_ms(RESTS.fetch_add(1, Relaxed));
+    let rest = RESTS.lock().unwrap_or_else(PoisonError::into_inner).begins();
     REST_UNTIL.store(now_ms() + rest, Relaxed);
     tracing::info!("tick hold: presents stand however late the ticks begin; the driver paces them for {} s", rest / 1_000);
 }
@@ -878,6 +918,12 @@ pub(super) fn roomy() -> bool {
 pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     let ready = Instant::now();
     let before = us(ready);
+    if RESTS.lock().unwrap_or_else(PoisonError::into_inner).seen(of_the_world()) {
+        hold().stuck = 0;
+        if REST_UNTIL.swap(0, Relaxed) > now_ms() {
+            tracing::info!("tick hold: what presents did on the loading screen says nothing of the world; the ticks are held again");
+        }
+    }
     let at = if keep {
         let mut hold = hold();
         if hold.stuck() {
@@ -1369,6 +1415,23 @@ mod tests {
             assert!(!h.stuck(), "{frame}");
         }
         assert_eq!((rest_ms(0), rest_ms(1), rest_ms(200)), (30_000, 60_000, 7_680_000));
+    }
+
+    #[test]
+    fn what_a_loading_screen_showed_ends_as_the_world_comes() {
+        let mut rests = Rests { times: 0, world: true, elsewhere: false };
+        // Before the first world, and on a loading screen between two: any number of them, each as short as the first.
+        for _ in 0..3 {
+            assert!(!rests.seen(false));
+            assert_eq!([rests.begins(), rests.begins()], [30_000; 2]);
+            assert!(!rests.seen(false));
+            assert!(rests.seen(true), "the world comes");
+            assert!(!rests.seen(true), "and is there");
+        }
+        // Those of the world itself are as they were, also behind a loading screen that said nothing.
+        assert_eq!([rests.begins(), rests.begins()], [30_000, 60_000]);
+        assert!(!rests.seen(false) && !rests.seen(true));
+        assert_eq!(rests.begins(), 120_000);
     }
 
     #[test]
