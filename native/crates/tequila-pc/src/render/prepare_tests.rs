@@ -22,6 +22,7 @@ fn a_preparation_goes_by_our_own_programs_and_lists() {
     let has = |part: &[u8]| of.windows(part.len()).any(|w| w == part);
     assert!(of.starts_with(b"a card") && has(OFTEN) && has(created::MET) && has(b"0123:7"));
     assert!(has(&super::super::pack::ours().to_le_bytes()), "a version with other programs of its own prepares again");
+    assert!(has(&super::super::renewed::named().to_le_bytes()), "and one with newer programs, or another choice of them");
 }
 
 #[test]
