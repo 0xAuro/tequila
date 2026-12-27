@@ -953,6 +953,15 @@ fn main() {
                 .data_directory(webview_data)
                 .center()
                 .build()?;
+            #[cfg(windows)]
+            match win.hwnd() {
+                Ok(hwnd) => {
+                    if !platform::windows::icon::apply(hwnd.0.cast()) {
+                        eprintln!("launcher: the window taskbar icon could not be applied");
+                    }
+                }
+                Err(error) => eprintln!("launcher: window handle unavailable for icon: {error}"),
+            }
             let _ = win.center();
             Ok(())
         })
