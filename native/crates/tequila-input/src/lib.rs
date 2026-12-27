@@ -63,7 +63,7 @@ use larp_loader::LoadedImage;
 use feedback::Feedback;
 // For a panel that shows and changes the settings in `bindings.ini`, as the rest of [`mnk`]'s public half is.
 pub use controls_ini::{keep as keep_in_controls_ini, kept as kept_in_controls_ini, screenshot_keys, screenshot_keys_changed, take_over};
-pub use engine::bind_gameinput;
+pub use engine::{bind_gameinput, refresh_truekeys_pad_calls};
 pub use haptics::{DUALSENSE_MOD, defer_to_mod as defer_haptics_to_mod, set_gain_db as set_haptics_gain_db, set_speaker_gain_db};
 pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
 pub use xbox_led::set_other_light;
@@ -103,6 +103,7 @@ pub fn yield_to_truekeys(why: &str) {
     if !TRUEKEYS.swap(true, Ordering::Release) {
         tracing::info!("input: Tequila's own mouse and keyboard are off, TrueKeys has them ({why}); LARP_TRUEKEYS=0 gives them back");
     }
+    engine::refresh_truekeys_pad_calls();
 }
 
 /// Whether [`yield_to_truekeys`] was said.

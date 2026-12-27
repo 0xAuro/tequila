@@ -563,9 +563,11 @@ fn truekeys_gets_the_pad_the_engine_would_have_got() {
     for (site, function) in TRUEKEYS_CALLS {
         program.put(site, &call_to(site, function));
     }
+    refresh_truekeys_pad_calls();
     assert_eq!(program.update(), own);
     for (site, _) in TRUEKEYS_CALLS {
         program.put(site, &[0x90; 5]);
     }
+    refresh_truekeys_pad_calls();
     assert_eq!(program.update(), own);
 }

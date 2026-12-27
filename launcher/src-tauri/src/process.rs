@@ -569,7 +569,11 @@ const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
 /// program only: with TrueKeys in the game folder the engine's own raw-mouse thread stays off.
 /// A value the player gave the variable (`user_value`) is kept. (As in VODKA's launcher.)
 fn apply_truekeys_compat(child: &mut Command, kind: Kind, game_dir: &Path, user_value: Option<&std::ffi::OsStr>) -> bool {
-    if kind != Kind::Play || user_value.is_some() || larp_modman::truekeys::stand_in(game_dir).is_none() {
+    if kind != Kind::Play
+        || user_value.is_some()
+        || larp_modman::truekeys::asked() == Some(false)
+        || larp_modman::truekeys::stand_in(game_dir).is_none()
+    {
         return false;
     }
     child.env(RAW_MOUSE_THREAD, "0");

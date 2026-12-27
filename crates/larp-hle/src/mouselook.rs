@@ -942,7 +942,11 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
         // SAFETY: a plain query.
         let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
         if !hwnd.is_null() && foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
-            register_raw(hwnd);
+            let already_owned = registered_raw_devices()
+                .is_some_and(|devs| devs.iter().any(|d| d.usUsagePage == 0x01 && d.usUsage == 0x02));
+            if !already_owned {
+                register_raw(hwnd);
+            }
         }
         return;
     }

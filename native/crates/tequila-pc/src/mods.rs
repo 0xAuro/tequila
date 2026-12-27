@@ -289,6 +289,7 @@ fn patch_pe_header_bytes(head: &mut [u8], original_size_of_image: u32, original_
 /// (leaving `AddressOfEntryPoint` untouched) so `.pcdata` stays inside the
 /// advertised image bounds after mod loaders finish scanning.
 /// Ported from Ememas07/tequila PR #66 (`411b8f3`, GPL-3.0-or-later).
+#[cfg(test)]
 fn patch_pe_size_of_image_bytes(head: &mut [u8], size_of_image: u32) -> Result<(), String> {
     let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40).ok_or("header too small")?.try_into().unwrap()) as usize;
     let sig = head.get(e_lfanew..e_lfanew + 4).ok_or("NT header out of bounds")?;
@@ -328,19 +329,37 @@ fn patch_pe_header_compat(_base: usize, _original_size_of_image: u32, _original_
 
 #[cfg(windows)]
 fn patch_pe_size_of_image(base: usize, size_of_image: u32) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    if base == 0 {
+        return Err("null module base".into());
+    }
+    // Validate offsets via immutable reads before changing page protection.
+    // SAFETY: first page of the mapped main module image.
+    let size_off = unsafe {
+        let head = std::slice::from_raw_parts(base as *const u8, 0x1000);
+        let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40).ok_or("header too small")?.try_into().unwrap()) as usize;
+        let sig = head.get(e_lfanew..e_lfanew + 4).ok_or("NT header out of bounds")?;
+        if sig != b"PE\0\0" {
+            return Err("missing PE signature".into());
+        }
+        let off = e_lfanew + 0x50;
+        if off + 4 > head.len() || (base + off) % align_of::<AtomicU32>() != 0 {
+            return Err("OptionalHeader SizeOfImage out of bounds or unaligned".into());
+        }
+        off
+    };
     let mut old = 0u32;
-    // SAFETY: first page of the mapped main module image; restored immediately after editing one u32 field.
+    // SAFETY: first page of the mapped main module image; atomic u32 store avoids `&mut [u8]` aliasing UB.
     unsafe {
         if VirtualProtect(base as *const _, 0x1000, PAGE_READWRITE, &mut old) == 0 {
             return Err(format!("VirtualProtect failed: {}", std::io::Error::last_os_error()));
         }
-        let head = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
-        let res = patch_pe_size_of_image_bytes(head, size_of_image);
+        AtomicU32::from_ptr((base + size_off) as *mut u32).store(size_of_image, Ordering::Release);
         if VirtualProtect(base as *const _, 0x1000, old, &mut old) == 0 {
             tracing::warn!(error = %std::io::Error::last_os_error(), "mods: could not restore PE header protection");
         }
-        res
+        Ok(())
     }
 }
 
@@ -530,12 +549,25 @@ fn load_from(dirs: &[PathBuf], homestead_first: bool, load: impl FnMut(&Path) ->
         event(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
         return;
     }
-    let files_in = |dir: &Path| larp_modman::mod_files(dir).unwrap_or_else(|why| {
-        if dir.is_dir() {
-            tracing::warn!(dir = %dir.display(), error = %why, "mods: could not list files");
+    let skip_truekeys = larp_modman::truekeys::asked() == Some(false);
+    let files_in = |dir: &Path| {
+        let mut files = larp_modman::mod_files(dir).unwrap_or_else(|why| {
+            if dir.is_dir() {
+                tracing::warn!(dir = %dir.display(), error = %why, "mods: could not list files");
+            }
+            Vec::new()
+        });
+        if skip_truekeys {
+            files.retain(|path| {
+                let is_tk = path.file_name().is_some_and(|n| truekeys::is_its_name(&n.to_string_lossy()));
+                if is_tk {
+                    tracing::info!(path = %path.display(), "TrueKeys: skipped in mods folder (LARP_TRUEKEYS=0)");
+                }
+                !is_tk
+            });
         }
-        Vec::new()
-    });
+        files
+    };
     let mut folders: Vec<_> = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
     if let Some((order, _)) = folders.first_mut().filter(|_| homestead_first) {
         homestead::first(order);
@@ -743,7 +775,7 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
         if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
             if let Some(name) = path.file_name() {
                 let name = name.to_string_lossy();
-                if is_external_input_mod_name(&name) {
+                if is_external_input_mod_name(&name) && !truekeys::is_its_name(&name) {
                     tequila_input::note_external_input_mod(&name);
                 }
                 loaded.mods.push(name.into_owned());

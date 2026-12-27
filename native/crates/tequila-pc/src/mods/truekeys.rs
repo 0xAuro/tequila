@@ -9,6 +9,7 @@
 //! `LARP_TRUEKEYS=0`: it is not loaded, and ours stay on. `1`: ours are off, whatever is found. Its log, `truekeys.log`, is in the game's folder.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_modman::truekeys::{asked, stand_in};
 
@@ -55,9 +56,33 @@ fn lookup_turned(base: usize) -> bool {
     turned(unsafe { ((base + LOOKUP_CALL) as *const [u8; 5]).read_unaligned() })
 }
 
-fn is_its_name(name: &str) -> bool {
+pub(super) fn is_its_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.contains("truekey") && super::is_external_input_mod_name(&name)
+}
+
+static PAD_CALLS_REFRESHED: AtomicBool = AtomicBool::new(false);
+
+fn after_truekeys_lookup(_rcx: usize, _cookie: usize) {
+    if !PAD_CALLS_REFRESHED.load(Ordering::Acquire) && tequila_input::refresh_truekeys_pad_calls() {
+        PAD_CALLS_REFRESHED.store(true, Ordering::Release);
+    }
+}
+
+/// Wraps TrueKeys's already-installed hook at [`LOOKUP_CALL`] (single-threaded at startup,
+/// before any game threads run) so that when TrueKeys finishes patching the pad call sites
+/// on its first lookup call, [`tequila_input::refresh_truekeys_pad_calls`] snapshots them
+/// safely on the same thread.
+fn hook_lookup_after(base: usize) {
+    if !lookup_turned(base) {
+        return;
+    }
+    // SAFETY: `lookup_turned` verified `base != 0` and `LOOKUP_CALL + 5` is within mapped image bounds.
+    let old = unsafe { ((base + LOOKUP_CALL) as *const [u8; 5]).read_unaligned() };
+    // SAFETY: single-threaded startup before any title code runs; `LOOKUP_CALL` is a valid E8 call.
+    if let Err(why) = unsafe { larp_loader::call_after(base + LOOKUP_CALL, &old, after_truekeys_lookup, 0) } {
+        tracing::warn!(error = %why, "TrueKeys: could not hook post-lookup pad refresh");
+    }
 }
 
 /// Looks for it in the `game`'s folder, loads it and leaves the keyboard and the mouse to it. After the other mods, whose `size_of_image` this is too:
@@ -77,7 +102,12 @@ pub(crate) fn begin(game: &Path, size_of_image: u32) {
     match (step(asked, off(), turned_before, found.is_some()), found) {
         (Step::Nothing, _) | (Step::Load, None) => {}
         (Step::LeftOut(why), _) => tracing::info!("TrueKeys: not loaded ({why})"),
-        (Step::Yield(why), _) => tequila_input::yield_to_truekeys(why),
+        (Step::Yield(why), _) => {
+            tequila_input::yield_to_truekeys(why);
+            if turned_before {
+                hook_lookup_after(base);
+            }
+        }
         (Step::Load, Some(path)) => {
             let before = lookup_turned(base);
             match load(&path, base, size_of_image) {
@@ -88,6 +118,7 @@ pub(crate) fn begin(game: &Path, size_of_image: u32) {
                 Ok(()) if !before && lookup_turned(base) => {
                     tracing::info!("TrueKeys: loaded and started (its own log is truekeys.log in the game's folder)");
                     tequila_input::yield_to_truekeys("started from the game's folder");
+                    hook_lookup_after(base);
                 }
                 Ok(()) => {
                     let other = if before { "another mod has changed what it starts from" } else { "its truekeys.log may say why" };
@@ -109,7 +140,11 @@ fn off() -> bool {
 }
 
 fn load(path: &Path, base: usize, size_of_image: u32) -> Result<(), u32> {
-    let ours = super::mapped_image_size(base).and_then(|size| u32::try_from(size).ok()).filter(|&size| size > size_of_image);
+    let ours = (base != 0)
+        .then(|| super::mapped_image_size(base))
+        .flatten()
+        .and_then(|size| u32::try_from(size).ok())
+        .filter(|&size| size > size_of_image);
     let _back = ours.and_then(|mapped_size| match super::patch_pe_size_of_image(base, size_of_image) {
         Ok(()) => Some(super::PeSizeRestore { base, mapped_size }),
         Err(why) => {

@@ -45,8 +45,8 @@ pub fn stand_in(game_dir: &Path) -> Option<PathBuf> {
     let original = read(&game_dir.join(ORIGINAL))?;
     let path = game_dir.join(LOADER);
     let loader = read(&path)?;
-    // (Other mods may keep the original by this name too.)
-    let its = || loader.windows(8).any(|part| part.eq_ignore_ascii_case(b"truekeys")) || game_dir.join(SETTINGS).is_file();
+    // (Other mods may keep the original by this name too; require TrueKeys's own marker in the DLL.)
+    let its = || loader.windows(8).any(|part| part.eq_ignore_ascii_case(b"truekeys"));
     (loader != original && its()).then_some(path)
 }
 
@@ -91,14 +91,14 @@ mod tests {
     #[test]
     fn a_stand_in_beside_the_original_is_found() {
         assert!(Folder::new("own", &[(LOADER, b"MZ..truekeys.log.."), (ORIGINAL, b"MZ stock")]).found());
-        assert!(Folder::new("ini", &[(LOADER, b"MZ other"), (ORIGINAL, b"MZ stock"), (SETTINGS, b"")]).found());
     }
 
     #[test]
     fn a_game_without_it_has_none() {
         assert!(!Folder::new("stock", &[(LOADER, b"MZ stock")]).found());
-        // (A leftover of an uninstalled one.)
+        // (A leftover of an uninstalled one, even beside another proxy DLL like OptiScaler.)
         assert!(!Folder::new("left", &[(LOADER, b"MZ stock"), (SETTINGS, b"")]).found());
+        assert!(!Folder::new("other-proxy-with-stale-ini", &[(LOADER, b"MZ other proxy"), (ORIGINAL, b"MZ stock"), (SETTINGS, b"")]).found());
         assert!(!Folder::new("same", &[(LOADER, b"MZ truekeys"), (ORIGINAL, b"MZ truekeys"), (SETTINGS, b"")]).found());
         assert!(!Folder::new("alone", &[(ORIGINAL, b"MZ stock"), (SETTINGS, b"")]).found());
         assert!(!Folder::new("empty", &[(LOADER, b""), (ORIGINAL, b"MZ stock"), (SETTINGS, b"")]).found());

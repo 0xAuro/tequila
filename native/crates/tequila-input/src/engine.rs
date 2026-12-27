@@ -378,7 +378,17 @@ mod pad_calls {
     pub(super) const TRIGGERS: [usize; 2] = [0x7A_4494, 0x7A_44DD];
     pub(super) const LEFT_STICK: usize = 0x7A_4671;
     pub(super) const RIGHT_STICK: usize = 0x7A_4689;
+
+    pub(super) const SLOT_BUTTON: usize = 0;
+    pub(super) const SLOT_TRIGGERS: [usize; 2] = [1, 2];
+    pub(super) const SLOT_LEFT_STICK: usize = 3;
+    pub(super) const SLOT_RIGHT_STICK: usize = 4;
 }
+
+/// Snapshot of TrueKeys's redirected targets for [`pad_calls`], published with `Release`
+/// once TrueKeys has finished patching them (at startup or after its first `LOOKUP_CALL`)
+/// so [`through`] never reads live code bytes concurrently with TrueKeys's patcher.
+static PAD_CALL_TARGETS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
 
 /// Where the call (`E8`) `code` at `address` goes; `None` if it is none.
 fn called(address: usize, code: [u8; 5]) -> Option<usize> {
@@ -386,21 +396,48 @@ fn called(address: usize, code: [u8; 5]) -> Option<usize> {
     Some(address.wrapping_add(5).wrapping_add_signed(i32::from_le_bytes(distance) as isize))
 }
 
-/// `function`, or with TrueKeys whatever the engine's own call of it at `site` goes to now. Our [`update_pad`] stands in for the function those calls
-/// are in, so TrueKeys would never see a pad: neither drop what a host makes of the keys, nor press its own buttons, nor notice a controller.
+/// Reads the five [`pad_calls`] sites once (on startup or immediately after TrueKeys's
+/// `LOOKUP_CALL` returns) and publishes any redirected targets for [`through`].
+/// Returns `true` if at least one site has been redirected away from the game's own function.
+pub fn refresh_truekeys_pad_calls() -> bool {
+    if !crate::truekeys() || BASE.load(Relaxed) == 0 {
+        return false;
+    }
+    let sites = [
+        (pad_calls::BUTTON, PAD_SET_BUTTON.rva),
+        (pad_calls::TRIGGERS[0], PAD_SET_TRIGGER.rva),
+        (pad_calls::TRIGGERS[1], PAD_SET_TRIGGER.rva),
+        (pad_calls::LEFT_STICK, PAD_SET_LEFT_STICK.rva),
+        (pad_calls::RIGHT_STICK, PAD_SET_RIGHT_STICK.rva),
+    ];
+    let mut any_turned = false;
+    for (slot, (site, own_rva)) in sites.into_iter().enumerate() {
+        // SAFETY: five bytes of the mapped program's code, read outside concurrent patching.
+        let code = unsafe { (at(site) as *const [u8; 5]).read_unaligned() };
+        let redirected = called(at(site), code).filter(|&target| target != at(own_rva)).unwrap_or(0);
+        if redirected != 0 {
+            any_turned = true;
+        }
+        PAD_CALL_TARGETS[slot].store(redirected, std::sync::atomic::Ordering::Release);
+    }
+    if any_turned {
+        static ITS: std::sync::Once = std::sync::Once::new();
+        ITS.call_once(|| tracing::info!("pads: TrueKeys gets the pad before the game"));
+    }
+    any_turned
+}
+
+/// `function`, or with TrueKeys whatever cached target was resolved for `slot` in [`PAD_CALL_TARGETS`].
+/// Our [`update_pad`] stands in for the function those calls are in, so TrueKeys would never see a pad:
+/// neither drop what a host makes of the keys, nor press its own buttons, nor notice a controller.
 ///
 /// # Safety
-/// The engine is installed, and `site` is one of [`pad_calls`]: a call of `function`.
-unsafe fn through<F: Copy>(function: Call<F>, site: usize) -> F {
+/// The engine is installed, and `slot` corresponds to `function` in [`pad_calls`].
+unsafe fn through<F: Copy>(function: Call<F>, slot: usize) -> F {
     const { assert!(size_of::<F>() == size_of::<usize>()) }
     if crate::truekeys() {
-        // SAFETY: five bytes of the mapped program's code.
-        let code = unsafe { (at(site) as *const [u8; 5]).read_unaligned() };
-        if let Some(target) = called(at(site), code) {
-            static ITS: std::sync::Once = std::sync::Once::new();
-            if target != at(function.rva) {
-                ITS.call_once(|| tracing::info!("pads: TrueKeys gets the pad before the game"));
-            }
+        let target = PAD_CALL_TARGETS[slot].load(std::sync::atomic::Ordering::Acquire);
+        if target != 0 {
             // SAFETY: a call of that function, or of what a mod put in its place, with the same signature.
             return unsafe { std::mem::transmute_copy(&target) };
         }
@@ -432,14 +469,14 @@ unsafe extern "system" fn update_pad(pad: Object) {
 
         if there {
             let read = frame::shown().pad;
-            let set_button = through(PAD_SET_BUTTON, pad_calls::BUTTON);
+            let set_button = through(PAD_SET_BUTTON, pad_calls::SLOT_BUTTON);
             for (number, button) in BUTTONS {
                 set_button(pad, number, read.buttons & button);
             }
             for (number, pull) in [read.left_trigger, read.right_trigger].into_iter().enumerate() {
                 let [rest, rest_over, end, end_over] = field::TRIGGER_PARTS[number].map(level);
                 let (rest, end) = (PAD_SETTING.get()(rest, rest_over), PAD_SETTING.get()(end, end_over));
-                through(PAD_SET_TRIGGER, pad_calls::TRIGGERS[number])(pad, number as u32, pull, rest, end);
+                through(PAD_SET_TRIGGER, pad_calls::SLOT_TRIGGERS[number])(pad, number as u32, pull, rest, end);
             }
             let sticks = [read.left_x, -read.left_y, read.right_x, -read.right_y];
             pad.add(field::STICKS).cast::<[f32; 4]>().write_unaligned(sticks);
@@ -463,8 +500,8 @@ unsafe extern "system" fn update_pad(pad: Object) {
 
         if pad.add(field::THERE).read() == 1 {
             word(field::BUTTONS).write(word(field::PRESSED).read());
-            through(PAD_SET_LEFT_STICK, pad_calls::LEFT_STICK)(pad, level(field::STICKS), level(field::STICKS + 4));
-            through(PAD_SET_RIGHT_STICK, pad_calls::RIGHT_STICK)(pad, level(field::STICKS + 8), level(field::STICKS + 12));
+            through(PAD_SET_LEFT_STICK, pad_calls::SLOT_LEFT_STICK)(pad, level(field::STICKS), level(field::STICKS + 4));
+            through(PAD_SET_RIGHT_STICK, pad_calls::SLOT_RIGHT_STICK)(pad, level(field::STICKS + 8), level(field::STICKS + 12));
         } else {
             let functions = pad.cast::<usize>().read();
             let rest = *((functions + field::REST) as *const usize);
@@ -593,6 +630,7 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
         }
     }
     BASE.store(base, Relaxed);
+    refresh_truekeys_pad_calls();
     for Replaced { rva, entry, ours } in functions {
         // SAFETY: a function's beginning, by the bytes just compared; ours has its signature, read in its disassembly.
         unsafe { larp_loader::replace(base + rva, entry, ours) }.map_err(|why| format!("+{rva:x}: {why}"))?;
