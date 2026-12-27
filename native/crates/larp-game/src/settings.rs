@@ -129,6 +129,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// How much of the title's warm tint stays, 0 to 1 (`larp_hle::color_filter`).
+    ColorFilter,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// Which top corner the F9 performance overlay sits in
@@ -260,7 +262,7 @@ impl Target {
             Target::WeatherLook => Some("game"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("left"),
             Target::BeerRr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
@@ -314,6 +316,7 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelSide
             | Target::BeerRr
@@ -605,6 +608,8 @@ scene_levels!(
 );
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Ray Reconstruction that is never paused for low memory (`LARP_RR_FORCE=1`).
+pub const RR_FORCE: &str = "force on";
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -716,6 +721,12 @@ const VOLUMES: &[Choice] = &[
 /// The F9 overlay's corner.
 const PANEL_SIDES: &[Choice] = &[c("left", 0.0), c("right", 1.0)];
 
+/// Shares of the whole.
+const PERCENT: &[Choice] = &[
+    c("0%", 0.00), c("5%", 0.05), c("10%", 0.10), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25), c("30%", 0.30),
+    c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60), c("65%", 0.65),
+    c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
+];
 /// Levels of DLSS 5's model.
 const NR_LEVELS: &[Choice] = &[
     c("0%", 0.00), c("5%", 0.05), c("10%", 0.10), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25), c("30%", 0.30),
@@ -783,7 +794,7 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 128;
+pub const TEQUILAS: usize = 129;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -1008,9 +1019,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "ray_reconstruction",
         page: Page::Picture,
         label: "Ray Reconstruction",
-        about: "Use DLSS to denoise ray-traced reflections and shadows. Requires nvngx_dlssd.dll. The title's spatial filters are configured at startup.",
+        about: "DLSS cleans up ray tracing. Force on: not paused at low VRAM, also for Max RT (next start). Can overfill VRAM and stutter.",
         target: Target::RayReconstruction,
-        choices: &[c("off", 0.0), c("on", 1.0)],
+        choices: &[c("off", 0.0), c("on", 1.0), c(RR_FORCE, 2.0)],
         when: When::Now,
         env: Some("LARP_RR"),
     },
@@ -1219,6 +1230,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "yellow_filter",
+        page: Page::Picture,
+        label: "Yellow filter",
+        about: "How much of the game's warm yellow-green tint stays. 100% is the game's own look, 0% has none. (1.0.2.1)",
+        target: Target::ColorFilter,
+        choices: PERCENT,
+        when: When::Now,
+        env: Some("LARP_YELLOW_FILTER"),
     },
     Setting {
         key: "draw_scale",

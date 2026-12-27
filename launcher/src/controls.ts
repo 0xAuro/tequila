@@ -146,12 +146,6 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
-    key: 'rrForce',
-    label: 'Force Ray Reconstruction & Max RT',
-    description: 'Keeps Ray Reconstruction and maximum ray tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. Can overfill VRAM and cause stutter (sets LARP_RR_FORCE=1).',
-    control: 'toggle',
-  },
-  {
     key: 'fogFilter',
     label: 'Fog and Smoke Filter',
     description: 'Native only, off by default. Evens out the grain and dither pattern in fog and smoke. Until you switch it here, the game\'s F1 menu decides; after that this switch does. Reset it to give the choice back to F1.',
@@ -275,14 +269,13 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsSpeaker',
     label: 'DualSense Speaker',
-    description: 'Routes controller speaker audio (phone calls, UI cues, chimes) to the DualSense built-in speaker over USB or Bluetooth (when no headphones are plugged in).',
-    control: 'toggle',
-  },
-  {
-    key: 'dsPoliceRadio',
-    label: 'DualSense Police Radio',
-    description: 'Routes police dispatch radio audio through the DualSense built-in speaker over USB or Bluetooth.',
-    control: 'toggle',
+    description: 'What plays on the controller\'s own speaker, over USB or Bluetooth, while no headphones are plugged into it. Everything else plays on your main output.',
+    control: 'select',
+    choices: [
+      ['off', 'All off'],
+      ['police', 'Only police radio'],
+      ['all', 'All on (radio, phone calls, menu sounds)'],
+    ],
   },
   {
     key: 'dsPs5Feel',
@@ -651,7 +644,6 @@ export const dualsenseFields: string[] = [
   'dsHapticsGainDb',
   'dsSpeaker',
   'dsSpeakerGainDb',
-  'dsPoliceRadio',
   'dsPs5Feel',
   'dsHapticsLog',
 ]
@@ -677,7 +669,6 @@ export const upscalingTabFields: string[] = [
   'dlssPreset',
   'ray_reconstruction',
   'rrPreset',
-  'rrForce',
   'path_tracing',
   'standalone_rtao',
   'neural_rendering',
@@ -745,7 +736,7 @@ export const friendlyDescriptions: Record<string, string> = {
   neural_rendering_scale: 'Lower settings reduce GPU work and fine detail while keeping the display resolution unchanged.',
   frame_warp: 'Experimental camera correction just before display. Requires an RTX GPU, an upscaler and nvngx_latewarp.dll from Runtimes. Works with frame generation off or set to DLSS.',
   frame_warp_reach: 'Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.',
-  ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction. Requires nvngx_dlssd.dll in Runtimes.',
+  ray_reconstruction: 'DLSS Ray Reconstruction cleans up ray tracing instead of the game\'s own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card\'s memory and cause stutter.',
   beer_rr: 'Beer RR reflections: sharper and cleaner on water, wet roads, glass and cars. Needs a GeForce RTX card, best with 12 GB or more. Turning it on also turns on DLSS and Ray Reconstruction (applies on next launch).',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR). If fabric or fine patterns show moiré or shimmer, set this to 0 (Off) and Texture Mip Bias (Advanced) to Off.',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
@@ -837,6 +828,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ray_reconstruction: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
+    { value: 'force on', label: 'Force on' },
   ],
   beer_rr: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },

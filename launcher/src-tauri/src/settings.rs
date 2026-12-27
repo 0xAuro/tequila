@@ -10,7 +10,7 @@ use serde::Serialize;
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
-pub use title::{Page, SETTINGS};
+pub use title::{Page, RR_FORCE, SETTINGS};
 
 // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
 // Native-only INI choices share the parser, writer, presets and import validation.
@@ -556,6 +556,12 @@ fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> R
         .collect();
     values.extend(ps5_pro_values_for(gpu));
     values.retain(|key, _| !PLAYERS_OWN.contains(&key.as_str()) || !own.contains_key(key));
+    // "Force on" is on too, and the player's own word on what a small card may do.
+    if let Some(rr) = values.get_mut("ray_reconstruction").filter(|rr| *rr == "on")
+        && own.get("ray_reconstruction").is_some_and(|own| own == RR_FORCE)
+    {
+        *rr = RR_FORCE.into();
+    }
     backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
 }
 
@@ -796,6 +802,20 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     Ok(format!("{bom}{}{newline}", out.join(newline)))
 }
 
+/// Moves 0.8.0's switch "Force Ray Reconstruction & Max RT" into Ray Reconstruction itself, where it is the
+/// choice "force on". The switch did nothing with Ray Reconstruction off, so off stays off. `true`: `launch`
+/// has changed and wants saving.
+pub fn take_over_rr_force(data_dir: &Path, launch: &mut crate::config::LaunchOptions) -> Result<bool> {
+    if !launch.rr_force {
+        return Ok(false);
+    }
+    if load(data_dir)?.get("ray_reconstruction").is_some_and(|value| value == "on") {
+        save(data_dir, &Values::from([("ray_reconstruction".into(), RR_FORCE.into())]))?;
+    }
+    launch.rr_force = false;
+    Ok(true)
+}
+
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     let path = path(data_dir);
     let before = read_optional(&path)?;
@@ -1009,6 +1029,39 @@ mod tests {
         assert_eq!(unknown["ray_reconstruction"], "off");
         assert_eq!(unknown["texture_streaming_quality"], "medium");
         assert_eq!(parse(&rewrite("", &unknown).unwrap()), unknown);
+    }
+
+    #[test]
+    fn the_old_force_switch_becomes_a_choice_of_ray_reconstruction() {
+        for (before, after) in [
+            ("[picture]\nhdr = on\nray_reconstruction = on\n", Some("force on")),
+            ("[picture]\nray_reconstruction = off\n", Some("off")),
+            ("[picture]\nray_reconstruction = force on\n", Some("force on")),
+            ("[picture]\nhdr = on\n", None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            atomic_write(&path(tmp.path()), before.as_bytes()).unwrap();
+            let mut launch = crate::config::LaunchOptions::default();
+            assert!(!take_over_rr_force(tmp.path(), &mut launch).unwrap());
+            assert_eq!(read_optional(&path(tmp.path())).unwrap(), before);
+            launch.rr_force = true;
+            assert!(take_over_rr_force(tmp.path(), &mut launch).unwrap());
+            assert!(!launch.rr_force);
+            let values = load(tmp.path()).unwrap();
+            assert_eq!(values.get("ray_reconstruction").map(String::as_str), after);
+            assert_eq!(values.get("hdr").is_some(), before.contains("hdr"));
+        }
+        assert!(valid_choice("ray_reconstruction", RR_FORCE));
+    }
+
+    #[test]
+    fn ps5_pro_keeps_ray_reconstruction_forced_where_it_turns_it_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (vram_bytes, rr) in [(12 << 30, "force on"), (8 << 30, "off")] {
+            atomic_write(&path(tmp.path()), b"[picture]\nray_reconstruction = force on\n").unwrap();
+            let gpu = Some(GpuPresetProfile { vendor_id: VENDOR_NVIDIA, vram_bytes });
+            assert_eq!(apply_ps5_pro_preset_for(tmp.path(), gpu).unwrap()["ray_reconstruction"], rr);
+        }
     }
 
     #[test]

@@ -9,6 +9,8 @@ import { version as packageVersion } from '../package.json'
 import { initLiquidGlass } from './liquid-glass'
 import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, watchDom } from './i18n'
 import { initPicker } from './picker/picker'
+import { maxRtLoss } from './max-rt'
+import { askAboutMaxRt } from './max-rt-dialog'
 import { recommendedPresetFor } from './preset'
 import { playSignatureSplash } from './splash'
 import {
@@ -417,7 +419,7 @@ function getFieldDimState(key: string): DimState {
   if (key === 'frame_warp_reach' && settingValue('frame_warp') !== 'on') {
     return { disabled: true, offHint: 'Turn on Frame Warp to adjust its reach.' }
   }
-  if (key === 'dlssPreset' || key === 'rrPreset' || key === 'rrForce' || key === 'ray_reconstruction' || key === 'dlssInt8') {
+  if (key === 'dlssPreset' || key === 'rrPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
     }
@@ -761,7 +763,15 @@ function flushSettingWrites(flashLabel?: string): Promise<boolean> {
   })
 }
 
+/** On, or "force on" (never paused for low memory). */
+const isRayReconstructionOn = (value: string | undefined): boolean => value === 'on' || value === 'force on'
+
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
+  // The switch of 0.8.0 (Force Ray Reconstruction) is a choice of this setting now: the choice counts alone.
+  if (key === 'ray_reconstruction' && config.launch.rrForce) {
+    config.launch.rrForce = false
+    void saveConfig().catch(() => undefined)
+  }
   if (nextValue === 'default') delete values[key]
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
@@ -770,7 +780,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   const ptMode: PathTracing = nextValue === 'lite' || nextValue === 'full' ? nextValue : 'off'
   const enablePT = key === 'path_tracing' && ptMode !== 'off'
   if (enablePT) values.standalone_rtao = pendingSettingWrites.standalone_rtao = 'off'
-  const losesRR = (key === 'ray_reconstruction' && nextValue !== 'on') ||
+  const losesRR = (key === 'ray_reconstruction' && !isRayReconstructionOn(nextValue)) ||
     (key === 'upscaler' && nextValue !== 'default' && nextValue !== 'dlss')
   if ((key === 'standalone_rtao' && nextValue === 'on') ||
       (config.launch.engine === 'native' && losesRR && ['lite', 'full'].includes(settingValue('path_tracing')))) {
@@ -779,7 +789,9 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   if (enablePT || (key === 'beer_rr' && nextValue === 'on')) {
     const up = settingValue('upscaler')
     if (up !== 'default' && up !== 'dlss') values.upscaler = pendingSettingWrites.upscaler = 'dlss'
-    values.ray_reconstruction = pendingSettingWrites.ray_reconstruction = 'on'
+    if (!isRayReconstructionOn(settingValue('ray_reconstruction'))) {
+      values.ray_reconstruction = pendingSettingWrites.ray_reconstruction = 'on'
+    }
   } else if (settingValue('beer_rr') === 'on' && losesRR) {
     values.beer_rr = pendingSettingWrites.beer_rr = 'off'
   }
@@ -2148,7 +2160,8 @@ function presetActive(presetValues: Values | null): boolean {
   const preset = Object.entries(presetValues)
   // A PS5 Pro file from before Beer RR has no line for it: that is off.
   return preset.length > 0 && preset.every(([key, value]) =>
-    values[key] === value || (['beer_rr', 'path_tracing', 'standalone_rtao'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
+    values[key] === value || (key === 'ray_reconstruction' && value === 'on' && isRayReconstructionOn(values[key])) ||
+    (['beer_rr', 'path_tracing', 'standalone_rtao'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
 }
 
 function renderPs5ProPill(): string {
@@ -2230,7 +2243,7 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: nr && /RTX\s*50\d\d/i.test(gpu), id: 'dlss-nr', label: 'signed DLSS 5 Neural Rendering' },
     { enabled: nr && /RTX\s*[234]0\d\d/i.test(gpu), id: 'dlss-nr-compat', label: 'unsigned openNR for DLSS 5' },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
-    { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
+    { enabled: dlssAvailable && isRayReconstructionOn(settingValue('ray_reconstruction')), id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
     { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
   ]
   const unavailable = !config.paths.larpExe
@@ -3976,9 +3989,60 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
+const MAX_RT_WARNING_KEY = 'tequila.maxRtWarning'
+let askingAboutMaxRt = false
+
+/** Tells a player with Max Ray Tracing on that this run would lose it. False: the game is not to start. */
+async function mayPlayWithoutMaxRt(): Promise<boolean> {
+  if (askingAboutMaxRt) return false
+  if (settingValue('beer_rr') !== 'on') return true
+  try {
+    if (localStorage.getItem(MAX_RT_WARNING_KEY) === 'off') return true
+  } catch {
+    // No storage: it is asked each time.
+  }
+  askingAboutMaxRt = true
+  try {
+    // (Asked for at the start already. An answer that does not come must not hold the game.)
+    await Promise.race([detectHardware(), new Promise(resolve => window.setTimeout(resolve, 5000))])
+    const loss = maxRtLoss({
+      engine: config.launch.engine,
+      maxRt: settingValue('beer_rr'),
+      rayReconstruction: settingValue('ray_reconstruction'),
+      upscaler: settingValue('upscaler'),
+      frameGeneration: settingValue('frame_generation'),
+      forced: config.launch.rrForce,
+      nvidia: isNvidiaGpu(),
+      budgetBytes: hardware?.vramBudgetBytes,
+      limitMib: config.launch.cardBudget,
+    })
+    if (!loss) return true
+    const { answer, never } = await askAboutMaxRt(loss)
+    if (answer === 'cancel') return false
+    if (never) {
+      try {
+        localStorage.setItem(MAX_RT_WARNING_KEY, 'off')
+      } catch {
+        // No storage: it is asked again.
+      }
+    }
+    if (answer === 'force') {
+      saveTitleSetting('ray_reconstruction', 'force on')
+      if (tab === 'Play' || tab === 'Settings') refreshSettingsViewPreservingFocus()
+      // (Not saved: the notice says why, and the game would start without it.)
+      if (!await settingsQueue) return false
+    }
+    // (Something else may have begun while the question was open.)
+    return !isBusyProcess() && !runtimeBusy && ready
+  } finally {
+    askingAboutMaxRt = false
+  }
+}
+
 async function launchProcess(kind: ProcessKind, benchmark = false): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
+  if (kind === 'play' && !await mayPlayWithoutMaxRt()) return
   starting = true
   resetLiveMetrics(kind)
   updateChrome()
@@ -6237,16 +6301,19 @@ function mountShell(): void {
     </aside>`
 }
 
-let hardwareAsked = false
+let hardwareAsked: Promise<void> | undefined
 
-/** Once is enough: neither the card nor the processor changes meanwhile. */
-async function detectHardware(): Promise<void> {
-  if (hardwareAsked) return
-  hardwareAsked = true
+/** Once is enough: neither the card nor the processor changes meanwhile. Who asks later waits for the same answer. */
+function detectHardware(): Promise<void> {
+  hardwareAsked ??= askHardware()
+  return hardwareAsked
+}
+
+async function askHardware(): Promise<void> {
   try {
     hardware = await invoke<Hardware>('hardware_info')
   } catch (error) {
-    hardwareAsked = false
+    hardwareAsked = undefined
     setNotice(error, true)
     return
   }
