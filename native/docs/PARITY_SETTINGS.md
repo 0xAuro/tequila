@@ -42,7 +42,7 @@ Earlier fixes for Auto recording workers, title async compute, opt-in guards and
 | `upscaler_mode` | F10 Picture · reset · Pro quality | C/larp-game/src/settings.rs:764, H/settings.rs:420 | N/larp-game/src/settings.rs:789, P/settings/mod.rs:439 | same — six scale choices, native through ultra performance, 0.33–1 by environment. The engine or backend can constrain actual dimensions |
 | `upscaler_sharpening` | F10 Picture · live | C/larp-game/src/settings.rs:781, H/settings.rs:421 | N/larp-game/src/settings.rs:806, P/settings/mod.rs:444 | same — off to 1, default 0.2 |
 | `upscaler_sharpener` | F10 Picture · live | C/larp-game/src/settings.rs:803, H/settings.rs:422 | N/larp-game/src/settings.rs:828, P/settings/mod.rs:445 | same — RCAS default or CAS |
-| `ray_reconstruction` | F10 Picture · live · Pro on | C/larp-game/src/settings.rs:813, H/settings.rs:423 | N/larp-game/src/settings.rs:838, P/settings/mod.rs:443 | same — off by default. DLSS only, subject to the small-card guard with generated frames |
+| `ray_reconstruction` | F10 Picture · live · Pro on | C/larp-game/src/settings.rs:813, H/settings.rs:423 | N/larp-game/src/settings.rs:838, P/settings/mod.rs:443 | same — off by default. DLSS only, subject to the small-card guard with generated frames; `force on` is not |
 | `beer_rr` | F10 Picture · start · Pro on | C/larp-game/src/settings.rs:823, H/settings.rs:425 | N/larp-game/src/settings.rs:848, P/settings/mod.rs:448 | same — off by default. Launch hook for raw reflections. Requires DLSS RR and holds reflections at Ultra when armed |
 | `neural_rendering` | F10 Picture · live · Pro reset | C/larp-game/src/settings.rs:833, H/settings.rs:426 | N/larp-game/src/settings.rs:858, P/settings/mod.rs:418 | same — default off, runtime request depends on package and hardware |
 | `neural_rendering_scale` | F10 Picture · live · Pro reset | C/larp-game/src/settings.rs:843, H/settings.rs:427 | N/larp-game/src/settings.rs:868, P/settings/mod.rs:419 | same — 100% default, 75%, 50% or 25% |
@@ -228,7 +228,7 @@ The six presentation rows below are **not** classic settings.ini keys. H/setting
 
 ## F9, F11 and pause
 
-F9 is read-only apart from cycling Off → Simple → Full → Off. Native imports the classic sampler, layout, alert rules and theme by path (N/tequila-overlay/src/overlay.rs:6–21). A shared layout does not guarantee the same counters. P/render/facts.rs feeds N/tequila-overlay/src/lib.rs. Some additional figures only appear in the legacy grid.
+F9 is read-only apart from cycling Off → Mini strip → Simple → Full → Off. Native imports the classic sampler, layout, alert rules and theme by path (N/tequila-overlay/src/overlay.rs:6–21). A shared layout does not guarantee the same counters. P/render/facts.rs feeds N/tequila-overlay/src/lib.rs. Some additional figures only appear in the legacy grid.
 
 | Name | Where | Classic | Native | State |
 |---|---|---|---|---|

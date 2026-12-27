@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use larp_game::settings::NrLevel;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -140,10 +141,25 @@ impl Options {
 
 static OPTIONS: Mutex<Options> = Mutex::new(DEFAULTS);
 
-/// They count from the next frame on. (With another preset the model is made anew.)
-pub(crate) fn configure(options: Options) {
-    let before = std::mem::replace(&mut *held(&OPTIONS), options);
-    if before.preset != options.preset {
+/// One of the levels, which are options of `settings.ini`, from the next frame on; not chosen: as [`DEFAULTS`] has it.
+pub(crate) fn ask_level(of: NrLevel, value: Option<f32>) {
+    let mut options = held(&OPTIONS);
+    let (level, usual, least) = match of {
+        NrLevel::Intensity => (&mut options.intensity, DEFAULTS.intensity, 0.0),
+        NrLevel::Structure => (&mut options.structure, DEFAULTS.structure, 0.0),
+        NrLevel::Tone => (&mut options.tone, DEFAULTS.tone, 0.0),
+        NrLevel::Skin => (&mut options.skin, DEFAULTS.skin, DEFAULTS.skin),
+    };
+    *level = value.filter(|v| v.is_finite()).map_or(usual, |v| v.clamp(least, 1.0));
+}
+
+/// The others, which are F1's alone. They count from the next frame on. (With another preset the model is made anew.)
+pub(crate) fn configure(Options { preset, style, mask, ui, .. }: Options) {
+    let mut options = held(&OPTIONS);
+    let before = options.preset;
+    *options = Options { preset, style, mask, ui, ..*options };
+    drop(options);
+    if before != preset {
         EPOCH.fetch_add(1, Relaxed);
         NO_USE.store(false, Relaxed);
     }

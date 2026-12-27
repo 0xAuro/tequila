@@ -12,12 +12,14 @@ mod beside;
 pub mod budget;
 mod buffer_deadline;
 mod bvh_pool;
+pub mod color_filter;
 mod crashguard;
 pub mod crowds;
 mod csm_tuning;
 pub mod cutscene_bars;
 pub mod draw_distance;
 pub mod effects;
+mod far_objects;
 pub(crate) mod finer;
 pub mod first_person;
 mod futex;
@@ -144,6 +146,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         buffer_deadline::install(crate::title::BUILD, base)?;
         bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
         ray_scene::install(crate::title::BUILD, base);
+        far_objects::install(crate::title::BUILD, base);
         phone_exposure::install(crate::title::BUILD, base)?;
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
@@ -160,6 +163,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
+        color_filter::install(crate::title::BUILD, base);
         rain_range::install(base, hooks)?;
         weathers::install(base)?;
     }

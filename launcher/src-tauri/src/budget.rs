@@ -302,7 +302,7 @@ impl Model {
             ..Costs::default()
         };
         let extra = (delta * self.feature_rate).round().max(0.0) as i64;
-        if dlss && s.ray_reconstruction == "on" {
+        if dlss && matches!(s.ray_reconstruction.as_str(), "on" | crate::settings::RR_FORCE) {
             c.rr = self.rr[tier] + extra
                 - if s.dlss_int8 != "off" {
                     self.int8_discount
