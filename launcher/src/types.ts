@@ -3,7 +3,13 @@ export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console'
 
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'sound' | 'keybinds' | 'game' | 'advanced'
+/** An output of Windows': its name for it, and the one people see. */
+export interface AudioOutput {
+  id: string
+  name: string
+}
+
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'

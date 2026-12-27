@@ -2672,6 +2672,37 @@ mod tests {
         assert_eq!(fog(config::ENGINE_CLASSIC, "on"), None);
     }
 
+    /// The Sound page is lines of settings.ini, which the game's menu changes too: a variable would hold them fast there. Whoever sets one of the
+    /// variables himself keeps it.
+    #[test]
+    fn the_sound_reaches_native_in_its_settings_file_and_by_no_variable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.engine = config::ENGINE_NATIVE.into();
+        let chosen = Values::from([("audio_volume".into(), "45%".into()), ("audio_realtime".into(), "on".into())]);
+        crate::settings::save(&config.paths.data_dir, &chosen).unwrap();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let variable = |name: &str| child.get_envs().find(|(key, _)| key.eq_ignore_ascii_case(name)).and_then(|(_, value)| value);
+        let folder = PathBuf::from(variable("LARP_DATA_DIR").unwrap());
+        let text = fs::read_to_string(folder.join("7952987A").join("settings.ini")).unwrap();
+        assert!(text.contains("audio_volume = 45%") && text.contains("audio_realtime = on"), "{text}");
+        assert!(child.get_envs().all(|(key, _)| !key.to_string_lossy().to_ascii_uppercase().starts_with("LARP_AUDIO_")));
+        assert!(["DEVICE", "VOLUME", "MUTE_BACKGROUND", "SPEAKERS", "LATENCY", "CORES", "REALTIME"].iter().all(|name| !is_managed_larp_env(&format!("LARP_AUDIO_{name}"))));
+    }
+
     #[test]
     fn rr_force_sets_env_only_when_enabled_and_manages_alias() {
         let temp = tempfile::tempdir().unwrap();

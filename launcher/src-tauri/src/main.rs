@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod benchmark;
 mod bindings;
 mod budget;
@@ -910,6 +911,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             hardware_info,
+            audio::audio_outputs,
             check_path,
             save_config,
             load_settings,

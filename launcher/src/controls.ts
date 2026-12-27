@@ -472,6 +472,7 @@ export const launchFields: LaunchFieldMeta[] = [
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'graphics', label: 'Graphics' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
+  { id: 'sound', label: 'Sound' },
   { id: 'keybinds', label: 'Keybinds' },
   { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
@@ -686,6 +687,17 @@ export const upscalingTabFields: string[] = [
   'frame_warp_reach',
 ]
 
+/** The Sound page, after COROQ 1.5.1 (GPL-3.0-or-later). Only the native engine has it. */
+export const soundTabFields: string[] = [
+  'audio_device',
+  'audio_volume',
+  'audio_mute_background',
+  'audio_speakers',
+  'audio_latency',
+  'audio_cores',
+  'audio_realtime',
+]
+
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['engine', 'skipIntro', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
@@ -854,6 +866,30 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '0', label: 'Off (0)' },
     { value: '1', label: '1' },
     { value: '2', label: '2' },
+  ],
+  audio_mute_background: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  audio_speakers: [
+    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'stereo', label: 'Stereo' },
+    { value: '5.1', label: '5.1' },
+    { value: '7.1', label: '7.1' },
+  ],
+  audio_latency: [
+    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'low', label: 'Low' },
+    { value: 'safe', label: 'Safe' },
+  ],
+  audio_cores: [
+    { value: 'default', label: 'Fast cores', matches: ['default', 'fast'] },
+    { value: 'primary', label: 'One per core' },
+    { value: 'all', label: 'Any core' },
+  ],
+  audio_realtime: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
   ],
   motion_blur: [
     { value: 'default', label: 'Auto' },

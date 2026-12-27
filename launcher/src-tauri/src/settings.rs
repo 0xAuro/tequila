@@ -23,27 +23,120 @@ struct FileSetting {
     choices: title::TitleChoices,
     default_detail: Option<&'static str>,
     at_launch: bool,
+    /// Any text for which this is true is a value, in the place of `choices`: something of this PC, which goes to no other.
+    free: Option<fn(&str) -> bool>,
+}
+
+/// A choice of the native version alone, by its texts, the default's first.
+fn native(key: &'static str, label: &'static str, about: &'static str, texts: &'static [title::Choice], usual: &'static str) -> FileSetting {
+    let choices = title::TitleChoices::Fixed(texts);
+    FileSetting { key, page: Page::Picture, label, about, choices, default_detail: Some(usual), at_launch: false, free: None }
+}
+
+const NO_CHOICES: &[title::Choice] = &[];
+
+/// Windows' name for an output, as the native version takes it (`settings/sound.rs` there).
+fn is_output(id: &str) -> bool {
+    id.starts_with('{') && id.len() < 200 && id.chars().all(|c| c.is_ascii_graphic() && !matches!(c, ';' | '#' | '='))
+}
+
+/// The name of an output as a line of the file can hold it.
+pub fn output_name(name: &str) -> String {
+    let text: String = name.chars().map(|c| if c.is_control() || matches!(c, ';' | '#') { ' ' } else { c }).collect();
+    text.trim().chars().take(80).collect()
+}
+
+fn is_output_name(name: &str) -> bool {
+    !name.is_empty() && output_name(name) == name
 }
 
 fn file_settings() -> impl Iterator<Item = FileSetting> {
     use title::{Choice, TitleChoices};
     SETTINGS.iter().filter(|s| !s.ini_only()).map(|s| FileSetting {
         key: s.key, page: s.page, label: s.label, about: s.about, choices: s.choices,
-        default_detail: s.target.layer_default(), at_launch: s.at_launch(),
+        default_detail: s.target.layer_default(), at_launch: s.at_launch(), free: None,
     }).chain([
         FileSetting {
             key: "path_tracing", page: Page::Picture, label: "Path Tracing",
             about: "Lite traces contact shadows and fills reflection guides. Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "lite", value: 1.0 }, Choice { text: "full", value: 2.0 }]),
-            default_detail: Some("off"), at_launch: false,
+            default_detail: Some("off"), at_launch: false, free: None,
         },
         FileSetting {
             key: "standalone_rtao", page: Page::Picture, label: "Standalone RTAO",
             about: "Trace ambient occlusion while Path Tracing is off. Requires Native, DXR 1.1 and DLSS, FSR or XeSS.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
-            default_detail: Some("off"), at_launch: false,
+            default_detail: Some("off"), at_launch: false, free: None,
         },
-    ])
+    ]).chain(sound())
+}
+
+/// The Sound page, which only the native version has. (The rows, their choices and texts are those of its own menu, after COROQ 1.5.1,
+/// rad:z4UZCHMaBaq3yLXwHoG1q5DXVQL5U, GPL-3.0-or-later.)
+fn sound() -> [FileSetting; 8] {
+    use title::Choice;
+    const fn c(text: &'static str, value: f64) -> Choice {
+        Choice { text, value }
+    }
+    const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+    const SPEAKERS: &[Choice] = &[c("auto", 0.0), c("stereo", 2.0), c("5.1", 6.0), c("7.1", 8.0)];
+    const LATENCIES: &[Choice] = &[c("auto", 0.0), c("low", 1.0), c("safe", 2.0)];
+    const CORES: &[Choice] = &[c("fast", 0.0), c("primary", 1.0), c("all", 2.0)];
+    const VOLUMES: &[Choice] = &[
+        c("0%", 0.0), c("5%", 5.0), c("10%", 10.0), c("15%", 15.0), c("20%", 20.0), c("25%", 25.0), c("30%", 30.0),
+        c("35%", 35.0), c("40%", 40.0), c("45%", 45.0), c("50%", 50.0), c("55%", 55.0), c("60%", 60.0), c("65%", 65.0),
+        c("70%", 70.0), c("75%", 75.0), c("80%", 80.0), c("85%", 85.0), c("90%", 90.0), c("95%", 95.0), c("100%", 100.0),
+    ];
+    [
+        FileSetting {
+            free: Some(is_output),
+            ..native(
+                "audio_device",
+                "Output device",
+                "Where the sound plays. If it is unplugged, the Windows default takes over.",
+                NO_CHOICES,
+                "Windows default",
+            )
+        },
+        // (Beside it, for the time when it is unplugged.)
+        FileSetting { free: Some(is_output_name), ..native("audio_device_name", "", "", NO_CHOICES, "") },
+        native(
+            "audio_volume",
+            "Volume",
+            "How loud the game is. The game's slider in Windows' volume mixer counts on top of it.",
+            VOLUMES,
+            "100%",
+        ),
+        native("audio_mute_background", "Mute in the background", "Silent while another window is in front.", SWITCH, "off"),
+        native(
+            "audio_speakers",
+            "Speakers",
+            "Auto follows the output device.",
+            SPEAKERS,
+            "auto",
+        ),
+        native(
+            "audio_latency",
+            "Audio latency",
+            "Safe adds 43 ms to prevent crackling when the CPU is busy.",
+            LATENCIES,
+            "auto",
+        ),
+        native(
+            "audio_cores",
+            "Audio cores",
+            "Where the audio threads run: beside the frame threads, one per physical core, or on any core.",
+            CORES,
+            "fast",
+        ),
+        native(
+            "audio_realtime",
+            "Real-time audio",
+            "Puts the audio threads in Windows' Pro Audio scheduling. Can slow small or hybrid processors. Applies at the next launch.",
+            SWITCH,
+            "off",
+        ),
+    ]
 }
 
 pub type Values = BTreeMap<String, String>;
@@ -139,6 +232,7 @@ pub struct Definition {
 
 pub fn definitions() -> Vec<Definition> {
     file_settings()
+        .filter(|def| !def.label.is_empty())
         .map(|def| Definition {
             key: def.key,
             label: def.label,
@@ -160,9 +254,19 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.split([';', '#']).next()?.trim()))
 }
 
-fn parse_value(def: &FileSetting, value: &str) -> Option<&'static str> {
+impl FileSetting {
+    /// Whether `value` is one of its choices, as they are written.
+    fn has(&self, value: &str) -> bool {
+        self.free.is_some_and(|free| free(value)) || self.choices.iter().any(|choice| choice.text == value)
+    }
+}
+
+fn parse_value<'a>(def: &FileSetting, value: &'a str) -> Option<&'a str> {
     if value.eq_ignore_ascii_case(DEFAULT) {
         return Some(DEFAULT);
+    }
+    if let Some(free) = def.free {
+        return Some(value).filter(|value| free(value));
     }
     def.choices
         .iter()
@@ -455,16 +559,16 @@ fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> R
 }
 
 /// Keys a settings file may carry between PCs: every key the launcher
-/// writes, except the ones set at launch.
+/// writes, except the ones set at launch and the names of what this PC has.
 pub fn shareable_keys() -> impl Iterator<Item = &'static str> {
-    file_settings().filter(|def| !def.at_launch).map(|def| def.key)
+    file_settings().filter(|def| !def.at_launch && def.free.is_none()).map(|def| def.key)
 }
 
 /// Whether `value` is one of `key`'s choices (or `default`).
 pub fn valid_choice(key: &str, value: &str) -> bool {
     file_settings()
         .find(|def| def.key == key && !def.at_launch)
-        .is_some_and(|def| value == DEFAULT || def.choices.iter().any(|choice| choice.text == value))
+        .is_some_and(|def| value == DEFAULT || def.has(value))
 }
 
 /// Saves the current settings.ini to settings-old.ini, then applies `changes`
@@ -576,9 +680,9 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             .with_context(|| format!("Unknown setting {key}"))?;
         ensure!(!def.at_launch, "{key} is a launch setting");
         ensure!(
-            value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
+            value == DEFAULT || def.has(value),
             "Invalid value for {}",
-            def.label
+            if def.label.is_empty() { def.key } else { def.label }
         );
     }
 
@@ -935,8 +1039,8 @@ mod tests {
             .filter(|def| def.page == Page::Picture && !PICTURE_QUALITY.contains(&def.key))
             .map(|def| {
                 let preset = PS5_PRO_PRESET.iter().find(|(key, _)| *key == def.key).map(|&(_, value)| value);
-                let choice = def.choices.iter().find(|choice| Some(choice.text) != preset).unwrap();
-                (def.key.into(), choice.text.into())
+                let choice = def.choices.iter().map(|choice| choice.text).find(|text| Some(*text) != preset);
+                (def.key.into(), choice.unwrap_or("{0.0.0}.{an-output}").into())
             })
             .collect();
         for key in PLAYERS_OWN.iter().chain(&["hdr", "dark_edges", "vignette", "depth_of_field", "crowd_density"]) {
@@ -1104,6 +1208,76 @@ mod tests {
         assert!(!updated.contains("resolution ="));
         assert!(!updated.contains(" = default"));
         assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
+    }
+
+    const OUTPUT: &str = "{0.0.0.00000000}.{5e7f0000-0000-4000-8000-000000000001}";
+
+    #[test]
+    fn the_sound_page_round_trips_and_stays_out_of_presets_and_exports() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let edits: Values = [
+            ("audio_device", OUTPUT),
+            ("audio_device_name", "Speakers (USB Audio)"),
+            ("audio_volume", "45%"),
+            ("audio_mute_background", "on"),
+            ("audio_speakers", "5.1"),
+            ("audio_latency", "safe"),
+            ("audio_cores", "primary"),
+            ("audio_realtime", "on"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()))
+        .into();
+        assert_eq!(save(dir, &edits).unwrap(), edits);
+        assert_eq!(load(dir).unwrap(), edits);
+        let text = fs::read_to_string(path(dir)).unwrap();
+        assert!(text.contains(&format!("audio_device = {OUTPUT}\r\n")) && text.contains("audio_volume = 45%\r\n"), "{text}");
+        // What the game's menu writes when it goes back to Windows' own.
+        assert!(parse("audio_device = default\naudio_device_name = \naudio_volume = 100\n").iter().eq([(&"audio_volume".to_owned(), &"100%".to_owned())]));
+        // A preset is about the picture.
+        apply_console_preset(dir, "series-s").unwrap();
+        apply_ps5_pro_preset_for(dir, None).unwrap();
+        let after = load(dir).unwrap();
+        assert!(edits.iter().all(|(key, value)| after.get(key) == Some(value)), "{after:?}");
+        // Each back to its default leaves no line.
+        let back = edits.keys().map(|key| (key.clone(), DEFAULT.into())).collect();
+        save(dir, &back).unwrap();
+        assert!(!fs::read_to_string(path(dir)).unwrap().contains("audio_"));
+        // The output is this PC's.
+        assert!(shareable_keys().any(|key| key == "audio_volume"));
+        assert!(!shareable_keys().any(|key| key.starts_with("audio_device")));
+        let shown = definitions();
+        assert_eq!(shown.iter().filter(|def| def.key.starts_with("audio_")).count(), 7);
+        assert!(shown.iter().all(|def| !def.label.is_empty()));
+    }
+
+    #[test]
+    fn an_output_is_a_name_of_windows_and_nothing_that_breaks_the_file() {
+        for bad in ["Speakers", "{a} ; b", "{a}\r\nupscaler = off", "{a b}", ""] {
+            assert!(!valid_choice("audio_device", bad), "{bad}");
+            assert!(rewrite("", &Values::from([("audio_device".into(), bad.into())])).is_err(), "{bad}");
+        }
+        assert!(valid_choice("audio_device", OUTPUT) && valid_choice("audio_device", DEFAULT));
+        assert!(!valid_choice("audio_device_name", "a # b") && !valid_choice("audio_device_name", "a\nb"));
+        assert!(valid_choice("audio_device_name", &output_name(" Desk; #2\n")));
+        assert!(!valid_choice("audio_volume", "101%") && !valid_choice("audio_speakers", "9.1"));
+    }
+
+    /// The native version's own table, from its source: the same keys with the same values.
+    #[test]
+    fn the_sound_pages_choices_are_the_native_versions() {
+        let source = include_str!("../../../native/crates/larp-game/src/settings.rs");
+        for def in sound().iter().filter(|def| def.free.is_none()) {
+            let from = source.split_once(&format!("\"{}\",", def.key)).unwrap_or_else(|| panic!("{}", def.key)).1;
+            let row = from.split_once("Some(\"LARP_AUDIO_").unwrap().0;
+            let texts = |rows: &str| rows.split("c(\"").skip(1).map(|c| c.split_once('"').unwrap().0.to_owned()).collect::<Vec<_>>();
+            let theirs = match (row.contains("SWITCH"), row.contains("VOLUMES")) {
+                (true, _) => vec!["off".into(), "on".into()],
+                (_, true) => texts(source.split_once("const VOLUMES: &[Choice] = &[").unwrap().1.split_once("];").unwrap().0),
+                _ => texts(row),
+            };
+            assert_eq!(def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), theirs, "{}", def.key);
+        }
     }
 
     #[test]

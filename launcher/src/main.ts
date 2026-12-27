@@ -38,6 +38,7 @@ import {
   segmentedTitleControls,
   settingsTabs,
   sprintModeOptions,
+  soundTabFields,
   upscalingTabFields,
   type LaunchFieldMeta,
   type LaunchOptions,
@@ -66,6 +67,7 @@ import type {
   Config as BaseConfig,
   Definition,
   DiscordRpcConfig,
+  AudioOutput,
   DiscordRpcStatus,
   Hardware,
   LiveTelemetry,
@@ -421,6 +423,9 @@ function getFieldDimState(key: string): DimState {
   }
   if (key === 'fogFilter' && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use this filter.' }
+  }
+  if (key.startsWith('audio_') && config.launch.engine !== 'native') {
+    return { disabled: true, offHint: 'Select Native to use the sound options.' }
   }
   if (key === 'path_tracing' && !isNvidiaGpu()) {
     return { disabled: true, offHint: 'Requires DLSS Ray Reconstruction and DXR 1.1 hardware.' }
@@ -785,7 +790,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   }
 
   const readable = label ?? definitions.get(key)?.label ?? key
-  const valLabel = nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
+  const valLabel = key === 'audio_device'
+    ? keepAudioDeviceName(nextValue)
+    : key === 'audio_volume' ? formatSliderReadout(key, nextValue).text
+    : nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
   const flashMsg = `${readable}: ${valLabel}`
 
   if (debounceMs > 0) {
@@ -1212,6 +1220,10 @@ function formatSliderReadout(
       max: 10,
       pct: (idx / 10) * 100,
     }
+  }
+  if (key === 'audio_volume') {
+    const percent = val === 'default' ? 100 : Math.min(100, Math.max(0, Number.parseInt(val, 10) || 0))
+    return { text: `${percent}%`, isDefault: percent === 100, index: Math.round(percent / 5), min: 0, max: 20, pct: percent }
   }
   if (val === 'default') {
     return { text: 'Auto (2.40)', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
@@ -1803,6 +1815,40 @@ function renderPlay(): string {
  * SETTINGS VIEW (Downhill Revived Style: Clean Tabs, Flat Rows, Auto-Save)
  * ============================================================================ */
 
+let audioOutputs: AudioOutput[] = []
+let audioOutputsAt = 0
+
+/** Windows' outputs, which may come and go: asked again when the page is drawn some seconds later. */
+async function refreshAudioOutputs(): Promise<void> {
+  if (Date.now() - audioOutputsAt < 3000) return
+  audioOutputsAt = Date.now()
+  const found = await invoke<AudioOutput[]>('audio_outputs').catch(() => undefined)
+  if (!found || JSON.stringify(found) === JSON.stringify(audioOutputs)) return
+  audioOutputs = found
+  if (tab === 'Settings' && settingsTab === 'sound') refreshSettingsViewPreservingFocus()
+}
+
+/** The outputs to choose from; the chosen one also while it is unplugged. */
+function audioDeviceOptions(current: string): [string, string][] {
+  const options: [string, string][] = [['default', 'Windows default'], ...audioOutputs.map(o => [o.id, o.name] as [string, string])]
+  if (!options.some(([id]) => id.toLowerCase() === current.toLowerCase())) {
+    const name = settingValue('audio_device_name')
+    options.push([current, `${name === 'default' ? current : name} (unplugged)`])
+  }
+  return options
+}
+
+/** The file has the output's name beside it. What it is called in a message. */
+function keepAudioDeviceName(id: string): string {
+  const name = id === 'default' ? '' : audioOutputs.find(o => o.id === id)?.name ?? ''
+  if (name) values.audio_device_name = pendingSettingWrites.audio_device_name = name
+  else {
+    delete values.audio_device_name
+    pendingSettingWrites.audio_device_name = 'default'
+  }
+  return name || 'Windows default'
+}
+
 function renderTitleSettingRow(def: Definition): string {
   const isRes = def.launchOnly && def.key === 'resolution'
   const current = isRes ? config.launch.resolution : settingValue(def.key)
@@ -1814,7 +1860,16 @@ function renderTitleSettingRow(def: Definition): string {
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
-  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma')) {
+  if (def.key === 'audio_device') {
+    cellClass += ' wide'
+    controlHtml = `
+      <div class="select-wrap">
+        <select id="${id}" class="select-native" data-setting="audio_device"${dim.disabled ? ' disabled' : ''}>
+          ${audioDeviceOptions(current).map(([v, l]) => `<option value="${esc(v)}"${v.toLowerCase() === current.toLowerCase() ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+        </select>
+        <span class="select-chevron">${icons.chevron}</span>
+      </div>`
+  } else if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'audio_volume')) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
@@ -2899,6 +2954,12 @@ function drawSettingsTabContent(): void {
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
+    return
+  }
+
+  if (settingsTab === 'sound') {
+    void refreshAudioOutputs()
+    host.innerHTML = `<div class="flat-rows">${soundTabFields.map(renderFieldByKey).join('')}</div>`
     return
   }
 
@@ -4265,6 +4326,10 @@ async function resetActiveSettingsTab(): Promise<void> {
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)
+  } else if (settingsTab === 'sound') {
+    tabLabel = 'Sound'
+    resetKeys(soundTabFields)
+    keepAudioDeviceName('default')
   } else if (settingsTab === 'advanced') {
     tabLabel = 'Advanced'
     const allAdv = [
@@ -5709,6 +5774,9 @@ function wireEvents(): void {
         syncSliderInPlace(key)
       } else if (key === 'gamma') {
         saveTitleSetting(key, String(idx), undefined, 180)
+        syncSliderInPlace(key)
+      } else if (key === 'audio_volume') {
+        saveTitleSetting(key, idx === 20 ? 'default' : `${idx * 5}%`, undefined, 180)
         syncSliderInPlace(key)
       }
     } else if (target.dataset.kbRange && bindingsState) {
