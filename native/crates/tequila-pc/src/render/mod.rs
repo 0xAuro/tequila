@@ -233,6 +233,11 @@ pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
 }
 
+/// Whether rays find anything in this run: what the player chose and the card can do, settled when it is asked first.
+pub(crate) fn finds_with_rays() -> bool {
+    light::rays()
+}
+
 pub(crate) fn is_nvidia() -> bool {
     card::get().is_some_and(|card| card.vendor == driver_profile::NVIDIA)
 }

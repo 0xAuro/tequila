@@ -42,6 +42,7 @@ pub mod rain;
 mod rain_range;
 mod ranges;
 mod raw_reflections;
+mod ray_scene;
 mod record32;
 mod record_guard;
 mod record_room;
@@ -141,6 +142,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         audio_cmd_ring::start(crate::title::BUILD, base)?;
         buffer_deadline::install(crate::title::BUILD, base)?;
         bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
+        ray_scene::install(crate::title::BUILD, base);
         phone_exposure::install(crate::title::BUILD, base)?;
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
