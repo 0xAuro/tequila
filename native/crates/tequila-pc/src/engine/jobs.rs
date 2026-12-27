@@ -11,7 +11,6 @@
 //! `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
 //! `LARP_PC_JOB_ADAPTIVE=1` keeps that budget for the first workers looking for a job. Once several are idle the rest may sleep after 15 us.
-//! `LARP_PC_JOB_PHASE_PARK=1` lets idle workers sleep without spinning during render phases once the world is drawn.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -199,7 +198,6 @@ struct State {
     looks: Vec<Look>,
     /// How many keep the full polling budget. None for fixed polling.
     full: Option<u32>,
-    phase_park: bool,
     /// Of the processor's clock, in a microsecond.
     ticks: u64,
     base: usize,
@@ -251,7 +249,7 @@ impl State {
             std::hint::spin_loop();
         }
         let ticks = (ticks() - from) as f64 / (at.elapsed().as_secs_f64() * 1e6);
-        State { looks, full: None, phase_park: false, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)) }
+        State { looks, full: None, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)) }
     }
 
     fn look(&self, turn: usize) -> Look {
@@ -259,9 +257,6 @@ impl State {
     }
 
     fn budget(&self, micros: u32, ahead: u32) -> u32 {
-        if self.phase_park && self.now.load(Relaxed) != LOADING && super::threads::in_run_phases() {
-            return 0;
-        }
         match self.full {
             Some(full) if ahead >= full && self.now.load(Relaxed) != LOADING => micros.min(SHORT_US),
             _ => micros,
@@ -489,7 +484,6 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
     let mut state = State::new(base, looks);
-    state.phase_park = std::env::var("LARP_PC_JOB_PHASE_PARK").is_ok_and(|v| v.trim() == "1");
     if state.looks.iter().any(|l| l.micros > SHORT_US)
         && std::env::var("LARP_PC_JOB_ADAPTIVE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     {
@@ -535,29 +529,6 @@ mod tests {
         for not in ["", "x4", "30x", "a", "30,", "1001", "1,2,3,4,5"] {
             assert_eq!(looks(not), None, "{not}");
         }
-    }
-
-    #[test]
-    fn phase_parking_only_overrides_polling_while_recording_in_play() {
-        use crate::engine::threads::{enter_run_phases, in_run_phases};
-
-        let mut state = State::new(0, vec![USUAL]);
-        let recording = enter_run_phases();
-        state.phase_park = true;
-        assert_eq!(state.budget(30, 0), 30, "loading");
-        state.now.store(0, Relaxed);
-        assert_eq!(state.budget(30, 0), 0);
-        state.full = Some(2);
-        let nested = enter_run_phases();
-        drop(recording);
-        assert!(in_run_phases());
-        assert_eq!([0, 3].map(|n| state.budget(30, n)), [0, 0]);
-        state.phase_park = false;
-        assert_eq!([0, 3].map(|n| state.budget(30, n)), [30, 15]);
-        drop(nested);
-        assert!(!in_run_phases());
-        state.phase_park = true;
-        assert_eq!([0, 3].map(|n| state.budget(30, n)), [30, 15]);
     }
 
     #[test]

@@ -705,25 +705,6 @@ larp_track_clear_first:
 /// `frame_run_render_phases` as it was.
 static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 
-// A scheduling hint only. Count overlapping or nested calls so the first return
-// cannot end the other call's recording interval.
-static IN_RUN_PHASES: AtomicU32 = AtomicU32::new(0);
-
-pub(crate) fn in_run_phases() -> bool {
-    IN_RUN_PHASES.load(Ordering::Relaxed) != 0
-}
-
-pub(super) fn enter_run_phases() -> impl Drop {
-    struct Recording;
-    impl Drop for Recording {
-        fn drop(&mut self) {
-            IN_RUN_PHASES.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-    IN_RUN_PHASES.fetch_add(1, Ordering::Relaxed);
-    Recording
-}
-
 /// In place of `frame_run_render_phases(list)`, whose first call makes the
 /// recording threads: before that call, the added threads' elements of the
 /// arrays marked so become copies of the build's last one (which no thread
@@ -758,7 +739,6 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    let _recording = enter_run_phases();
     if !super::split::active() {
         return original(list, b, c, d);
     }
