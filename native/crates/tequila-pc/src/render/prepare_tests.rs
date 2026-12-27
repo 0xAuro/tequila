@@ -114,6 +114,27 @@ fn ready_requires_the_windows_cache_it_recorded() {
 }
 
 #[test]
+fn what_says_that_nothing_is_missing_goes_first() {
+    let folder = test_folder("gone-from");
+    std::fs::create_dir_all(&folder).unwrap();
+    let write = |name: &str| std::fs::write(folder.join(name), b"x").unwrap();
+    let there = |name: &str| folder.join(name).exists();
+    ["ready-1.bin", "finished-1.bin", compiled::LIST, "places.bin"].into_iter().for_each(write);
+    // It cannot be removed as a file is.
+    std::fs::create_dir(folder.join(compiled::CODE)).unwrap();
+    assert!(gone_from(&folder, true).is_err());
+    assert!(!there("ready-1.bin") && !there(compiled::LIST));
+    std::fs::remove_dir(folder.join(compiled::CODE)).unwrap();
+    let _ = std::fs::remove_file(folder.join("finished-1.bin"));
+    ["ready-1.bin", compiled::LIST, compiled::CODE].into_iter().for_each(write);
+    assert_eq!(gone_from(&folder, false).unwrap(), 1, "only what says that nothing is missing");
+    assert!(there(compiled::LIST) && there(compiled::CODE));
+    assert_eq!(gone_from(&folder, true).unwrap(), 2);
+    assert!(there("places.bin"));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn compiler_and_game_share_the_sampler_probe_with_either_cache() {
     use windows::core::Interface;
     const CHILD: &str = "TEQUILA_TEST_CACHE_FOLDER";
@@ -145,7 +166,7 @@ fn compiler_and_game_share_the_sampler_probe_with_either_cache() {
             }
         } else {
             // Exercise both decisions even on a machine that only uses one of the two caches.
-            let (compiled, _, _) = kept(&gpu.device, &gpu.queue, Some(&folder), mode == "disable");
+            let (compiled, _, _, _) = kept(&gpu.device, &gpu.queue, Some(&folder), mode == "disable");
             assert!(compiled.is_some(), "the sampler probe must pass");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());

@@ -207,16 +207,22 @@ pub(crate) fn begins_again(places: &Places) {
 
 /// Removes what says that nothing is missing, and with `all` what was compiled and the names of what is finished. The lists of what to compile stay.
 pub(super) fn gone_from(folder: &Path, all: bool) -> std::io::Result<usize> {
-    let ours = |name: &str| {
+    // What says that nothing is missing goes first, then the list: if a removal fails half way, neither is left beside less than it tells of.
+    let turn = |name: &str| {
         let numbered = |of: &str| name.starts_with(of) && name.ends_with(".bin");
-        numbered("ready-") || all && (numbered("finished-") || [compiled::CODE, compiled::LIST].contains(&name))
+        match name {
+            _ if numbered("ready-") => Some(0),
+            compiled::LIST if all => Some(1),
+            _ if all && (name == compiled::CODE || numbered("finished-")) => Some(2),
+            _ => None,
+        }
     };
-    let mut n = 0;
-    for file in std::fs::read_dir(folder)?.flatten().filter(|file| file.file_name().to_str().is_some_and(ours)) {
-        std::fs::remove_file(file.path())?;
-        n += 1;
+    let mut files: Vec<_> = std::fs::read_dir(folder)?.flatten().filter_map(|f| Some((turn(f.file_name().to_str()?)?, f.path()))).collect();
+    files.sort();
+    for (_, file) in &files {
+        std::fs::remove_file(file)?;
     }
-    Ok(n)
+    Ok(files.len())
 }
 
 /// How many threads compile before play; nought: all but two.
@@ -780,7 +786,7 @@ fn compiler_caches(
     // kept configures cache control before creating the sampler PSO. Only the
     // independent probe may compile before that point, even on rollback.
     let windows_cache = driver::probe_cache(device);
-    let (compiled, _, drawn) = kept(device, graphics, Some(folder), windows_cache);
+    let (compiled, _, drawn, _) = kept(device, graphics, Some(folder), windows_cache);
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     // Track the file actually used by this device, including on older drivers
     // without independent devices and with either explicit cache policy.

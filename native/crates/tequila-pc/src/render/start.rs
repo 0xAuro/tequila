@@ -77,8 +77,9 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
 
 /// What the driver made of pipelines in earlier runs, and what those drew with. Without a folder, or if somebody else is at its files, the renderer
 /// does without: all is compiled at its first use.
-pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>, windows_cache: bool) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
-    let Some(folder) = folder else { return (None, None, Vec::new()) };
+/// And whether all of it is to be compiled anew.
+pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>, windows_cache: bool) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>, bool) {
+    let Some(folder) = folder else { return (None, None, Vec::new(), false) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
     // The sampler check can already load a cached compute pipeline.
     let off = driver::configure_cache(device, windows_cache);
@@ -86,9 +87,11 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
         let all = Compiled::open(folder, compiled::card(device)?)?;
         Ok::<_, String>((sampler_places::hold(device, queue, folder)?, all))
     };
+    let mut anew = false;
     let compiled = open().and_then(|(held, all)| {
         let Held::Rebuild(why) = held else { return Ok(all) };
         tracing::warn!(why, "PC renderer: the kept pipelines are compiled anew");
+        anew = true;
         drop(all);
         prepare::gone_from(folder, true).map_err(|e| format!("{}: {e}", folder.display()))?;
         match open()? {
@@ -101,10 +104,10 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
         .map_err(say)
         .ok();
     match Drawn::open(folder) {
-        Ok((drawn, before)) => (compiled, Some(drawn), before),
+        Ok((drawn, before)) => (compiled, Some(drawn), before, anew),
         Err(why) => {
             say(why);
-            (compiled, None, Vec::new())
+            (compiled, None, Vec::new(), anew)
         }
     }
 }
@@ -119,9 +122,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let folder = folder(places);
     let began = Instant::now();
     let (came, windows_cache) = prepare::before_play(&device, places);
-    let prepared = came == prepare::Came::Whole;
     let checked = Instant::now();
-    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref(), windows_cache);
+    let (compiled, drawn, before, anew) = kept(&device, graphics, folder.as_deref(), windows_cache);
+    // What was prepared is gone if it had to be thrown away just now.
+    let prepared = came == prepare::Came::Whole && !anew;
     let opened = Instant::now();
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
     let mapped = Instant::now();

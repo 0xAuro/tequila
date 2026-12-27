@@ -61,8 +61,8 @@ const READS: [f32; 27] = [
     0.5, 0.75, 1.0, 0.5, 0.75, 0.75, 0.25, 1.0, 0.5, 0.75, 0.75, 1.0, 0.75, 0.75, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 0.75, 0.25, 0.25, 1.0, 0.5, 0.5, 1.0,
 ];
 const PROBE: &[u8] = include_bytes!("../../shaders/sampler_places.dxil");
-/// This small probe used to be just a number and a driver blob. Even a torn five-byte
-/// file was passed to CreateComputePipelineState. Check it before the driver sees it.
+/// The probe's number and the driver's blob, with a head and a sum: it is checked before the driver sees it. V0.7's was just the number and the
+/// blob: there is nothing to check in it, and the driver may refuse it.
 const FILE: &str = "places.bin";
 const TAG: &[u8; 8] = b"HPCPLAC2";
 const MAX_FILE: u64 = 16 << 20;
@@ -111,11 +111,26 @@ fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(std::io::Error::other("compiled sampler probe too large to keep"));
     }
     let beside = path.with_extension("new");
-    let mut file = std::fs::File::create(&beside)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(beside, path)
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&beside)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        // Windows replaces no file that is read-only.
+        if let Ok(m) = std::fs::metadata(path)
+            && m.permissions().readonly()
+        {
+            let mut open = m.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            open.set_readonly(false);
+            std::fs::set_permissions(path, open)?;
+        }
+        std::fs::rename(&beside, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written
 }
 
 fn words(s: &StaticSampler) -> Words {
@@ -194,8 +209,10 @@ pub(super) fn take(device: &ID3D12Device) -> Result<Vec<ID3D12RootSignature>, St
     ORDER.iter().map(|&w| signature(device, &[w], 0)).collect()
 }
 
-/// The program that reads through every sampler of the list, with what the driver made of it before, if that is known.
-fn probe(device: &ID3D12Device, number: u32, before: &[u8]) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+const WHAT: &str = "a pipeline that reads through samplers";
+
+/// The program that reads through every sampler of the list, with what the driver made of it before, if that is known. Or what the driver says of it.
+fn probe(device: &ID3D12Device, number: u32, before: &[u8]) -> Result<windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)>, String> {
     let signature = signature(device, &ORDER, number)?;
     let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: ManuallyDrop::new(Some(signature.clone())),
@@ -209,7 +226,13 @@ fn probe(device: &ID3D12Device, number: u32, before: &[u8]) -> Result<(ID3D12Roo
     let made = unsafe { device.CreateComputePipelineState(&desc) };
     // SAFETY: the reference taken above, given back once.
     unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
-    made.map(|state| (signature, state)).map_err(err("a pipeline that reads through samplers"))
+    Ok(made.map(|state| (signature, state)))
+}
+
+/// Whether the driver says that what was kept is not for it. Anything else (no memory left, a lost card) says nothing about what is kept.
+fn refused(e: &windows::core::Error) -> bool {
+    use windows::Win32::Foundation::{D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_DRIVER_VERSION_MISMATCH, E_FAIL, E_INVALIDARG};
+    [D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_DRIVER_VERSION_MISMATCH, E_INVALIDARG, E_FAIL].contains(&e.code())
 }
 
 /// Memory for the program: for the processor to write, for it to read, or the card's own.
@@ -322,7 +345,7 @@ pub(super) enum Held {
 /// The probe of v0.7: its number and the driver's blob, without a head and a sum. No other release wrote it so.
 fn bare(bytes: &[u8]) -> Option<(u32, &[u8])> {
     let (number, blob) = bytes.split_first_chunk::<4>()?;
-    (!bytes.starts_with(TAG) && !blob.is_empty()).then(|| (u32::from_le_bytes(*number), blob))
+    (!blob.is_empty() && !bytes.starts_with(TAG) && !TAG.starts_with(bytes)).then(|| (u32::from_le_bytes(*number), blob))
 }
 
 /// Whether what was compiled in the runs before reads through the right samplers in this one: the program in `folder` says so. The first run there
@@ -343,20 +366,24 @@ pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &P
         Some((number, blob)) => Some((number, blob, false)),
         None => bare(&bytes).filter(|_| populated).map(|(number, blob)| (number, blob, true)),
     };
-    let before = before.and_then(|(number, blob, bare)| match probe(device, number, blob) {
-        Ok((signature, state)) => Some((signature, state, bare.then(|| record(&head, number, blob)))),
-        Err(why) => {
-            tracing::warn!(why, "PC renderer: the driver does not take the kept sampler probe");
-            None
-        }
-    });
+    let before = match before {
+        None => None,
+        Some((number, blob, bare)) => match probe(device, number, blob)? {
+            Ok((signature, state)) => Some((signature, state, bare.then(|| record(&head, number, blob)))),
+            Err(e) if refused(&e) => {
+                tracing::warn!("PC renderer: the driver does not take the kept sampler probe: {e}");
+                None
+            }
+            Err(e) => return Err(err(WHAT)(e)),
+        },
+    };
     let anew = before.is_none();
     let (signature, state, new) = match before {
         Some(before) => before,
         None => {
             // Another number than any before: the driver has no answer ready for it.
             let number = std::time::UNIX_EPOCH.elapsed().map_or(1, |t| (t.as_nanos() / 100) as u32);
-            let (signature, state) = probe(device, number, &[])?;
+            let (signature, state) = probe(device, number, &[])?.map_err(err(WHAT))?;
             let blob = super::pipelines::blob(&state).filter(|b| !b.is_empty()).ok_or("no compiled sampler probe")?;
             (signature, state, Some(record(&head, number, &blob)))
         }
@@ -369,7 +396,12 @@ pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &P
             return Ok(Held::Rebuild(format!("missing or damaged sampler probe for the pipelines in {}", folder.display())));
         }
         if let Some(new) = new {
-            save(&path, &new).map_err(io)?;
+            match save(&path, &new) {
+                Ok(()) => {}
+                // V0.7's holds as it is. It is written with a head and a sum in another run.
+                Err(e) if !anew => tracing::warn!("PC renderer: {}: {e}; the sampler probe stays as it was", path.display()),
+                Err(e) => return Err(io(e)),
+            }
         }
         return Ok(Held::Good);
     }
@@ -454,7 +486,9 @@ mod tests {
         let began = std::time::Instant::now();
         let held = hold(&gpu.device, &gpu.queue, Path::new(folder));
         println!("HELD {held:?} after {:.1} ms", began.elapsed().as_secs_f64() * 1000.0);
-        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        // Some of these runs are there for a blob that is damaged: the debug layer says so.
+        let complaints: Vec<_> = gpu.complaints().into_iter().filter(|c| !c.contains("could not be understood")).collect();
+        assert_eq!(complaints, Vec::<String>::new());
     }
 
     #[test]
@@ -487,6 +521,13 @@ mod tests {
         std::fs::write(&file, legacy).unwrap();
         assert!(run("none").starts_with("Ok(Good"), "v0.7's");
         assert_eq!(std::fs::read(&file).unwrap(), saved);
+        // A copied one can be read-only: Windows replaces no such file.
+        std::fs::write(&file, legacy).unwrap();
+        let mut locked = std::fs::metadata(&file).unwrap().permissions();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&file, locked).unwrap();
+        assert!(run("none").starts_with("Ok(Good"), "v0.7's, read-only");
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
         // It is still what tells of others' samplers. (Other makers' cards have no such table, and it holds there, too.)
         std::fs::write(&file, legacy).unwrap();
         let mixed = run("first");
@@ -495,7 +536,7 @@ mod tests {
             assert_eq!(std::fs::read(&file).unwrap(), legacy, "for a run without them");
         }
         // Where nothing can tell what the pipelines read through, they are made anew, and the game starts.
-        for (what, bytes) in [("cut to one byte", &legacy[..5]), ("cut in half", &legacy[..legacy.len() / 2]), ("torn", &saved[..saved.len() - 1]), ("empty", &[][..])] {
+        for (what, bytes) in [("cut in the tag", &saved[..6]), ("cut to one byte", &legacy[..5]), ("cut in half", &legacy[..legacy.len() / 2]), ("torn", &saved[..saved.len() - 1]), ("empty", &[][..])] {
             std::fs::write(&file, bytes).unwrap();
             let held = run("none");
             assert!(held.starts_with("Ok(Rebuild"), "{what}: {held}");
