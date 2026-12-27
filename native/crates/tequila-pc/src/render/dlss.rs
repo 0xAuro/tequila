@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
-use super::dlss_inputs::{self, Masks, Numbers, says};
+use super::dlss_inputs::{self, Masks, Numbers, done_with, room, says};
 use super::{fsr, xess};
 use super::overlap;
 use super::passes::{Batch, Is, turn_batch, turn_pair};
@@ -303,6 +303,9 @@ struct Asked {
     rebuilt: Option<Rebuilt>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
+    /// Memory for what a picture uses, and what of the engine's own it reads beside the next frame. Empty between pictures.
+    used: Vec<Arc<super::textures::Tex>>,
+    reads: Vec<u32>,
 }
 
 /// Where a picture of Ray Reconstruction's is, and how many the window had been given by then.
@@ -1077,18 +1080,23 @@ extern "system" fn dispatch(context: *mut usize, desc: *const u8) -> u32 {
     }
     // SAFETY: as above.
     let (name, token) = unsafe { (context.read(), field::<usize>(desc, 0x10)) };
-    let mut done = Err("no list of the engine's was found for it".to_owned());
+    let mut done = None;
     super::hooks::recording(token, |r| {
         // SAFETY: this thread records into the context; the description is there for the call.
-        done = unsafe { evaluate(r, name, desc) };
+        done = Some(unsafe { evaluate(r, name, desc) });
     });
-    match done {
+    match done.unwrap_or_else(|| Err("no list of the engine's was found for it".to_owned())) {
         Ok(()) => DONE,
         Err(why) => {
             once(&why);
             FAILED
         }
     }
+}
+
+/// The recorder has not called back.
+fn no_list<T>() -> Result<T, String> {
+    Err("no list to be had".to_owned())
 }
 
 /// # Safety
@@ -1190,9 +1198,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     if refused && found.is_none() && !plainly {
         return Err("it was refused for this size and model".into());
     }
-    let used: Vec<_> = [&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(found.iter().flat_map(|f| f.textures())).cloned().collect();
+    let lists = |used: &mut Vec<_>| {
+        used.clear();
+        used.extend([&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(found.iter().flat_map(|f| f.textures())).cloned());
+    };
+    let mut used = room(&mut asked.used);
+    lists(&mut used);
     let planes = [number(0x19C), number(0x1A0)];
-    let mut done = Err("no list to be had".to_owned());
+    let mut done = None;
     let mut neural = None;
     let mut inputs = None;
     let said = super::generate::Said {
@@ -1214,12 +1227,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     if let Some(((found, f), ngx)) = beside {
         let known = overlap::known();
         let twins = known.all();
-        let mut used = used.clone();
         used.extend(twins.iter().map(|t| t.0.clone()));
         used.sort_by_key(|t| t.id);
         used.dedup_by_key(|t| t.id);
         // First what goes by textures the next frame draws anew, on the engine's queue.
-        let mut made = Err("no list to be had".to_owned());
+        let mut made = None;
         let mut depth_copy = None;
         // SAFETY: the caller's.
         unsafe {
@@ -1227,7 +1239,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 let _one = held(&ONE);
                 let batch = Batch::new(list);
                 let clean = dlss_inputs::clean(&renderer.device, &batch, [(&color, render), (&vectors, area)]);
-                made = rays_guides(&renderer, &batch, found, (&color, &masks, planes, asked.flags & DEPTH_INVERTED != 0), render, jitter).map(|guides| (clean, guides));
+                made = Some(rays_guides(&renderer, &batch, found, (&color, &masks, planes, asked.flags & DEPTH_INVERTED != 0), render, jitter).map(|guides| (clean, guides)));
                 inputs = super::generate::copied(list, &depth, &vectors, said);
                 neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
                 // (Pictures between the frames are made of a copy of the depth too: one does for both.)
@@ -1242,9 +1254,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         if let Some(inputs) = neural.take() {
             super::neural::recorded(r.last(), inputs);
         }
-        let made = made.and_then(|(clean, guides)| {
+        let mut reads = room(&mut asked.reads);
+        let made = made.unwrap_or_else(no_list).and_then(|(clean, guides)| {
             // (Of the engine's own textures it reads copies too, once it was seen that the next frame waited for one.)
-            let mut reads = Vec::new();
             let mut seen = |tex: &Arc<super::textures::Tex>, ours: Option<&ID3D12Resource>| {
                 let copy = ours.or_else(|| known.twin(tex.id, overlap::RAYS).filter(|t| !t.late).map(|t| &t.twin)).cloned();
                 copy.unwrap_or_else(|| {
@@ -1254,7 +1266,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             };
             let (color, depth, vectors) = (seen(&color, clean[0].as_ref()), seen(&depth, depth_copy.as_ref()), seen(&vectors, clean[1].as_ref()));
             let exposure = exposure.as_ref().map(|t| seen(t, None));
-            let mut done = Err("no list to be had".to_owned());
+            let mut done = None;
             let record = |list: &ID3D12GraphicsCommandList7| {
                 let _one = held(&ONE);
                 let between = sharpen::between(&renderer.device, &out, output);
@@ -1270,23 +1282,28 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     numbers: &numbers,
                     reset: false,
                 };
-                done = tell_guides(f, found, &guides, || tell(ngx, list, f, &told));
-                sharpen::finish(&renderer.device, list, between.as_ref(), &out, output, hdr, done.is_ok());
+                let told = tell_guides(f, found, &guides, || tell(ngx, list, f, &told));
+                sharpen::finish(&renderer.device, list, between.as_ref(), &out, output, hdr, told.is_ok());
+                done = Some(told);
             };
             // SAFETY: the caller's.
             unsafe { r.alone(&reads, &[out.id], twins.into_iter().map(|t| t.1).collect(), record) };
-            done
+            done.unwrap_or_else(no_list)
         });
+        done_with(&mut asked.reads, reads);
         match made {
             Ok(()) => {
                 rr::made();
                 raw::made(true);
                 raw_shadows::took(true, renderer.space.frames());
                 asked.reconstructed();
+                done_with(&mut asked.used, used);
                 return Ok(());
             }
             Err(why) => once(&format!("beside the next frame: {why}")),
         }
+        // (Now without the copies.)
+        lists(&mut used);
     }
     let record = |list: &ID3D12GraphicsCommandList7| {
         let batch = Batch::new(list);
@@ -1309,7 +1326,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
             let (a, c) = (clean[0].as_ref().or(a), clean[1].as_ref().or(c));
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
-            done = unsafe {
+            let made = unsafe {
                 match context {
                     Other::Fsr(context) => context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()),
                     Other::Xess(context) => {
@@ -1336,14 +1353,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
                 turn_batch(list, &changes[..count]);
             }
-            if done.is_ok() {
+            if made.is_ok() {
                 inputs = super::generate::copied(list, &depth, &vectors, said);
             }
+            done = Some(made);
             neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
             return;
         }
         let Some(ngx) = NGX.get() else {
-            done = Err("neither FSR nor DLSS is there".into());
+            done = Some(Err("neither FSR nor DLSS is there".into()));
             return;
         };
         // A plain pass calls no NGX entry points. In particular it must not
@@ -1368,7 +1386,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             };
             tell(ngx, list, f, &told)
         };
-        done = (|| {
+        let made: Result<(), String> = (|| {
             if let Some(found) = &found {
                 let made = (|| {
                     let guides = rays_guides(&renderer, &batch, found, (&color, &masks, planes, asked.flags & DEPTH_INVERTED != 0), render, jitter)?;
@@ -1434,21 +1452,23 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             asked.last = done.is_ok().then_some(false);
             done
         })();
-        sharpen::finish(&renderer.device, list, between.as_ref(), &out, output, hdr, done.is_ok());
-        if done.is_ok() {
+        sharpen::finish(&renderer.device, list, between.as_ref(), &out, output, hdr, made.is_ok());
+        if made.is_ok() {
             inputs = super::generate::copied(list, &depth, &vectors, said);
         }
+        done = Some(made);
         neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
     };
     // SAFETY: the caller's.
     unsafe { r.aside(&used, record) };
+    done_with(&mut asked.used, used);
     if let Some(inputs) = inputs {
         super::generate::recorded(r.last(), inputs);
     }
     if let Some(inputs) = neural {
         super::neural::recorded(r.last(), inputs);
     }
-    done
+    done.unwrap_or_else(no_list)
 }
 
 #[cfg(test)]

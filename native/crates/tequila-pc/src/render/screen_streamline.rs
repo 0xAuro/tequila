@@ -16,7 +16,7 @@
 //! The rules are those of Tequila's `crates/larp-gpu/src/dlssfg.rs` and `slfg.rs` (GPL-3.0-or-later).
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-use super::super::dlss_inputs::says;
+use super::super::dlss_inputs::{says, screen_opt2};
 use super::super::generate::{Generator, Inputs, MOST, View};
 use super::super::streamline::{Constants, Extent, Recovery, Tag, Tags};
 use super::generated::copy_all;
@@ -229,6 +229,16 @@ pub(super) struct Panels {
 }
 
 impl Panels {
+    /// Those that are shown now, for a present, in the memory `before` has.
+    fn lent(&self, mut before: Vec<Arc<Pane>>) -> Vec<Arc<Pane>> {
+        if !screen_opt2() {
+            return self.shown.clone();
+        }
+        before.clear();
+        before.extend_from_slice(&self.shown);
+        before
+    }
+
     pub(super) fn ready(
         &mut self,
         sheets: &mut Vec<Sheet>,
@@ -254,7 +264,8 @@ impl Panels {
                 }
             }
             if missing.is_empty() {
-                self.shown = panes;
+                let before = std::mem::replace(&mut self.shown, panes);
+                return Ok(self.lent(before));
             } else {
                 self.pending = Some((panes, Sheets::request(growth, missing)?));
             }
@@ -347,6 +358,7 @@ pub(super) struct Record<'a> {
     /// The interface is not in the picture.
     pub(super) apart: bool,
     pub(super) keeps: &'a mut warp::Keeps,
+    pub(super) holds: &'a mut Holds,
 }
 
 fn part([left, top]: [u32; 2], [width, height]: [u32; 2]) -> Extent {
@@ -467,7 +479,7 @@ impl Through {
     /// As [`Pass::draw`].
     pub(super) unsafe fn records(&mut self, turn: &mut Turn, with: Record) -> Option<ID3D12Resource> {
         let (inputs, view) = turn.frame.as_ref()?;
-        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps } = with;
+        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps, holds } = with;
         let reset = inputs.said.reset || turn.earlier.is_none();
         // The picture is turned before others are made of it, and Streamline is told how. (With black beside it nobody has said what part of the window such
         // a field is of.)
@@ -487,7 +499,7 @@ impl Through {
         });
         let picture = Part { texture: own.as_ref().unwrap_or(picture.texture), ..picture };
         if turn.previous.is_none() {
-            keeps.push(Box::new((inputs.copies.clone(), own.clone())));
+            holds.inputs(keeps, &inputs.copies, own.as_ref());
             return own;
         }
         // After tagging, Pass::draw only samples the direct picture as an SRV in COMMON.
@@ -519,7 +531,7 @@ impl Through {
                     window: Some(within),
                 };
                 let told = streamline::tag(turn.number, list, &tags);
-                keeps.push(Box::new(bare));
+                hold(&mut holds.bare, keeps, bare);
                 if direct && told {
                     static FIRST: std::sync::Once = std::sync::Once::new();
                     FIRST.call_once(|| tracing::info!("frame generation: Streamline accepted a direct HUD-less picture"));
@@ -528,7 +540,7 @@ impl Through {
             })
         });
         // Frame Warp can already have recorded reads when HUD-less setup or constants fail.
-        keeps.push(Box::new((inputs.copies.clone(), own.clone())));
+        holds.inputs(keeps, &inputs.copies, own.as_ref());
         turn.tagged = told.is_ok();
         if let Err(what) = told {
             tracing::debug!("frame generation: Streamline does not take {what} of frame {}", turn.number);

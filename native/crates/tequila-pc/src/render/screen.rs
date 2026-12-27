@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{BOOL, Interface};
 
 use super::canvas::{self, Canvas};
+use super::dlss_inputs::screen_opt2;
 use super::laid::Wanted;
 use super::overlap;
 use super::slow::{self, On};
@@ -528,7 +529,7 @@ impl State {
             // (Before the interface and the panels come over it.)
             let worked = match self.generated.worked.take() {
                 Some(worked) => {
-                    flight.keeps.push(Box::new(worked.0.clone()));
+                    hold(&mut flight.holds.worked, &mut flight.keeps, worked.0.clone());
                     Some(worked)
                 }
                 None => super::neural::over(&self.device, &list, &picture.resource, bright.then(hdr::first_white), None, &mut flight.keeps),
@@ -538,8 +539,8 @@ impl State {
             let turned = match (&mut chain.streamline, &mut told) {
                 (Some(through), Some(told)) if told.tells() => {
                     let picture = Part { texture, format: format_of_it, bright };
-                    let (device, pass, warp, keeps) = (&self.device, &mut self.pass, &mut self.warp, &mut flight.keeps);
-                    through.records(told, Record { device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps })
+                    let (device, pass, warp, keeps, holds) = (&self.device, &mut self.pass, &mut self.warp, &mut flight.keeps, &mut flight.holds);
+                    through.records(told, Record { device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps, holds })
                 }
                 _ if self.generated.on() || chain.intel.is_some() => None,
                 _ => self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, apart, &mut flight.keeps),
@@ -555,7 +556,10 @@ impl State {
                 let of = kept.as_ref().filter(|k| k.moves && drawn.is_ok() && canvas.at == [0; 2]).and_then(xefg::Frame::of);
                 let many = generate::wanted_by(request).unwrap_or(0);
                 proxy.frame(&list, &bare.0, size, many, of.filter(|_| many > 0));
-                flight.keeps.push(Box::new((bare.0.clone(), kept.map(|k| k.copies))));
+                hold(&mut flight.holds.bare, &mut flight.keeps, bare.0.clone());
+                if let Some(kept) = kept {
+                    hold(&mut flight.holds.copies, &mut flight.keeps, kept.copies);
+                }
             }
             barrier(&list, buffer, Use::Shown, Use::Target);
             let laid = Laid {
@@ -584,6 +588,8 @@ impl State {
             barrier(&list, buffer, now, Use::Shown);
             read
         };
+        let ids = [picture.id, over.as_ref().map_or(0, |(t, ..)| t.id)];
+        let reads = &ids[..1 + usize::from(over.is_some())];
         flight.pictures.push(picture);
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
@@ -594,10 +600,9 @@ impl State {
                 self.air.fly(n, &self.queue, By::Engine)?;
             }
             (Some(presents), Some(lists)) => {
-                let reads: Vec<u32> = flight.pictures.iter().map(|t| t.id).collect();
                 self.air.after(presents, By::Beside)?;
                 self.air.fly(n, presents, By::Window)?;
-                lists.is_over(&reads);
+                lists.is_over(reads);
             }
             (Some(presents), None) => {
                 // The engine's picture is finished before this reads it, and what the engine draws next comes behind this. (Neural rendering goes from
@@ -927,6 +932,33 @@ struct Flight {
     by: By,
     pictures: Vec<Arc<Tex>>,
     keeps: Vec<Box<dyn std::any::Any + Send>>,
+    holds: Holds,
+}
+
+/// What nearly every frame keeps has a place here, and needs no box of its own among [`Flight::keeps`].
+#[derive(Default)]
+struct Holds {
+    /// What neural rendering made of the picture.
+    worked: Option<ID3D12Resource>,
+    /// What the window shows, without what lies over the picture.
+    bare: Option<ID3D12Resource>,
+    /// The picture that Frame Warp turned.
+    own: Option<ID3D12Resource>,
+    copies: Option<Arc<generate::Copies>>,
+}
+
+impl Holds {
+    fn inputs(&mut self, keeps: &mut warp::Keeps, copies: &Arc<generate::Copies>, own: Option<&ID3D12Resource>) {
+        hold(&mut self.copies, keeps, copies.clone());
+        if let Some(own) = own {
+            hold(&mut self.own, keeps, own.clone());
+        }
+    }
+}
+
+/// `what` stays until the list has run. (Whatever has the place already does so as well.)
+fn hold<T: Send + 'static>(place: &mut Option<T>, keeps: &mut warp::Keeps, what: T) {
+    if place.is_none() && screen_opt2() { *place = Some(what) } else { keeps.push(Box::new(what)) }
 }
 
 impl Flight {
@@ -938,7 +970,7 @@ impl Flight {
             list.Close().map_err(err("the present's list"))?;
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
-        Ok(Flight { allocator, list, until: 0, by: By::Engine, pictures: Vec::new(), keeps: Vec::new() })
+        Ok(Flight { allocator, list, until: 0, by: By::Engine, pictures: Vec::new(), keeps: Vec::new(), holds: Holds::default() })
     }
 }
 
@@ -1041,6 +1073,7 @@ impl Air {
         let f = if beside { &mut self.beside[i] } else { &mut self.all[i] };
         f.pictures.clear();
         f.keeps.clear();
+        f.holds = Holds::default();
         // SAFETY: the card is through with both.
         unsafe {
             f.allocator.Reset().map_err(err("the present's list again"))?;
@@ -1242,7 +1275,8 @@ impl Chain {
     /// What a present needs of all this. (Intel's library shows its own pictures the way it is asked for ours: past the refresh each would be torn, so
     /// they wait for it, the newest first, as in Tequila; `LARP_XESS_ALLOW_TEARING=1`: they do not.)
     fn out(&self) -> Out {
-        let tears = self.tears && (self.intel.is_none() || on("LARP_XESS_ALLOW_TEARING"));
+        static INTELS: OnceLock<bool> = OnceLock::new();
+        let tears = self.tears && (self.intel.is_none() || *INTELS.get_or_init(|| on("LARP_XESS_ALLOW_TEARING")));
         Out { swap: self.swap.clone(), window: self.window, size: self.size, tears, loose: false }
     }
 }
@@ -1914,4 +1948,4 @@ fn borderless_frame_generation_keeps_picture_dimensions() {
 
 #[cfg(test)]
 #[path = "screen_tests.rs"]
-mod tests;
+pub(super) mod tests;

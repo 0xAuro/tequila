@@ -30,6 +30,25 @@ pub(super) fn vram_trim() -> bool {
     *ON.get_or_init(|| says("LARP_PC_VRAM_TRIM_OPT"))
 }
 
+/// `LARP_PC_SCREEN_OPT2=0`: each present and each picture of the upscaler's takes memory anew for its lists of what it uses, as before.
+pub(super) fn screen_opt2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_SCREEN_OPT2"))
+}
+
+/// What a frame lists, in the memory the frame before had for it.
+pub(super) fn room<T>(kept: &mut Vec<T>) -> Vec<T> {
+    if screen_opt2() { std::mem::take(kept) } else { Vec::new() }
+}
+
+/// The memory goes back. What was listed goes now: nothing lives a frame longer for it.
+pub(super) fn done_with<T>(kept: &mut Vec<T>, mut list: Vec<T>) {
+    list.clear();
+    if screen_opt2() {
+        *kept = list;
+    }
+}
+
 // ---- Numbers -------------------------------------------------------------------------------------------------------------------------------
 
 /// The numbers beside a picture. One bad one would stay in the history for good.
@@ -358,6 +377,22 @@ fn cleanup_expires_retired_copies_and_individually_idle_inputs() {
 }
 
 #[test]
+fn a_list_of_a_frame_has_the_memory_of_the_last_and_keeps_nothing_alive() {
+    let (tex, mut kept) = (Arc::new(()), Vec::new());
+    let mut list = room(&mut kept);
+    list.extend(std::iter::repeat_n(&tex, 12).cloned());
+    done_with(&mut kept, list);
+    assert_eq!(Arc::strong_count(&tex), 1);
+    assert_eq!(kept.capacity() >= 12, screen_opt2());
+    let (heap, list) = super::screen::tests::allocations(|| {
+        let mut list = room(&mut kept);
+        list.extend(std::iter::repeat_n(&tex, 12).cloned());
+        list
+    });
+    assert_eq!((heap == 0, list.len()), (screen_opt2(), 12));
+}
+
+#[test]
 fn sanitize_copies_return_home_on_a_compute_list() {
     use super::testgpu::{Gpu, committed};
     use super::textures::Textures;
@@ -393,7 +428,10 @@ fn sanitize_copies_return_home_on_a_compute_list() {
         let batch = Batch::new(&list);
         let mut keep = Vec::new();
         for (of, expected, _) in cases {
-            let copies = sanitize(&gpu.device, &batch, of, true);
+            sanitize(&gpu.device, &batch, of, true);
+            // Everything is made now: the same again takes no memory, creates nothing.
+            let (heap, copies) = super::screen::tests::allocations(|| sanitize(&gpu.device, &batch, of, true));
+            assert_eq!(heap, 0);
             assert_eq!(copies.each_ref().map(Option::is_some), expected);
             keep.extend(copies.into_iter().flatten());
         }
