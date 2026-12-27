@@ -356,7 +356,7 @@ impl Made {
 
     /// For one thread alone: whether it is to make it now. (It stands in two queues when it was asked for ahead of its time first.)
     fn begin(&self) -> bool {
-        self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok()
+        self.asked.try_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok()
     }
 
     /// A draw will use the state, if there is one: from here on it stays for [`STAYS`] turns. (A draw writes here first and looks for the state

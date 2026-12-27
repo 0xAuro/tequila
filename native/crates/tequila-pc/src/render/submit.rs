@@ -166,7 +166,7 @@ impl Word {
     fn advance_soon(&self, value: u64) -> bool {
         // (Only the thread that follows the queues says so, and who sets a fence nobody waits for that way.)
         // (In one step: should two follow them, the value never falls.)
-        self.soon.fetch_update(Release, Relaxed, |now| (!Self::there(now, value)).then_some(value)).is_ok()
+        self.soon.try_update(Release, Relaxed, |now| (!Self::there(now, value)).then_some(value)).is_ok()
     }
 
     /// Whether `now` is at least `value`, as the engine compares it: 56 bits, which may begin anew.

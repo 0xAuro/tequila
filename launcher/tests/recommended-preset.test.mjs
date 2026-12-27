@@ -31,7 +31,7 @@ test('parseResolution handles valid and edge cases', () => {
 })
 
 test('isUpscalerActive normalizes case, whitespace, and native mode', () => {
-  for (const active of ['dlss', 'DLSS', ' dlss ', 'fsr', ' FSR ', 'xess', 'XeSS', 'auto', 'AUTO', 'default', 'Default']) {
+  for (const active of ['dlss', 'DLSS', ' dlss ', 'fsr', ' FSR ', 'xess', 'XeSS', 'dittosr', 'DittoSR', 'auto', 'AUTO', 'default', 'Default']) {
     assert.equal(isUpscalerActive(active), true, `expected active for ${active}`)
     assert.equal(isUpscalerActive(active, 'quality'), true, `expected active for ${active} quality`)
     assert.equal(isUpscalerActive(active, 'native'), false, `expected inactive for ${active} native`)
@@ -67,6 +67,7 @@ test('recommendedPresetFor handles 7..11 GB by pixels, upscaler, and native AA',
     assert.equal(recommendedPresetFor(gb * GiB, '2560x1440', 'dlss', 'quality'), null)
     assert.equal(recommendedPresetFor(gb * GiB, '2560x1440', ' FSR '), null)
     assert.equal(recommendedPresetFor(gb * GiB, '3840x2160', 'XeSS', 'balanced'), null)
+    assert.equal(recommendedPresetFor(gb * GiB, '2560x1440', 'dittosr', 'quality'), null)
     assert.equal(recommendedPresetFor(gb * GiB, '2560x1440', 'auto'), null)
     assert.equal(recommendedPresetFor(gb * GiB, '2560x1440', 'default'), null)
     assert.equal(recommendedPresetFor(gb * GiB, '2560x1080', 'dlss', 'quality'), null)

@@ -77,7 +77,7 @@ fn parse_resolution(resolution: &str) -> Option<(u32, u32)> {
 fn is_upscaler_name(upscaler: &str) -> bool {
     matches!(
         upscaler.trim().to_ascii_lowercase().as_str(),
-        "dlss" | "fsr" | "xess" | "auto" | "default"
+        "dlss" | "fsr" | "xess" | "dittosr" | "auto" | "default"
     )
 }
 
@@ -1848,7 +1848,9 @@ mod tests {
 
     #[test]
     fn is_upscaler_active_normalizes_case_and_whitespace() {
-        for active in ["dlss", "DLSS", " dlss ", "fsr", " FSR ", "xess", "XeSS", "auto", "AUTO", "default", "Default"] {
+        for active in [
+            "dlss", "DLSS", " dlss ", "fsr", " FSR ", "xess", "XeSS", "dittosr", "DittoSR", "auto", "AUTO", "default", "Default",
+        ] {
             assert!(is_upscaler_active(active, ""), "expected active for {active:?}");
             assert!(is_upscaler_active(active, "quality"), "expected active for {active:?} quality");
             assert!(!is_upscaler_active(active, "native"), "expected inactive for {active:?} native");
