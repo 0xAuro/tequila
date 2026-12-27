@@ -16,6 +16,24 @@ use super::super::testgpu::Gpu;
 use super::super::textures::{DEPTH, TARGET, UNORDERED};
 use super::*;
 
+thread_local! {
+    static STATE_CALLS: std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn emitted(method: &'static str) {
+    STATE_CALLS.with_borrow_mut(|calls| {
+        if let Some(calls) = calls {
+            calls.push(method);
+        }
+    });
+}
+
+fn setters(record: impl FnOnce()) -> Vec<&'static str> {
+    STATE_CALLS.set(Some(Vec::new()));
+    record();
+    STATE_CALLS.take().unwrap()
+}
+
 const CONTEXT: usize = 0x4_8000;
 /// Where the tests' buffers lie in the title's space.
 const HIGH: u64 = 0x5_0000_0000;
@@ -174,6 +192,9 @@ struct Desk {
     /// The engine's persistent records.
     records: usize,
     rec: Recorder,
+    // The listing, proof switches and device info queue are process-wide. A
+    // second fixture must not record into (or drain) another test's capture.
+    _exclusive: std::sync::MutexGuard<'static, ()>,
 }
 
 /// An API object of the engine's: the programs and the parts of its description.
@@ -203,6 +224,15 @@ fn words(w: &[u32]) -> Vec<u8> {
 
 impl Desk {
     fn new(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
+        Self::with_textures(name, programs, objects, Textures::new)
+    }
+
+    fn with_textures(
+        name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object],
+        make: impl FnOnce(&ID3D12Device) -> Result<Textures, String>,
+    ) -> Option<Desk> {
+        static ONE_DESK: Mutex<()> = Mutex::new(());
+        let exclusive = ONE_DESK.lock().unwrap_or_else(|e| e.into_inner());
         let gpu = Arc::new(Gpu::get()?);
         let mut m = Memory(Vec::new());
         // (As large as the engine's: what lies in it is told from what is made for a draw by its address.)
@@ -236,7 +266,7 @@ impl Desk {
         for address in [HIGH, RESULTS] {
             space.hold(address, 1 << 16).expect("memory");
         }
-        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let textures = Arc::new(make(&gpu.device).expect("textures"));
         let tables = Arc::new(space.near(WORDS + 16 * PIECE).expect("the tables' buffer"));
         let files = Files::new(&gpu.device).expect("the books");
         let views = Views::new(&gpu.device, space.clone(), textures.clone(), tables, files).expect("views");
@@ -257,7 +287,7 @@ impl Desk {
         put(ctx + at::STATUS, m.take(4));
         put(ctx + at::QUAD_MASK, u64::MAX);
         let rec = Recorder::new(r.clone(), ctx, false, Arc::default()).expect("the recorder");
-        Some(Desk { gpu, r, ran, m, ctx, arena, records, rec })
+        Some(Desk { gpu, r, ran, m, ctx, arena, records, rec, _exclusive: exclusive })
     }
 
     fn set<T>(&self, at: usize, value: T) {
@@ -329,10 +359,14 @@ impl Desk {
     }
 
     fn quiet(&self) {
-        let mut said = self.gpu.complaints();
-        // (A remark on speed: the engine says what it clears a texture to when it does.)
-        said.retain(|s| !s.contains("did not pass any clear value"));
-        assert!(said.is_empty(), "{}", said.join(" | "));
+        use std::io::Write;
+        let said = self.gpu.complaints();
+        // Older fixtures create targets without an optimized clear value. Keep
+        // their existing exception visible even when libtest captures output.
+        for message in &said {
+            writeln!(std::io::stderr(), "D3D12: {message}").unwrap();
+        }
+        assert!(said.iter().all(|s| s.contains("did not pass any clear value")), "{}", said.join(" | "));
         assert!(self.r.whys.lock().unwrap().is_empty(), "{}", self.r.line());
     }
 }
@@ -742,6 +776,231 @@ fn drawing(topology: u32, pixel: u64, writes: bool) -> Object {
             (21, words(&[1, u32::from(writes), if writes { 8 } else { 7 }, 0, 0xffff, 1, 1, 1, 8, 1, 1, 1, 8, 1, 0])),
         ],
     }
+}
+
+/// Two graphics PSOs share a signature. A third adds a descriptor after
+/// the existing parameters, so unchanged words and handles must be rebound.
+fn state_fixture() -> Option<(Desk, [usize; 3], [usize; 2])> {
+    let vs = compiled("vs_6_0", PLACES)?;
+    let ps = compiled("ps_6_0", "
+        Buffer<float4> src : register(t0, space2);
+        float4 main(float4 at : SV_Position, float4 colour : TEXCOORD0) : SV_Target { return colour + src[0]; }")?;
+    let cs = compiled("cs_6_0", "
+        cbuffer W : register(b0) { uint step; };
+        Buffer<float4> src : register(t0, space2);
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1,1,1)] void main() { o.InterlockedAdd(0, step + uint(src[0].x)); }")?;
+    let words = vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0]];
+    let mut programs = vec![(0x51, 1, 0, Data { words: words.clone(), ..Data::of(VERTEX) }.written(), vs)];
+    for i in 0..2 {
+        let srvs: Vec<_> = (0..=i).map(|n| [n, u32::from(TABLE_A), n, 10]).collect();
+        let pixel = Data { srvs: srvs.clone(), ..Data::of(PIXEL) };
+        let compute = Data { words: words.clone(), srvs, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) };
+        programs.push((0x52 + u64::from(i), 2, 0, pixel.written(), ps.clone()));
+        programs.push((0x54 + u64::from(i), 3, 0, compute.written(), cs.clone()));
+    }
+    let objects = [
+        drawing(3, 0x52, true), drawing(3, 0x52, false), drawing(3, 0x53, true),
+        Object { programs: vec![(5, 0x54)], parts: vec![] }, Object { programs: vec![(5, 0x55)], parts: vec![] },
+    ];
+    // SAFETY: no engine TLS here. Both clears use the production zero fallback.
+    let mut d = Desk::with_textures("state", &programs, &objects, |device| unsafe { Textures::with_trackers(device, 0) })?;
+    let table = d.layout(2, &[(2, 0), (4, 1)], &[], &[]);
+    let layout = d.m.take(0x90);
+    put(layout + 0x30, table);
+    put(layout + 0x50, [TABLE_A, 0xff, 0xff, 0xff]);
+    put(layout + 0x56, [CONSTANTS, 1]);
+    d.set(at::LAYOUT, layout);
+    let graphics = [1usize, 2, 3].map(|object| {
+        let p = d.m.take(0x40);
+        put(p + 0x1d, 0x80u8);
+        put(p + 0x38, object);
+        p
+    });
+    let compute = [4usize, 5].map(|object| {
+        let p = d.m.take(0x130);
+        put(p + 0xe8, table);
+        put(p + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+        put(p + 0x10e, [CONSTANTS, 1]);
+        put(p + 0x112, [ROOT_UAV, 1]);
+        put(p + 0x120, object);
+        p
+    });
+    persistent(&d);
+    d.bind(0, 2, d.record(9));
+    d.bind(0, 4, d.record(10));
+    d.write(HIGH + 0x300, &[1f32.to_bits(), 0, 0, 0]);
+    d.write(HIGH + 0x400, &[2f32.to_bits(), 0, 0, 0]);
+    d.write(RESULTS, &[0]);
+    d.set(Pipe::Compute.values().1, 3u32);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    d.set(at::PROGRAM, compute[0]);
+    d.set(at::PIPELINE, graphics[0]);
+    let (colour, target, _) = d.texture(28, TARGET, 1, false, 0);
+    let (depth, z, _) = d.texture(40, DEPTH, 1, false, 0);
+    let onto = d.onto(colour, target, false, None);
+    let deep = d.onto(depth, z, true, None);
+    d.set(at::TARGETS, onto);
+    d.set(at::TARGET_COUNT, 1u32);
+    d.set(at::DEPTH, deep);
+    let tracker = d.m.take(0x200);
+    put(d.r.engine.trackers, d.m.of([tracker]));
+    d.set(at::VIEWPORT, [0f32, 0.0, 8.0, 8.0, 0.0, 1.0]);
+    d.set(at::SCISSOR, [0i32, 0, 8, 8]);
+    d.set(at::TOPOLOGY, 4u8);
+    let positions = d.bytes_object(HIGH, 3, 8);
+    let colours = d.bytes_object(HIGH + 0x100, 4, 16);
+    let indices = d.bytes_object(HIGH + 0x200, 3, 2);
+    d.write(HIGH + 16, &[-1f32, 1.0, -1.0, -1.0, 1.0, 1.0].map(f32::to_bits));
+    d.write(HIGH + 0x110, &[0; 16]);
+    d.write(HIGH + 0x210, &[1 << 16, 2]);
+    d.set(at::VERTEX, [positions, colours]);
+    d.set(at::VERTEX_COUNT, 2u32);
+    d.set(at::VERTEX_PLACE, [8u64, 16]);
+    d.set(at::INDEX, indices);
+    Some((d, graphics, compute))
+}
+
+const DRAW_STATE: &[&str] = &[
+    "OMSetRenderTargets", "RSSetViewports", "RSSetScissorRects", "OMSetBlendFactor", "OMSetStencilRef", "OMSetDepthBounds",
+    "IASetVertexBuffers", "IASetPrimitiveTopology", "IASetIndexBuffer", "SetPipelineState", "SetGraphicsRootSignature",
+    "SetGraphicsRoot32BitConstants", "SetGraphicsRootDescriptorTable",
+];
+const DISPATCH_STATE: &[&str] = &[
+    "SetPipelineState", "SetComputeRootSignature", "SetComputeRootUnorderedAccessView", "SetComputeRootDescriptorTable", "SetComputeRoot32BitConstants",
+];
+
+fn draw_state(d: &mut Desk) -> Vec<&'static str> {
+    // SAFETY: the fixture owns all resources and the context on this thread.
+    setters(|| unsafe { d.rec.draw(Work::Indices { count: 3, instances: 1, first: 0, base: 0 }) })
+}
+
+fn dispatch_state(d: &mut Desk) -> Vec<&'static str> {
+    // SAFETY: the fixture owns all resources and the context on this thread.
+    setters(|| unsafe { d.rec.dispatch([1; 3], None) })
+}
+
+#[test]
+fn signature_reset_invalidates_every_root_slot_without_a_sentinel_value() {
+    let mut set = Set::default();
+    for signature in [1, 2, 1] {
+        set.anew(signature);
+        assert_eq!((set.bound_mask, set.src_mask, set.cbv_mask), (0, 0, 0));
+        for param in 0..64 {
+            let value = if param == 63 { u64::MAX } else { u64::from(param) << 8 };
+            assert!(set.changed(param, value));
+            assert!(!set.changed(param, value));
+            set.remember(param, 5, param, 16, 0);
+        }
+        assert_eq!((set.bound_mask, set.src_mask), (u64::MAX, u64::MAX));
+        assert_eq!(set.block(0, &[0, 0x8000_0000]), Some((0, false)));
+        assert_eq!(set.block(0, &[0, 0x8000_0000]), Some((0, true)));
+    }
+}
+
+#[test]
+fn state_dedup_tracks_live_values_signatures_and_list_boundaries() {
+    use super::super::smooth::tests::{available, clean};
+    let Some((mut d, graphics, compute)) = available(state_fixture()) else { return };
+    d.rec.dedup = true;
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    assert!(draw_state(&mut d).is_empty());
+    d.set(at::PIPELINE, graphics[1]);
+    assert_eq!(draw_state(&mut d), ["SetPipelineState"]);
+    d.set(at::PIPELINE, graphics[2]);
+    assert_eq!(draw_state(&mut d), [
+        "SetPipelineState", "SetGraphicsRootSignature", "SetGraphicsRoot32BitConstants",
+        "SetGraphicsRootDescriptorTable", "SetGraphicsRootDescriptorTable",
+    ]);
+    d.set(at::PIPELINE, graphics[0]);
+    assert_eq!(draw_state(&mut d), &DRAW_STATE[9..]);
+    // Equal as floats, different bits. The effective scissor is still the same.
+    d.set(at::VIEWPORT, -0.0f32);
+    d.set(at::SCISSOR, [0i32, 0, 32, 32]);
+    d.set(at::BLEND_FACTOR, -0.0f32);
+    d.set(at::STENCIL, 7u32);
+    d.set(Pipe::Graphics.values().1, -0.0f32);
+    assert_eq!(draw_state(&mut d), ["RSSetViewports", "OMSetBlendFactor", "OMSetStencilRef", "SetGraphicsRoot32BitConstants"]);
+    d.set(at::STENCIL, 0x107u32);
+    d.set(at::SCISSOR, [0i32, 0, 4, 4]);
+    d.set(at::VERTEX_PLACE + 8, (16u64 << 32) | 16);
+    d.set(at::TOPOLOGY, 5u8);
+    let index = ctx!(d.rec, at::INDEX, usize);
+    put(index + 8, 4u32);
+    assert_eq!(draw_state(&mut d), ["RSSetScissorRects", "IASetVertexBuffers", "IASetPrimitiveTopology", "IASetIndexBuffer"]);
+    assert!(draw_state(&mut d).is_empty());
+    d.set(at::DEPTH_STATE, 1u16);
+    d.set(at::DEPTH_BOUNDS, [0.25f32, 1.0]);
+    assert_eq!(draw_state(&mut d), ["OMSetDepthBounds"]);
+    d.bind(0, 2, d.record(10));
+    d.raise(engine::table_bits(0));
+    assert_eq!(draw_state(&mut d), ["SetGraphicsRootDescriptorTable"]);
+    assert_eq!(dispatch_state(&mut d), DISPATCH_STATE);
+    assert!(dispatch_state(&mut d).is_empty());
+    d.set(Pipe::Compute.values().1, 4u32);
+    assert_eq!(dispatch_state(&mut d), ["SetComputeRoot32BitConstants"]);
+    d.set(at::PROGRAM, compute[1]);
+    assert_eq!(dispatch_state(&mut d), [
+        "SetPipelineState", "SetComputeRootSignature", "SetComputeRootUnorderedAccessView",
+        "SetComputeRootDescriptorTable", "SetComputeRootDescriptorTable", "SetComputeRoot32BitConstants",
+    ]);
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    d.rec.split();
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    let readback = super::super::testgpu::committed(&d.gpu.device, D3D12_HEAP_TYPE_READBACK, 4, D3D12_RESOURCE_FLAG_NONE);
+    let (buffer, offset) = d.r.space.place(RESULTS).unwrap();
+    // SAFETY: an isolated external pass can replace the heaps on its own list.
+    // Both buffers live until AtOnce completes the four-byte copy.
+    assert!(unsafe {
+        d.rec.aside(&[], |list| {
+            list.SetDescriptorHeaps(&[]);
+            list.CopyBufferRegion(&readback, 0, buffer, offset, 4);
+        })
+    });
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    // The callback can consume its own bit. Its presence before the call
+    // still invalidates every shadow on this list.
+    extern "system" fn consume(ctx: usize, bits: u64, data: usize) {
+        put(ctx + at::DRAW_BITS, bits & !engine::CALL_BACK);
+        put(data, true);
+    }
+    let called = d.m.of(false);
+    d.set(at::CALLBACK, consume as *const () as usize);
+    d.set(at::CALLBACK_DATA, called);
+    d.raise(engine::CALL_BACK);
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    assert!(peek::<bool>(called));
+    d.set(at::CALLBACK, 0usize);
+    // SAFETY: both targets have a live zero clear tracker.
+    unsafe { d.rec.clear(1, true, false) };
+    // Another clear also needs current descriptors before any intervening draw.
+    assert_eq!(setters(|| unsafe { d.rec.clear(1, false, false) }), ["OMSetRenderTargets"]);
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    assert_eq!(d.results(1), [5 + 5 + 6 + 6]);
+    assert_eq!((d.count(|c| &c.draws), d.count(|c| &c.dispatches), d.count(|c| &c.left_out)), (15, 4, 0));
+    clean(&d.gpu);
+    assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
+}
+
+#[test]
+fn state_dedup_zero_replays_every_setter_and_keeps_every_call() {
+    use super::super::smooth::tests::{available, clean};
+    let Some((mut d, _, _)) = available(state_fixture()) else { return };
+    let option = std::env::var("LARP_PC_RECORDER_STATE_DEDUP").ok();
+    assert_eq!(d.rec.dedup, super::super::dlss_inputs::unless_off(option.as_deref()));
+    assert!(super::super::dlss_inputs::unless_off(None));
+    // Exercise the same parser without mutating the process environment of other tests.
+    d.rec.dedup = super::super::dlss_inputs::unless_off(Some("0"));
+    for _ in 0..3 {
+        assert_eq!(draw_state(&mut d), DRAW_STATE);
+    }
+    for _ in 0..3 {
+        assert_eq!(dispatch_state(&mut d), DISPATCH_STATE);
+    }
+    assert_eq!(d.results(1), [12]);
+    assert_eq!((d.count(|c| &c.draws), d.count(|c| &c.dispatches), d.count(|c| &c.left_out)), (3, 3, 0));
+    clean(&d.gpu);
+    assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
 }
 
 /// Draws of every kind into one picture, read by a dispatch after a barrier of the engine's.
