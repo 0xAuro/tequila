@@ -263,6 +263,28 @@ fn visible(status: i32, bytes: u64) -> Result<u64, Refusal> {
     }
 }
 
+/// Whether it is Resizable BAR that is not active: a Windows that has such memory by itself does not have it here, or NVIDIA's driver shows no more
+/// of the card than the usual window. (An older Windows has it from neither, whatever the BIOS says.)
+fn without_rebar(build: Option<u32>, windows: WindowsUpload, why: &Refusal) -> bool {
+    matches!(windows, WindowsUpload::Missing) && (matches!(why, Refusal::Small(_)) || build.is_some_and(|build| build >= ITSELF))
+}
+
+/// What to do about it, for the player: it goes behind the card's name.
+fn turn_rebar_on(vendor: u32) -> String {
+    let (see, card) = match vendor {
+        NVIDIA => (
+            "NVIDIA Control Panel, Help, System Information has to say \"Resizable BAR: Yes\"",
+            " RTX 30 cards may need NVIDIA's firmware update for it as well, and RTX 20 cards and older do not have it.",
+        ),
+        0x1002 => ("AMD Software calls it Smart Access Memory and has to show it as on", " Radeon RX 5000 cards and older may not have it."),
+        _ => ("the graphics driver's own program shows whether it is on", ""),
+    };
+    format!(
+        "runs without Resizable BAR, and the Native version needs it. Turn it on in the BIOS: Resizable BAR and Above 4G Decoding on, CSM off. \
+         Then look whether it works: {see}. If it is on in the BIOS and does not work, update the BIOS.{card} Until then the game runs in Classic."
+    )
+}
+
 /// What a card without such memory is told. `refused`: an older Windows was asked for it, and its Developer Mode is off.
 fn diagnostic(build: Option<u32>, refused: bool, windows: WindowsUpload, why: Refusal) -> String {
     let mut text = String::new();
@@ -392,17 +414,24 @@ fn probe(windows: WindowsUpload, vendor: u32, asked: bool, query: impl FnOnce() 
     query().map(Upload::Nvidia)
 }
 
-fn upload(device: &ID3D12Device, vendor: u32, asked: bool) -> Result<Upload, String> {
+/// Why a card has no such memory, and whether that is for want of Resizable BAR.
+struct NoUpload {
+    rebar: bool,
+    why: String,
+}
+
+fn upload(device: &ID3D12Device, vendor: u32, asked: bool) -> Result<Upload, NoUpload> {
     let windows = windows_upload(device);
     match probe(windows, vendor, asked, || seen(device)) {
         Ok(method) => Ok(method),
         Err(why) => {
+            let rebar = without_rebar(windows_build(), windows, &why);
             let why = diagnostic(windows_build(), REFUSED.load(Relaxed), windows, why);
             if shared() {
                 tracing::warn!("PC renderer: {why} Drawing out of shared system memory, which is very slow (LARP_PC_RENDER_SHARED=1)");
                 Ok(Upload::Shared)
             } else {
-                Err(why)
+                Err(NoUpload { rebar, why })
             }
         }
     }
@@ -421,10 +450,14 @@ pub(crate) fn check(device: &ID3D12Device, desc: &DXGI_ADAPTER_DESC1, asked: boo
     let can = Can::of(device, upload.is_ok());
     let lacks = can.lacks();
     if !lacks.is_empty() {
-        let detail = upload.err().map_or(String::new(), |why| format!(". {why}"));
-        return Err(format!("lacks {}{detail}", lacks.join(", ")));
+        return Err(match upload {
+            // (The rest is for a report of a fault.)
+            Err(no) if no.rebar && lacks.len() == 1 => format!("{} [{}]", turn_rebar_on(desc.VendorId), no.why),
+            Err(no) => format!("lacks {}. {}", lacks.join(", "), no.why),
+            Ok(_) => format!("lacks {}", lacks.join(", ")),
+        });
     }
-    Ok((can, upload?))
+    Ok((can, upload.map_err(|no| no.why)?))
 }
 
 /// What this renderer cannot do without, as far as a device says it can.
@@ -618,6 +651,23 @@ pub(crate) mod tests {
         let masked = of(None, WindowsUpload::Masked, Refusal::Driver("no entry point".into()));
         assert!(masked.contains("LARP_PC_RENDER_GPU_UPLOAD") && masked.contains("no entry point"));
         assert!(windows_build().is_some_and(|build| build > 0));
+    }
+
+    #[test]
+    fn a_player_without_resizable_bar_is_told_what_to_do() {
+        use WindowsUpload::*;
+        // (As in the reports: an RTX 4060 on Windows 26300, and an RTX 3070 whose driver shows 224 MiB.)
+        assert!(without_rebar(Some(26300), Missing, &Refusal::Status(-104)));
+        assert!(without_rebar(Some(19045), Missing, &Refusal::Small(224 << 20)));
+        assert!(without_rebar(Some(26100), Missing, &Refusal::OtherVendor));
+        // An older Windows may be the reason, and the switches are the player's own.
+        assert!(!without_rebar(Some(19045), Missing, &Refusal::Status(-104)) && !without_rebar(None, Missing, &Refusal::Status(-104)));
+        assert!(!without_rebar(Some(26300), Masked, &Refusal::Status(-104)) && !without_rebar(Some(26300), QueryFailed(-1), &Refusal::Status(-104)));
+        let text = turn_rebar_on(NVIDIA);
+        assert!(["BIOS", "Above 4G Decoding", "Resizable BAR: Yes", "RTX 20", "Classic"].iter().all(|part| text.contains(part)));
+        // One line: the launcher takes the reason from a line of the log.
+        assert!([NVIDIA, 0x1002, 0x8086].iter().all(|&vendor| !turn_rebar_on(vendor).contains(['\n', '\r'])));
+        assert!(!turn_rebar_on(0x1002).contains("NVIDIA"));
     }
 
     #[test]

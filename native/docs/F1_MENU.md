@@ -133,10 +133,10 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Enable DLSS 5 | dlss5.ini `enabled` | nat-nr |
 | NR Preset | dlss5.ini `preset` | nat-nr |
 | NR Style | dlss5.ini `style` | nat-nr |
-| NR Intensity | dlss5.ini `intensity` | nat-nr |
-| NR Local Tone | dlss5.ini `tone` | nat-nr |
-| NR Local Structure | dlss5.ini `structure` | nat-nr |
-| NR Skin Structure | dlss5.ini `skin` | nat-nr |
+| NR Intensity | `nr_intensity` | nat-nr |
+| NR Local Tone | `nr_tone` | nat-nr |
+| NR Local Structure | `nr_structure` | nat-nr |
+| NR Skin Structure | `nr_skin` | nat-nr |
 | NR Automatic Mask | dlss5.ini `mask` | nat-nr |
 | NR UI Correction | dlss5.ini `ui` | nat-nr |
 
@@ -155,6 +155,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Depth of field | menu `depth_of_field` | works |
 | Heat haze | menu `heat_haze` | works |
 | Fog and smoke filter | menu `fog_filter` | works immediately, off by default. F1 saves the choice in `menu_style.ini`. An explicit `LARP_FOG_FILTER` or, if unset, `DARNER_FOG_FILTER` overrides the saved choice. |
+| Yellow filter | `yellow_filter` | works |
 | Weather | menu `weather` | works |
 
 ### Motion blur

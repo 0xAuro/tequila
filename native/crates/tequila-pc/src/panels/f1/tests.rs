@@ -46,8 +46,23 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("menu_style.ini"), "language = en\n").unwrap();
     let file = folder.join("settings.ini");
+    // (As an older version left them: DLSS 5's levels in a file of their own.)
+    let neural_file = folder.join("dlss5.ini");
+    std::fs::write(&neural_file, "style = 2\nintensity = 60%\ntone = 0%\nstructure = 35%\nskin = 20%\n").unwrap();
+    std::fs::write(&file, "[picture]\nnr_structure = 80%\n").unwrap();
     crate::settings::load(file.clone());
     load(file.clone());
+    let level = |row| neural::row(row).values[neural::row(row).at].clone();
+    let levels = || ["intensity", "tone", "structure", "skin", "style"].map(level);
+    assert_eq!(levels(), ["60%", "0%", "80%", "20%", "2"]);
+    let [kept_levels, theirs] = [&file, &neural_file].map(|f| std::fs::read_to_string(f).unwrap());
+    assert!(["nr_intensity = 60%", "nr_structure = 80%", "nr_skin = 20%"].iter().all(|line| kept_levels.contains(line)), "{kept_levels}");
+    assert!(theirs.contains("style = 2") && !["intensity", "structure", "skin"].iter().any(|row| theirs.contains(row)), "{theirs}");
+    // (Chosen in F10, seen in F1, and the other way round.)
+    crate::settings::choose("nr_tone", crate::settings::named("nr_tone", "45%").unwrap()).unwrap();
+    neural::set(&file, "intensity", None).unwrap();
+    neural::set(&file, "skin", Some(0)).unwrap();
+    assert_eq!(levels(), ["100%", "45%", "80%", "Auto", "2"]);
     let output = [2560, 1440];
     let press = |what| {
         input_with_state(what, 0, &[]);

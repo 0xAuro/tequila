@@ -138,7 +138,7 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
         let n = match of.target {
             Target::Warmth => part(text, -1.0, 1.0)?,
             Target::Darkening if text.parse() == Ok(-1.0) => -1.0,
-            Target::Darkening | Target::NrColorTone => part(text, 0.0, 1.0)?,
+            Target::Darkening | Target::NrColorTone | Target::NrLevel(_) => part(text, 0.0, 1.0)?,
             _ => text.parse::<f64>().ok()?,
         };
         of.choices.iter().position(|c| (c.value - n).abs() < 1e-4)
@@ -191,11 +191,13 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             _ => part(text, 0.75, 2.0),
         },
         Target::PanelOpacity => part(text, 0.2, 1.0),
+        Target::ColorFilter => part(text, 0.0, 1.0),
         Target::Warmth => part(text, -1.0, 1.0),
         Target::Darkening if word == "custom" || text.parse() == Ok(-1.0) => Some(-1.0),
         Target::Darkening if text.ends_with('%') || text.parse::<f64>().is_ok() => part(text, 0.0, 1.0),
         Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
         Target::Sharpening if word != "off" => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
+        Target::RayReconstruction if matches!(word.as_str(), "2" | "force") => Some(2.0),
         // (Only its own words: `raw` names another mode, which is not here.)
         Target::BeerRr => match word.as_str() {
             "0" | "off" => Some(0.0),
@@ -521,6 +523,7 @@ fn tell(o: &Opt) {
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
         Target::NeuralRendering => crate::render::neural::ask(value == Some(1.0)),
         Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
+        Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
@@ -528,6 +531,7 @@ fn tell(o: &Opt) {
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
+        Target::ColorFilter => engine::color_filter::set(value.map(|v| v as f32)),
         Target::Hdr => crate::render::hdr::set(crate::render::hdr::Mode::of(value)),
         Target::HdrPaperWhite => crate::render::hdr::set_white(value.map(|v| v as f32)),
         Target::RainFix | Target::WeatherLook => tell_rain(o.def.target, value),
@@ -555,7 +559,10 @@ fn tell(o: &Opt) {
                 tracing::warn!(why, "Standalone RTAO unavailable");
             }
         }
-        Target::RayReconstruction => crate::render::rr::ask(value == Some(1.0)),
+        Target::RayReconstruction => {
+            crate::render::rr::ask_force(value == Some(2.0));
+            crate::render::rr::ask(value.is_some_and(|v| v != 0.0));
+        }
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Ours(what) => tell_ours(what, value),
@@ -1558,6 +1565,9 @@ mod tests {
             ("upscaler_mode", "0.5", Some(0.5)),
             ("upscaler_mode", "0.2", None),
             ("ray_reconstruction", "yes", Some(1.0)),
+            ("ray_reconstruction", "1", Some(1.0)),
+            ("ray_reconstruction", "Force on", Some(2.0)),
+            ("ray_reconstruction", "force", Some(2.0)),
             ("adapter", "#2", Some(2.0)),
             ("adapter", "0", None),
             ("pace", "auto", Some(-1.0)),
