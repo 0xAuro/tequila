@@ -397,7 +397,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     let Ok(head) = compiled::card(device) else { return (Came::Unknown, false) };
     let Ok(program) = std::env::current_exe() else { return (Came::Unknown, false) };
     let seconds = seconds();
-    let ready = Ready::new(&folder, &program, &[&head[..], OFTEN, seconds.as_bytes(), theirs::named().as_bytes()].concat(), &depends(places));
+    let ready = Ready::new(&folder, &program, &goes_by(&head, &seconds), &depends(places));
     let state = ready.check();
     if std::env::var(LOOKS).is_ok_and(|v| v.trim() == "0") {
         return (Came::Unknown, state == ReadyState::WithWindowsCache);
@@ -607,6 +607,20 @@ fn named_in(seconds: &str) -> impl Iterator<Item = Wanted> {
     seconds.split(',').filter_map(|one| {
         let (hash, form) = one.split_once(':')?;
         Some((Pipeline::compute(u64::from_str_radix(hash, 16).ok()?, form.parse().ok()?), false))
+    })
+}
+
+/// What of this program and the player's choices a preparation goes by, besides the files ([`depends`]). A new version of Tequila has other programs of
+/// its own and other lists: without those here it would take the last one's preparation for whole, and compile them in the middle of play.
+fn goes_by(head: &[u8], seconds: &str) -> Vec<u8> {
+    [head, OFTEN, created::MET, &super::pack::ours().to_le_bytes(), seconds.as_bytes(), theirs::named().as_bytes()].concat()
+}
+
+/// What was met on other drives ([`created::met`]) and this pack has the programs of.
+pub(super) fn met<'a>(pack: &'a Pack) -> impl Iterator<Item = &'a Pipeline> {
+    created::met().iter().filter(|of| {
+        let programs = [(of.compute, Stage::Compute), (of.mesh, Stage::Mesh), (of.vertex, Stage::Vertex), (of.pixel, Stage::Pixel)];
+        programs.into_iter().all(|(hash, stage)| hash.is_none_or(|hash| pack.has(hash, stage)))
     })
 }
 
@@ -870,6 +884,9 @@ fn all(
     if !has_list {
         listed = alone(pack);
         tracing::info!("PC renderer: no list of the engine's pipelines is there yet: the {} of compute programs are compiled, which need none", listed.len());
+    } else {
+        // (In the lists of some PCs they are, too: each is compiled once.)
+        listed.extend(met(pack).cloned());
     }
     // (Behind this PC's own. What fades elsewhere has its form for that compiled here, too.)
     let others = often(OFTEN, &listed, &drawn);
@@ -1189,13 +1206,13 @@ fn guard_enabled(value: Option<&str>) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Headroom {
-    commit: u64,
-    ram: u64,
+pub(super) struct Headroom {
+    pub(super) commit: u64,
+    pub(super) ram: u64,
 }
 
 impl Headroom {
-    fn now() -> Option<Self> {
+    pub(super) fn now() -> Option<Self> {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         // SAFETY: writable MEMORYSTATUSEX with the required length.

@@ -1,7 +1,7 @@
 //! Puts the renderer together and in the engine's place (`docs/PC_RENDER.md`, "Switches").
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -23,6 +23,7 @@ use super::pace::Pace;
 use super::pack::Pack;
 use super::pipelines::{Pipelines, kept_here};
 use super::slow;
+use super::preload::{Preload, likely};
 use super::prepare;
 use super::programs::Programs;
 use super::raw;
@@ -116,6 +117,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     // SAFETY: the caller's.
     unsafe { raw::install(base, &pack, &device) }?;
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
+    let preload = Preload::asked(most);
+    let most = preload.stays(most);
     let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
     let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).drawn_stay(!evicts);
     let workers = Instant::now();
@@ -256,8 +259,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         };
         thread("pc-alive".into(), Box::new(turns))?;
     }
+    // Nothing more is made ahead.
+    let over = Arc::new(AtomicBool::new(false));
     {
-        let (r, own, places) = (r.clone(), prepare::own_list(places), places.clone());
+        let (r, own, places, over) = (r.clone(), prepare::own_list(places), places.clone(), over.clone());
         let ahead = move || {
             let began = Instant::now();
             let compute = if prepared { 0 } else { r.programs.at_once(&prepare::alone(&pack)) };
@@ -272,8 +277,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             }
             // What is often drawn with and this PC has not yet: from disk now, not in the middle of a drive.
             let lookup = Instant::now();
-            let all = descriptions.iter().filter_map(|list| list.get().ok()).flatten();
-            let others = often(OFTEN, all, &before);
+            let all = || descriptions.iter().filter_map(|list| list.get().ok()).flatten().chain(prepare::met(&pack));
+            let others = often(OFTEN, all(), &before);
             tracing::info!(ms = lookup.elapsed().as_millis() as u64, "pc-ahead: looked up frequent pipelines");
             let now = r.programs.ahead(&others, there);
             tracing::info!("PC renderer: {there} pipelines of earlier runs are made ahead, and {} of {} that are often drawn with", now - there, others.len());
@@ -281,7 +286,14 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
             }
+            // (Without the step before play most of the others are not on disk, and each would be a compile.)
+            let room = if prepared { preload.room(now) } else { 0 };
+            let more = if room > 0 { likely(all().cloned().collect(), [&before[..], &others].concat(), room) } else { Vec::new() };
             drop(descriptions);
+            if !more.is_empty() {
+                preload.fill(&r.programs, more);
+            }
+            over.store(true, Ordering::Release);
             if prepare::has_rest(came) {
                 prepare::beside_play(&device, &places, &pack, &r.programs.pipelines, before);
             }
@@ -289,6 +301,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-ahead".into(), Box::new(ahead))?;
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
+    preload.wait(&r.programs, &over);
     // SAFETY: as above, and no code of the title runs yet.
     #[cfg(retail_pt_hooks)]
     unsafe { super::pt::backend::register(base)?; }

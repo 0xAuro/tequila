@@ -17,6 +17,14 @@ fn as_many_compile_as_there_is_memory_for() {
 }
 
 #[test]
+fn a_preparation_goes_by_our_own_programs_and_lists() {
+    let of = goes_by(b"a card", "0123:7");
+    let has = |part: &[u8]| of.windows(part.len()).any(|w| w == part);
+    assert!(of.starts_with(b"a card") && has(OFTEN) && has(created::MET) && has(b"0123:7"));
+    assert!(has(&super::super::pack::ours().to_le_bytes()), "a version with other programs of its own prepares again");
+}
+
+#[test]
 fn nothing_is_missing_only_for_what_was_looked_at() {
     use ReadyState::{Missing, WithoutWindowsCache};
     let folder = test_folder("ready");

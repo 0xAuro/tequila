@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+
 use super::ahead::{Drawn, Wanted, may_fade};
 use super::created;
 use super::desc::Pipeline;
@@ -34,6 +36,16 @@ pub(crate) struct Program {
     light: u8,
     /// What of ours follows it while rays find nothing.
     pub(crate) role: Option<super::recorder::estimate::Role>,
+}
+
+/// The form for draws while no depth buffer is bound ([`Programs::for_targets`]). None: it has no other than its own.
+pub(super) fn without_depth(of: &Pipeline) -> Option<Pipeline> {
+    let mut g = of.graphics.clone().filter(|g| g.depth_format != DXGI_FORMAT_UNKNOWN)?;
+    g.depth_format = DXGI_FORMAT_UNKNOWN;
+    g.depth.DepthEnable = false.into();
+    g.depth.StencilEnable = false.into();
+    g.depth.DepthBoundsTestEnable = false.into();
+    Some(Pipeline { graphics: Some(g), ..of.clone() })
 }
 
 /// The words the engine described an object with.
@@ -188,10 +200,11 @@ impl Programs {
 
     /// The engine has just created what no list knows ([`super::met`]): made now, not when a draw stands still for it.
     pub(crate) fn soon(&self, of: &Pipeline) {
-        drop(self.pipelines.prepare(of, false));
+        // (Not behind the thousands a start makes ahead: it is drawn with in the next frames, and takes up to half a second.)
         if self.pipelines.most() > KEPT && may_fade(of) {
-            drop(self.pipelines.prepare(of, true));
+            drop(self.pipelines.prepare_next(of, true));
         }
+        drop(self.pipelines.prepare_next(of, false));
         let named = [("compute", of.compute), ("mesh", of.mesh), ("vertex", of.vertex), ("pixel", of.pixel)];
         let named: Vec<_> = named.iter().filter_map(|(stage, hash)| hash.map(|h| format!("{stage} {h:016x}"))).collect();
         tracing::info!("PC renderer: a pipeline no list has is made as soon as it was created: {}", named.join(" with "));
@@ -279,15 +292,11 @@ impl Programs {
     /// the title's tests and writes are inactive. Keep the original PSO for draws
     /// that bind the view again, including the read-only case.
     pub(super) fn for_targets<'a>(&self, p: &'a Program, depth: bool) -> &'a Program {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
-        let Some(with_depth) = p.of.graphics.as_ref().filter(|g| !depth && g.depth_format != DXGI_FORMAT_UNKNOWN) else { return p };
+        if depth || p.of.graphics.as_ref().is_none_or(|g| g.depth_format == DXGI_FORMAT_UNKNOWN) {
+            return p;
+        }
         p.no_depth.get_or_init(|| {
-            let mut g = with_depth.clone();
-            g.depth_format = DXGI_FORMAT_UNKNOWN;
-            g.depth.DepthEnable = false.into();
-            g.depth.StencilEnable = false.into();
-            g.depth.DepthBoundsTestEnable = false.into();
-            let of = Pipeline { graphics: Some(g), ..p.of.clone() };
+            let of = without_depth(&p.of).unwrap_or_else(|| p.of.clone());
             Box::new(Program {
                 whole: self.pipelines.get(&of, false), of, words: p.words.clone(), quad: OnceLock::new(),
                 no_depth: OnceLock::new(), samples: p.samples, sample_mask: p.sample_mask, light: p.light, role: p.role,

@@ -314,6 +314,22 @@ impl Builtins {
     }
 }
 
+/// Another name when other programs of ours run in the place of the pack's: what is compiled of those before is of no use, and the pack's file says
+/// nothing of it.
+pub(super) fn ours() -> super::compiled::Name {
+    let off = std::env::var("LARP_PC_NATIVE_SHADERS").ok();
+    let builtins = Builtins::new(BUILTIN_NATIVE, off.as_deref(), super::is_nvidia());
+    named_by(builtins.shaders)
+}
+
+fn named_by(shaders: &[BuiltinNative]) -> super::compiled::Name {
+    use super::compiled::{NAMELESS, name};
+    shaders.iter().fold(name(NAMELESS, super::meshtrim::version()), |of, s| {
+        let of = name(name(of, &s.hash.to_le_bytes()), &[s.stage as u8, u8::from(s.nvidia_only)]);
+        name(name(of, s.expected_binds.as_bytes()), blake3::hash(s.dxil).as_bytes())
+    })
+}
+
 /// A finished program.
 #[derive(Clone)]
 pub struct Program {
@@ -678,6 +694,18 @@ pub(crate) mod tests {
         let code = pack.program(hash, Stage::Compute).unwrap().code;
         assert_eq!(&*code, &old);
         assert!(pack.alternate(hash, Stage::Compute, &code).is_none());
+    }
+
+    /// A preparation counts for the programs it was made with ([`super::super::prepare`]).
+    #[test]
+    fn other_programs_of_ours_have_another_name() {
+        let all = named_by(BUILTIN_NATIVE);
+        assert_eq!((all, ours()), (named_by(BUILTIN_NATIVE), all));
+        assert_ne!(all, named_by(&BUILTIN_NATIVE[1..]));
+        assert_ne!(all, named_by(&[]));
+        let one = |dxil: &'static [u8], hash| [BuiltinNative { hash, stage: Stage::Compute, expected_binds: "0", nvidia_only: false, dxil }];
+        assert_ne!(named_by(&one(b"a", 1)), named_by(&one(b"b", 1)));
+        assert_ne!(named_by(&one(b"a", 1)), named_by(&one(b"a", 2)));
     }
 
     #[test]

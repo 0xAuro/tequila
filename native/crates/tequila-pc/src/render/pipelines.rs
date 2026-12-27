@@ -261,15 +261,19 @@ pub(crate) fn kept_with(memory: u64) -> usize {
     }
 }
 
-/// As many as stay on this one.
-pub(crate) fn kept_here() -> usize {
+/// This PC's memory in bytes; 0: Windows does not say.
+pub(super) fn memory_here() -> u64 {
     // SAFETY: a plain question; the structure says how large it is.
-    let memory = unsafe {
+    unsafe {
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         if GlobalMemoryStatusEx(&mut all) == 0 { 0 } else { all.ullTotalPhys }
-    };
-    kept_with(memory)
+    }
+}
+
+/// As many as stay on this one.
+pub(crate) fn kept_here() -> usize {
+    kept_with(memory_here())
 }
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
@@ -741,12 +745,17 @@ impl Pipelines {
     /// The pipeline of description `of`, for a draw or dispatch that wants it now. `quad`: the form that leaves out pixels of each four by
     /// the quad mask (of no account for compute). Keep what it returns: each search writes the whole description down as its key.
     pub fn get(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
-        self.shared.ask(of, quad, NOW)
+        self.shared.ask(of, quad, NOW, false)
     }
 
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
-        self.shared.ask(of, quad, AHEAD)
+        self.shared.ask(of, quad, AHEAD, false)
+    }
+
+    /// The same for one a draw wants in a moment: before all others that are made ahead.
+    pub(super) fn prepare_next(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
+        self.shared.ask(of, quad, AHEAD, true)
     }
 
     /// While the game stands still for missing compute pipelines, use the loading allowance even for small batches.
@@ -979,7 +988,8 @@ fn find_or_describe(
 }
 
 impl Shared {
-    fn ask(&self, of: &Pipeline, quad: bool, urgency: u8) -> Arc<Made> {
+    /// `next`: not behind what is made ahead already.
+    fn ask(&self, of: &Pipeline, quad: bool, urgency: u8, next: bool) -> Arc<Made> {
         let quad = quad && of.compute.is_none();
         let made = find_or_describe(&self.all, of, quad, self.options.shared_lookup, |name| {
             self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name))
@@ -999,7 +1009,11 @@ impl Shared {
             if made.failed().is_none() {
                 // One made ahead so far stands in the other queue too: whoever comes to it second finds it begun.
                 let mut q = lock(&self.queues);
-                if urgency == NOW { q.now.push_back(made.clone()) } else { q.ahead.push_back(made.clone()) }
+                match urgency {
+                    NOW => q.now.push_back(made.clone()),
+                    _ if next => q.ahead.push_front(made.clone()),
+                    _ => q.ahead.push_back(made.clone()),
+                }
                 if self.options.timing && urgency == AHEAD {
                     self.restore.backlog.fetch_max(q.ahead.len() as u64, Ordering::Relaxed);
                 }
@@ -2138,6 +2152,132 @@ pub(crate) mod tests {
     // -------------------------------------------------------------------
     // Without a card.
     // -------------------------------------------------------------------
+
+    /// What the pipelines the engine creates and no list has are like: how they differ from those of the list with the same programs.
+    /// (`TEQUILA_TEST_KEPT`: folders of runs with `;` between.)
+    #[test]
+    #[ignore = "needs the pack's list and the folder a run of the game kept"]
+    fn what_no_list_has_beside_what_it_has() {
+        let programs = |p: &Pipeline| (p.compute, p.mesh, p.vertex, p.pixel);
+        let mut listed: HashMap<_, Vec<Pipeline>> = HashMap::new();
+        for p in created::pipelines(&real().with_extension("pipelines")).unwrap() {
+            listed.entry(programs(&p)).or_default().push(p);
+        }
+        let fields = |g: &Graphics| {
+            let n = g.targets.NumRenderTargets as usize;
+            let formats: Vec<_> = g.targets.RTFormats[..n.min(8)].iter().map(|f| f.0).collect();
+            [
+                ("blend", format!("{:?}", g.blend)), ("mask", g.sample_mask.to_string()), ("rasterizer", format!("{:?}", g.rasterizer)),
+                ("depth state", format!("{:?}", g.depth)), ("topology", g.topology.to_string()), ("targets", format!("{formats:?}")),
+                ("depth", g.depth_format.0.to_string()), ("samples", format!("{:?}", g.samples)), ("inputs", g.inputs.len().to_string()),
+            ]
+        };
+        for folder in std::env::var("TEQUILA_TEST_KEPT").expect("the folder of a run").split(';') {
+            let own = created::pipelines(&std::path::Path::new(folder).join("created.bin")).unwrap_or_default();
+            let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+            for p in &own {
+                let Some(others) = listed.get(&programs(p)) else {
+                    *kinds.entry(format!("programs nobody listed together (compute {}, mesh {}, pixel {})", p.compute.is_some(), p.mesh.is_some(), p.pixel.is_some())).or_default() += 1;
+                    continue;
+                };
+                let Some(g) = &p.graphics else { continue };
+                let mine = fields(g);
+                let differ = |o: &Pipeline| -> Vec<String> {
+                    let theirs = fields(o.graphics.as_ref().unwrap());
+                    mine.iter().zip(theirs).filter(|(a, b)| a.1 != b.1).map(|(a, b)| if a.1.len() + b.1.len() < 90 { format!("{}: {} -> {}", a.0, b.1, a.1) } else { a.0.into() }).collect()
+                };
+                let least = others.iter().map(differ).min_by_key(Vec::len).unwrap();
+                *kinds.entry(least.join("; ")).or_default() += 1;
+            }
+            println!("{folder}: {} of its own: {kinds:#?}", own.len());
+        }
+    }
+
+    /// What every name on this PC's disk belongs to, and what a preparation does not have (`TEQUILA_TEST_KEPT`: the folder of a run, only read;
+    /// `TEQUILA_TEST_PACK`).
+    #[test]
+    #[ignore = "needs the pack, its list and the folder a run of the game kept"]
+    fn what_is_on_disk_and_what_a_preparation_has() {
+        use super::super::ahead::{OFTEN, Wanted, in_order, may_fade, met_in, often};
+        use super::super::programs::without_depth;
+        use std::collections::HashSet;
+        let folder = std::path::PathBuf::from(std::env::var("TEQUILA_TEST_KEPT").expect("the folder of a run"));
+        let list = std::fs::read(folder.join(compiled::LIST)).expect("the list of what is kept");
+        let disk: HashSet<Name> = list[compiled::HEAD..].chunks_exact(48).map(|e| Name::from_le_bytes(e[..16].try_into().unwrap())).collect();
+        let gpu = crate::render::testgpu::Gpu::get().expect("a card");
+        let mut pipelines = Pipelines::new(&gpu.device, Arc::new(Pack::open(&real()).unwrap()), 0).unwrap();
+        let mut listed = created::pipelines(&real().with_extension("pipelines")).unwrap();
+        let of_pack = listed.len();
+        listed.extend(created::pipelines(&folder.join("created.bin")).unwrap_or_default());
+        let drawn = met_in(&std::fs::read(folder.join("drawn.bin")).unwrap());
+        println!("{} names on disk; {of_pack} descriptions in the pack's list, {} in this PC's own, {} drawn with, {} often", disk.len(), listed.len() - of_pack, drawn.len(), OFTEN.len() / 16);
+        let names = |pipelines: &Pipelines, all: &[Wanted]| -> Vec<Option<Name>> {
+            let threads = std::thread::available_parallelism().unwrap().get();
+            std::thread::scope(|s| {
+                let parts: Vec<_> = all.chunks(all.len().div_ceil(threads).max(1)).map(|some| s.spawn(|| {
+                    some.iter().map(|(of, quad)| {
+                        let shared = &pipelines.shared;
+                        let recipe = shared.recipe(of, *quad).ok()?.1;
+                        recipe.with_code(&shared.device, &shared.pack, None, |_, _, name, _| Ok(name)).ok()
+                    }).collect::<Vec<_>>()
+                })).collect();
+                parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+            })
+        };
+        let others = often(OFTEN, &listed, &drawn);
+        let order = in_order(listed.clone(), [drawn.clone(), others].concat());
+        let mut tiers = [0; 5];
+        order.iter().for_each(|o| tiers[usize::from(o.0)] += 1);
+        let wanted: Vec<Wanted> = order.into_iter().map(|o| o.1).collect();
+        let prepared: HashSet<Name> = names(&pipelines, &wanted).into_iter().flatten().collect();
+        println!("a preparation has {} forms {tiers:?} with {} names; {} of them are on disk", wanted.len(), prepared.len(), prepared.intersection(&disk).count());
+        let mut rest: HashSet<Name> = disk.difference(&prepared).copied().collect();
+        println!("{} on disk are not among them", rest.len());
+        let graphics: Vec<_> = listed.iter().filter(|p| p.graphics.is_some()).cloned().collect();
+        let quads: Vec<Wanted> = graphics.iter().filter(|p| !may_fade(p)).map(|p| (p.clone(), true)).collect();
+        let no_depth: Vec<Wanted> = graphics.iter().filter_map(without_depth).flat_map(|p| [(p.clone(), false), (p, true)]).collect();
+        for (what, all) in [("without depth", &no_depth), ("the mask on what is not of the world", &quads)] {
+            let before = rest.len();
+            let mut from: BTreeMap<String, usize> = BTreeMap::new();
+            for (name, (of, quad)) in names(&pipelines, all).into_iter().zip(all) {
+                if name.is_some_and(|n| rest.remove(&n)) {
+                    let g = of.graphics.as_ref().unwrap();
+                    let targets: Vec<_> = g.targets.RTFormats[..g.targets.NumRenderTargets as usize].iter().map(|f| f.0).collect();
+                    *from.entry(format!("mesh {} pixel {} targets {targets:?} quad {quad}", of.mesh.is_some(), of.pixel.is_some())).or_default() += 1;
+                }
+            }
+            println!("{what}: {} forms explain {}: {from:#?}", all.len(), before - rest.len());
+        }
+        // Without our own programs in the place of the pack's: what another version of this program compiled.
+        // SAFETY: a test on its own, before the next pack reads it.
+        unsafe { std::env::set_var("LARP_PC_NATIVE_SHADERS", "0") };
+        pipelines = Pipelines::new(&gpu.device, Arc::new(Pack::open(&real()).unwrap()), 0).unwrap();
+        let of_pack: HashSet<Name> = names(&pipelines, &wanted).into_iter().flatten().collect();
+        let before = rest.len();
+        rest.retain(|n| !of_pack.contains(n));
+        println!("{} are the same pipelines with the pack's own programs, {} with those of other versions of ours", before - rest.len(), rest.len());
+        // (Written one behind the other: where in the file they lie says when they came.)
+        let mut at = [0; 10];
+        let all = (list.len() - compiled::HEAD) / 48;
+        list[compiled::HEAD..].chunks_exact(48).enumerate().filter(|(_, e)| rest.contains(&Name::from_le_bytes(e[..16].try_into().unwrap()))).for_each(|(i, _)| at[i * 10 / all] += 1);
+        println!("by tenths of the file: {at:?}");
+    }
+
+    #[test]
+    fn what_is_wanted_in_a_moment_goes_before_what_is_made_ahead() {
+        let Some(device) = device() else { return };
+        // (No threads: nothing is taken.)
+        let pack = pack("next", &[7u64, 8, 9].map(|hash| (hash, 3, 0, Data::of(super::super::bindings::tests::COMPUTE).written(), b"a program".to_vec())));
+        let pipelines = Pipelines::new(&device, Arc::new(pack), 0).unwrap();
+        let [a, b, c] = [7, 8, 9].map(|hash| Pipeline::compute(hash, 0));
+        let asked = [pipelines.prepare(&a, false), pipelines.prepare(&b, false), pipelines.prepare_next(&c, false)];
+        assert!(asked.iter().all(|m| m.failed().is_none()), "{:?}", asked[0].failed());
+        let order: Vec<_> = lock(&pipelines.shared.queues).ahead.iter().map(|m| m.name).collect();
+        assert_eq!(order, [2, 0, 1].map(|i| asked[i].name));
+        // A draw's own goes before all of them.
+        pipelines.get(&b, false);
+        assert!(pipelines.shared.next().is_some_and(|(made, ahead)| Arc::ptr_eq(&made, &asked[1]) && !ahead));
+    }
 
     #[test]
     fn partition_selects_the_same_oldest_states_including_ties_and_short_lists() {

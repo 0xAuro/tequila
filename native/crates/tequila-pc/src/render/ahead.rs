@@ -128,6 +128,12 @@ struct Said<'a> {
     whole: usize,
 }
 
+/// What a list of [`Drawn`]'s has, as it was met.
+#[cfg(test)]
+pub(super) fn met_in(have: &[u8]) -> Vec<Wanted> {
+    Said::of(have).met.into_iter().map(|(of, _)| of).collect()
+}
+
 impl<'a> Said<'a> {
     fn of(have: &'a [u8]) -> Said<'a> {
         let Some(mut rest) = have.strip_prefix(TAG) else { return Said::default() };
@@ -673,6 +679,68 @@ mod tests {
         println!("{} came later: {of_kind:?} by kind, {nowhere} not in it", met.len() - known);
         for most in [8_000, 12_000, 16_000, 24_000, 32_000, 48_000, 64_000, 100_000] {
             println!("  among the first {most:6}: {}", found.partition_point(|&n| n < most));
+        }
+    }
+
+    /// What [`super::super::preload`] costs: `TEQUILA_TEST_MOST` states, what lists name first. (See [`of_a_run`]: the second run says it.)
+    #[test]
+    #[ignore = "needs the pack and the list a run of the game kept"]
+    fn what_a_fuller_start_costs() {
+        let gpu = crate::render::testgpu::Gpu::get().expect("a card");
+        let (pipelines, drawn) = of_a_run(&gpu.device);
+        let most = std::env::var("TEQUILA_TEST_MOST").map_or(4 * KEPT, |v| v.parse().expect("a number"));
+        let pipelines = pipelines.at_most(most);
+        let all = created::pipelines(&crate::render::pack::tests::real().with_extension("pipelines")).unwrap();
+        let mut named = drawn;
+        named.extend(often(OFTEN, &all, &named));
+        let began = Instant::now();
+        let more = crate::render::preload::likely(all, named.clone(), most.saturating_sub(named.len()));
+        println!("{} by name, {} more ({} of compute), put in order in {:.0} ms", named.len(), more.len(), more.iter().filter(|(p, _)| p.compute.is_some()).count(), began.elapsed().as_secs_f64() * 1000.0);
+        let before = memory(&gpu.device).0;
+        for (what, some) in [("by name", &named), ("more", &more)] {
+            let began = Instant::now();
+            let made: Vec<_> = some.iter().map(|(p, quad)| pipelines.prepare(p, *quad)).collect();
+            made.iter().for_each(|m| _ = m.wait(Duration::from_secs(600)));
+            let s = pipelines.stats();
+            println!("{what}: {:.1} s; {} made, {} from disk, {} failed: {:.0} MiB of ordinary memory", began.elapsed().as_secs_f64(), s.made, s.from_disk, s.failed, memory(&gpu.device).0 - before);
+        }
+        println!("{}", pipelines.kept());
+    }
+
+    /// What another player's or day's run (`TEQUILA_TEST_NEXT`: its folder) drew with that a start with the lists of `TEQUILA_TEST_KEPT` and [`OFTEN`]
+    /// does not make ahead by those alone, and how early in [`in_order`] it stands: how much more a start has to make to have it.
+    #[test]
+    #[ignore = "needs the lists two runs of the game kept"]
+    fn what_a_fuller_start_would_have_had() {
+        let folder = |name: &str| std::path::PathBuf::from(std::env::var(name).expect("the folder of a run"));
+        let met = |of: &std::path::Path| met_in(&std::fs::read(of.join(FILE)).expect("the list of a run"));
+        let (own, next) = (folder("TEQUILA_TEST_KEPT"), folder("TEQUILA_TEST_NEXT"));
+        let mut all = created::pipelines(&crate::render::pack::tests::real().with_extension("pipelines")).unwrap();
+        all.extend(created::pipelines(&own.join("created.bin")).unwrap_or_default());
+        let mut drawn = if std::env::var("TEQUILA_TEST_NEW").is_ok() { Vec::new() } else { met(&own) };
+        drawn.extend(often(OFTEN, &all, &drawn));
+        let known = drawn.len();
+        let order = in_order(all, drawn);
+        let mut kinds = [0usize; 5];
+        order.iter().for_each(|(kind, _)| kinds[usize::from(*kind)] += 1);
+        let at: HashMap<Name, usize> = order.iter().enumerate().map(|(n, (_, (p, quad)))| (name_of(p, *quad), n)).collect();
+        let next = met(&next);
+        let mut found: Vec<usize> = next.iter().filter_map(|(p, quad)| at.get(&name_of(p, *quad)).copied()).collect();
+        found.sort_unstable();
+        println!("{known} are made ahead by name, {kinds:?} by kind; the other run drew with {}, {} of them in no list", next.len(), next.len() - found.len());
+        println!("  had by name: {}", found.partition_point(|&n| n < known));
+        let mut dense: HashMap<String, (usize, usize)> = HashMap::new();
+        let hits: HashSet<usize> = found.iter().copied().collect();
+        for (i, (tier, (p, quad))) in order.iter().enumerate().skip(known) {
+            let k = kind(p).map_or("compute".into(), |k| format!("{k:?}"));
+            let of = dense.entry(format!("{tier} {k} {quad}")).or_default();
+            *of = (of.0 + usize::from(hits.contains(&i)), of.1 + 1);
+        }
+        let mut dense: Vec<_> = dense.into_iter().filter(|(_, n)| n.0 > 0).collect();
+        dense.sort_by_key(|(_, (hit, all))| std::cmp::Reverse(hit * 1_000_000 / all));
+        dense.iter().take(45).for_each(|(k, (hit, all))| println!("    {hit:4} of {all:6}: {k}"));
+        for most in [8_000, 12_000, 16_000, 24_000, 32_000, 48_000, 64_000, 96_000, 200_000] {
+            println!("  had among the first {most:6}: {}", found.partition_point(|&n| n < most));
         }
     }
 

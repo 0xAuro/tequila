@@ -480,10 +480,23 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     of the two always sees the other. A draw that finds none asks for it behind the same lock the state is taken away under.
   * A list does not hold on to the states set in it. One that was taken away goes when the card is through with all lists begun before that
     (`Submission::through`).
-* **`src/often.bin`: what others drew with.** Names of 3,808 pipelines (467 with the quad mask) that Tequila's own drives through the map wanted, by the
+* **`src/often.bin`: what others drew with.** Names of 5,544 pipelines that Tequila's own drives through the map wanted, by the
   number of runs. They are compiled right behind this PC's own `drawn.bin`, and read from disk behind it at every start. A first start prepares 99,787
   forms instead of 96,022: those that fade outside the world's own passes were left to play before.
   `ahead::tests::what_was_drawn_with_is_written_down_for_others` writes the list anew.
+* **`src/met.bin`: what others created.** The engine creates some pipelines in the middle of play that the list beside the pack does not have: in 98 on this PC
+  the programs are known together (but for 3), and the state is another one (depth test, bias, blending, or the world's programs into one target). A draw
+  wants such a one in the same frame, and it is a compile: 77 to 500 ms each in a player's log of 12-27, two in one second. So 118 of them from four
+  folders of runs are compiled before play, too (`created::tests::what_was_created_is_written_down_for_others`), and one that no list has goes before all
+  that is made ahead ([`Pipelines::prepare_next`]).
+* **`preload.rs`: the rest of what may stay is filled while the game loads.** What lists name is some 5,300 of 114,000. For the rest a draw waits 4 to 8 ms
+  from disk, and longer when Windows is at its file, each for itself: a street full of them is a second. So on a PC with 20 GB or more the places that are left
+  are filled when nothing was missing before play: the compute pipelines first (of 3,670 that no list had, two other drives wanted 837), then what is
+  made of programs something was drawn with. Never more than there is memory for: 0.5 MB each of what is free at the start, less 14 GB for the game.
+  It pauses while somebody plays, and goes on at a loading screen or in the pause menu.
+  All of them would be 15 to 48 GB: 4,040 states that were drawn with took 1,728 MB, and 12,000 of which most were only made 2,562 (RTX 4080, driver
+  32.0.16.2114). The 6,727 of those that no list names were there after 2.8 s on eight threads.
+  `what_a_fuller_start_would_have_had` and `what_a_fuller_start_costs` (`ahead.rs`) measure both.
 * **The compute programs come first** (2,682, about 40 % of the work): the engine wants them one after the other while it enters the world, up to five
   seconds each. "Play now" therefore waits until these are done. If nothing could be prepared, the game compiles them side by side as soon as it starts.
 * **`prepare.rs`: the step before play.** What is kept is of use to one driver only, so a first start and every new driver leave nothing. The start then has
@@ -491,7 +504,8 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   whoever does not want to wait. What is done by then stays, and the next start goes on there.
   * Whether something is missing takes two seconds to find out (the lists have 111,000 pipelines, and each asks for its programs in the pack). From a hard
     disk it was 36, so the pack is read ahead there, in order: 6. Once nothing is missing, `ready-<number>.bin` says so (a number for each path the program
-    was started from), with a name made of the card, its driver, the build of Direct3D, the pack and the lists, how long the list of what is kept was, and
+    was started from), with a name made of the card, its driver, the build of Direct3D, the pack and the lists, this program's own programs in the
+    place of the pack's (a new version with others would otherwise compile them in play), how long the list of what is kept was, and
     which file Windows had its half in. With that a start looks at six files.
   * Another process compiles: this program once more, from the same place, because of Windows' half. So what the compiler takes of memory goes with it. It
     runs below normal priority, on all of the processor's threads but two. The two share a page of memory: how many are done of how many, whether the game
@@ -1104,6 +1118,10 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `LARP_PC_RENDER_REST=<n>` | on so many threads what was left after "Play now" is compiled beside the game; `0` or unset: only when it is wanted, or at the next start |
 | `LARP_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
+| `LARP_PC_STARTUP_PRELOAD=0` | only what lists name is made ahead (`drawn.bin`, `often.bin`), as before `preload.rs` |
+| `LARP_PC_PRELOAD_ALL=1` | as many pipelines as there is memory for are made ahead, and stay; what is left when play begins goes on one by one |
+| `LARP_PC_PRELOAD_LIMIT=<n>` | the same for `n` altogether (`auto`: as without it) |
+| `LARP_PC_PRELOAD_WAIT=1` | the game begins when that is done, behind the window with "Play now" |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LARP_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
 | `LARP_RRB=1` | textures of the files that the card has no room for lie in the PC's memory |

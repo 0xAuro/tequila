@@ -47,7 +47,11 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
             }
             name
         },
-        pipelines: hooks::pipelines(),
+        // (Those of the start that are not even in the queue yet are of its bar, too.)
+        pipelines: {
+            let [made, making, waiting] = hooks::pipelines();
+            [made, making, waiting + super::preload::coming()]
+        },
         starting: false,
         world_for: frames::world_for(),
         window,
