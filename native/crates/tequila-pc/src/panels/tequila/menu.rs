@@ -274,7 +274,7 @@ fn status(o: &Shown) -> String {
         Target::Upscaler => upscaler(o),
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrPasses | Target::NrColorTone => render::neural::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPasses | Target::NrColorTone => render::neural::status(),
         Target::PerfAlerts => advisor::status(),
         _ => String::new(),
     }

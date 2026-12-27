@@ -399,6 +399,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::FirstPersonFov
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
+        | Target::NrLevel(_)
         | Target::RainFix
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(text, 0.20, 1.50),
@@ -445,6 +446,17 @@ fn ours(target: Target, value: Option<f64>) {
         Target::BeerRr => larp_gpu::rrraw::ask_beer(value == Some(1.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
+        Target::NrLevel(of) => {
+            use larp_game::settings::NrLevel;
+            use larp_gpu::dlss::nr::{self, Level};
+            let of = match of {
+                NrLevel::Intensity => Level::Intensity,
+                NrLevel::Structure => Level::Structure,
+                NrLevel::Tone => Level::Tone,
+                NrLevel::Skin => Level::Skin,
+            };
+            nr::ask_level(of, value);
+        }
         Target::FrameGenerator => {
             RUNNING_XESS.store(value == Some(XESS), Ordering::Relaxed);
             larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32));
@@ -510,7 +522,7 @@ fn ours_status(def: &Setting) -> String {
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::BeerRr => larp_gpu::rrraw::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) => larp_gpu::dlss::nr::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
@@ -995,6 +1007,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NrLevel(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1041,6 +1054,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NrLevel(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
