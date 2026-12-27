@@ -1126,6 +1126,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
 | `LARP_RRB=1` | textures of the files that the card has no room for lie in the PC's memory |
 | `LARP_PIPELINE_RELEASE=0` | no pipeline state is taken away while the game runs, however many there are |
+| `LARP_FOG_TARGETS=0` | the fog program `d9978c76c746d809` of a pack made by 0.7.1 or before writes where it did then (blocks in the sky and clouds). Usually its table is put right as the pack is read, since such a pack is played with until the new one is made. In the classic version: an older `shader-replace` folder's `.tuavs` for it is not refused |
 | `LARP_FOG_FILTER=1` | smooth fog and smoke after reconstruction. Defaults to `0`. `DARNER_FOG_FILTER` is the fallback when the primary variable is absent or empty. |
 | `LARP_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |

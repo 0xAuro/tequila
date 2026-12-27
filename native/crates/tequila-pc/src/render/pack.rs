@@ -491,7 +491,10 @@ impl Pack {
     fn read<'a>(&self, entry: &'a Entry) -> &'a Result<Arc<Bindings>, String> {
         let stage = entry.stage;
         entry.read.get_or_init(|| {
-            let read = Bindings::read(self.binding_bytes(entry))?;
+            let mut read = Bindings::read(self.binding_bytes(entry))?;
+            if (entry.hash, stage, entry.form) == (FOG_WHOLE, Stage::Compute, USUAL) && fog_targets_mended() && mend_fog_targets(&mut read) {
+                tracing::info!("PC renderer: the pack is of an older Tequila, whose fog program {FOG_WHOLE:016x} wrote six of its pictures into each other's places: mended");
+            }
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
         })
@@ -565,6 +568,32 @@ pub(super) fn name(stage: Stage) -> &'static str {
         Stage::Compute => "compute",
         Stage::Mesh => "mesh",
     }
+}
+
+/// `ReconstructRaymarchClassifiedFull`: it puts fog and clouds together from this frame's rays and those before, for the tiles that need all nine of its
+/// pictures. The tiles beside them are `982f3cccd5c04294`'s, which writes into the same ones.
+const FOG_WHOLE: u64 = 0xd997_8c76_c746_d809;
+/// Where its outputs `u0` to `u8` go in the engine's table 1, as its own program has it.
+const FOG_TARGETS: [u32; 9] = [17, 18, 19, 20, 21, 22, 23, 24, 25];
+/// ... and as ours had it up to 0.7.1: the three pictures of light where what the air lets through belongs, and the other way round. The sky had
+/// blocks with upright edges in it, the clouds in them gray (issue #91, found by Stervakim; #95 by Ememas07).
+const FOG_TARGETS_BEFORE: [u32; 9] = [17, 21, 22, 20, 18, 19, 24, 23, 25];
+
+/// `LARP_FOG_TARGETS=0`: such a pack is taken as it is.
+fn fog_targets_mended() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_FOG_TARGETS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+/// A pack is made anew after an update, but the player may play with the old one meanwhile, for as long as they like. So its one table that is known
+/// to be wrong is put right as it is read. Any other is left alone. Whether it was that one.
+fn mend_fog_targets(read: &mut Bindings) -> bool {
+    let is_before = read.uavs.len() == FOG_TARGETS.len()
+        && read.uavs.iter().zip(FOG_TARGETS_BEFORE).enumerate().all(|(i, ((register, view), entry))| usize::from(*register) == i && (view.slot, view.entry) == (1, entry));
+    if is_before {
+        read.uavs.iter_mut().zip(FOG_TARGETS).for_each(|((_, view), entry)| view.entry = entry);
+    }
+    is_before
 }
 
 /// The entries of the forms we use, sorted, every one inside the file and every code a container of its length.
@@ -676,6 +705,29 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&found.bindings, &pack.find(7, Stage::Pixel).unwrap().bindings));
         drop(pack);
         assert_eq!(&found.code[..], b"the pixel one");
+    }
+
+    /// The sky's blocks (issue #91): a pack of 0.7.1 is still played with after the update, until the new one is made.
+    #[test]
+    fn an_older_packs_fog_goes_into_its_own_pictures() {
+        use super::super::bindings::tests::COMPUTE;
+        let of = |entries: [u32; 9]| Data { uavs: (0..).zip(entries).map(|(u, entry)| [u, 1, entry, 2]).collect(), ..Data::of(COMPUTE) }.written();
+        let entries = |pack: &Pack, hash, form| {
+            let found = if form == USUAL { pack.program(hash, Stage::Compute) } else { pack.second(hash, Stage::Compute, form).unwrap() };
+            found.unwrap().bindings.uavs.iter().map(|(_, view)| view.entry).collect::<Vec<_>>()
+        };
+        let ours = b"ours".to_vec();
+        let old = pack("fog-old", &[(FOG_WHOLE, 3, USUAL, of(FOG_TARGETS_BEFORE), ours.clone()), (FOG_WHOLE, 3, REFLECTIONS, of(FOG_TARGETS_BEFORE), ours.clone()), (7, 3, USUAL, of(FOG_TARGETS_BEFORE), ours.clone())]);
+        assert_eq!(entries(&old, FOG_WHOLE, USUAL), FOG_TARGETS);
+        // Nothing else of the program changes, and no other program or form.
+        let mut plain = Bindings::read(&of(FOG_TARGETS)).unwrap();
+        assert_eq!(*old.program(FOG_WHOLE, Stage::Compute).unwrap().bindings, plain);
+        assert_eq!((entries(&old, FOG_WHOLE, REFLECTIONS), entries(&old, 7, USUAL)), (FOG_TARGETS_BEFORE.to_vec(), FOG_TARGETS_BEFORE.to_vec()));
+        // One that is right, or wrong in another way, stays as it is.
+        assert!(!mend_fog_targets(&mut plain));
+        assert_eq!(entries(&pack("fog-new", &[(FOG_WHOLE, 3, USUAL, of(FOG_TARGETS), ours)]), FOG_WHOLE, USUAL), FOG_TARGETS);
+        let mut other = Bindings::read(&of([17, 21, 22, 20, 18, 19, 23, 24, 25])).unwrap();
+        assert!(!mend_fog_targets(&mut other) && other.uavs[1].1.entry == 21);
     }
 
     #[test]
