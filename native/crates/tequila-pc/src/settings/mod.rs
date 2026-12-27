@@ -353,6 +353,13 @@ fn one_writes() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The settings are there once in a program: tests that put others in their place go one after the other.
+#[cfg(test)]
+pub(crate) fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 pub(crate) fn hold_writes() -> MutexGuard<'static, ()> {
     one_writes()
@@ -704,15 +711,30 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let def = o.def;
     s.turned_off.take_if(|(of, _)| *of == key);
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
-    if !o.select(pick) {
+    let at_once = o.select(pick);
+    if at_once {
+        tell(o);
+    }
+    if matches!(def.target, Target::RayReconstruction | Target::RrPreset | Target::DlssPreset | Target::BeerRr) {
+        tracing::info!("settings: DLSS is asked for {}", dlss_state(&s.opts));
+    }
+    if !at_once {
         return Ok((s.path.clone(), def));
     }
-    tell(o);
     if def.target.in_block() || def.target == Target::Upscaler {
         s.changed.push(def.key);
         CHANGED.store(true, Release);
     }
     Ok((s.path.clone(), def))
+}
+
+/// What is asked of DLSS and Ray Reconstruction in this run, for the log: a change of one is seldom understood without the others.
+fn dlss_state(opts: &[Opt]) -> String {
+    let of = |key: &str| {
+        let text = opts.iter().find(|o| o.def.key == key).and_then(|o| Some(o.text(o.value()?)));
+        format!("{key} = {}", text.as_deref().unwrap_or("default"))
+    };
+    ["ray_reconstruction", "rr_preset", "dlss_preset", "beer_rr"].map(of).join(", ")
 }
 
 /// LMB v0.9.0 settings/store.rs (GPL-3.0-or-later). The shortcut is saved
@@ -756,13 +778,69 @@ pub fn change_first_person() {
         (s.path.clone(), o.def, on)
     };
     crate::panels::brief(if on { "First person" } else { "Third person" });
-    // (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
+    keep_later(path, def, on);
+}
+
+/// The file keeps what a key turned on or off. (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
+fn keep_later(path: PathBuf, def: &'static Setting, on: bool) {
     let written = move || match keep_chosen(&path, def) {
         Ok(()) => tracing::info!("settings: {} = {}", def.key, if on { "on" } else { "off" }),
         Err(why) => tracing::warn!("settings: {} = {}: {why}", def.key, if on { "on" } else { "off" }),
     };
     if let Err(e) = std::thread::Builder::new().name("pc-settings".into()).spawn(written) {
         tracing::warn!("settings: what was changed is not kept: {e}");
+    }
+}
+
+/// F3: neural rendering on or off, at once; the file keeps it, as the menu's row does.
+fn change_neural_rendering() {
+    const KEY: &str = "neural_rendering";
+    let on = wanted(Target::NeuralRendering) != Some(1.0);
+    match named(KEY, if on { "on" } else { "off" }).and_then(|pick| take(KEY, pick)) {
+        Ok((path, def)) => {
+            crate::panels::brief(if on { "Neural Rendering on" } else { "Neural Rendering off" });
+            keep_later(path, def, on);
+        }
+        Err(why) => crate::panels::brief(&format!("Neural Rendering: {why}")),
+    }
+}
+
+/// A key looked at once a frame.
+struct Hotkey {
+    held: AtomicBool,
+}
+
+impl Hotkey {
+    const fn new() -> Hotkey {
+        Hotkey { held: AtomicBool::new(false) }
+    }
+
+    /// Whether it went down since the last look, and is `ours` to act on. One that went down while it was not (a menu, another window) does
+    /// nothing until it is let go.
+    fn pressed(&self, down: bool, ours: impl FnOnce() -> bool) -> bool {
+        !self.held.swap(down, Relaxed) && down && ours()
+    }
+}
+
+/// Looks at F3, once a frame. The imported menu has that key for its figures; an open menu, Alt and a control the player put on the key have it first.
+fn look_at_keys() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_MENU};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    static F3: Hotkey = Hotkey::new();
+    // SAFETY: plain questions.
+    let down = |vk: u16| unsafe { GetAsyncKeyState(vk.into()) } < 0;
+    let ours = || {
+        // SAFETY: a plain question.
+        let front = unsafe { GetForegroundWindow() } as usize;
+        crate::system::window::handle() == Some(front)
+            && !crate::panels::f1::has_f3()
+            && !crate::panels::open()
+            && !tequila_input::mnk::capturing_rebind()
+            && !down(VK_MENU)
+            && !tequila_input::mnk::bound_keys().iter().any(|(_, keys)| keys.contains(&(VK_F3 as u8)))
+    };
+    if F3.pressed(down(VK_F3), ours) {
+        change_neural_rendering();
     }
 }
 
@@ -991,6 +1069,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
 /// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
 extern "system" fn asked(manager: usize) -> u64 {
     engine::finer::frame();
+    look_at_keys();
     if late::step_is() != late::Step::Done
         && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
     {
@@ -1308,6 +1387,7 @@ mod tests {
 
     #[test]
     fn a_saved_restart_choice_survives_a_failed_save_and_only_runs_after_reload() {
+        let _alone = alone();
         let folder = std::env::temp_dir().join(format!("tequila-restart-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
         let path = folder.join("settings.ini");
@@ -1706,6 +1786,22 @@ mod tests {
         f7_pick(camera, false).unwrap();
         assert_ne!(camera.pick, saved);
         assert_eq!(camera.value(), Some(0.0));
+    }
+
+    #[test]
+    fn a_hotkey_acts_once_for_each_press_and_never_for_one_a_menu_had() {
+        let key = Hotkey::new();
+        let look = |down, ours| key.pressed(down, || ours);
+        assert_eq!([look(false, true), look(true, true), look(true, true), look(false, true), look(true, true)], [false, true, false, false, true]);
+        look(false, true);
+        // Pressed in a menu or another window and still held as that closes.
+        assert_eq!([look(true, false), look(true, true), look(false, true), look(true, true)], [false, false, false, true]);
+    }
+
+    #[test]
+    fn the_log_says_what_is_asked_of_dlss() {
+        let all = opts("ray_reconstruction = on\nrr_preset = f\ndlss_preset = k");
+        assert_eq!(dlss_state(&all), "ray_reconstruction = on, rr_preset = f, dlss_preset = k, beer_rr = default");
     }
 
     #[test]

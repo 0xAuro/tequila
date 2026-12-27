@@ -275,7 +275,7 @@ fn plan_pairs(s: &State, goal: usize, mode: usize) -> Vec<(&'static str, &'stati
             ("upscaler_mode", MODES[mode]),
         ],
         1 => vec![
-            ("frame_rate", "unlimited"),
+            ("frame_rate", "240"),
             ("upscaler_mode", "performance"),
             ("texture_detail", "1 level down"),
         ],
@@ -301,7 +301,7 @@ fn plan_pairs(s: &State, goal: usize, mode: usize) -> Vec<(&'static str, &'stati
         ],
         _ => vec![
             ("frame_generation", "off"),
-            ("frame_rate", "unlimited"),
+            ("frame_rate", "240"),
             ("reflex", "on"),
         ],
     };
@@ -436,7 +436,7 @@ pub(in crate::panels::f1) fn bench_steps(s: &State, goal: usize) -> Vec<crate::p
 /// at the full render size; the others with an upscaler for the upscaler step. Ray tracing
 /// and the plan's other choices (`c`) as the player made them, for every flight.
 fn bench_fixed(s: &State, goal: usize, c: &Choices) -> Vec<(String, String)> {
-    let mut pairs = vec![("frame_rate", "unlimited"), ("frame_generation", "off")];
+    let mut pairs = vec![("frame_rate", "240"), ("frame_generation", "off")];
     if goal == 5 {
         pairs.push(("reflex", "on"));
     }
@@ -481,9 +481,9 @@ fn bench_keep(s: &State, goal: usize, c: &Choices) -> Vec<(String, String)> {
     let mut pairs = match goal {
         0 => vec![("frame_rate", "30"), ("frame_generation", "off")],
         6 => vec![("frame_rate", "60"), ("frame_generation", "off")],
-        1 => vec![("frame_rate", "unlimited")],
+        1 => vec![("frame_rate", "240")],
         3 | 4 => vec![("frame_generation", "off")],
-        5 => vec![("frame_generation", "off"), ("frame_rate", "unlimited"), ("reflex", "on")],
+        5 => vec![("frame_generation", "off"), ("frame_rate", "240"), ("reflex", "on")],
         _ => vec![],
     };
     pairs.extend(upscaler_pairs(s, goal, c));

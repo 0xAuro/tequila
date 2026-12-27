@@ -40,6 +40,7 @@ pub(in crate::panels) fn png(path: &Path, output: [u32; 2], pane: &crate::panels
 /// (The menu and its settings are there once in a program, so all of it is one test.)
 #[test]
 fn the_menu_opens_changes_what_it_shows_and_closes() {
+    let _alone = crate::settings::alone();
     let _theirs = crate::panels::tequila::tests::Theirs::new();
     let folder = std::env::temp_dir().join(format!("tequila-menu-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
@@ -111,4 +112,51 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     key(0x21, false);
     assert!(!crate::panels::open());
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A choice of the menu goes to the settings; a list that differs would write another value than the one picked.
+#[test]
+fn every_shared_setting_offers_the_same_choices() {
+    use super::base::game::settings::DARNERS;
+    let mut shared = 0;
+    // (`SETTINGS` takes the choices over when it is made, so what stands in the source is looked at as well.)
+    for (list, settings) in [("DARNERS", DARNERS), ("SETTINGS", SETTINGS.as_slice())] {
+        for of in settings {
+            let Some(ours) = larp_game::settings::SETTINGS.iter().find(|o| o.key == of.key) else { continue };
+            shared += 1;
+            assert_eq!(of.choices.len(), ours.choices.len(), "{list}: {}", of.key);
+            let choices: Vec<_> = of.choices.iter().map(|c| (c.text, c.value)).collect();
+            assert_eq!(choices, ours.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), "{list}: {}", of.key);
+        }
+    }
+    assert!(shared > larp_game::settings::SETTINGS.len(), "{shared}");
+}
+
+#[test]
+fn a_choice_is_found_by_its_text_and_not_by_its_place() {
+    let ours = larp_game::settings::SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+    let turned: Vec<_> = SETTINGS.iter().find(|s| s.key == "resolution").unwrap().choices.iter().rev().copied().collect();
+    let menus = Setting { choices: turned.leak(), ..*SETTINGS.iter().find(|s| s.key == "resolution").unwrap() };
+    for (i, c) in ours.choices.iter().enumerate() {
+        assert_eq!(menus.choices[same_choice(ours, Some(i), &menus).unwrap()].text, c.text);
+    }
+    assert_eq!(same_choice(ours, None, &menus), None);
+    // Each choice of the menu names the one of the settings.
+    for of in SETTINGS.iter().filter(|s| s.target != Target::Language) {
+        for (i, c) in of.choices.iter().enumerate() {
+            assert_eq!(settings::named(of.key, c.text), Ok(Some(i)), "{} = {}", of.key, c.text);
+        }
+        assert_eq!(settings::named(of.key, "default"), Ok(None), "{}", of.key);
+    }
+}
+
+/// (A pair whose value the setting does not have is left out without a word.)
+#[test]
+fn the_advisors_rates_are_choices_of_the_cap() {
+    let source = include_str!("studio.rs");
+    let rates: Vec<_> = source.split("(\"frame_rate\", \"").skip(1).map(|rest| rest.split('"').next().unwrap()).collect();
+    assert!(rates.contains(&"240"));
+    for rate in rates {
+        assert!(settings::named("frame_rate", rate).is_ok(), "{rate}");
+    }
 }

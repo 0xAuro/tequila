@@ -869,7 +869,11 @@ fn rr_row_shows_explicit_f_and_distinguishes_it_from_auto() {
     assert_eq!(row.first, Some("LARP_DLSS_RR_PRESET"));
     for (value, token) in [("0", "auto"), ("D", "d"), ("5", "e"), (" F ", "f"), ("6", "f")] {
         assert_eq!(row.values[shown_of(row, Some(value), usize::MAX)].0, token);
+        // The Classic name for it means the same.
+        let classic = Start { first: Some("LARP_RR_PRESET"), ..*row };
+        assert_eq!(row.values[shown_of(&classic, Some(value), usize::MAX)].0, token);
     }
+    assert_eq!(row.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "f", "e", "d"]);
 }
 
 /// The row token a launcher's `value` for the row's variable means.
