@@ -3385,7 +3385,11 @@ button.fact-item:hover {
 .pill-bar {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--track);
+  box-shadow: var(--track-rim);
 }
 
 .filter-pill {
@@ -3395,24 +3399,51 @@ button.fact-item:hover {
   gap: 7px;
   height: 32px;
   padding: 0 12px;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: 8px;
   background: var(--surface);
   color: var(--text-2);
   font: 600 var(--fs-s)/1 var(--font-sans);
   white-space: nowrap;
-  transition: color var(--t-fast), background-color var(--t-fast);
+  transition: color var(--t-fast), background-color var(--t-fast), box-shadow var(--t-fast);
 }
 
-.filter-pill:hover:not(:disabled) {
+.pill-bar .filter-pill {
+  height: 30px;
+  border-radius: 7px;
+  background: none;
+  color: var(--track-fg);
+}
+
+.filter-pill:hover:not(:disabled, [aria-pressed="true"]) {
   background: var(--surface-hover);
   color: var(--fg);
 }
 
+.pill-bar .filter-pill:hover:not(:disabled, [aria-pressed="true"]) {
+  background: var(--track-option-hi);
+  color: var(--track-fg-hi);
+}
+
 .filter-pill[aria-pressed="true"],
 .filter-pill[aria-pressed="true"]:hover:not(:disabled) {
-  background: var(--accent);
-  color: var(--accent-fg);
+  background: var(--thumb);
+  box-shadow: var(--thumb-shadow);
+  color: var(--thumb-fg);
+  font-weight: 700;
+}
+
+:root[data-theme="sunset"] .console-actions .btn:not(.primary),
+:root[data-theme="sunset"] .console-actions .filter-pill:not([aria-pressed="true"]) {
+  background: #1b2146;
+  box-shadow: inset 0 1px 0 rgb(218 228 255 / 0.12);
+  color: #eef2ff;
+}
+
+:root[data-theme="sunset"] .console-actions .btn:not(.primary):hover:not(:disabled),
+:root[data-theme="sunset"] .console-actions .filter-pill:not([aria-pressed="true"]):hover:not(:disabled) {
+  background: #262e5e;
+  color: #fff;
 }
 
 .filter-pill-count {
