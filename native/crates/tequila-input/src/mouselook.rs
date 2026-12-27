@@ -1684,7 +1684,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let cam = rax;
     // SAFETY: pointers checked before the map's state is read.
     if base == 0 || !ptr_ok(cam) || cam & 0x0f != 0 || !unsafe { map_active_at(base, handler, cam, true) } {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+        let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_touch());
         return;
     }
     LIVE_MAP_CAM.store(cam as usize, Ordering::Release);
@@ -1693,7 +1693,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         tracing::info!("menu mouse: the map is open, its cursor follows the mouse");
     }
     if ui_mode() != UiMode::Map {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+        let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_touch());
         return;
     }
     // Opening: what is queued waits.
@@ -1704,6 +1704,13 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let drag = mm::take_drag();
     let wheel = mm::take_zoom_wheel();
     let moved = mm::take_map_cursor_if_moved();
+    // A PlayStation pad's touchpad (GIN TONIC AMERICA / VODKA 0.9.2): about the middle, where the pad's cursor is.
+    let (touch_drag, touch_zoom) = mm::take_touch();
+    let (drag, wheel, pivot) = if touch_drag.is_some() || touch_zoom != 0 {
+        (touch_drag, touch_zoom, [0.5; 2])
+    } else {
+        (drag, wheel, mm::cursor_norm())
+    };
     if moved.is_none() && drag.is_none() && wheel == 0 {
         return;
     }
@@ -1756,7 +1763,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 } else {
                     let factor = 1.24_f32.powf((wheel as f32 / 120.0).clamp(-12.0, 12.0));
                     if factor.is_finite() && factor > 0.0 {
-                        let [x, y] = mm::cursor_norm();
+                        let [x, y] = pivot;
                         let pivot = Vec4([x, y, 0.0, 0.0]);
                         let zoom: unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8 =
                             std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);

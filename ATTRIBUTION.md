@@ -25,6 +25,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **lmb-sun-shadow-fix** by **Peacerabbit** (`Peacerabbit/lmb-sun-shadow-fix`, v0.8.1-shadowfix-3, GPL-3.0-or-later): opt-in `csm_tuning` sun (CSM) and nighttime local-light shadow sharpness and bubble-radius fixes (`LARP_SHADOW_FIX=1`), in the classic and the native version.
 - **zadyma** (adapting **mati** Classic, GPL-3.0-or-later): Classic AMD RX 6000 (RDNA 2) foliage outline fix launcher switch (`LARP_KILLS_GO_ON=all`).
 - **Darner** by TrustNo1 (`git.gtahub.st/TrustNo1/Darner`, GPL-3.0-or-later): every weather in turn (`LARP_WEATHER=varied`), now in the classic version too (`apps/larp/src/weather.rs`).
+- **GIN TONIC AMERICA** (`ardu01/gin-tonic-america`, based on VODKA 0.9.2, GPL-3.0-or-later): the opt-in USB haptics chain for the DualSense (1.3 kHz filter, felt rumble above 200 Hz, look-ahead limit, motor effects in the stream, Haptics Boost), Trigger Boost, map pan and pinch-zoom on the touchpad, and the opt-in background pads; the filter, gain and split come from **Chris346logo**'s `dualsense-ps5-parity` 1.3 (GPL-3.0-or-later).
 - **Beer** (`readmet3xt-lab/Beer-by-Foxhound`), **Darner** (`tyr0nsur/Darner`) and **DarlingLucia** (GPL-3.0-or-later): smaller fixes adapted in earlier releases.
 
 ## Libraries & Community Contributions
