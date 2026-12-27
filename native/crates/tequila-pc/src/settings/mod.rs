@@ -196,6 +196,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Darkening if text.ends_with('%') || text.parse::<f64>().is_ok() => part(text, 0.0, 1.0),
         Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
         Target::Sharpening if word != "off" => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
+        Target::RayReconstruction if matches!(word.as_str(), "2" | "force") => Some(2.0),
         // (Only its own words: `raw` names another mode, which is not here.)
         Target::BeerRr => match word.as_str() {
             "0" | "off" => Some(0.0),
@@ -555,7 +556,10 @@ fn tell(o: &Opt) {
                 tracing::warn!(why, "Standalone RTAO unavailable");
             }
         }
-        Target::RayReconstruction => crate::render::rr::ask(value == Some(1.0)),
+        Target::RayReconstruction => {
+            crate::render::rr::ask_force(value == Some(2.0));
+            crate::render::rr::ask(value.is_some_and(|v| v != 0.0));
+        }
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Ours(what) => tell_ours(what, value),
@@ -1558,6 +1562,9 @@ mod tests {
             ("upscaler_mode", "0.5", Some(0.5)),
             ("upscaler_mode", "0.2", None),
             ("ray_reconstruction", "yes", Some(1.0)),
+            ("ray_reconstruction", "1", Some(1.0)),
+            ("ray_reconstruction", "Force on", Some(2.0)),
+            ("ray_reconstruction", "force", Some(2.0)),
             ("adapter", "#2", Some(2.0)),
             ("adapter", "0", None),
             ("pace", "auto", Some(-1.0)),

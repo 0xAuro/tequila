@@ -417,7 +417,7 @@ function getFieldDimState(key: string): DimState {
   if (key === 'frame_warp_reach' && settingValue('frame_warp') !== 'on') {
     return { disabled: true, offHint: 'Turn on Frame Warp to adjust its reach.' }
   }
-  if (key === 'dlssPreset' || key === 'rrPreset' || key === 'rrForce' || key === 'ray_reconstruction' || key === 'dlssInt8') {
+  if (key === 'dlssPreset' || key === 'rrPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
     }
@@ -761,7 +761,15 @@ function flushSettingWrites(flashLabel?: string): Promise<boolean> {
   })
 }
 
+/** On, or "force on" (never paused for low memory). */
+const isRayReconstructionOn = (value: string | undefined): boolean => value === 'on' || value === 'force on'
+
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
+  // The switch of 0.8.0 (Force Ray Reconstruction) is a choice of this setting now: the choice counts alone.
+  if (key === 'ray_reconstruction' && config.launch.rrForce) {
+    config.launch.rrForce = false
+    void saveConfig().catch(() => undefined)
+  }
   if (nextValue === 'default') delete values[key]
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
@@ -770,7 +778,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   const ptMode: PathTracing = nextValue === 'lite' || nextValue === 'full' ? nextValue : 'off'
   const enablePT = key === 'path_tracing' && ptMode !== 'off'
   if (enablePT) values.standalone_rtao = pendingSettingWrites.standalone_rtao = 'off'
-  const losesRR = (key === 'ray_reconstruction' && nextValue !== 'on') ||
+  const losesRR = (key === 'ray_reconstruction' && !isRayReconstructionOn(nextValue)) ||
     (key === 'upscaler' && nextValue !== 'default' && nextValue !== 'dlss')
   if ((key === 'standalone_rtao' && nextValue === 'on') ||
       (config.launch.engine === 'native' && losesRR && ['lite', 'full'].includes(settingValue('path_tracing')))) {
@@ -779,7 +787,9 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   if (enablePT || (key === 'beer_rr' && nextValue === 'on')) {
     const up = settingValue('upscaler')
     if (up !== 'default' && up !== 'dlss') values.upscaler = pendingSettingWrites.upscaler = 'dlss'
-    values.ray_reconstruction = pendingSettingWrites.ray_reconstruction = 'on'
+    if (!isRayReconstructionOn(settingValue('ray_reconstruction'))) {
+      values.ray_reconstruction = pendingSettingWrites.ray_reconstruction = 'on'
+    }
   } else if (settingValue('beer_rr') === 'on' && losesRR) {
     values.beer_rr = pendingSettingWrites.beer_rr = 'off'
   }
@@ -2148,7 +2158,8 @@ function presetActive(presetValues: Values | null): boolean {
   const preset = Object.entries(presetValues)
   // A PS5 Pro file from before Beer RR has no line for it: that is off.
   return preset.length > 0 && preset.every(([key, value]) =>
-    values[key] === value || (['beer_rr', 'path_tracing', 'standalone_rtao'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
+    values[key] === value || (key === 'ray_reconstruction' && value === 'on' && isRayReconstructionOn(values[key])) ||
+    (['beer_rr', 'path_tracing', 'standalone_rtao'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
 }
 
 function renderPs5ProPill(): string {
@@ -2230,7 +2241,7 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: nr && /RTX\s*50\d\d/i.test(gpu), id: 'dlss-nr', label: 'signed DLSS 5 Neural Rendering' },
     { enabled: nr && /RTX\s*[234]0\d\d/i.test(gpu), id: 'dlss-nr-compat', label: 'unsigned openNR for DLSS 5' },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
-    { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
+    { enabled: dlssAvailable && isRayReconstructionOn(settingValue('ray_reconstruction')), id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
     { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
   ]
   const unavailable = !config.paths.larpExe

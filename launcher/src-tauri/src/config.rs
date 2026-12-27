@@ -79,7 +79,8 @@ pub struct LaunchOptions {
     pub rr_preset: String,
     pub dlss_int8: String,
     pub rt: String,
-    /// Keeps Ray Reconstruction on for cards under 10 GB when they would pause it (`LARP_RR_FORCE=1`).
+    /// 0.8.0's own switch for what is Ray Reconstruction's "force on" now (`LARP_RR_FORCE=1`). It has no row
+    /// any more: [`settings::take_over_rr_force`] moves it into the setting.
     #[serde(default)]
     pub rr_force: bool,
     /// Native's Fog and smoke filter (`LARP_FOG_FILTER`), off by itself. `default`: never switched here, so
