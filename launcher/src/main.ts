@@ -9,6 +9,8 @@ import { version as packageVersion } from '../package.json'
 import { initLiquidGlass } from './liquid-glass'
 import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, watchDom } from './i18n'
 import { initPicker } from './picker/picker'
+import { maxRtLoss } from './max-rt'
+import { askAboutMaxRt } from './max-rt-dialog'
 import { recommendedPresetFor } from './preset'
 import { playSignatureSplash } from './splash'
 import {
@@ -3987,9 +3989,60 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
+const MAX_RT_WARNING_KEY = 'tequila.maxRtWarning'
+let askingAboutMaxRt = false
+
+/** Tells a player with Max Ray Tracing on that this run would lose it. False: the game is not to start. */
+async function mayPlayWithoutMaxRt(): Promise<boolean> {
+  if (askingAboutMaxRt) return false
+  if (settingValue('beer_rr') !== 'on') return true
+  try {
+    if (localStorage.getItem(MAX_RT_WARNING_KEY) === 'off') return true
+  } catch {
+    // No storage: it is asked each time.
+  }
+  askingAboutMaxRt = true
+  try {
+    // (Asked for at the start already. An answer that does not come must not hold the game.)
+    await Promise.race([detectHardware(), new Promise(resolve => window.setTimeout(resolve, 5000))])
+    const loss = maxRtLoss({
+      engine: config.launch.engine,
+      maxRt: settingValue('beer_rr'),
+      rayReconstruction: settingValue('ray_reconstruction'),
+      upscaler: settingValue('upscaler'),
+      frameGeneration: settingValue('frame_generation'),
+      forced: config.launch.rrForce,
+      nvidia: isNvidiaGpu(),
+      budgetBytes: hardware?.vramBudgetBytes,
+      limitMib: config.launch.cardBudget,
+    })
+    if (!loss) return true
+    const { answer, never } = await askAboutMaxRt(loss)
+    if (answer === 'cancel') return false
+    if (never) {
+      try {
+        localStorage.setItem(MAX_RT_WARNING_KEY, 'off')
+      } catch {
+        // No storage: it is asked again.
+      }
+    }
+    if (answer === 'force') {
+      saveTitleSetting('ray_reconstruction', 'force on')
+      if (tab === 'Play' || tab === 'Settings') refreshSettingsViewPreservingFocus()
+      // (Not saved: the notice says why, and the game would start without it.)
+      if (!await settingsQueue) return false
+    }
+    // (Something else may have begun while the question was open.)
+    return !isBusyProcess() && !runtimeBusy && ready
+  } finally {
+    askingAboutMaxRt = false
+  }
+}
+
 async function launchProcess(kind: ProcessKind, benchmark = false): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
+  if (kind === 'play' && !await mayPlayWithoutMaxRt()) return
   starting = true
   resetLiveMetrics(kind)
   updateChrome()
@@ -6248,16 +6301,19 @@ function mountShell(): void {
     </aside>`
 }
 
-let hardwareAsked = false
+let hardwareAsked: Promise<void> | undefined
 
-/** Once is enough: neither the card nor the processor changes meanwhile. */
-async function detectHardware(): Promise<void> {
-  if (hardwareAsked) return
-  hardwareAsked = true
+/** Once is enough: neither the card nor the processor changes meanwhile. Who asks later waits for the same answer. */
+function detectHardware(): Promise<void> {
+  hardwareAsked ??= askHardware()
+  return hardwareAsked
+}
+
+async function askHardware(): Promise<void> {
   try {
     hardware = await invoke<Hardware>('hardware_info')
   } catch (error) {
-    hardwareAsked = false
+    hardwareAsked = undefined
     setNotice(error, true)
     return
   }

@@ -765,14 +765,15 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
  * ------------------------------------------------------------------------ */
 
 .teq-shell :focus-visible,
-.palette-drawer :focus-visible {
+.palette-drawer :focus-visible,
+.ask-dialog :focus-visible {
   outline: 2px solid var(--accent-hi);
   outline-offset: 2px;
 }
 
 /* Rings are for who goes about with the Tab key (data-tabbing, main.ts). The browser also
    shows them when a page drawn again gives the focus back after a click. */
-html:not([data-tabbing]) :is(.teq-shell, .palette-drawer) :focus-visible,
+html:not([data-tabbing]) :is(.teq-shell, .palette-drawer, .ask-dialog) :focus-visible,
 html:not([data-tabbing]) .switch input:focus-visible + .switch-track {
   outline-color: transparent;
 }
@@ -3526,6 +3527,58 @@ button.fact-item:hover {
   bottom: 16px;
   z-index: 2;
   box-shadow: 0 8px 24px -8px rgb(0 0 0 / 0.6);
+}
+
+/* A question before something happens (max-rt-dialog.ts) */
+.ask-dialog {
+  width: min(560px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  margin: auto;
+  padding: 24px;
+  overflow: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  outline: none;
+  background: var(--fill-solid);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 0.45);
+  color: var(--fg);
+  font: 400 14px/1.5 var(--font-sans);
+}
+
+.ask-dialog::backdrop {
+  background: rgb(3 4 9 / 0.6);
+}
+
+.ask-dialog h2 {
+  margin: 0 0 12px;
+  font: 800 16px/1.35 var(--font-display);
+}
+
+.ask-dialog p {
+  margin: 0 0 12px;
+  color: var(--text-2);
+}
+
+.ask-never {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 18px 0;
+  cursor: pointer;
+}
+
+.ask-never input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.ask-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 /* ---------------------------------------------------------------------------

@@ -632,4 +632,12 @@ export default {
   "RenoDX HDR": "RenoDX HDR",
   "Force on": "Forzato",
   "DLSS Ray Reconstruction cleans up ray tracing instead of the game's own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card's memory and cause stutter.": "DLSS Ray Reconstruction ripulisce il ray tracing al posto dei filtri antirumore del gioco. Richiede nvngx_dlssd.dll in Runtimes. Forzato lo mantiene attivo insieme a Max Ray Tracing sulle schede sotto i 10 GB, dove Frame Generation o la poca memoria li metterebbero in pausa. Può saturare la memoria della scheda e causare scatti.",
+  "Max Ray Tracing will stay off": "Max Ray Tracing resterà disattivato",
+  "You turned Max Ray Tracing on, but the game will start without it: it gets too little graphics memory. More than 10 GB are needed.": "Hai attivato Max Ray Tracing, ma il gioco si avvierà senza: ha troppo poca memoria grafica. Ne servono più di 10 GB.",
+  "Max Ray Tracing will be paused": "Max Ray Tracing sarà in pausa",
+  "You turned Max Ray Tracing on, but it is paused while Frame Generation runs: the game gets too little graphics memory for both. More than 10 GB are needed.": "Hai attivato Max Ray Tracing, ma resta in pausa mentre Frame Generation è attivo: il gioco ha troppo poca memoria grafica per entrambi. Ne servono più di 10 GB.",
+  "You can force it on. That sets Ray Reconstruction to Force on. It can overfill the graphics memory and cause stutter.": "Forzarlo lo mantiene attivo. Imposta Ray Reconstruction su Forzato, può saturare la memoria grafica e causare scatti.",
+  "Don't show this again": "Non mostrare più",
+  "Play anyway": "Gioca comunque",
+  "Force on and play": "Forza e gioca",
 } satisfies Record<string, string>

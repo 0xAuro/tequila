@@ -632,4 +632,12 @@ export default {
   "RenoDX HDR": "RenoDX HDR",
   "Force on": "強制開啟",
   "DLSS Ray Reconstruction cleans up ray tracing instead of the game's own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card's memory and cause stutter.": "由 DLSS 光線重建取代遊戲內建的降噪器來清理光線追蹤畫面。需要在 Runtimes 中安裝 nvngx_dlssd.dll。在顯示記憶體低於 10 GB 的顯示卡上，畫格生成或記憶體不足會使其暫停；「強制開啟」會讓它和 Max Ray Tracing 保持啟用。可能占滿顯示記憶體並造成卡頓。",
+  "Max Ray Tracing will stay off": "Max Ray Tracing 將保持關閉",
+  "You turned Max Ray Tracing on, but the game will start without it: it gets too little graphics memory. More than 10 GB are needed.": "你已開啟 Max Ray Tracing，但遊戲啟動時不會啟用它：可用的顯示記憶體太少，需要 10 GB 以上。",
+  "Max Ray Tracing will be paused": "Max Ray Tracing 將會暫停",
+  "You turned Max Ray Tracing on, but it is paused while Frame Generation runs: the game gets too little graphics memory for both. More than 10 GB are needed.": "你已開啟 Max Ray Tracing，但畫格生成運作時它會暫停：可用的顯示記憶體不足以同時使用兩者，需要 10 GB 以上。",
+  "You can force it on. That sets Ray Reconstruction to Force on. It can overfill the graphics memory and cause stutter.": "強制開啟可讓它保持啟用。這會把「光線重建」設定改為「強制開啟」，可能占滿顯示記憶體並造成卡頓。",
+  "Don't show this again": "不再顯示",
+  "Play anyway": "仍然開始遊戲",
+  "Force on and play": "強制開啟並開始遊戲",
 } satisfies Record<string, string>
