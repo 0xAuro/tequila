@@ -572,6 +572,86 @@ fn whoever_needs_a_texture_on_its_way_waits_for_it() {
     b.quiet();
 }
 
+/// Slots are told that their handle is gone in the very frame they were before, and frames in which none leaves do not need the books.
+#[test]
+fn frames_with_nothing_to_tell_do_not_wait_for_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 64, 64, 1, 7, 98), 10);
+    let (p, f) = (&b.port, &b.port);
+    let left = || std::mem::take(&mut *lock(&b.slots.left));
+    let show = |slot| {
+        let handle = p.hand_out(&file.range(Kind::Whole, 0, None));
+        f.view(handle, slot, 1, None);
+        handle
+    };
+    let (first, second) = (show(1), show(2));
+    f.frame();
+    p.release(first);
+    f.frame();
+    f.frame();
+    p.release(second);
+    for n in 3..FRAMES {
+        f.frame();
+        assert!(left().is_empty(), "{n} frames after");
+    }
+    f.frame();
+    assert_eq!(left(), [(1, 1)]);
+    f.frame();
+    assert!(left().is_empty());
+    f.frame();
+    assert_eq!(left(), [(2, 1)]);
+    assert_eq!(f.first_left.load(Relaxed), u64::MAX);
+    if files_opt2() {
+        let books = f.books();
+        std::thread::scope(|s| {
+            s.spawn(|| f.frame()).join().expect("a frame");
+        });
+        drop(books);
+    }
+    b.quiet();
+}
+
+/// What the processor looks into is there as soon as no read is open, whichever thread brought the last slice.
+#[test]
+fn the_processors_image_is_there_when_the_reads_are_over() {
+    let Some(b) = Bench::new() else { return };
+    let (p, f) = (&b.port, &b.port);
+    for (n, slices) in [1u32, 6].into_iter().cycle().take(12).enumerate() {
+        let file = File::new(described(3, 256, 256, slices, 9, 98), 40 + n as u32);
+        let want: Vec<u8> = (0..slices).flat_map(|s| file.pieces[&(0, s)].clone()).collect();
+        let handle = p.hand_out(&Range { cpu_read: true, ..file.range(Kind::InPlace, 0, None) });
+        let reads: Vec<_> = (0..slices)
+            .map(|s| {
+                let (from, to) = file.levels(0, 9, s);
+                (p.read_into(handle, from, to - from) as usize, &file.tiled[from as usize..to as usize])
+            })
+            .collect();
+        p.issued(handle);
+        assert!(p.cpu_image(handle).is_none());
+        std::thread::scope(|s| {
+            for &(at, bytes) in &reads {
+                let b = &b;
+                s.spawn(move || {
+                    let Landing::Texture(memory, 0) = b.port.landing(at, bytes.len()) else { panic!("no place") };
+                    // SAFETY: memory of the read, whose only request this is.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+                    b.port.bytes_landed(&memory, 0, bytes.len(), true);
+                });
+            }
+            while p.reads_pending(handle) {
+                std::hint::spin_loop();
+            }
+            let image = p.cpu_image(handle).expect("an image");
+            assert_eq!((image.width, image.height, image.depth), (256, 256, slices));
+            assert!(image.bytes[..] == want[..]);
+        });
+        f.settle();
+        b.holds(handle, &file, 0);
+        p.release(handle);
+    }
+    b.quiet();
+}
+
 #[test]
 fn landed_pieces_are_counted_once() {
     let mut l = Landed::default();

@@ -41,6 +41,12 @@ pub(super) fn stream_opt() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_STREAM_OPT"))
 }
 
+/// Rollback for the work taken out of the locks that frames, storage and upload threads share.
+pub(super) fn files_opt2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_FILES_OPT2"))
+}
+
 /// Frames after which no list reads a slot any more that belonged to a handle the engine gave up.
 const FRAMES: u64 = 6;
 /// Of the card's memory, what textures nobody shows leave to everybody else.
@@ -276,9 +282,8 @@ struct Landed {
 impl Landed {
     /// These are there as well. (Some may come twice.)
     fn add(&mut self, from: usize, to: usize) {
-        let touching: Vec<(usize, usize)> = self.pieces.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&a, &b)| (a, b)).collect();
         let (mut all, mut before) = ((from, to), 0);
-        for (a, b) in touching {
+        while let Some((&a, &b)) = self.pieces.range(..=to).next_back().filter(|&(_, &end)| end >= from) {
             self.pieces.remove(&a);
             before += b - a;
             all = (all.0.min(a), all.1.max(b));
@@ -535,6 +540,8 @@ struct Books {
     store: Store,
     /// Slots of handles that were given up, and in which frame.
     leaving: VecDeque<(u64, Vec<(u32, u32)>)>,
+    /// The frame of the first of them (`u64::MAX`: there are none), for frames that begin to see without the lock.
+    first_left: Arc<AtomicU64>,
 }
 
 fn record(all: &mut [(u16, Option<Box<Record>>)], handle: u64) -> Option<&mut Record> {
@@ -583,8 +590,13 @@ impl Books {
         }
         if !r.slots.is_empty() {
             self.leaving.push_back((frame, r.slots.iter().map(|(&slot, &(turn, _))| (slot, turn)).collect()));
+            self.left();
         }
         Some(r)
+    }
+
+    fn left(&self) {
+        self.first_left.store(self.leaving.front().map_or(u64::MAX, |l| l.0), Relaxed);
     }
 }
 
@@ -662,6 +674,8 @@ pub(crate) struct Files {
     /// When somebody looked after the textures in the title's memory, and where he stopped.
     round: Mutex<(Instant, usize)>,
     frame: AtomicU64,
+    /// [`Books::first_left`].
+    first_left: Arc<AtomicU64>,
     counts: Counts,
     odd: Mutex<BTreeMap<&'static str, u64>>,
 }
@@ -737,9 +751,10 @@ impl Files {
     }
 
     pub(crate) fn new(device: &ID3D12Device) -> Result<Arc<Files>, String> {
+        let first_left = Arc::new(AtomicU64::new(u64::MAX));
         Ok(Arc::new(Files {
             card: Card::new(device)?,
-            books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: VecDeque::new() }),
+            books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: VecDeque::new(), first_left: first_left.clone() }),
             buffers: RwLock::default(),
             reading: AtomicUsize::new(0),
             blocks: Arc::default(),
@@ -750,6 +765,7 @@ impl Files {
             staged: AtomicUsize::new(0),
             round: Mutex::new((Instant::now(), 0)),
             frame: AtomicU64::new(0),
+            first_left,
             counts: Counts::default(),
             odd: Mutex::default(),
         }))
@@ -869,17 +885,17 @@ impl Files {
                 self.counts.refused.fetch_add(1, Relaxed);
                 return self.odd("levels that came to nothing", || format!("{handle:#x} from {} on, new {:?}, it has {before:?} of {mips}", c.first, c.new));
             }
-            let pieces = |levels: &mut dyn Iterator<Item = u32>| -> Vec<(u32, u32)> { levels.flat_map(|level| (0..slices).map(move |s| (level, s))).collect() };
-            let is_new = |level: &u32| (c.new.0..c.new.1).contains(level);
-            let mut missing: Vec<(u32, u32)> = pieces(&mut (c.new.0..c.new.1.min(mips))).into_iter().filter(|p| !c.done.contains(p)).collect();
-            let older = pieces(&mut (c.first..mips).filter(|level| !is_new(level)));
+            let pieces = |level: u32| (0..slices).map(move |s| (level, s));
+            let mut missing: Vec<(u32, u32)> = (c.new.0..c.new.1.min(mips)).flat_map(pieces).filter(|p| !c.done.contains(p)).collect();
+            let older = (c.first..mips).filter(|level| !(c.new.0..c.new.1).contains(level));
+            let count = older.clone().count() * slices as usize;
             whole = missing.is_empty();
-            if !older.is_empty()
+            if count > 0
                 && let Some(old) = &r.latest
             {
                 whole &= r.whole;
-                let mut parts = Vec::with_capacity(older.len());
-                for (level, slice) in older {
+                let mut parts = Vec::with_capacity(count);
+                for (level, slice) in older.flat_map(pieces) {
                     match Card::common(old, &tex, level, slice) {
                         Some(p) => parts.push(p),
                         None => missing.push((level, slice)),
@@ -990,9 +1006,20 @@ impl Files {
         let Some(r) = books.get(b.handle) else { return };
         r.plain.extend(slices);
         if plain && r.image.is_none() && r.plain.len() as u32 >= tiles::slices(&layout) {
-            let bytes: Vec<u8> = std::mem::take(&mut r.plain).into_values().flatten().collect();
-            r.image = Some(picture(&layout, 0, bytes));
+            let slices = std::mem::take(&mut r.plain);
+            if files_opt2() {
+                // Megabytes to copy, with every handle locked, are too many. The read counts as open until the image is in its place, so nobody
+                // looks for it before.
+                drop(books);
+                let image = picture(&layout, 0, joined(slices));
+                books = self.books();
+                let Some(r) = books.get(b.handle) else { return };
+                r.image.get_or_insert(image);
+            } else {
+                r.image = Some(picture(&layout, 0, slices.into_values().flatten().collect()));
+            }
         }
+        let Some(r) = books.get(b.handle) else { return };
         let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
         if let Some((upload, done)) = laid {
             c.uploads.push(upload);
@@ -1182,15 +1209,17 @@ impl Files {
 
     /// The card is through with a texture: every slot that shows its handle shows it.
     fn publish(&self, job: Job) {
-        // (What the rows lay in is free again at once.)
         let Job { handle, into: tex, uploads, kept, since } = job;
-        drop((uploads, kept));
+        // (What the rows lay in is free again at once. But a buffer of its own for a large level takes the driver a while to let go: whoever waits
+        // for the texture has it first.)
+        let over = files_opt2().then_some((uploads, kept));
         let there = tex.there().is_some();
         let late = late_files();
         if !late.is_zero() {
             std::thread::sleep(late.saturating_sub(since.elapsed()));
         }
         self.arrive(handle, there.then_some(&tex));
+        drop(over);
         let (c, way) = (&self.counts, since.elapsed().as_micros() as u64);
         c.shown.fetch_add(1, Relaxed);
         c.way.fetch_add(way, Relaxed);
@@ -1199,6 +1228,8 @@ impl Files {
 
     /// What was on its way to a handle is there, or came to nothing.
     fn arrive(&self, handle: u64, tex: Option<&Arc<Tex>>) {
+        // (The one before may go with this: not while the handles are locked.)
+        let mut _before = None;
         let told = {
             let mut books = self.books();
             if let Some(tex) = tex {
@@ -1215,7 +1246,7 @@ impl Files {
                 r.flying -= 1;
                 r.came = r.came.wrapping_add(1);
                 if tex.is_some() {
-                    r.shown = tex.cloned();
+                    _before = std::mem::replace(&mut r.shown, tex.cloned());
                 }
                 if r.own.as_ref().is_some_and(|p| p.again) {
                     self.read_again(handle, r);
@@ -1441,12 +1472,17 @@ impl Files {
         self.card.begins();
         crate::system::pool_frame();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        // (Most frames nothing leaves: those need not wait for whoever has the handles.)
+        if files_opt2() && now < self.first_left.load(Relaxed).saturating_add(FRAMES) {
+            return;
+        }
         let mut gone = Vec::new();
         {
             let mut books = self.books();
             while books.leaving.front().is_some_and(|(since, _)| since + FRAMES <= now) {
                 gone.extend(books.leaving.pop_front().expect("just seen").1);
             }
+            books.left();
         }
         if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
             gone.into_iter().for_each(|(slot, turn)| who.left(slot, turn));
@@ -1520,6 +1556,12 @@ fn plain_rows(read: &Read<'_>, piece: (u32, u32)) -> Option<Vec<u8>> {
     let r = Rows::of(read.image, piece.0 - read.shift, 1);
     let mut to = vec![0; r.bytes() as usize];
     read.lay(&[piece], &[(0, r)], &mut to)[0].then_some(to)
+}
+
+/// The slices' rows, one behind the other.
+fn joined(slices: BTreeMap<u32, Vec<u8>>) -> Vec<u8> {
+    let mut all: Vec<Vec<u8>> = slices.into_values().collect();
+    if all.len() == 1 { all.remove(0) } else { all.concat() }
 }
 
 /// A level's rows, slice after slice, as the title's readers get them.
