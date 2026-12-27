@@ -49,7 +49,7 @@ use crate::system::{gone, roomy};
 
 /// So many threads do it (1: all of the processor's but two), and then the process ends.
 const COMPILES: &str = "LARP_PC_RENDER_COMPILE";
-/// `0`: the start does not look whether something is missing.
+/// `0`: skip preparation, but still check the ready marker for Windows' cache.
 const LOOKS: &str = "LARP_PC_RENDER_PREPARE";
 /// How many threads go on beside the game with what was left ([`beside_play`]); `0`: none, the next start goes on.
 const RESTS: &str = "LARP_PC_RENDER_REST";
@@ -124,6 +124,13 @@ struct Ready {
     of: Name,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadyState {
+    Missing,
+    WithoutWindowsCache,
+    WithWindowsCache,
+}
+
 impl Ready {
     /// (2 did not know which pipelines fade in a first start: [`super::ahead::in_order`]. 3 may have been said while Windows kept nothing:
     /// [`driver::without_its_own`].)
@@ -146,16 +153,25 @@ impl Ready {
     }
 
     /// (Somebody may have deleted what is kept: then the list is shorter than it was, or Windows' file is another one.)
-    fn is(&self) -> bool {
+    fn check(&self) -> ReadyState {
         let have = std::fs::read(&self.file).unwrap_or_default();
         let have = have.strip_prefix(Self::TAG).and_then(|have| have.strip_prefix(&self.of.to_le_bytes()));
         let Some(([len, made, bytes], name)) = have.and_then(|have| have.split_first_chunk::<24>()).map(|(numbers, name)| {
             let [len, made, bytes] = [0, 8, 16].map(|at| u64::from_le_bytes(numbers[at..at + 8].try_into().expect("eight bytes")));
             ([len, made, bytes], String::from_utf8_lossy(name).into_owned())
         }) else {
-            return false;
+            return ReadyState::Missing;
         };
-        len > 0 && self.kept() >= len && (name.is_empty() || Place { name, made, bytes }.is_there())
+        if len == 0 || self.kept() < len {
+            return ReadyState::Missing;
+        }
+        if name.is_empty() {
+            ReadyState::WithoutWindowsCache
+        } else if (Place { name, made, bytes }).is_there() {
+            ReadyState::WithWindowsCache
+        } else {
+            ReadyState::Missing
+        }
     }
 
     /// `place`: where Windows keeps its half, if that is known.
@@ -371,23 +387,26 @@ impl Drop for Shared {
 // ---- The game's side ---------------------------------------------------------------------------------------------------------------------
 
 /// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
-/// begin behind this; what is not kept is compiled when it is first drawn with.
-pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> Came {
-    let Some(folder) = folder(places) else { return Came::Unknown };
-    if std::env::var(LOOKS).is_ok_and(|v| v.trim() == "0") {
-        return Came::Unknown;
-    }
+/// begin behind this; what is not kept is compiled when it is first drawn with. Also reports whether Windows has a verified cache for this program.
+pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool) {
+    let Some(folder) = folder(places) else { return (Came::Unknown, false) };
     // (Why there is no card to name is said where what is kept is opened.)
-    let Ok(head) = compiled::card(device) else { return Came::Unknown };
-    let Ok(program) = std::env::current_exe() else { return Came::Unknown };
+    let Ok(head) = compiled::card(device) else { return (Came::Unknown, false) };
+    let Ok(program) = std::env::current_exe() else { return (Came::Unknown, false) };
     let seconds = seconds();
     let ready = Ready::new(&folder, &program, &[&head[..], OFTEN, seconds.as_bytes(), theirs::named().as_bytes()].concat(), &depends(places));
-    if ready.is() {
-        return Came::Whole;
+    let state = ready.check();
+    if std::env::var(LOOKS).is_ok_and(|v| v.trim() == "0") {
+        return (Came::Unknown, state == ReadyState::WithWindowsCache);
+    }
+    match state {
+        ReadyState::WithWindowsCache => return (Came::Whole, true),
+        ReadyState::WithoutWindowsCache => return (Came::Whole, false),
+        ReadyState::Missing => {}
     }
     if !roomy(&folder) {
         tracing::warn!("PC renderer: whether pipelines are missing is not looked at: there is too little room for them in {}", folder.display());
-        return Came::Unknown;
+        return (Came::Unknown, false);
     }
     ready.no_longer();
     let (began, mut speed) = (Instant::now(), Speed::default());
@@ -440,10 +459,11 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> Came {
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     let is = Came::of(&came, waiting::wish(), &last);
+    let windows_cache = matches!(came, Ok((_, Some(_))));
     match came {
-        Ok((true, names)) => {
+        Ok((true, place)) => {
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
-            if let Err(why) = ready.say(Place::among(&names).as_ref()) {
+            if let Err(why) = ready.say(place.as_ref()) {
                 tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
             }
         }
@@ -467,7 +487,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> Came {
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
-    is
+    (is, windows_cache)
 }
 
 /// What came of it.
@@ -483,7 +503,7 @@ pub(super) enum Came {
 
 impl Came {
     /// `came`: of [`by_another`]. (Where that process failed, or stood still at what the game needs first, whatever it was would happen to the game.)
-    fn of(came: &Result<(bool, Vec<String>), String>, wish: Wish, far: &Far) -> Came {
+    fn of(came: &Result<(bool, Option<Place>), String>, wish: Wish, far: &Far) -> Came {
         match came {
             Ok((true, _)) => Came::Whole,
             Ok(_) if wish == Wish::GoOn && far.enough() => Came::Left,
@@ -605,8 +625,8 @@ fn stands() -> Option<Duration> {
 }
 
 /// Has another process compile ([`compile_everything`]). `look` gets how far it is, again and again, and says whether to go on. Then whether everything
-/// is finished that can be, and the files the driver and Windows have of it.
-fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Vec<String>), String> {
+/// is finished that can be, and where Windows keeps its part, even if the player went on early.
+fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Option<Place>), String> {
     let sheet = Shared::new()?;
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
@@ -649,12 +669,16 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     };
     look(sheet.far());
     let names = sheet.names();
-    let freed = driver::forget(&names);
-    if freed > 0 {
-        tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
+    // Use the same observation for cleanup, the ready marker and the game's cache policy.
+    let place = Place::among(&names);
+    if driver::should_forget(driver::cache_policy(), place.is_some()) {
+        let freed = driver::forget(&names);
+        if freed > 0 {
+            tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
+        }
     }
     match (sheet.whole.load(Acquire) != 0, ended.success() || stopped.is_some()) {
-        (whole, true) => Ok((whole, names)),
+        (whole, true) => Ok((whole, place)),
         (_, false) => Err(format!("the process that compiles ended with {ended}")),
     }
 }
@@ -736,9 +760,11 @@ impl ByGame {
 /// Compiles everything that is missing. This is all such a process does; behind [`super::card`].
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
-    let (compiled, _, mut drawn) = kept(device, graphics, folder(places).as_deref());
+    // Wake the driver and look for Windows' file before deciding whether to turn the driver's cache off.
+    let folder = folder(places);
+    let finished = finished(device, folder.as_deref());
+    let (compiled, _, mut drawn) = kept(device, graphics, folder.as_deref(), finished.is_some());
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
-    let finished = finished(device, folder(places).as_deref());
     let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
     pack.read_ahead();
     let pack = Arc::new(pack);
@@ -760,7 +786,10 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
         tracing::info!("PC renderer: Windows keeps nothing for this driver");
         return None;
     };
-    let opened = compiled::card(device).and_then(|head| Finished::open(folder, &head, &place).map_err(|e| e.to_string()));
+    let opened = compiled::card(device).and_then(|head| {
+        // On the first run Compiled::open has not created this folder yet.
+        std::fs::create_dir_all(folder).and_then(|()| Finished::open(folder, &head, &place)).map_err(|e| e.to_string())
+    });
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
 }
 

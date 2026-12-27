@@ -76,15 +76,17 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
 
 /// What the driver made of pipelines in earlier runs, and what those drew with. Without a folder, or if somebody else is at its files, the renderer
 /// does without: all is compiled at its first use.
-pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
+pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>, windows_cache: bool) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
     let Some(folder) = folder else { return (None, None, Vec::new()) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
     let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
-    let compiled = compiled.and_then(|all| sampler_places::hold(device, queue, folder).map(|()| all)).map_err(say).ok();
-    if compiled.is_some() {
-        let off = driver::without_its_own(device);
+    let compiled = compiled.and_then(|all| {
+        // The sampler check can already load a cached compute pipeline.
+        let off = driver::configure_cache(device, windows_cache);
+        sampler_places::hold(device, queue, folder)?;
         tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());
-    }
+        Ok(all)
+    }).map_err(say).ok();
     match Drawn::open(folder) {
         Ok((drawn, before)) => (compiled, Some(drawn), before),
         Err(why) => {
@@ -103,10 +105,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     let began = Instant::now();
-    let came = prepare::before_play(&device, places);
+    let (came, windows_cache) = prepare::before_play(&device, places);
     let prepared = came == prepare::Came::Whole;
     let checked = Instant::now();
-    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
+    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref(), windows_cache);
     let opened = Instant::now();
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
     let mapped = Instant::now();

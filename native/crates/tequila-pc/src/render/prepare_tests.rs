@@ -18,6 +18,7 @@ fn as_many_compile_as_there_is_memory_for() {
 
 #[test]
 fn nothing_is_missing_only_for_what_was_looked_at() {
+    use ReadyState::{Missing, WithoutWindowsCache};
     let folder = test_folder("ready");
     std::fs::create_dir_all(&folder).unwrap();
     let file = |name: &str, bytes: usize| {
@@ -28,41 +29,119 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     let (pack, list, kept) = (file("render.pack", 100), file("render.pipelines", 50), file(compiled::LIST, 64 + 48));
     let from = |program: &str, head: &[u8]| Ready::new(&folder, Path::new(program), head, &[pack.clone(), list.clone(), folder.join("not there")]);
     let ready = |head: &[u8]| from(r"D:\Games\VI\larp.exe", head);
-    assert!(!ready(b"a card").is(), "nobody looked yet");
+    assert_eq!(ready(b"a card").check(), Missing, "nobody looked yet");
     ready(b"a card").say(None).unwrap();
-    assert!(ready(b"a card").is() && !ready(b"another driver").is());
+    assert_eq!(ready(b"a card").check(), WithoutWindowsCache);
+    assert_eq!(ready(b"another driver").check(), Missing);
     // Windows keeps its half for one path, however that is written.
-    assert!(from(r"d:\games\vi\LARP.exe", b"a card").is() && !from(r"D:\Games\Other\larp.exe", b"a card").is());
+    assert_eq!(from(r"d:\games\vi\LARP.exe", b"a card").check(), WithoutWindowsCache);
+    assert_eq!(from(r"D:\Games\Other\larp.exe", b"a card").check(), Missing);
     // More is kept than then: that is as good. Less: somebody deleted it.
     file(compiled::LIST, 64 + 2 * 48);
-    assert!(ready(b"a card").is());
+    assert_eq!(ready(b"a card").check(), WithoutWindowsCache);
     file(compiled::LIST, 64);
-    assert!(!ready(b"a card").is());
+    assert_eq!(ready(b"a card").check(), Missing);
     std::fs::remove_file(&kept).unwrap();
-    assert!(!ready(b"a card").is());
+    assert_eq!(ready(b"a card").check(), Missing);
     file(compiled::LIST, 64 + 48);
-    assert!(ready(b"a card").is());
+    assert_eq!(ready(b"a card").check(), WithoutWindowsCache);
     // Another list, or the same one as another file.
     file("render.pipelines", 51);
-    assert!(!ready(b"a card").is());
+    assert_eq!(ready(b"a card").check(), Missing);
     ready(b"a card").say(None).unwrap();
     let other = std::time::SystemTime::now() + Duration::from_secs(100);
     std::fs::File::options().write(true).open(&list).unwrap().set_modified(other).unwrap();
-    assert!(!ready(b"a card").is());
+    assert_eq!(ready(b"a card").check(), Missing);
     ready(b"a card").say(None).unwrap();
-    assert!(ready(b"a card").is());
+    assert_eq!(ready(b"a card").check(), WithoutWindowsCache);
     ready(b"a card").no_longer();
-    assert!(!ready(b"a card").is());
+    assert_eq!(ready(b"a card").check(), Missing);
     // Where Windows keeps its half there is nothing any more.
     ready(b"a card").say(Some(&Place { name: "0".into(), made: 5, bytes: 7 })).unwrap();
-    assert!(!ready(b"a card").is());
+    assert_eq!(ready(b"a card").check(), Missing);
     // Cut short, or something else.
     let name = ready(b"a card").file.file_name().unwrap().to_string_lossy().into_owned();
     for bytes in [0, 8, 24, 47, 49] {
         file(&name, bytes);
-        assert!(!ready(b"a card").is(), "{bytes} bytes");
+        assert_eq!(ready(b"a card").check(), Missing, "{bytes} bytes");
     }
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn ready_requires_the_windows_cache_it_recorded() {
+    const CHILD: &str = "TEQUILA_TEST_READY_CACHE";
+    const FILE: &str = r"D3DSCache\abc\card_VEN_10DE.dxcache";
+    if std::env::var_os(CHILD).is_none() {
+        // Give only this test a private LOCALAPPDATA, without changing the environment of other tests.
+        let local = test_folder("ready-local");
+        let file = local.join(FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, [1; 100]).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "render::prepare::tests::ready_requires_the_windows_cache_it_recorded"])
+            .env(CHILD, "1")
+            .env("LOCALAPPDATA", &local)
+            .output().unwrap();
+        std::fs::remove_dir_all(local).unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{result:?}");
+        return;
+    }
+    let folder = test_folder("ready-place");
+    std::fs::create_dir_all(&folder).unwrap();
+    let ready = Ready::new(&folder, Path::new("game.exe"), b"card", &[]);
+    let place = Place::among(&[FILE.to_owned()]).unwrap();
+    ready.say(Some(&place)).unwrap();
+    assert_eq!(ready.check(), ReadyState::Missing, "empty pipeline list");
+    std::fs::write(folder.join(compiled::LIST), [1; 64]).unwrap();
+    ready.say(Some(&place)).unwrap();
+    assert_eq!(ready.check(), ReadyState::WithWindowsCache);
+    ready.say(Some(&Place { bytes: place.bytes + 1, ..place.clone() })).unwrap();
+    assert_eq!(ready.check(), ReadyState::Missing, "Windows' file shrank");
+    ready.say(Some(&Place { made: place.made + 1, ..place })).unwrap();
+    assert_eq!(ready.check(), ReadyState::Missing, "Windows' file was replaced");
+    ready.say(None).unwrap();
+    assert_eq!(ready.check(), ReadyState::WithoutWindowsCache);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn compiler_and_game_share_the_sampler_probe_with_either_cache() {
+    const CHILD: &str = "TEQUILA_TEST_CACHE_FOLDER";
+    const WINDOWS: &str = "TEQUILA_TEST_WINDOWS_CACHE";
+    let Some(gpu) = Gpu::get() else { return };
+    if let Some(folder) = std::env::var_os(CHILD).map(PathBuf::from) {
+        // As in card setup, reserve the game's sampler slots before the compiler wakes the driver.
+        let _samplers = crate::render::sampler_places::take(&gpu.device).unwrap();
+        if only_compiles().is_some() {
+            let finished = finished(&gpu.device, Some(&folder));
+            assert_eq!(finished.is_some(), Place::among(&driver::files()).is_some());
+        }
+        // Exercise both decisions even on a machine that only uses one of the two caches.
+        let windows_cache = std::env::var(WINDOWS).unwrap() == "1";
+        let (compiled, _, _) = kept(&gpu.device, &gpu.queue, Some(&folder), windows_cache);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        assert!(compiled.is_some(), "the sampler probe must pass");
+        return;
+    }
+    // Cache control and the driver's sampler table both outlive an individual pipeline.
+    for windows_cache in ["0", "1"] {
+        let folder = test_folder("cache-probe");
+        let run = |compile: &str| {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "render::prepare::tests::compiler_and_game_share_the_sampler_probe_with_either_cache"])
+                .env(CHILD, &folder)
+                .env(WINDOWS, windows_cache)
+                .env(COMPILES, compile)
+                .env_remove("LARP_PC_DRIVER_CACHE")
+                .output().unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{result:?}");
+            std::fs::read(folder.join("places.bin")).unwrap()
+        };
+        let compiled = run("one");
+        assert_eq!(run("0"), compiled, "the game should reuse the compiler's sampler probe");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }
 
 #[test]
@@ -457,7 +536,7 @@ fn who_goes_on_with_what_is_left() {
     assert_eq!([(None, 24), (Some(0), 24), (Some(6), 24), (Some(99), 8)].map(|(asked, all)| rest_on(asked, all)), [None, None, Some(6), Some(8)]);
     assert!(!has_rest(Came::Whole));
     let far = |first| Far { missing: 9, made: 4, first, ..Far::default() };
-    let of = |came: Result<bool, ()>, wish, first| Came::of(&came.map(|whole| (whole, Vec::new())).map_err(|()| "it failed".to_owned()), wish, &far(first));
+    let of = |came: Result<bool, ()>, wish, first| Came::of(&came.map(|whole| (whole, None)).map_err(|()| "it failed".to_owned()), wish, &far(first));
     assert_eq!([of(Ok(true), Wish::Wait, 0), of(Ok(false), Wish::GoOn, 0)], [Came::Whole, Came::Left]);
     // It stood still, for all or for the compute programs alone, or it failed: nobody tries that in the game.
     assert_eq!([of(Ok(false), Wish::Wait, 0), of(Ok(false), Wish::GoOn, 2), of(Err(()), Wish::GoOn, 0)], [Came::Unknown; 3]);
@@ -593,11 +672,11 @@ fn another_process_compiles_what_is_missing() {
             last = far;
             true
         };
-        let (came, names) = by_another(other(), look).unwrap();
+        let (came, place) = by_another(other(), look).unwrap();
         assert!(came);
         assert_eq!(last.done, last.work);
         assert!(last.work >= last.missing * AGAIN.div_ceil(REST));
-        (last, names)
+        (last, place)
     };
     let made = |far: Far| (far.made, far.missing);
     assert_eq!(made(whole().0), (half - first, half - first));
@@ -605,11 +684,11 @@ fn another_process_compiles_what_is_missing() {
     let n = written(48);
     assert_eq!(made(whole().0), (n - half, n - half));
     assert_eq!(open(&kept).unwrap().len() as u32, n);
-    let (far, names) = whole();
+    let (far, place) = whole();
     // (Also then it says that it is at work.)
     assert_eq!((made(far), far.looked), ((0, 0), n));
     // Somebody emptied Windows' folder, as far as this knows: the other half is made of all of them, and no first one.
-    if let Some(place) = Place::among(&names) {
+    if let Some(place) = place {
         assert!(place.is_there() && place.bytes > 0);
         let list = || std::fs::read_dir(&kept).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|f| f.starts_with("finished-"));
         assert_eq!(list().collect::<Vec<_>>(), [format!("finished-{}.bin", place.name)]);
