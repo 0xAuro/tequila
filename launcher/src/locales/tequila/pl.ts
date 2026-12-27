@@ -159,6 +159,7 @@ export default {
   "Open Console / Show details": "Otwórz konsolę / pokaż szczegóły",
   "Open PC Setup": "Otwórz konfigurację PC",
   "Opening the mods folder: {0}": "Otwieranie folderu mods: {0}",
+  "Optional · Benchmark": "Opcjonalne · Benchmark",
   "Optional · RTX 20/30/40 unsigned": "Opcjonalne · RTX 20/30/40 niepodpisane",
   "Optional · RTX 50 signed": "Opcjonalne · RTX 50 podpisane",
   "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.": "Ogólna jasność obrazu w HDR. Światła pozostają poniżej jasności szczytowej. Domyślnie w grze 50.",

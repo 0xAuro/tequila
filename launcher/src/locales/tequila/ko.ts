@@ -159,6 +159,7 @@ export default {
   "Open Console / Show details": "콘솔 열기 / 세부 정보 보기",
   "Open PC Setup": "PC 설정 열기",
   "Opening the mods folder: {0}": "mods 폴더 열기 실패: {0}",
+  "Optional · Benchmark": "선택 사항 · 벤치마크",
   "Optional · RTX 20/30/40 unsigned": "선택 사항 · RTX 20/30/40 서명 안 됨",
   "Optional · RTX 50 signed": "선택 사항 · RTX 50 서명됨",
   "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.": "HDR에서 화면 전체 밝기. 하이라이트는 최대 밝기 아래로 유지됩니다. 게임 기본값은 50입니다.",

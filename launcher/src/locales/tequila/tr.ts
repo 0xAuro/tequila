@@ -159,6 +159,7 @@ export default {
   "Open Console / Show details": "Konsolu Aç / Ayrıntıları Göster",
   "Open PC Setup": "PC Kurulumunu Aç",
   "Opening the mods folder: {0}": "mods klasörü açılırken: {0}",
+  "Optional · Benchmark": "İsteğe bağlı · Benchmark",
   "Optional · RTX 20/30/40 unsigned": "İsteğe bağlı · RTX 20/30/40 imzasız",
   "Optional · RTX 50 signed": "İsteğe bağlı · RTX 50 imzalı",
   "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.": "HDR'de görüntünün genel parlaklığı. Vurgular tepe parlaklığın altında kalır. Oyunun varsayılanı 50.",

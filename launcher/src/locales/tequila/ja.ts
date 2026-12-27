@@ -159,6 +159,7 @@ export default {
   "Open Console / Show details": "コンソールを開く / 詳細を表示",
   "Open PC Setup": "PCセットアップを開く",
   "Opening the mods folder: {0}": "mods フォルダーを開けません: {0}",
+  "Optional · Benchmark": "任意 · ベンチマーク",
   "Optional · RTX 20/30/40 unsigned": "任意 · RTX 20/30/40 未署名",
   "Optional · RTX 50 signed": "任意 · RTX 50 署名済み",
   "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.": "HDRでの画面全体の明るさ。ハイライトはピーク輝度以下に保たれます。ゲームの既定は50です。",

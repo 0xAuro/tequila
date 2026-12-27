@@ -159,6 +159,7 @@ export default {
   "Open Console / Show details": "開啟主控台 / 顯示詳細資料",
   "Open PC Setup": "開啟 PC 設定",
   "Opening the mods folder: {0}": "開啟 mods 資料夾失敗：{0}",
+  "Optional · Benchmark": "選用 · 效能測試",
   "Optional · RTX 20/30/40 unsigned": "選用 · RTX 20/30/40 未簽署",
   "Optional · RTX 50 signed": "選用 · RTX 50 已簽署",
   "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.": "HDR 下畫面的整體亮度。高光保持在峰值亮度以下。遊戲預設值為 50。",

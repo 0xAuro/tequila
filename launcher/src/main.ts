@@ -3273,9 +3273,11 @@ function renderRuntimeBadgeHtml(status: string): string {
   return `<span class="dot hollow"></span><span>Missing</span>`
 }
 
-// Both NR variants are explicit installs. A missing optional package is normal.
+// Both NR variants and VIrage are explicit installs. A missing optional package is normal.
 function standardRuntimes(): Package[] {
-  return packages.filter(pkg => pkg.id !== 'dlss-nr' && pkg.id !== 'dlss-nr-compat')
+  return packages.filter(
+    pkg => pkg.id !== 'dlss-nr' && pkg.id !== 'dlss-nr-compat' && pkg.id !== 'virage'
+  )
 }
 
 function renderRuntimes(): string {
@@ -3556,6 +3558,16 @@ async function refreshBenchmark(): Promise<void> {
   if (!benchmarkAvailable) return
   benchmarkResult = await invoke<string | null>('latest_benchmark_result').catch(() => null)
   updateBenchmark()
+}
+
+async function refreshBenchmarkAvailability(): Promise<void> {
+  const next = await invoke<boolean>('benchmark_available').catch(() => false)
+  const changed = next !== benchmarkAvailable
+  benchmarkAvailable = next === true
+  if (benchmarkAvailable) await refreshBenchmark()
+  else benchmarkResult = null
+  if (changed && tab === 'Console') renderPane()
+  else updateBenchmark()
 }
 
 function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
@@ -4112,6 +4124,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
       packages = next
       runtimesChecked = true
       void refreshMfgStatus()
+      void refreshBenchmarkAvailability()
     }
   } catch (error) {
     if (request === runtimeRequest && rerender) setNotice(error, true)
@@ -4157,6 +4170,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
     runtimeBusy = false
     runtimeProgress = undefined
     void refreshMfgStatus()
+    void refreshBenchmarkAvailability()
     if (tab === 'Runtimes') renderPane()
     else if (tab === 'Play') {
       updateQuickGraphics()
@@ -4211,6 +4225,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
     runtimeBusy = false
     runtimeProgress = undefined
     void refreshMfgStatus()
+    void refreshBenchmarkAvailability()
     if (tab === 'Runtimes') renderPane()
     else if (tab === 'Play') {
       updateQuickGraphics()
