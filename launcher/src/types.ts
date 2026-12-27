@@ -60,6 +60,7 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  sharpShadows: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
   dsLightbar: string
@@ -316,14 +317,14 @@ export interface SaveSource {
   newest: number
 }
 
-export interface VodkaImportOptions {
+export interface VkImportOptions {
   saves: boolean
   settings: boolean
   bindings: boolean
   launcherOptions: boolean
 }
 
-export interface VodkaProfilePreview {
+export interface VkProfilePreview {
   found: boolean
   autoDetected: boolean
   sourceDir: string
@@ -341,7 +342,7 @@ export interface VodkaProfilePreview {
   detectedOptionsSummary: string
 }
 
-export interface VodkaImportReport {
+export interface VkImportReport {
   filesCopied: number
   backupPath: string
   importedSections: string[]

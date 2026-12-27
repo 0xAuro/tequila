@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     fmt,
     io::Read,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
@@ -16,9 +16,12 @@ use std::{
 use reqwest::{
     StatusCode, Url,
     blocking::{Client, Response},
+    dns::{Addrs, Name, Resolve, Resolving},
     header::{self, HeaderMap},
     redirect::Policy,
 };
+
+use tauri::async_runtime;
 
 use super::{robots::Robots, types::HealthStatus};
 
@@ -104,7 +107,11 @@ impl FetchError {
 /// This PC or the network it is in.
 fn is_local(url: &Url) -> bool {
     match url.host() {
-        Some(url::Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+        // (`localhost.` is the same name, written out in full.)
+        Some(url::Host::Domain(name)) => {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            name == "localhost" || name.ends_with(".localhost")
+        }
         Some(url::Host::Ipv4(ip)) => is_local_ip(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => is_local_ip(IpAddr::V6(ip)),
         None => false,
@@ -114,17 +121,73 @@ fn is_local(url: &Url) -> bool {
 fn is_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+            let [a, b, ..] = ip.octets();
+            // 0.0.0.0/8 is this network, 100.64.0.0/10 the provider's own (CGNAT).
+            a == 0
+                || (a == 100 && b & 0xC0 == 64)
+                || ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_broadcast()
         }
         IpAddr::V6(ip) => {
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unique_local()
                 || ip.is_unicast_link_local()
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(|ip| is_local_ip(IpAddr::V4(ip)))
+                || ipv4_inside(ip).is_some_and(|ip| is_local_ip(IpAddr::V4(ip)))
         }
+    }
+}
+
+/// The IPv4 address an IPv6 one leads to: mapped (`::ffff:0:0/96`), by NAT64
+/// (`64:ff9b::/96`) or by 6to4 (`2002::/16`).
+fn ipv4_inside(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let from = |high: u16, low: u16| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
+    match ip.segments() {
+        [0x64, 0xFF9B, 0, 0, 0, 0, high, low] | [0x2002, high, low, ..] => Some(from(high, low)),
+        _ => ip.to_ipv4_mapped(),
+    }
+}
+
+const INTO_OWN_NETWORK: &str = "The source points into your own network";
+
+/// A name whose every address is in the player's own network.
+#[derive(Debug)]
+struct OwnNetwork;
+
+impl fmt::Display for OwnNetwork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(INTO_OWN_NETWORK)
+    }
+}
+
+impl std::error::Error for OwnNetwork {}
+
+/// What of a name's addresses may be asked.
+fn reachable(found: Vec<SocketAddr>, allow_local: bool) -> Result<Vec<SocketAddr>, OwnNetwork> {
+    let had_some = !found.is_empty();
+    let kept: Vec<_> = found
+        .into_iter()
+        .filter(|at| allow_local || !is_local_ip(at.ip()))
+        .collect();
+    if had_some && kept.is_empty() { Err(OwnNetwork) } else { Ok(kept) }
+}
+
+/// Looks names up for the client, which connects to these addresses and no
+/// others: a name that is checked and then leads elsewhere gets nowhere.
+struct Names {
+    allow_local: bool,
+}
+
+impl Resolve for Names {
+    fn resolve(&self, name: Name) -> Resolving {
+        let allow_local = self.allow_local;
+        Box::pin(async move {
+            let look_up = move || (name.as_str(), 0).to_socket_addrs().map(Vec::from_iter);
+            let found = async_runtime::spawn_blocking(look_up).await??;
+            Ok(Box::new(reachable(found, allow_local)?.into_iter()) as Addrs)
+        })
     }
 }
 
@@ -193,6 +256,7 @@ impl Http {
                 .timeout(timeout)
                 // (Each step of a redirect is checked like the first.)
                 .redirect(Policy::none())
+                .dns_resolver(Arc::new(Names { allow_local: local }))
                 .build()
                 .map_err(|error| FetchError::Network(error.to_string()))
         };
@@ -231,7 +295,7 @@ impl Http {
         }
         let local = is_local(url);
         match url.scheme() {
-            _ if local && !self.local => bad("The source points into your own network"),
+            _ if local && !self.local => bad(INTO_OWN_NETWORK),
             "https" => Ok(()),
             "http" if local => Ok(()),
             "http" => bad("The address must start with https://"),
@@ -426,6 +490,13 @@ impl Http {
 }
 
 fn network(error: reqwest::Error) -> FetchError {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(why) = cause {
+        if why.is::<OwnNetwork>() {
+            return FetchError::Address(INTO_OWN_NETWORK.into());
+        }
+        cause = why.source();
+    }
     FetchError::Network(if error.is_timeout() {
         "it took too long".into()
     } else if error.is_connect() {
@@ -570,9 +641,87 @@ mod tests {
             "https://[::1]/",
             "https://[::ffff:127.0.0.1]/",
             "https://[fd00::1]/",
+            "https://[64:ff9b::7f00:1]/",
         ] {
             let error = http.page(bad).unwrap_err();
             assert!(matches!(error, FetchError::Address(_)), "{bad}: {error}");
+        }
+        for host in ["localhost.", "100.64.0.1", "0.1.2.3", "255.255.255.255"] {
+            let error = http.page(&format!("https://{host}/")).unwrap_err();
+            assert_eq!(error, FetchError::Address(INTO_OWN_NETWORK.into()), "{host}");
+        }
+    }
+
+    #[test]
+    fn local_addresses_are_known_in_every_form() {
+        let local = |ip: &str| is_local_ip(ip.parse().unwrap());
+        for ip in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "0.255.255.255",
+            "10.0.0.1",
+            "100.64.0.0",
+            "100.127.255.255",
+            "127.8.8.8",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b::100.64.0.1",
+            "2002:7f00:1::1",
+            "2002:c0a8:101::",
+        ] {
+            assert!(local(ip), "{ip}");
+        }
+        for ip in [
+            "1.0.0.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.0",
+            "172.32.0.1",
+            "255.255.255.254",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+            "2002:808:808::1",
+        ] {
+            assert!(!local(ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn local_names_are_known_with_and_without_the_last_dot() {
+        let local = |host: &str| is_local(&Url::parse(&format!("https://{host}/")).unwrap());
+        for host in ["localhost", "LOCALHOST.", "a.localhost", "a.localhost.:8080"] {
+            assert!(local(host), "{host}");
+        }
+        for host in ["example.com.", "localhost.example.com", "notlocalhost"] {
+            assert!(!local(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_leads_into_the_players_network_is_not_connected_to() {
+        let at = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 0);
+        let mixed = vec![at("127.0.0.1"), at("8.8.8.8"), at("::1")];
+        assert_eq!(reachable(mixed.clone(), false).unwrap(), [at("8.8.8.8")]);
+        assert_eq!(reachable(mixed.clone(), true).unwrap(), mixed);
+        assert!(reachable(vec![at("192.168.1.1")], false).is_err());
+        assert!(reachable(Vec::new(), false).unwrap().is_empty());
+
+        // The client itself, past the check of the address: `localhost` stands for any such name.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://localhost:{}/", listener.local_addr().unwrap().port());
+        let http = Http::new(false).unwrap();
+        for client in [&http.client, &http.files] {
+            let error = network(client.get(&url).send().unwrap_err());
+            assert_eq!(error, FetchError::Address(INTO_OWN_NETWORK.into()));
         }
     }
 

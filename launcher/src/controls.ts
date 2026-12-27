@@ -346,6 +346,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'sharpShadows',
+    label: 'Sharp Sun & Night Shadows',
+    description: 'Opt-in shadow tuning by Peacerabbit: sharper 3072 sun shadows with wider range, no half-res drops, and crisper nighttime local-light shadows (Classic + Native).',
+    control: 'toggle',
+  },
+  {
     key: 'weatherFix',
     label: 'Dynamic Weather Fix (Experimental)',
     description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). On by default.',
@@ -584,6 +590,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 export const graphicsTabFields: string[] = [
   'console',
   'beer_rr',
+  'sharpShadows',
   'display_mode',
   'hdr',
   'aspectRatio',
@@ -598,7 +605,7 @@ export const graphicsTabFields: string[] = [
   'hidePipelineBanner',
 ]
 
-// The Aspect ratio choice is adapted from VODKA (GPL-3.0-or-later, `launcher/src/controls.ts` of 3592afcf, by skuzadev):
+// The Aspect ratio choice is adapted from VK (GPL-3.0-or-later, `launcher/src/controls.ts` of 3592afcf, by skuzadev):
 // it only picks a Resolution, which is all that is saved, so it is the same in both engines.
 export const aspectRatios = ['16:9', '16:10', '21:9', '32:9', '3:2', '4:3'] as const
 export type Aspect = (typeof aspectRatios)[number]

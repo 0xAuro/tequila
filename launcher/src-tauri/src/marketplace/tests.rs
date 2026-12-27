@@ -1001,3 +1001,39 @@ fn the_page_gets_the_names_it_reads() {
         assert!(bad.parse::<ModKey>().is_err(), "{bad}");
     }
 }
+
+#[test]
+fn one_source_that_cannot_be_asked_leaves_the_other_updates() {
+    let bench = Bench::new();
+    let page = |name: &str, version: &str| {
+        html(&format!(r#"<main><h1>The {name} v{version}</h1><p>Something for the long coast.</p><p><a href="/files/{name}-{version}.zip">Get it</a></p></main>"#))
+    };
+    let start = |name: &str| {
+        let (made, _) = bench.zip(&format!("{name}.zip"), &[(&format!("scripts/{name}.luau"), name.as_bytes())]);
+        let server = Server::start(&[
+            ("/mods", listing("1.0")),
+            (&format!("/mod/{name}"), page(name, "1.0")),
+            (&format!("/files/{name}-1.0.zip"), file(&made)),
+        ]);
+        let view = bench.add(&server.at("/mods"));
+        let title = format!("The {name}");
+        let all = bench.browse(BrowseQuery::default()).mods;
+        let own = all.into_iter().find(|item| item.title == title && item.key.source == view.config.id);
+        let key = own.unwrap().key;
+        assert!(bench.install(&key, Wish::default(), &never).unwrap().installed.is_some());
+        server.put("/mods", listing("1.1"));
+        server.put(&format!("/mod/{name}"), page(name, "1.1"));
+        bench.later(&view);
+        (server, view, key)
+    };
+    let (_camp_server, camp, camp_key) = start("camp");
+    let (_boat_server, boat, boat_key) = start("boat");
+    // Whichever of the two comes first.
+    for (broken, title, other) in [(&camp, "The camp", &boat_key), (&boat, "The boat", &camp_key)] {
+        let http = |url: &str| if url == broken.config.url { anyhow::bail!("no") } else { http_for(url) };
+        let check = check_updates(&bench.sources, &http, &bench.places).unwrap();
+        assert_eq!(check.failed, [title]);
+        let found: Vec<_> = check.updates.iter().map(|update| &update.key).collect();
+        assert_eq!(found, [other]);
+    }
+}

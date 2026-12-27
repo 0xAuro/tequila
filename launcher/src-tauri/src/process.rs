@@ -255,7 +255,7 @@ pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
 
 /// Warns in the launcher console before Play / Prepare Shaders when foreign
 /// files (such as Victory/ReVictory or LarpCity shader packs) are mixed into
-/// VODKA's `shader-replace/` folder.
+/// VK's `shader-replace/` folder.
 fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
     let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) else {
         return;
@@ -283,7 +283,7 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
 }
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
+/// `VK` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let is_nvidia = crate::hardware::detect()
@@ -369,46 +369,86 @@ pub fn mfg_status(config: &Config) -> MfgStatus {
     MfgStatus { found: path.is_some(), path, streamline: streamline_dir(&root, game_dir).is_some() }
 }
 
-/// The MFG Unlocker's overlay settings, beside the working directory.
+/// The MFG Unlocker's settings.
 const MFG_UI_INI: &str = "RTX40MFG-UI.ini";
 
-/// `text` (an `RTX40MFG-UI.ini`) with `[Overlay] FirstLaunchMenuShown=1`, so
-/// the unlocker does not open its menu over the game on the first start, or
-/// `None` when it already says so. Users still open it with its hotkey.
-fn mfg_menu_marked_seen(text: &str) -> Option<String> {
+/// What they say from our side, and whether that goes over what a player chose: its menu does not open over the game on
+/// the first start (its key still opens it), and its guesses at depth and motion for games without DLSS stay out of a
+/// game that hands DLSS the real ones.
+const MFG_UI_WANTED: &[(&str, &str, &str, bool)] =
+    &[("Overlay", "FirstLaunchMenuShown", "1", true), ("SceneFeed", "Enabled", "0", false)];
+
+/// Where the unlocker reads them for a program in `dir`. Since 1.8 it keeps them in a folder of its own, and takes in at
+/// its next start what lies beside the program, where earlier versions read them: right for both until there is a folder.
+fn mfg_ui_ini(dir: &Path) -> PathBuf {
+    let own = dir.join("MFG-Unlocker").join(MFG_UI_INI);
+    if own.is_file() { own } else { dir.join(MFG_UI_INI) }
+}
+
+/// `text` (an `RTX40MFG-UI.ini`) with [`MFG_UI_WANTED`], or `None` when it already says so.
+fn mfg_ui_settled(text: &str) -> Option<String> {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let mut section = String::new();
-    let mut overlay_end = None;
-    for (i, line) in lines.iter_mut().enumerate() {
-        let trimmed = line.trim();
+    let mut changed = false;
+    for &(section, key, value, always) in MFG_UI_WANTED {
+        changed |= ini_set(&mut lines, section, key, value, always);
+    }
+    changed.then(|| lines.join("\r\n") + "\r\n")
+}
+
+/// Whether `lines` had to change for `key=value` in `[section]`; without `always` another value stays.
+fn ini_set(lines: &mut Vec<String>, section: &str, key: &str, value: &str, always: bool) -> bool {
+    let head = format!("[{section}]");
+    let line = format!("{key}={value}");
+    let (mut inside, mut end) = (false, None);
+    for (i, old) in lines.iter_mut().enumerate() {
+        let trimmed = old.trim();
         if trimmed.starts_with('[') {
-            section = trimmed.to_ascii_lowercase();
+            inside = trimmed.eq_ignore_ascii_case(&head);
+            if inside {
+                end = Some(i + 1);
+            }
             continue;
         }
-        if section == "[overlay]" {
-            overlay_end = Some(i + 1);
-            if let Some((key, value)) = trimmed.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("FirstLaunchMenuShown") {
-                    if value.trim() == "1" {
-                        return None;
-                    }
-                    *line = "FirstLaunchMenuShown=1".to_owned();
-                    return Some(lines.join("\r\n") + "\r\n");
-                }
+        if inside && !trimmed.is_empty() {
+            end = Some(i + 1);
+        }
+        if inside
+            && let Some((name, now)) = trimmed.split_once('=')
+            && name.trim().eq_ignore_ascii_case(key)
+        {
+            if !always || now.trim() == value {
+                return false;
             }
+            *old = line;
+            return true;
         }
     }
-    match overlay_end.or_else(|| lines.iter().position(|l| l.trim().eq_ignore_ascii_case("[overlay]")).map(|i| i + 1)) {
-        Some(at) => lines.insert(at, "FirstLaunchMenuShown=1".to_owned()),
-        None => {
-            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push("[Overlay]".to_owned());
-            lines.push("FirstLaunchMenuShown=1".to_owned());
-        }
+    if let Some(at) = end {
+        lines.insert(at, line);
+        return true;
     }
-    Some(lines.join("\r\n") + "\r\n")
+    if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+        lines.push(String::new());
+    }
+    lines.extend([head, line]);
+    true
+}
+
+/// Settles the unlocker's settings for the program that will load it: `tequila.exe`, or the native version's own, which
+/// lies in the folder `native`.
+fn settle_mfg_ui(dir: &Path) {
+    let ini = mfg_ui_ini(dir);
+    // (One that is there and cannot be read as text stays as it is.)
+    let text = match fs::read_to_string(&ini) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return eprintln!("could not read {}: {error}", ini.display()),
+    };
+    if let Some(settled) = mfg_ui_settled(&text)
+        && let Err(error) = fs::write(&ini, settled)
+    {
+        eprintln!("could not write {}: {error}", ini.display());
+    }
 }
 
 fn overlay_theme_env(theme: &config::Theme) -> String {
@@ -490,6 +530,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
+    "LARP_SHADOW_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
     "LARP_HAPTICS_GAIN_DB",
@@ -679,13 +720,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             Ok(Some(mfg)) => {
                 child.env("LARP_MFG_UNLOCKER", mfg);
                 if kind == Kind::Play {
-                    // TEQUILA already configures the unlocker: keep its first-launch menu closed.
-                    let ini = root.join(MFG_UI_INI);
-                    let text = fs::read_to_string(&ini).unwrap_or_default();
-                    if let Some(seen) = mfg_menu_marked_seen(&text) {
-                        if let Err(error) = fs::write(&ini, seen) {
-                            eprintln!("could not write {}: {error}", ini.display());
-                        }
+                    settle_mfg_ui(root);
+                    if let Some(folder) = native::folder(&paths.larp_exe).filter(|f| native::chosen(config) && f.is_dir()) {
+                        settle_mfg_ui(&folder);
                     }
                 }
             }
@@ -776,6 +813,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
+    }
+    if launch.sharp_shadows {
+        child.env("LARP_SHADOW_FIX", "1");
     }
     // Both engines read it. Off is not "0": the native menu's own switch keeps its say.
     if launch.trophies {
@@ -930,9 +970,9 @@ struct RunReport {
     exit: ExitStatus,
     unknown_prepare: bool,
     compatibility_mode: bool,
-    /// The first Rust panic VODKA printed (`panicked at <file>:<line>`), if any.
+    /// The first Rust panic VK printed (`panicked at <file>:<line>`), if any.
     panic: Option<String>,
-    /// VODKA's own crash report lines (`larp: unhandled exception …` and the
+    /// VK's own crash report lines (`larp: unhandled exception …` and the
     /// `title said:` lines after it), when the run ended on a fault.
     fault: Vec<String>,
     /// Only the terminal host D3D12 failure from this process.
@@ -941,6 +981,8 @@ struct RunReport {
     lost: bool,
     /// Why the native game says it cannot start.
     cannot: Option<String>,
+    /// The error `tequila.exe` ended with (`Error: …`, its last line of that kind).
+    error: Option<String>,
 }
 
 /// What a run's own lines say of how it ended.
@@ -952,6 +994,7 @@ struct Findings {
     removal_reason: Option<u32>,
     lost: bool,
     cannot: Option<String>,
+    error: Option<String>,
 }
 
 impl Findings {
@@ -969,6 +1012,9 @@ impl Findings {
             || (!self.fault.is_empty() && self.fault.len() < 4 && lower.trim_start().starts_with("title said:"))
         {
             self.fault.push(text.trim().trim_start_matches("larp: ").to_owned());
+        }
+        if let Some(why) = text.strip_prefix("Error: ").map(str::trim).filter(|why| !why.is_empty()) {
+            self.error = Some(why.to_owned());
         }
         self.unknown_prepare |= (lower.contains("prepare-shaders") || lower.contains("--prepare-mode") || lower.contains("--native"))
             && (lower.contains("unrecognized subcommand")
@@ -996,6 +1042,7 @@ impl Findings {
             removal_reason: self.removal_reason,
             lost: self.lost,
             cannot: self.cannot,
+            error: self.error,
         }
     }
 }
@@ -1675,6 +1722,9 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     if let Some(panic) = &report.panic {
         return diagnose_panic(kind, report.exit.code(), panic);
     }
+    if let Some(error) = report.error.as_deref().filter(|_| report.exit.code() == Some(1)) {
+        return diagnose_error(kind, error);
+    }
     let mut tail = read_recent_crash_tail(root, data_dir);
     for line in &report.fault {
         tail.push('\n');
@@ -1683,7 +1733,22 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     diagnose_exit_code(kind, report.exit.code(), &tail)
 }
 
-/// VODKA stopped on an internal error of its own (a Rust panic). Those also
+/// `tequila.exe` ended by itself and said why (exit code 1).
+fn diagnose_error(kind: Kind, error: &str) -> String {
+    if error.to_ascii_lowercase().contains("0x887e0003") {
+        return format!(
+            "{} could not start Direct3D 12 (0x887E0003): Microsoft's D3D12Core.dll is missing or another version. Open Runtimes and install Direct3D 12 Agility SDK.",
+            kind.label()
+        );
+    }
+    let mut why: String = error.chars().take(400).collect();
+    if why.len() < error.len() {
+        why.push('…');
+    }
+    format!("{} stopped: {why}", kind.label())
+}
+
+/// VK stopped on an internal error of its own (a Rust panic). Those also
 /// end with 0xC0000409 (a panic on a thread that cannot unwind) or exit code
 /// 101, which must not be reported as a VRAM, pagefile or GPU problem.
 fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
@@ -1794,12 +1859,18 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
         78 => {
             "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which this title requires (RTX 20-series / RX 6000-series or newer).".into()
         }
+        1 if kind == Kind::Shaders => {
+            "Prepare Shaders ended with exit code 1 (0x00000001). Install runtimes in Runtimes → Install Standard Runtimes, exclude the Tequila folder in Windows Defender, and verify your game path in Setup. With Native mode ON, you can also click Play directly (check Open Logs Folder for details).".into()
+        }
+        1 if kind == Kind::Play => {
+            "Play ended with exit code 1 (0x00000001). Install runtimes in Runtimes → Install Standard Runtimes, exclude the Tequila folder in Windows Defender, and check Open Logs Folder for the exact error.".into()
+        }
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }
 }
 
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
-/// component (driver, Streamline, frame generation). VODKA's crash line names
+/// component (driver, Streamline, frame generation). VK's crash line names
 /// what was thrown; it is shown, with a hint for the causes it points to.
 fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     let lower = crash_tail.to_ascii_lowercase();
@@ -2085,6 +2156,14 @@ mod tests {
         cannot.read_native("ERROR tequila: the game cannot start: no render.pack ");
         let message = diagnose_exit(Kind::Play, &cannot.report(exit), Path::new("x"), Path::new(""));
         assert_eq!(message, "The native version cannot start: no render.pack");
+        let said = |lines: &[&str]| {
+            let mut findings = Findings::default();
+            lines.iter().for_each(|line| findings.read(line));
+            diagnose_exit(Kind::Play, &findings.report(exit), Path::new("x"), Path::new(""))
+        };
+        assert_eq!(said(&["Error: the first", "Error: no room on the drive"]), "Play stopped: no room on the drive");
+        assert!(said(&["Error: The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"]).contains("Open Runtimes"));
+        assert!(said(&["INFO nothing said", "Error: "]).contains("exit code 1"));
     }
 
     #[test]
@@ -2137,6 +2216,17 @@ mod tests {
         let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "");
         assert!(message.contains("Prepare Shaders again"), "{message}");
         assert!(!message.contains("MFG"), "{message}");
+    }
+
+    #[test]
+    fn exit_code_one_explains_runtimes_and_defender() {
+        let shaders = diagnose_exit_code(Kind::Shaders, Some(1), "");
+        assert!(shaders.contains("Install Standard Runtimes"), "{shaders}");
+        assert!(shaders.contains("Windows Defender"), "{shaders}");
+        assert!(shaders.contains("click Play directly"), "{shaders}");
+        let play = diagnose_exit_code(Kind::Play, Some(1), "");
+        assert!(play.contains("Install Standard Runtimes"), "{play}");
+        assert!(play.contains("Windows Defender"), "{play}");
     }
 
     #[test]
@@ -2314,7 +2404,7 @@ mod tests {
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
-                larp_exe: root.join("vodka.exe"),
+                larp_exe: root.join("tequila.exe"),
                 data_dir: temp.path().join("data"),
                 cache_dir: temp.path().join("cache"),
                 ..Default::default()
@@ -2350,7 +2440,7 @@ mod tests {
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
-                larp_exe: root.join("vodka.exe"),
+                larp_exe: root.join("tequila.exe"),
                 data_dir: temp.path().join("data"),
                 cache_dir: temp.path().join("cache"),
                 ..Default::default()
@@ -2372,21 +2462,40 @@ mod tests {
     }
 
     #[test]
-    fn mfg_first_launch_menu_is_marked_seen() {
-        assert_eq!(mfg_menu_marked_seen("").unwrap(), "[Overlay]\r\nFirstLaunchMenuShown=1\r\n");
+    fn the_mfg_unlocker_starts_quiet_and_keeps_what_the_player_set() {
+        let ours = "[Overlay]\r\nFirstLaunchMenuShown=1\r\n\r\n[SceneFeed]\r\nEnabled=0\r\n";
+        assert_eq!(mfg_ui_settled("").unwrap(), ours);
+        assert_eq!(mfg_ui_settled(ours), None);
         assert_eq!(
-            mfg_menu_marked_seen("[Overlay]\nLayoutScale=1.5\n[Diagnostics]\nLogging=0\n").unwrap(),
-            "[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n[Diagnostics]\r\nLogging=0\r\n"
+            mfg_ui_settled("[Overlay]\nLayoutScale=1.5\n\n[Diagnostics]\nLogging=0\n").unwrap(),
+            "[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n\r\n[Diagnostics]\r\nLogging=0\r\n\r\n[SceneFeed]\r\nEnabled=0\r\n"
         );
+        // The menu's mark is ours to set; the feed stays on for who turned it on.
         assert_eq!(
-            mfg_menu_marked_seen("[Overlay]\r\nFirstLaunchMenuShown=0\r\n").unwrap(),
-            "[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
+            mfg_ui_settled("[overlay]\r\nFirstLaunchMenuShown = 0\r\n[scenefeed]\r\nenabled=1\r\n").unwrap(),
+            "[overlay]\r\nFirstLaunchMenuShown=1\r\n[scenefeed]\r\nenabled=1\r\n"
         );
-        assert_eq!(mfg_menu_marked_seen("[overlay]\nFirstLaunchMenuShown = 1\n"), None);
+        // Only its own section counts.
         assert_eq!(
-            mfg_menu_marked_seen("[Diagnostics]\nLogging=0").unwrap(),
-            "[Diagnostics]\r\nLogging=0\r\n\r\n[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
+            mfg_ui_settled("[Keybinds]\nEnabled=1\n[Overlay]\nFirstLaunchMenuShown=1\n[SceneFeed]\nDlss=1\n").unwrap(),
+            "[Keybinds]\r\nEnabled=1\r\n[Overlay]\r\nFirstLaunchMenuShown=1\r\n[SceneFeed]\r\nDlss=1\r\nEnabled=0\r\n"
         );
+    }
+
+    #[test]
+    fn the_mfg_unlockers_settings_are_written_where_it_reads_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        settle_mfg_ui(dir);
+        assert!(dir.join(MFG_UI_INI).is_file(), "beside the program, until the unlocker has a folder");
+        fs::remove_file(dir.join(MFG_UI_INI)).unwrap();
+        let own = dir.join("MFG-Unlocker");
+        fs::create_dir(&own).unwrap();
+        fs::write(own.join(MFG_UI_INI), "[Overlay]\r\nFirstLaunchMenuShown=1\r\nLayoutScale=1.25\r\n").unwrap();
+        settle_mfg_ui(dir);
+        let text = fs::read_to_string(own.join(MFG_UI_INI)).unwrap();
+        assert!(text.contains("LayoutScale=1.25") && text.contains("[SceneFeed]\r\nEnabled=0"), "{text}");
+        assert!(!dir.join(MFG_UI_INI).exists());
     }
 
     #[test]
@@ -2528,7 +2637,7 @@ mod tests {
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
-                larp_exe: root.join("vodka.exe"),
+                larp_exe: root.join("tequila.exe"),
                 data_dir: temp.path().join("data"),
                 cache_dir: temp.path().join("cache"),
                 ..Default::default()
@@ -2542,6 +2651,7 @@ mod tests {
         launch.ultimate_edition = true;
         launch.allow_tearing = false;
         launch.hide_pipeline_banner = true;
+        launch.sharp_shadows = true;
         launch.trophies = true;
         (launch.trophy_size, launch.trophy_place, launch.trophy_volume) = ("small".into(), "top-right".into(), "low".into());
         launch.keyboard_mouse = false;
@@ -2570,7 +2680,7 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_ACHIEVEMENTS", "LARP_ACHIEVEMENT_SIZE", "LARP_ACHIEVEMENT_PLACE", "LARP_ACHIEVEMENT_VOLUME", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA", "LARP_RR_FORCE"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_SHADOW_FIX", "LARP_ACHIEVEMENTS", "LARP_ACHIEVEMENT_SIZE", "LARP_ACHIEVEMENT_PLACE", "LARP_ACHIEVEMENT_VOLUME", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA", "LARP_RR_FORCE"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {
@@ -2616,7 +2726,7 @@ mod tests {
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
-                larp_exe: root.join("vodka.exe"),
+                larp_exe: root.join("tequila.exe"),
                 data_dir: temp.path().join("data"),
                 cache_dir: temp.path().join("cache"),
                 ..Default::default()

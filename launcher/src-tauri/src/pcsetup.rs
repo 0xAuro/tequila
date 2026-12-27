@@ -1307,7 +1307,7 @@ pub(crate) fn repair_bundled_sidecars(config: &Config, dir: &Path) -> Result<usi
 /// Summary of files inside `shader-replace/` compared against TEQUILA's own shipped list.
 #[derive(Debug, Default)]
 pub struct ShaderPackAudit {
-    pub vodka_files: usize,
+    pub tequila_files: usize,
     missing: std::collections::BTreeSet<&'static str>,
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
@@ -1346,7 +1346,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     // Dev checkouts pointing directly at `shaders/replace` contain `.hlsl` sources.
     if files.iter().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))) {
         audit.is_source_tree = true;
-        audit.vodka_files = files.len();
+        audit.tequila_files = files.len();
         return audit;
     }
     audit.missing.extend(release_shaders());
@@ -1356,7 +1356,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         };
         let lower = name.to_ascii_lowercase();
         if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
-            audit.vodka_files += 1;
+            audit.tequila_files += 1;
             audit.missing.remove(name);
         } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
             if lower == ".shader-pack-version" {
@@ -1414,7 +1414,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
         };
         return Check::new("shaders", title, status, detail).fix("Remove foreign shaders", false, false);
     }
-    if audit.vodka_files == 0 && !audit.is_source_tree {
+    if audit.tequila_files == 0 && !audit.is_source_tree {
         return Check::new(
             "shaders",
             title,
@@ -1443,7 +1443,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} TEQUILA shader files, no foreign shader packs).", audit.vodka_files),
+        format!("Clean ({} TEQUILA shader files, no foreign shader packs).", audit.tequila_files),
     )
 }
 
@@ -1667,7 +1667,7 @@ fn story_slots(saves: &Path) -> (usize, u64) {
 
 /// LarpCity's data folders: `%LOCALAPPDATA%\larp\data`, the folders its
 /// launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and
-/// `extra` (a folder the user picked). VODKA's own `current` is left out.
+/// `extra` (a folder the user picked). VK's own `current` is left out.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
@@ -1726,8 +1726,8 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     Ok(copied)
 }
 
-/// Copies the saves of `source` (a `data` folder) into VODKA's `data_dir`,
-/// after moving VODKA's own saves to `saves-backup-<time>` beside them.
+/// Copies the saves of `source` (a `data` folder) into VK's `data_dir`,
+/// after moving VK's own saves to `saves-backup-<time>` beside them.
 pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
     let from = source.join(TITLE).join("saves");
     if !from.is_dir() {
@@ -2039,13 +2039,13 @@ mod tests {
         let games = temp.path().join("games");
         let whole = games.join("vi");
         game_in(&whole);
-        for wrong in [whole.join("bin"), games.clone(), games.join("VODKA"), games.join("not there")] {
+        for wrong in [whole.join("bin"), games.clone(), games.join("TEQUILA"), games.join("not there")] {
             let _ = (wrong != games.join("not there")).then(|| fs::create_dir_all(&wrong));
             assert_eq!(check_game_files(&wrong).folder.as_deref(), Some(&*whole), "{}", wrong.display());
         }
         // Not one that lacks a file itself, nor any further away.
         fs::remove_file(whole.join("appdata0.rpf")).unwrap();
-        assert_eq!(game_nearby(&games.join("VODKA")), None);
+        assert_eq!(game_nearby(&games.join("TEQUILA")), None);
         game_in(&whole);
         assert_eq!(game_nearby(temp.path()), None);
     }
@@ -2073,8 +2073,8 @@ mod tests {
         let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\\GraphicsDrivers\r\n    HwSchMode    REG_DWORD    0x2\r\n\r\n";
         assert_eq!(parse_reg_value(text, "HwSchMode").as_deref(), Some("0x2"));
         assert_eq!(dword("0x2"), Some(2));
-        let text = "    F:\\Games\\vodka.exe    REG_SZ    GpuPreference=2;\r\n";
-        assert_eq!(parse_reg_value(text, "F:\\Games\\vodka.exe").as_deref(), Some("GpuPreference=2;"));
+        let text = "    F:\\Games\\tequila.exe    REG_SZ    GpuPreference=2;\r\n";
+        assert_eq!(parse_reg_value(text, "F:\\Games\\tequila.exe").as_deref(), Some("GpuPreference=2;"));
     }
 
     #[test]
@@ -2093,18 +2093,18 @@ mod tests {
         let slot = larp.join(TITLE).join("saves").join("0009000000000001").join("t").join("SARC0001~x").join("v1");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("0"), b"save").unwrap();
-        let vodka = temp.path().join("vodka");
-        let own = vodka.join(TITLE).join("saves").join("old");
+        let tequila = temp.path().join("tequila");
+        let own = tequila.join(TITLE).join("saves").join("old");
         fs::create_dir_all(&own).unwrap();
 
-        let found = find_saves(&vodka, Some(&larp));
+        let found = find_saves(&tequila, Some(&larp));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].slots, 1);
 
-        let message = import_saves(&larp, &vodka).unwrap();
+        let message = import_saves(&larp, &tequila).unwrap();
         assert!(message.contains("Imported 1"), "{message}");
-        assert!(vodka.join(TITLE).join("saves").join("0009000000000001").is_dir());
-        let backups = fs::read_dir(vodka.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
+        assert!(tequila.join(TITLE).join("saves").join("0009000000000001").is_dir());
+        let backups = fs::read_dir(tequila.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
         assert_eq!(backups, 1);
     }
 
@@ -2219,7 +2219,7 @@ mod tests {
         let dir = temp.path().join("shader-replace");
         fs::create_dir_all(&dir).unwrap();
         let shipped = SHIPPED_SHADERS[0];
-        fs::write(dir.join(shipped), b"vodka").unwrap();
+        fs::write(dir.join(shipped), b"tequila").unwrap();
 
         let mut cfg = Config::default();
         cfg.paths.shader_replace = dir.clone();
@@ -2236,7 +2236,7 @@ mod tests {
 
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
         assert!(msg.contains("Removed 2"), "{msg}");
-        assert!(dir.join(shipped).is_file(), "VODKA's shipped file must remain");
+        assert!(dir.join(shipped).is_file(), "TEQUILA's shipped file must remain");
         assert!(!dir.join(".shader-pack-version").exists());
         assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());
 

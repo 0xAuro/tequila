@@ -122,6 +122,9 @@ pub struct LaunchOptions {
     pub async_compute: bool,
     /// The dynamic weather fix (`LARP_WEATHER_FIX`), on by default from 0.4.4.
     pub weather_fix: bool,
+    /// Opt-in sharp sun (CSM) and nighttime local shadows (`LARP_SHADOW_FIX=1`, Peacerabbit).
+    #[serde(default)]
+    pub sharp_shadows: bool,
     /// Set once the weather fix was checked against the 0.4.4 default.
     /// Missing in older files: those are checked once by [`review_weather_fix`].
     #[serde(default)]
@@ -254,6 +257,7 @@ impl Default for LaunchOptions {
             vsync: false,
             async_compute: true,
             weather_fix: true,
+            sharp_shadows: false,
             weather_fix_reviewed: true,
             console_reviewed: true,
             ds_triggers: true,
@@ -308,7 +312,7 @@ pub struct DiscordRpc {
 impl Default for DiscordRpc {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             client_id: String::new(),
             config_url: String::new(),
             show_activity: true,
@@ -413,10 +417,10 @@ impl Config {
                     );
                     dirty = true;
                 }
-                if migrate_vodka_cache_dir(&mut config.paths, base) {
+                if migrate_vk_cache_dir(&mut config.paths, base) {
                     eprintln!(
-                        "launcher: shader cache directory moved from VODKA's profile to {} \
-                         (VODKA's own cache is left untouched)",
+                        "launcher: shader cache directory moved from vk's profile to {} \
+                         (vk's own cache is left untouched)",
                         config.paths.cache_dir.display()
                     );
                     dirty = true;
@@ -518,7 +522,7 @@ impl Config {
 
     /// A file of another version, or one edited by hand, can hold values this build rejects. Each goes back to its
     /// default, so that one of them does not block every save and the Play button. Whether one did.
-    /// (From VODKA v0.9.0 d601add, GPL-3.0-or-later.)
+    /// (From VK v0.9.0 d601add, GPL-3.0-or-later.)
     pub(crate) fn repair_values(&mut self) -> bool {
         let before = self.clone();
         let defaults = LaunchOptions::default();
@@ -729,7 +733,7 @@ fn theme_color_supported(key: &str, value: &str) -> bool {
 }
 
 /// Keeps the bytes of a configuration that does not read, beside it: `launcher-config.json.bak`, then `.bak.1` and so
-/// on, never over an earlier one. (From VODKA v0.9.0 4740ce7, GPL-3.0-or-later.)
+/// on, never over an earlier one. (From VK v0.9.0 4740ce7, GPL-3.0-or-later.)
 fn backup_unreadable(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     for index in 0u64.. {
@@ -912,24 +916,24 @@ pub fn follow_matching_engine(
     true
 }
 
-/// Profiles imported from VODKA before 0.5 adopted VODKA's cache folder
+/// Profiles imported from VK before 0.5 adopted VK's cache folder
 /// (`%APPDATA%\app.skuza.vodka\cache`), so Tequila wrote its shaders into
-/// VODKA's profile and clearing one cache cleared the other. Such a path goes
+/// VK's profile and clearing one cache cleared the other. Such a path goes
 /// back to Tequila's own `<base>\cache`. Returns whether the path changed.
-pub fn migrate_vodka_cache_dir(paths: &mut Paths, base: &Path) -> bool {
-    let in_vodka_profile = paths.cache_dir.components().any(|c| {
+pub fn migrate_vk_cache_dir(paths: &mut Paths, base: &Path) -> bool {
+    let in_vk_profile = paths.cache_dir.components().any(|c| {
         c.as_os_str()
             .to_str()
-            .is_some_and(|n| n.eq_ignore_ascii_case(VODKA_PROFILE_DIR))
+            .is_some_and(|n| n.eq_ignore_ascii_case(VK_PROFILE_DIR))
     });
-    if !in_vodka_profile {
+    if !in_vk_profile {
         return false;
     }
     paths.cache_dir = base.join("cache");
     true
 }
 
-pub const VODKA_PROFILE_DIR: &str = "app.skuza.vodka";
+pub const VK_PROFILE_DIR: &str = "app.skuza.vodka";
 
 /// One-time check of profiles written before 0.3.0. Tequila 0.2.0 saved 8
 /// subrender workers by default, indistinguishable from a choice; with async
@@ -1425,12 +1429,12 @@ mod tests {
     }
 
     #[test]
-    fn moves_cache_dir_out_of_vodka_profile() {
+    fn moves_cache_dir_out_of_vk_profile() {
         let dir = tempfile::tempdir().unwrap();
-        let vodka_cache = dir.path().join("App.Skuza.Vodka").join("cache");
+        let vk_cache = dir.path().join("App.Skuza.Vodka").join("cache");
         fs::write(
             dir.path().join("launcher-config.json"),
-            serde_json::to_vec(&serde_json::json!({"paths": {"cacheDir": vodka_cache}})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"paths": {"cacheDir": vk_cache}})).unwrap(),
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
@@ -1442,7 +1446,7 @@ mod tests {
             cache_dir: PathBuf::from(r"D:\shaders\tequila-cache"),
             ..Paths::default()
         };
-        assert!(!migrate_vodka_cache_dir(&mut own, dir.path()));
+        assert!(!migrate_vk_cache_dir(&mut own, dir.path()));
         assert_eq!(own.cache_dir, PathBuf::from(r"D:\shaders\tequila-cache"));
     }
 
@@ -1488,7 +1492,7 @@ mod tests {
     #[test]
     fn discord_rpc_defaults_and_validates_client_id() {
         let mut config: Config = serde_json::from_str(r#"{}"#).unwrap();
-        assert!(config.discord.enabled);
+        assert!(!config.discord.enabled);
         assert!(config.discord.show_activity);
         assert_eq!(config.discord.client_id, "");
         config.validate().unwrap();

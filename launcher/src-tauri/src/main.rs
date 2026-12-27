@@ -365,7 +365,6 @@ async fn install_update(
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
-    ("upstream-github", "https://github.com/skuza-oss/vodka"),
     ("bmc", "https://buymeacoffee.com/recompdev"),
     ("kofi", "https://buymeacoffee.com/recompdev"),
     ("fluxer", "https://fluxer.gg/bRXXJq3X"),
@@ -604,25 +603,25 @@ async fn import_from_tequila(
 }
 
 #[tauri::command]
-fn inspect_vodka_profile(
+fn inspect_vk_profile(
     state: State<'_, Launcher>,
     data_dir: PathBuf,
     custom_dir: Option<PathBuf>,
-) -> migrate::VodkaProfilePreview {
-    migrate::inspect_vodka_profile(&state.base, &data_dir, custom_dir.as_deref())
+) -> migrate::VkProfilePreview {
+    migrate::inspect_vk_profile(&state.base, &data_dir, custom_dir.as_deref())
 }
 
 #[tauri::command]
-async fn import_from_vodka(
+async fn import_from_vk(
     state: State<'_, Launcher>,
     config: Config,
     source_dir: PathBuf,
-    options: migrate::VodkaImportOptions,
-) -> Reply<migrate::VodkaImportReport> {
+    options: migrate::VkImportOptions,
+) -> Reply<migrate::VkImportReport> {
     let access = if options.saves { SaveAccess::Replace } else { SaveAccess::Inspect };
     save_operation(state, access, move |state| {
         let _settings = state.settings_io.lock().unwrap();
-        migrate::import_from_vodka(&state.base, config, &source_dir, &options)
+        migrate::import_from_vk(&state.base, config, &source_dir, &options)
     })
     .await
 }
@@ -692,7 +691,7 @@ fn support_bundle(state: State<'_, Launcher>) -> Reply<SupportBundle> {
 #[used]
 static BUILD_ID: &str = concat!("TEQUILA-BUILD-ID:", env!("TEQUILA_BUILD_ID"), ";");
 
-// Adapted from VODKA v0.8.1 (da4549a), GPL-3.0-or-later.
+// Adapted from VK v0.8.1 (da4549a), GPL-3.0-or-later.
 fn portable_directory(dir: &Path) -> bool {
     // Native Windows file lookup accepts mixed-case marker names.
     ["tequila-portable.txt", "vodka-portable.txt", "launcher-config.json"]
@@ -738,7 +737,7 @@ fn portable_defaults_use_the_launcher_directory() {
     let base = Some(dir).filter(|dir| portable_directory(dir)).unwrap();
     let paths = Config::initial(base).paths;
     let overridden = |key| std::env::var_os(key).is_some_and(|value| !value.is_empty());
-    // Like VODKA #709, explicit overrides and packaged game data take precedence.
+    // Like VK #709, explicit overrides and packaged game data take precedence.
     let packaged = paths.game_dir.join("data");
     if !overridden("LARP_DATA_DIR") && !(packaged.is_absolute() && packaged.is_dir()) {
         assert_eq!(paths.data_dir, dir.join("data"));
@@ -955,8 +954,8 @@ fn main() {
             open_saves_folder,
             inspect_tequila_install,
             import_from_tequila,
-            inspect_vodka_profile,
-            import_from_vodka,
+            inspect_vk_profile,
+            import_from_vk,
             mods::list_mods,
             mods::set_mod_enabled,
             mods::install_mods,

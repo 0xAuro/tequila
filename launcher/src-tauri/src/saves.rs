@@ -1,5 +1,5 @@
 //! Read-only discovery and staged replacement on the active save volume.
-//! Wave 8O from tequila-smooth. Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+//! Wave 8O from tequila-smooth. Adapted from VK v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 //! The command layer serializes access and requires a stopped game for replacements.
 
 use anyhow::{Context, Result, ensure};
@@ -197,7 +197,7 @@ fn display(path: &Path) -> String {
 fn kind(path: &Path) -> Option<&'static str> {
     let s = path.file_name()?.to_string_lossy().to_ascii_lowercase();
     if s.contains("vodka") {
-        Some("VODKA")
+        Some("VK")
     } else if s.contains("mandy") {
         Some("Mandy")
     } else if s.contains("whiskey") {
@@ -584,12 +584,12 @@ mod tests {
         let current = base.join("ports/tequila/data");
         let exe = base.join("ports/tequila");
         let own = fixture(&current, b"old");
-        let vodka = roaming.join("app.skuza.vodka");
-        fixture(&vodka.join("data"), b"new");
+        let vk = roaming.join("app.skuza.vodka");
+        fixture(&vk.join("data"), b"new");
         let configured = base.join("elsewhere");
         let duplicate = fixture(&configured, b"new");
         fs::write(
-            vodka.join("launcher-config.json"),
+            vk.join("launcher-config.json"),
             serde_json::json!({"paths":{"dataDir":configured}}).to_string(),
         )
         .unwrap();
@@ -610,8 +610,8 @@ mod tests {
                 "LarpCity / LMB",
                 "Mandy",
                 "Port Folder",
-                "VODKA",
-                "VODKA",
+                "VK",
+                "VK",
                 "Whiskey"
             ]
         );
@@ -635,9 +635,9 @@ mod tests {
         let exe = ports.join("Tequila");
         let data = exe.join("data");
         fixture(&data, b"old");
-        let vodka = ports.join("VODKA");
-        fixture(&vodka.join("profile"), b"vodka");
-        fs::write(vodka.join("launcher-config.json"), r#"{"dataDir":"profile"}"#).unwrap();
+        let vk = ports.join("vodka");
+        fixture(&vk.join("profile"), b"VK");
+        fs::write(vk.join("launcher-config.json"), r#"{"dataDir":"profile"}"#).unwrap();
         let lmb = fixture(&ports.join("LMB"), b"lmb");
         fixture(&ports.join("Tequila-old/data"), b"tequila");
 

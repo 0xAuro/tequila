@@ -250,11 +250,15 @@ fn check_updates(sources: &Sources, http: &dyn Fn(&str) -> Result<Http>, places:
         else {
             continue;
         };
-        let http = http(&source.url)?;
-        if sources.view(source.clone()).stale {
-            sources.sync(&http, &source.id, false)?;
-        }
-        match read_mod(sources, &http, &entry.key, false) {
+        let read = || -> Result<StoredMod> {
+            let http = http(&source.url)?;
+            if sources.view(source.clone()).stale {
+                sources.sync(&http, &source.id, false)?;
+            }
+            Ok(read_mod(sources, &http, &entry.key, false)?)
+        };
+        // (One that cannot be read is named, and the others are still looked at.)
+        match read() {
             Ok(own) => check.updates.extend(update_of(&entry, &own)),
             Err(_) => check.failed.push(entry.title().to_owned()),
         }

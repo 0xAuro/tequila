@@ -142,7 +142,7 @@ fn sound() -> [FileSetting; 8] {
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+// Adapted from VK v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 // 0.6.0: changes graphics options only (`apply_ps5_pro_preset_for`).
 const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("upscaler", "dlss"),
@@ -160,7 +160,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("motion_blur", "off"),
     ("reflex", "on"),
     ("draw_scale", "100%"),
-    // 0.5.1: as VODKA and LMB ship it (ultra structures, ray-traced shadows of distant
+    // 0.5.1: as VK and LMB ship it (ultra structures, ray-traced shadows of distant
     // lights, long shadows below); the guarded options stay off (screen-space sun
     // shadows 0, VRS, tree tessellation, unclamped volumetrics: larp-hle clamps them).
     ("bvh_quality", "ultra"),
@@ -600,7 +600,7 @@ const SERIES_X_TEXTURES: &[(&str, &str)] = &[
     ("decal_quality", "high"),
 ];
 
-/// The console presets (Tequila 0.5.1, after VODKA's console profiles and
+/// The console presets (Tequila 0.5.1, after VK's console profiles and
 /// larp-more-better's `series-s` / `series-x`, GPL-3.0-or-later): every graphics
 /// quality the PS5 Pro preset sets goes back to the title's own default, which the
 /// title picks for the console it runs as, so the three choices differ.

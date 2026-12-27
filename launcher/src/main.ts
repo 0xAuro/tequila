@@ -95,9 +95,9 @@ import type {
   UpdateProgress,
   PathTracing,
   Values,
-  VodkaImportOptions,
-  VodkaImportReport as BaseImportReport,
-  VodkaProfilePreview,
+  VkImportOptions,
+  VkImportReport as BaseImportReport,
+  VkProfilePreview,
   TequilaImportOptions,
   TequilaImportReport as BaseTequilaImportReport,
   TequilaInstallPreview,
@@ -114,10 +114,11 @@ import { createMarketPage } from './marketplace/marketplace'
 import './trophies/trophies.css'
 import './picker/picker.css'
 import { createTrophiesPage } from './trophies/trophies'
+import { createSettingsSearch, SETTING_ROWS } from './settings-search'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
 type Bootstrap = Omit<BaseBootstrap, 'config' | 'defaultLaunch'> & { config: Config; defaultLaunch: LaunchOptions }
-type VodkaImportReport = Omit<BaseImportReport, 'config'> & { config: Config }
+type VkImportReport = Omit<BaseImportReport, 'config'> & { config: Config }
 type TequilaImportReport = Omit<BaseTequilaImportReport, 'config'> & { config: Config }
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
@@ -373,10 +374,12 @@ function dlssFgStackState(): {
   dlssReady: boolean
   streamlineReady: boolean
   mfgReady: boolean
+  /** The installed file is the one the Runtimes page brings, not an older one from before an update. */
+  mfgCurrent: boolean
   missingIds: string[]
 } {
   if (!runtimesChecked || packages.length === 0) {
-    return { checked: false, dlssReady: false, streamlineReady: false, mfgReady: false, missingIds: [] }
+    return { checked: false, dlssReady: false, streamlineReady: false, mfgReady: false, mfgCurrent: false, missingIds: [] }
   }
   const ok = (id: string) => {
     const p = packages.find(pkg => pkg.id === id)
@@ -385,11 +388,12 @@ function dlssFgStackState(): {
   const dlssReady = ok('dlss')
   const streamlineReady = ok('streamline')
   const mfgReady = ok('mfg')
+  const mfgCurrent = packages.some(pkg => pkg.id === 'mfg' && pkg.status === 'Verified')
   const missingIds: string[] = []
   if (!dlssReady) missingIds.push('dlss')
   if (!streamlineReady) missingIds.push('streamline')
   if (!mfgReady) missingIds.push('mfg')
-  return { checked: true, dlssReady, streamlineReady, mfgReady, missingIds }
+  return { checked: true, dlssReady, streamlineReady, mfgReady, mfgCurrent, missingIds }
 }
 
 type DimState = { disabled: boolean; offHint?: string }
@@ -1519,6 +1523,11 @@ function renderFirstRunSetup(): string {
     </section>`
 }
 
+function renderMfgUpdateButton(): string {
+  const disabled = !config.paths.larpExe || runtimeBusy || isBusyProcess()
+  return `<button type="button" class="btn sm primary" data-runtime="mfg"${disabled ? ' disabled' : ''}>${icons.download}<span>Update</span></button>`
+}
+
 function renderMfgBannerOnPlay(): string {
   if (!isNvidiaGpu()) return ''
   const stack = dlssFgStackState()
@@ -1536,7 +1545,7 @@ function renderMfgBannerOnPlay(): string {
         <div class="mfg-inline-info">
           <span class="dot ${enabled ? 'ok' : 'hollow'}"></span>
           <span>
-            <strong>MFG-Unlocker v1.8.2</strong>
+            <strong>MFG-Unlocker${stack.mfgCurrent ? ' v1.8.2' : ''}</strong>
             <span class="mfg-inline-sub">${
               enabled
                 ? usingDlssFg
@@ -1547,6 +1556,7 @@ function renderMfgBannerOnPlay(): string {
           </span>
         </div>
         <div class="mfg-inline-actions">
+          ${stack.mfgCurrent ? '' : renderMfgUpdateButton()}
           ${
             !usingDlssFg
               ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2×</button>`
@@ -1978,7 +1988,10 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
     const stack = dlssFgStackState()
     if (stack.checked) {
-      if (stack.streamlineReady && stack.mfgReady) {
+      if (stack.streamlineReady && stack.mfgReady && !stack.mfgCurrent) {
+        desc = 'Another MFG-Unlocker version is installed. Update installs v1.8.2.'
+        extraAction = renderMfgUpdateButton()
+      } else if (stack.streamlineReady && stack.mfgReady) {
         desc = 'MFG-Unlocker v1.8.2 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.'
       } else {
         desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
@@ -2444,7 +2457,7 @@ function commitCapturedKey(token: string): void {
 
 function getDiscordConfig(): DiscordRpcConfig {
   if (!config.discord) {
-    config.discord = { enabled: true, clientId: '', showActivity: true }
+    config.discord = { enabled: false, clientId: '', showActivity: true }
   }
   return config.discord
 }
@@ -2892,7 +2905,7 @@ function renderKeybindsTab(): string {
  *  in every language. */
 const CREDITS: [string, string][] = [
   ['Tequila', 'recompdev · Xmarc'],
-  ['Base, shader translator and launcher', 'VODKA (skuza-oss, ≤ v0.9.2)'],
+  ['Base, shader translator and launcher', 'VK (skuzadev, ≤ v0.9.2)'],
   ['Stability, Max Ray Tracing, DualSense audio', 'larp-more-better (≤ v0.8.1)'],
   ['Native PC renderer', 'Hustler (CoinTosser) · Darner (TrustNo1, v2026.12.23.01–24.04) · LarpSandwich Native (MochaMishu)'],
   ['Benchmark and test flights', 'VIrage (VIrage-bench)'],
@@ -2914,7 +2927,7 @@ function renderAbout(): string {
         <p class="about-line"><span data-no-i18n>Tequila v${esc(boot?.appVersion || packageVersion)}</span>
           <button type="button" class="link-btn about-replay" data-action="replay-intro">Replay intro</button></p>
         <div class="about-credits">${credits}</div>
-        <p class="about-credit">Fork of VODKA, licensed under GPL-3.0-or-later. ATTRIBUTION.md lists every author, version and library.</p>
+        <p class="about-credit">Fork of VK, licensed under GPL-3.0-or-later. ATTRIBUTION.md lists every author, version and library.</p>
       </div>`
 }
 
@@ -2934,8 +2947,20 @@ function drawSettingsTabContent(): void {
     resetBtn.hidden = settingsTab === 'game'
   }
 
-  if (settingsTab === 'graphics') {
-    host.innerHTML = `
+  if (settingsTab === 'keybinds' && !bindingsState && !bindingsLoading && !bindingsError) {
+    void refreshBindings()
+  }
+  if (settingsTab === 'sound') void refreshAudioOutputs()
+  settingsSearch.stale()
+  host.innerHTML = settingsTabHtml(settingsTab, search)
+  lightFoundSetting()
+  if (settingsTab === 'game') updateChrome()
+}
+
+/** The content of one settings tab; `filter` is what the Advanced tab's own field says. */
+function settingsTabHtml(id: SettingsTab, filter = ''): string {
+  if (id === 'graphics') {
+    return `
       ${renderShareSettings()}
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
@@ -2946,33 +2971,21 @@ function drawSettingsTabContent(): void {
         <h3 class="adv-section-title">World &amp; Performance</h3>
         <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
       </div>`
-    return
   }
 
-  if (settingsTab === 'upscaling') {
-    host.innerHTML = `
+  if (id === 'upscaling') {
+    return `
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
-    return
   }
 
-  if (settingsTab === 'sound') {
-    void refreshAudioOutputs()
-    host.innerHTML = `<div class="flat-rows">${soundTabFields.map(renderFieldByKey).join('')}</div>`
-    return
-  }
+  if (id === 'sound') return `<div class="flat-rows">${soundTabFields.map(renderFieldByKey).join('')}</div>`
 
-  if (settingsTab === 'keybinds') {
-    if (!bindingsState && !bindingsLoading && !bindingsError) {
-      void refreshBindings()
-    }
-    host.innerHTML = renderKeybindsTab()
-    return
-  }
+  if (id === 'keybinds') return renderKeybindsTab()
 
-  if (settingsTab === 'game') {
-    host.innerHTML = `
+  if (id === 'game') {
+    return `
       <div class="flat-rows">
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
@@ -3007,23 +3020,21 @@ function drawSettingsTabContent(): void {
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
-                <span class="setting-label">Migrate from VODKA</span>
+                <span class="setting-label">Migrate from VK</span>
               </div>
-              <p class="setting-desc">Copy saves, <code>settings.ini</code>, <code>bindings.ini</code>, and game paths/options from an existing VODKA profile (copy-only, automatic backup, keeps <code>tequila.exe</code> &amp; launcher theme).</p>
+              <p class="setting-desc">Copy saves, <code>settings.ini</code>, <code>bindings.ini</code>, and game paths/options from an existing VK profile (copy-only, automatic backup, keeps <code>tequila.exe</code> &amp; launcher theme).</p>
             </div>
             <div class="setting-control-cell">
-              <button type="button" class="btn sm primary" data-action="open-vodka-migrate">${icons.download}<span>Import from VODKA</span></button>
+              <button type="button" class="btn sm primary" data-action="open-vk-migrate">${icons.download}<span>Import from VK</span></button>
             </div>
           </div>
         </div>
       </div>
       ${renderAbout()}`
-    updateChrome()
-    return
   }
 
   // Advanced tab: search bar + Engine Tuning + Overrides + Untested 65 engine fields
-  const words = search.toLowerCase().trim().split(/\s+/).filter(Boolean)
+  const words = filter.toLowerCase().trim().split(/\s+/).filter(Boolean)
   const matches = (...parts: string[]): boolean => {
     if (!words.length) return true
     const hay = parts.join(' ').toLowerCase()
@@ -3096,24 +3107,70 @@ function drawSettingsTabContent(): void {
       </details>`
   }
 
-  host.innerHTML = `
+  return `
     <div class="adv-search-row">
       <div class="search-wrap">
         <span class="search-icon">${icons.search}</span>
-        <input type="text" class="input" id="setting-search" value="${esc(search)}"
+        <input type="text" class="input" id="setting-search" value="${esc(filter)}"
           placeholder="Filter advanced &amp; engine settings…" autocomplete="off" spellcheck="false" aria-label="Filter advanced settings">
-        <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="Clear search"${search ? '' : ' hidden'}>${icons.close}</button>
+        <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="Clear search"${filter ? '' : ' hidden'}>${icons.close}</button>
       </div>
       <button type="button" class="btn sm ghost" data-action="reload-settings" title="Reload settings.ini from disk">
         ${icons.refresh}<span>Reload INI</span>
       </button>
     </div>
-    ${sections || `<div class="empty-state">No advanced settings match “${esc(search.trim())}”.</div>`}`
+    ${sections || `<div class="empty-state">No advanced settings match “${esc(filter.trim())}”.</div>`}`
+}
+
+const settingsSearch = createSettingsSearch({
+  html: id => settingsTabHtml(id),
+  about: key => {
+    const def = definitions.get(key)
+    const field = launchFields.find(f => f.key === key) ?? pathFields.find(f => f.key === key)
+    const text = field && ('help' in field ? field.help : field.description)
+    return [friendlyDescriptions[key], def?.description, text].filter(part => part != null)
+  },
+  go: openSetting,
+})
+
+/** Where the search went last, for as long as that row is lit. */
+let foundSetting: { tab: SettingsTab; at: number } | undefined
+let foundTimer: number | undefined
+
+/** The tab may be drawn again meanwhile, so each drawing lights the row anew. */
+function lightFoundSetting(): HTMLElement | undefined {
+  if (foundSetting?.tab !== settingsTab || search) return undefined
+  const row = el('settings-content')?.querySelectorAll<HTMLElement>(SETTING_ROWS)[foundSetting.at]
+  if (!row) return undefined
+  const folded = row.closest('details')
+  if (folded) folded.open = true
+  row.classList.add('is-found')
+  // The row and not its control: the next Tab gets there, and no key pressed too long changes it.
+  row.tabIndex = -1
+  if (!document.activeElement || document.activeElement === document.body) row.focus({ preventScroll: true })
+  return row
+}
+
+/** To a setting on whichever tab it is, lit for a moment so that the eye finds it. */
+function openSetting(where: SettingsTab, at: number): void {
+  settingsTab = where
+  search = ''
+  foundSetting = { tab: where, at }
+  drawSettingsTabContent()
+  const row = lightFoundSetting()
+  row?.focus({ preventScroll: true })
+  row?.scrollIntoView({ block: 'center' })
+  window.clearTimeout(foundTimer)
+  foundTimer = window.setTimeout(() => {
+    foundSetting = undefined
+    document.querySelector('.is-found')?.classList.remove('is-found')
+  }, 2400)
 }
 
 function renderSettings(): string {
   return `
     <div class="settings-shell">
+      ${settingsSearch.render()}
       <div class="tabs-row">
         <div class="underline-tabs" role="tablist" aria-label="Settings categories">
           ${settingsTabs
@@ -4367,18 +4424,18 @@ let nativeState: NativeState | undefined
 let nativeResult = ''
 let nativeAsked = false
 let savesExtra: string | null = null
-let vodkaPreview: VodkaProfilePreview | null = null
-let vodkaCustomDir: string | null = null
-let vodkaOptions: VodkaImportOptions = {
+let vkPreview: VkProfilePreview | null = null
+let vkCustomDir: string | null = null
+let vkOptions: VkImportOptions = {
   saves: true,
   settings: true,
   bindings: true,
   launcherOptions: true,
 }
-let vodkaOptionsInit = false
-let vodkaImporting = false
-let vodkaReport: VodkaImportReport | null = null
-let vodkaError: string | null = null
+let vkOptionsInit = false
+let vkImporting = false
+let vkReport: VkImportReport | null = null
+let vkError: string | null = null
 // Previous-install imports from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
 let tequilaPreview: TequilaInstallPreview | null = null
 let tequilaCustomDir: string | null = null
@@ -4422,24 +4479,24 @@ async function refreshTequilaPreview(): Promise<void> {
   }
 }
 
-async function refreshVodkaPreview(): Promise<void> {
+async function refreshVkPreview(): Promise<void> {
   try {
-    const preview = await invoke<VodkaProfilePreview>('inspect_vodka_profile', {
+    const preview = await invoke<VkProfilePreview>('inspect_vk_profile', {
       dataDir: config.paths.dataDir,
-      customDir: vodkaCustomDir,
+      customDir: vkCustomDir,
     })
-    vodkaPreview = preview
-    if (!vodkaOptionsInit || vodkaCustomDir !== null) {
-      vodkaOptions = {
+    vkPreview = preview
+    if (!vkOptionsInit || vkCustomDir !== null) {
+      vkOptions = {
         saves: preview.saveFiles > 0,
         settings: preview.hasSettingsIni,
         bindings: preview.hasBindingsIni,
         launcherOptions: preview.hasLauncherConfig,
       }
-      vodkaOptionsInit = true
+      vkOptionsInit = true
     }
   } catch (error) {
-    vodkaError = String(error)
+    vkError = String(error)
   }
 }
 
@@ -4476,7 +4533,7 @@ async function refreshSetup(): Promise<void> {
         : Promise.resolve([] as SaveSource[]),
       invoke<NativeState>('native_state', { config }).catch(() => undefined),
       refreshTequilaPreview(),
-      refreshVodkaPreview(),
+      refreshVkPreview(),
     ])
     setupChecks = checks
     saveSources = saves
@@ -4736,52 +4793,52 @@ function renderTequilaMigration(): string {
       : !p.found
         ? `<div class="empty-state">No previous TEQUILA data found at <code>${esc(p.sourceDir || 'default profile')}</code>. Use <strong>Pick TEQUILA folder</strong> to select your older TEQUILA folder manually.</div>`
         : `
-          <div class="vodka-opt-grid">
-            <label class="vodka-opt-tile${savesAvail ? '' : ' is-disabled'}${tequilaOptions.saves && savesAvail ? ' is-checked' : ''}">
+          <div class="vk-opt-grid">
+            <label class="vk-opt-tile${savesAvail ? '' : ' is-disabled'}${tequilaOptions.saves && savesAvail ? ' is-checked' : ''}">
               <input type="checkbox" data-tequila-opt="saves"${tequilaOptions.saves && savesAvail ? ' checked' : ''}${savesAvail && !tequilaImporting ? '' : ' disabled'}>
-              <span class="vodka-opt-copy">
-                <span class="vodka-opt-title">Game Saves</span>
-                <span class="vodka-opt-meta">${esc(savesMeta)}</span>
+              <span class="vk-opt-copy">
+                <span class="vk-opt-title">Game Saves</span>
+                <span class="vk-opt-meta">${esc(savesMeta)}</span>
               </span>
             </label>
-            <label class="vodka-opt-tile${modsAvail ? '' : ' is-disabled'}${tequilaOptions.mods && modsAvail ? ' is-checked' : ''}">
+            <label class="vk-opt-tile${modsAvail ? '' : ' is-disabled'}${tequilaOptions.mods && modsAvail ? ' is-checked' : ''}">
               <input type="checkbox" data-tequila-opt="mods"${tequilaOptions.mods && modsAvail ? ' checked' : ''}${modsAvail && !tequilaImporting ? '' : ' disabled'}>
-              <span class="vodka-opt-copy">
-                <span class="vodka-opt-title">Mods &amp; VISE Plugins</span>
-                <span class="vodka-opt-meta">${esc(modsMeta)}</span>
+              <span class="vk-opt-copy">
+                <span class="vk-opt-title">Mods &amp; VISE Plugins</span>
+                <span class="vk-opt-meta">${esc(modsMeta)}</span>
               </span>
             </label>
-            <label class="vodka-opt-tile${settingsAvail ? '' : ' is-disabled'}${tequilaOptions.settings && settingsAvail ? ' is-checked' : ''}">
+            <label class="vk-opt-tile${settingsAvail ? '' : ' is-disabled'}${tequilaOptions.settings && settingsAvail ? ' is-checked' : ''}">
               <input type="checkbox" data-tequila-opt="settings"${tequilaOptions.settings && settingsAvail ? ' checked' : ''}${settingsAvail && !tequilaImporting ? '' : ' disabled'}>
-              <span class="vodka-opt-copy">
-                <span class="vodka-opt-title">Graphics &amp; Game Settings</span>
-                <span class="vodka-opt-meta">${esc(settingsMeta)}</span>
+              <span class="vk-opt-copy">
+                <span class="vk-opt-title">Graphics &amp; Game Settings</span>
+                <span class="vk-opt-meta">${esc(settingsMeta)}</span>
               </span>
             </label>
-            <label class="vodka-opt-tile${bindingsAvail ? '' : ' is-disabled'}${tequilaOptions.bindings && bindingsAvail ? ' is-checked' : ''}">
+            <label class="vk-opt-tile${bindingsAvail ? '' : ' is-disabled'}${tequilaOptions.bindings && bindingsAvail ? ' is-checked' : ''}">
               <input type="checkbox" data-tequila-opt="bindings"${tequilaOptions.bindings && bindingsAvail ? ' checked' : ''}${bindingsAvail && !tequilaImporting ? '' : ' disabled'}>
-              <span class="vodka-opt-copy">
-                <span class="vodka-opt-title">Controls / Keybinds</span>
-                <span class="vodka-opt-meta">${esc(bindingsMeta)}</span>
+              <span class="vk-opt-copy">
+                <span class="vk-opt-title">Controls / Keybinds</span>
+                <span class="vk-opt-meta">${esc(bindingsMeta)}</span>
               </span>
             </label>
-            <label class="vodka-opt-tile${configAvail ? '' : ' is-disabled'}${tequilaOptions.launcherOptions && configAvail ? ' is-checked' : ''}">
+            <label class="vk-opt-tile${configAvail ? '' : ' is-disabled'}${tequilaOptions.launcherOptions && configAvail ? ' is-checked' : ''}">
               <input type="checkbox" data-tequila-opt="launcherOptions"${tequilaOptions.launcherOptions && configAvail ? ' checked' : ''}${configAvail && !tequilaImporting ? '' : ' disabled'}>
-              <span class="vodka-opt-copy">
-                <span class="vodka-opt-title">Game Paths &amp; Launch Options</span>
-                <span class="vodka-opt-meta">${esc(launchMeta)}</span>
+              <span class="vk-opt-copy">
+                <span class="vk-opt-title">Game Paths &amp; Launch Options</span>
+                <span class="vk-opt-meta">${esc(launchMeta)}</span>
               </span>
             </label>
-            <label class="vodka-opt-tile${shadersAvail ? '' : ' is-disabled'}${tequilaOptions.shaders && shadersAvail ? ' is-checked' : ''}">
+            <label class="vk-opt-tile${shadersAvail ? '' : ' is-disabled'}${tequilaOptions.shaders && shadersAvail ? ' is-checked' : ''}">
               <input type="checkbox" data-tequila-opt="shaders"${tequilaOptions.shaders && shadersAvail ? ' checked' : ''}${shadersAvail && !tequilaImporting ? '' : ' disabled'}>
-              <span class="vodka-opt-copy">
-                <span class="vodka-opt-title">Compatible Compiled Shaders</span>
-                <span class="vodka-opt-meta">${esc(shadersMeta)}</span>
+              <span class="vk-opt-copy">
+                <span class="vk-opt-title">Compatible Compiled Shaders</span>
+                <span class="vk-opt-meta">${esc(shadersMeta)}</span>
               </span>
             </label>
           </div>
-          <div class="vodka-migrate-footer">
-            <div class="vodka-safety-pill">
+          <div class="vk-migrate-footer">
+            <div class="vk-safety-pill">
               <span class="dot ok"></span>
               <span>Copy-only · Previous TEQUILA files are never modified · Automatic backup created before writing</span>
             </div>
@@ -4792,9 +4849,9 @@ function renderTequilaMigration(): string {
           </div>`
 
   const feedbackHtml = tequilaError
-    ? `<div class="vodka-report-banner is-error"><strong>Import failed:</strong> ${esc(tequilaError)}</div>`
+    ? `<div class="vk-report-banner is-error"><strong>Import failed:</strong> ${esc(tequilaError)}</div>`
     : tequilaReport
-      ? `<div class="vodka-report-banner is-ok">
+      ? `<div class="vk-report-banner is-ok">
           <strong>Imported ${tequilaReport.filesCopied} file${tequilaReport.filesCopied === 1 ? '' : 's'} from previous TEQUILA</strong>
           <span>${esc(tequilaReport.importedSections.join(' · '))}</span>
           <small>Backup saved to: <code>${esc(tequilaReport.backupPath)}</code></small>
@@ -4815,14 +4872,14 @@ function renderTequilaMigration(): string {
         <button type="button" class="btn sm" data-action="tequila-browse"${tequilaImporting ? ' disabled' : ''}>${icons.folder}<span>Pick TEQUILA folder</span></button>
       </div>
     </section>
-    <section class="card vodka-migrate-card" aria-label="Import from Previous TEQUILA">
+    <section class="card vk-migrate-card" aria-label="Import from Previous TEQUILA">
       ${bodyHtml}
       ${feedbackHtml}
     </section>`
 }
 
-function renderVodkaMigration(): string {
-  const p = vodkaPreview
+function renderVkMigration(): string {
+  const p = vkPreview
   const hasAny = Boolean(p?.found)
   const savesAvail = Boolean(p && p.saveFiles > 0)
   const settingsAvail = Boolean(p?.hasSettingsIni)
@@ -4831,12 +4888,12 @@ function renderVodkaMigration(): string {
 
   const canImport =
     hasAny &&
-    !vodkaImporting &&
+    !vkImporting &&
     !setupBusy &&
-    ((vodkaOptions.saves && savesAvail) ||
-      (vodkaOptions.settings && settingsAvail) ||
-      (vodkaOptions.bindings && bindingsAvail) ||
-      (vodkaOptions.launcherOptions && configAvail))
+    ((vkOptions.saves && savesAvail) ||
+      (vkOptions.settings && settingsAvail) ||
+      (vkOptions.bindings && bindingsAvail) ||
+      (vkOptions.launcherOptions && configAvail))
 
   const savesMeta = !p
     ? 'Scanning…'
@@ -4864,86 +4921,86 @@ function renderVodkaMigration(): string {
     : p.sameAsCurrent
       ? `<span class="readiness-pill"><span class="dot warn"></span><span>Same as TEQUILA profile</span></span>`
       : p.found
-        ? `<span class="readiness-pill"><span class="dot ok"></span><span>${p.autoDetected ? 'VODKA detected' : 'Folder ready'}</span></span>`
+        ? `<span class="readiness-pill"><span class="dot ok"></span><span>${p.autoDetected ? 'VK detected' : 'Folder ready'}</span></span>`
         : `<span class="readiness-pill"><span class="dot hollow"></span><span>Not found automatically</span></span>`
 
   const sourceLine = p?.sourceDir
     ? esc(p.sourceDir)
-    : 'Pick your %APPDATA%\\app.skuza.vodka folder to import.'
+    : 'Pick your VK profile folder to import.'
 
   const bodyHtml = !p
-    ? `<div class="empty-state">Looking for an existing VODKA profile…</div>`
+    ? `<div class="empty-state">Looking for an existing VK profile…</div>`
     : p.sameAsCurrent
-      ? `<div class="empty-state">The selected folder is already TEQUILA's own profile folder. Pick your VODKA folder instead (typically <code>%APPDATA%\\app.skuza.vodka</code>).</div>`
+      ? `<div class="empty-state">The selected folder is already TEQUILA's own profile folder. Pick your VK folder instead.</div>`
       : !p.found
-        ? `<div class="empty-state">No VODKA profile found at <code>${esc(p.sourceDir || '%APPDATA%\\app.skuza.vodka')}</code>. Use <strong>Pick VODKA folder</strong> to select it manually.</div>`
+        ? `<div class="empty-state">No VK profile found${p.sourceDir ? ` at <code>${esc(p.sourceDir)}</code>` : ''}. Use <strong>Pick VK folder</strong> to select it manually.</div>`
         : `
-          <div class="vodka-opt-grid">
-            <label class="vodka-opt-tile${savesAvail ? '' : ' is-disabled'}${vodkaOptions.saves && savesAvail ? ' is-checked' : ''}">
-              <input type="checkbox" data-vodka-opt="saves"${vodkaOptions.saves && savesAvail ? ' checked' : ''}${savesAvail && !vodkaImporting ? '' : ' disabled'}>
-              <span class="vodka-opt-copy">
-                <span class="vodka-opt-title">Game Saves</span>
-                <span class="vodka-opt-meta">${esc(savesMeta)}</span>
+          <div class="vk-opt-grid">
+            <label class="vk-opt-tile${savesAvail ? '' : ' is-disabled'}${vkOptions.saves && savesAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vk-opt="saves"${vkOptions.saves && savesAvail ? ' checked' : ''}${savesAvail && !vkImporting ? '' : ' disabled'}>
+              <span class="vk-opt-copy">
+                <span class="vk-opt-title">Game Saves</span>
+                <span class="vk-opt-meta">${esc(savesMeta)}</span>
               </span>
             </label>
-            <label class="vodka-opt-tile${settingsAvail ? '' : ' is-disabled'}${vodkaOptions.settings && settingsAvail ? ' is-checked' : ''}">
-              <input type="checkbox" data-vodka-opt="settings"${vodkaOptions.settings && settingsAvail ? ' checked' : ''}${settingsAvail && !vodkaImporting ? '' : ' disabled'}>
-              <span class="vodka-opt-copy">
-                <span class="vodka-opt-title">Graphics &amp; Game Settings</span>
-                <span class="vodka-opt-meta">${esc(settingsMeta)}</span>
+            <label class="vk-opt-tile${settingsAvail ? '' : ' is-disabled'}${vkOptions.settings && settingsAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vk-opt="settings"${vkOptions.settings && settingsAvail ? ' checked' : ''}${settingsAvail && !vkImporting ? '' : ' disabled'}>
+              <span class="vk-opt-copy">
+                <span class="vk-opt-title">Graphics &amp; Game Settings</span>
+                <span class="vk-opt-meta">${esc(settingsMeta)}</span>
               </span>
             </label>
-            <label class="vodka-opt-tile${bindingsAvail ? '' : ' is-disabled'}${vodkaOptions.bindings && bindingsAvail ? ' is-checked' : ''}">
-              <input type="checkbox" data-vodka-opt="bindings"${vodkaOptions.bindings && bindingsAvail ? ' checked' : ''}${bindingsAvail && !vodkaImporting ? '' : ' disabled'}>
-              <span class="vodka-opt-copy">
-                <span class="vodka-opt-title">Controls / Keybinds</span>
-                <span class="vodka-opt-meta">${esc(bindingsMeta)}</span>
+            <label class="vk-opt-tile${bindingsAvail ? '' : ' is-disabled'}${vkOptions.bindings && bindingsAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vk-opt="bindings"${vkOptions.bindings && bindingsAvail ? ' checked' : ''}${bindingsAvail && !vkImporting ? '' : ' disabled'}>
+              <span class="vk-opt-copy">
+                <span class="vk-opt-title">Controls / Keybinds</span>
+                <span class="vk-opt-meta">${esc(bindingsMeta)}</span>
               </span>
             </label>
-            <label class="vodka-opt-tile${configAvail ? '' : ' is-disabled'}${vodkaOptions.launcherOptions && configAvail ? ' is-checked' : ''}">
-              <input type="checkbox" data-vodka-opt="launcherOptions"${vodkaOptions.launcherOptions && configAvail ? ' checked' : ''}${configAvail && !vodkaImporting ? '' : ' disabled'}>
-              <span class="vodka-opt-copy">
-                <span class="vodka-opt-title">Game Paths &amp; Launch Options</span>
-                <span class="vodka-opt-meta">${esc(launchMeta)}</span>
+            <label class="vk-opt-tile${configAvail ? '' : ' is-disabled'}${vkOptions.launcherOptions && configAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vk-opt="launcherOptions"${vkOptions.launcherOptions && configAvail ? ' checked' : ''}${configAvail && !vkImporting ? '' : ' disabled'}>
+              <span class="vk-opt-copy">
+                <span class="vk-opt-title">Game Paths &amp; Launch Options</span>
+                <span class="vk-opt-meta">${esc(launchMeta)}</span>
               </span>
             </label>
           </div>
-          <div class="vodka-migrate-footer">
-            <div class="vodka-safety-pill">
+          <div class="vk-migrate-footer">
+            <div class="vk-safety-pill">
               <span class="dot ok"></span>
-              <span>Copy-only · VODKA files are never modified · Automatic backup created before writing</span>
+              <span>Copy-only · VK files are never modified · Automatic backup created before writing</span>
             </div>
-            <button type="button" class="btn primary" data-action="vodka-import"${canImport ? '' : ' disabled'}>
-              ${vodkaImporting ? icons.refresh : icons.download}
-              <span>${vodkaImporting ? 'Importing…' : 'Import Selected from VODKA'}</span>
+            <button type="button" class="btn primary" data-action="vk-import"${canImport ? '' : ' disabled'}>
+              ${vkImporting ? icons.refresh : icons.download}
+              <span>${vkImporting ? 'Importing…' : 'Import Selected from VK'}</span>
             </button>
           </div>`
 
-  const feedbackHtml = vodkaError
-    ? `<div class="vodka-report-banner is-error"><strong>Import failed:</strong> ${esc(vodkaError)}</div>`
-    : vodkaReport
-      ? `<div class="vodka-report-banner is-ok">
-          <strong>Imported ${vodkaReport.filesCopied} file${vodkaReport.filesCopied === 1 ? '' : 's'} from VODKA</strong>
-          <span>${esc(vodkaReport.importedSections.join(' · '))}</span>
-          <small>TEQUILA backup saved to: <code>${esc(vodkaReport.backupPath)}</code></small>
+  const feedbackHtml = vkError
+    ? `<div class="vk-report-banner is-error"><strong>Import failed:</strong> ${esc(vkError)}</div>`
+    : vkReport
+      ? `<div class="vk-report-banner is-ok">
+          <strong>Imported ${vkReport.filesCopied} file${vkReport.filesCopied === 1 ? '' : 's'} from VK</strong>
+          <span>${esc(vkReport.importedSections.join(' · '))}</span>
+          <small>TEQUILA backup saved to: <code>${esc(vkReport.backupPath)}</code></small>
         </div>`
       : ''
 
   return `
-    <section class="runtimes-header-bar" id="vodka-migrate-section">
+    <section class="runtimes-header-bar" id="vk-migrate-section">
       <div class="runtimes-summary">
         <div class="runtimes-summary-top">
-          <span class="card-title">Migrate from VODKA</span>
+          <span class="card-title">Migrate from VK</span>
           ${statusPill}
         </div>
         <div class="runtimes-dir"><span class="runtimes-dir-text">${sourceLine}</span></div>
       </div>
       <div class="runtimes-top-actions">
-        <button type="button" class="btn sm" data-action="vodka-rescan"${vodkaImporting ? ' disabled' : ''}>${icons.refresh}<span>Rescan</span></button>
-        <button type="button" class="btn sm" data-action="vodka-browse"${vodkaImporting ? ' disabled' : ''}>${icons.folder}<span>Pick VODKA folder</span></button>
+        <button type="button" class="btn sm" data-action="vk-rescan"${vkImporting ? ' disabled' : ''}>${icons.refresh}<span>Rescan</span></button>
+        <button type="button" class="btn sm" data-action="vk-browse"${vkImporting ? ' disabled' : ''}>${icons.folder}<span>Pick VK folder</span></button>
       </div>
     </section>
-    <section class="card vodka-migrate-card" aria-label="Migrate from VODKA">
+    <section class="card vk-migrate-card" aria-label="Migrate from VK">
       ${bodyHtml}
       ${feedbackHtml}
     </section>`
@@ -4979,7 +5036,7 @@ function renderSetup(): string {
       <section class="card" aria-label="PC checks">${list}</section>
       ${renderNative()}
       ${renderTequilaMigration()}
-      ${renderVodkaMigration()}
+      ${renderVkMigration()}
       ${renderSaves()}
     </div>`
 }
@@ -5121,7 +5178,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'apply-ps5-pro-preset':
       await replaceSettings('apply_ps5_pro_preset')
-      // PS5 Pro runs as Series X (its texture pool), as in VODKA and LMB.
+      // PS5 Pro runs as Series X (its texture pool), as in VK and LMB.
       if (config.launch.console !== 'series-x') {
         config.launch.console = 'series-x'
         dropNativeOnSeriesS()
@@ -5353,10 +5410,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     }
-    case 'open-vodka-migrate':
+    case 'open-vk-migrate':
       selectTab('Setup')
       window.setTimeout(() => {
-        el('vodka-migrate-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        el('vk-migrate-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
       }, 60)
       break
     case 'open-discord-regions':
@@ -5366,47 +5423,47 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         setNotice(String(err), true)
       }
       break
-    case 'vodka-rescan':
-      vodkaError = null
-      vodkaReport = null
-      await refreshVodkaPreview()
+    case 'vk-rescan':
+      vkError = null
+      vkReport = null
+      await refreshVkPreview()
       if (tab === 'Setup') renderPane()
       break
-    case 'vodka-browse': {
-      const chosen = await open({ title: 'Select your VODKA profile folder (e.g. app.skuza.vodka)', directory: true, multiple: false })
+    case 'vk-browse': {
+      const chosen = await open({ title: 'Select your VK profile folder', directory: true, multiple: false })
       if (typeof chosen === 'string') {
-        vodkaCustomDir = chosen
-        vodkaError = null
-        vodkaReport = null
-        await refreshVodkaPreview()
+        vkCustomDir = chosen
+        vkError = null
+        vkReport = null
+        await refreshVkPreview()
         if (tab === 'Setup') renderPane()
       }
       break
     }
-    case 'vodka-import': {
-      if (!vodkaPreview?.found || vodkaImporting) break
-      vodkaImporting = true
-      vodkaError = null
-      vodkaReport = null
+    case 'vk-import': {
+      if (!vkPreview?.found || vkImporting) break
+      vkImporting = true
+      vkError = null
+      vkReport = null
       renderPane()
       try {
-        const report = await invoke<VodkaImportReport>('import_from_vodka', {
+        const report = await invoke<VkImportReport>('import_from_vk', {
           config,
-          sourceDir: vodkaPreview.sourceDir,
-          options: vodkaOptions,
+          sourceDir: vkPreview.sourceDir,
+          options: vkOptions,
         })
         config = report.config
-        vodkaReport = report
+        vkReport = report
         await Promise.all([refreshSettings(), refreshBindings(), refreshReady()])
         updateChrome()
         setNotice(
-          `Imported from VODKA (${report.filesCopied} file${report.filesCopied === 1 ? '' : 's'}). Backup saved in ${report.backupPath}.`,
+          `Imported from VK (${report.filesCopied} file${report.filesCopied === 1 ? '' : 's'}). Backup saved in ${report.backupPath}.`,
         )
       } catch (error) {
-        vodkaError = String(error)
+        vkError = String(error)
         setNotice(error, true)
       } finally {
-        vodkaImporting = false
+        vkImporting = false
         if (tab === 'Setup') renderPane()
       }
       break
@@ -5557,6 +5614,7 @@ async function installUpdate(): Promise<void> {
  * ============================================================================ */
 
 function wireEvents(): void {
+  settingsSearch.wire(app)
   app.addEventListener('click', async event => {
     const target = event.target as HTMLElement
 
@@ -5714,9 +5772,9 @@ function wireEvents(): void {
       const key = target.dataset.tequilaOpt as keyof TequilaImportOptions
       tequilaOptions = { ...tequilaOptions, [key]: (target as HTMLInputElement).checked }
       if (tab === 'Setup') renderPane()
-    } else if (target.dataset.vodkaOpt) {
-      const key = target.dataset.vodkaOpt as keyof VodkaImportOptions
-      vodkaOptions = { ...vodkaOptions, [key]: (target as HTMLInputElement).checked }
+    } else if (target.dataset.vkOpt) {
+      const key = target.dataset.vkOpt as keyof VkImportOptions
+      vkOptions = { ...vkOptions, [key]: (target as HTMLInputElement).checked }
       if (tab === 'Setup') renderPane()
     } else if (target.dataset.kbBool && bindingsState) {
       const key = target.dataset.kbBool as
@@ -5868,10 +5926,8 @@ function wireEvents(): void {
 
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
       event.preventDefault()
-      settingsTab = 'advanced'
-      if (tab !== 'Settings') selectTab('Settings')
-      else drawSettingsTabContent()
-      el<HTMLInputElement>('setting-search')?.focus()
+      selectTab('Settings')
+      settingsSearch.focus()
       return
     }
 
