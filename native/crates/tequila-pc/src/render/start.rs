@@ -138,15 +138,18 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let space = space.clone();
         // Darner 667a533 (GPL-3.0-or-later). Snapshot the heap ranges, without
         // retaining the descriptor books or querying a device after removal.
-        let heaps = views.heaps().map(|heap| {
-            let heap = heap.expect("a shader-visible descriptor heap");
+        let heaps: Vec<_> = views.heaps().into_iter().filter_map(|heap| {
+            let Some(heap) = heap else {
+                tracing::warn!("PC renderer: a shader-visible descriptor heap is missing: reports of a crash will not name it");
+                return None;
+            };
             // SAFETY: plain queries on the renderer's live heaps and device.
             unsafe {
                 let desc = heap.GetDesc();
                 let what = if desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER { "samplers" } else { "views" };
-                (heap.GetGPUDescriptorHandleForHeapStart().ptr, u64::from(device.GetDescriptorHandleIncrementSize(desc.Type)), desc.NumDescriptors, what)
+                Some((heap.GetGPUDescriptorHandleForHeapStart().ptr, u64::from(device.GetDescriptorHandleIncrementSize(desc.Type)), desc.NumDescriptors, what))
             }
-        });
+        }).collect();
         super::crash::ask(Box::new(move |va| space.what_is(va).or_else(|| super::crash::beside(va, &heaps))));
     }
     let lists = Arc::new(Submission::new(&device, graphics.clone(), space.mapper().clone())?);

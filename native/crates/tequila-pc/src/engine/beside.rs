@@ -30,7 +30,7 @@
 use std::arch::x86_64::cmpxchg16b;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, Once, OnceLock, PoisonError};
 
 use larp_game::mips::CallSite;
 use larp_game::subrender::{self, Site};
@@ -102,6 +102,16 @@ pub(super) fn get() -> Option<&'static Beside> {
     BESIDE.get()
 }
 
+/// The same for the functions in place of the engine's, which only run once it is set. Were it not, that is said once: they are asked many times a frame.
+fn installed() -> Option<&'static Beside> {
+    static SAID: Once = Once::new();
+    let b = BESIDE.get();
+    if b.is_none() {
+        SAID.call_once(|| tracing::warn!("the engine: asked about dispatches beside the drawing before that was set up"));
+    }
+    b
+}
+
 /// What `LARP_PC_BESIDE` asks for: `on` for `all` the engine would have, or kinds of work, a bit each (hexadecimal). Several of these with a `+` in between take
 /// turns, a stretch between two reports of the renderer's each: so one run says what each is worth. `None`: nothing goes beside the drawing.
 pub(super) fn asked(said: &str, all: u32) -> Option<Vec<u32>> {
@@ -122,8 +132,8 @@ fn left(contexts: usize, threads: usize) -> u32 {
 
 /// The function a call of the engine's goes to.
 pub(super) fn goes_to(base: usize, call: &CallSite) -> usize {
-    let to = i32::from_le_bytes(call.bytes[1..].try_into().expect("four bytes"));
-    (base + call.rva + 5).wrapping_add_signed(to as isize)
+    let [_, to @ ..] = call.bytes;
+    (base + call.rva + 5).wrapping_add_signed(i32::from_le_bytes(to) as isize)
 }
 
 unsafe fn get_at<T: Copy>(at: usize) -> T {
@@ -412,7 +422,7 @@ extern "system" fn place_of(_sender: usize, number: u32) -> usize {
 
 /// In place of the engine's `(sender, number, queue)`.
 extern "system" fn turn_passed(sender: usize, number: u32, queue: u8) {
-    let b = BESIDE.get().expect("set before the call comes here");
+    let Some(b) = installed() else { return };
     // SAFETY: the engine calls it on the thread that has the turn.
     unsafe { pass_on(&b.sender, &PLACES, sender, number, queue) };
 }
@@ -433,7 +443,8 @@ fn handed_over(_: usize, _: usize) {
 /// In place of the engine's question whether the ray structures are built beside the drawing, where the pass that shoots the lighting's rays asks it. With a yes
 /// that has its second context wait for them, even if its rays go with the first: a wait for nothing, and the job may have no second one then.
 extern "system" fn structures_beside() -> u8 {
-    let b = BESIDE.get().expect("set before the call comes here");
+    // (No: nothing goes beside the drawing then.)
+    let Some(b) = installed() else { return 0 };
     // SAFETY: two questions of the engine's, which take nothing: the one the call was to, and whether this pass's rays go there.
     let [structures, rays] =
         [goes_to(b.base, &b.table.structures), b.base + b.table.rays].map(|at| unsafe { std::mem::transmute::<usize, extern "system" fn() -> u8>(at) }());
@@ -453,7 +464,7 @@ unsafe fn has_none(table: &subrender::Beside, block: usize) -> bool {
 /// context with a yes: a job that nobody knows to do so has none ([`Beside::needs`]). (Not where the same is asked for the marks between such work and the
 /// drawing. Those who draw leave one for it, or wait for its, by the same answer, and need no second context for that.)
 extern "system" fn general_beside() -> u8 {
-    let b = BESIDE.get().expect("set before the call comes here");
+    let Some(b) = installed() else { return 0 };
     // SAFETY: the engine's function that the calls were to, which takes nothing.
     let goes = unsafe { std::mem::transmute::<usize, extern "system" fn() -> u8>(goes_to(b.base, &b.table.general[0])) }();
     let block = super::thread_block();

@@ -126,7 +126,12 @@ impl Cache {
             all.finished.push_back((key, bytes));
             all.bytes += bytes;
             while all.bytes > REWRITE_BYTES || all.finished.len() > PAIRS {
-                let (old, size) = all.finished.pop_front().expect("a completed rewrite");
+                let Some((old, size)) = all.finished.pop_front() else {
+                    // Nothing completed is left, so no bytes are either.
+                    tracing::warn!(bytes = all.bytes, "PC renderer: the count of rewritten programs' bytes was off");
+                    all.bytes = 0;
+                    break;
+                };
                 all.by_key.remove(&old);
                 all.bytes -= size;
             }
@@ -290,13 +295,16 @@ fn taken(pixel: &Pixel) -> Vec<u8> {
         }
         Some(taken)
     };
-    let mark = *pixel.container.raw[4..].first_chunk().expect("a container's digest");
-    let told = if mark == [0; 16] {
-        told()
-    } else {
+    let mark = pixel.container.raw.get(4..).and_then(|r| r.first_chunk::<16>()).copied();
+    if mark.is_none() {
+        tracing::warn!("PC renderer: a pixel program without a digest: what it reads is not kept");
+    }
+    let told = if let Some(mark) = mark.filter(|m| *m != [0; 16]) {
         let cached = BY_PIXEL.read().unwrap_or_else(PoisonError::into_inner).get(&mark).cloned();
         let cell = cached.unwrap_or_else(|| BY_PIXEL.write().unwrap_or_else(PoisonError::into_inner).entry(mark).or_default().clone());
         cell.get_or_init(told).clone()
+    } else {
+        told()
     };
     // (One that does not read: all of it, then.)
     told.unwrap_or_else(|| inputs.iter().map(Row::mask).collect())

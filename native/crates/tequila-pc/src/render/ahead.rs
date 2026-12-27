@@ -137,8 +137,8 @@ impl<'a> Said<'a> {
         while let Some((words, kind)) = one(rest) {
             rest = &rest[BEFORE + words.len()..];
             if let Some(names) = words.strip_prefix(&NAMES).filter(|_| kind == USED) {
-                let known = |n: &[u8]| said.names.get(&Name::from_le_bytes(n.try_into().expect("sixteen bytes"))).copied();
-                said.lists.push((said.met.len(), names.as_chunks::<16>().0.iter().filter_map(|n| known(n)).collect()));
+                let known = |n: &[u8; 16]| said.names.get(&Name::from_le_bytes(*n)).copied();
+                said.lists.push((said.met.len(), names.as_chunks::<16>().0.iter().filter_map(known).collect()));
             } else if let Ok(of) = created::pipeline(words) {
                 let quad = kind != 0;
                 said.names.entry(name_of(&of, quad)).or_insert_with(|| {
@@ -242,7 +242,10 @@ impl Drawn {
     }
 
     fn append(&self, entry: Entry) -> bool {
-        let writer = self.to_write.as_ref().expect("open drawn list");
+        let Some(writer) = self.to_write.as_ref() else {
+            tracing::warn!("PC renderer: drawn.bin is closed already, missed a warmup hint");
+            return false;
+        };
         if !self.asynchronous {
             let (done, written) = sync_channel(1);
             return writer.send(Append { entry, done: Some(done) }).is_ok() && written.recv().is_ok();

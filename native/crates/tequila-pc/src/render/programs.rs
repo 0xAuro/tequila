@@ -280,16 +280,14 @@ impl Programs {
     /// that bind the view again, including the read-only case.
     pub(super) fn for_targets<'a>(&self, p: &'a Program, depth: bool) -> &'a Program {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
-        if depth || p.of.graphics.as_ref().is_none_or(|g| g.depth_format == DXGI_FORMAT_UNKNOWN) {
-            return p;
-        }
+        let Some(with_depth) = p.of.graphics.as_ref().filter(|g| !depth && g.depth_format != DXGI_FORMAT_UNKNOWN) else { return p };
         p.no_depth.get_or_init(|| {
-            let mut of = p.of.clone();
-            let g = of.graphics.as_mut().expect("graphics program");
+            let mut g = with_depth.clone();
             g.depth_format = DXGI_FORMAT_UNKNOWN;
             g.depth.DepthEnable = false.into();
             g.depth.StencilEnable = false.into();
             g.depth.DepthBoundsTestEnable = false.into();
+            let of = Pipeline { graphics: Some(g), ..p.of.clone() };
             Box::new(Program {
                 whole: self.pipelines.get(&of, false), of, words: p.words.clone(), quad: OnceLock::new(),
                 no_depth: OnceLock::new(), samples: p.samples, sample_mask: p.sample_mask, light: p.light, role: p.role,

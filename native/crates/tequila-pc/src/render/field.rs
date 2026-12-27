@@ -295,8 +295,7 @@ impl Field {
 
     fn sweep(&self, now: u64, most: usize, pressure: impl FnOnce() -> bool) {
         let mut b = self.lock();
-        while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
-            let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
+        while let Some((_, at, bytes, of)) = b.leaving.pop_front_if(|(since, ..)| *since + FRAMES <= now) {
             if of.memory {
                 for n in blocks_of(at, bytes) {
                     b.blocks[n].pieces -= 1;
@@ -321,8 +320,9 @@ impl Field {
                 tight
             });
         let mut freed = Vec::new();
-        while freed.len() < most && b.empty.front().is_some_and(|&(since, _, at)| trim || since + KEPT <= now || card::is_done_with(at)) {
-            let (since, n, _) = b.empty.pop_front().expect("just seen");
+        while freed.len() < most
+            && let Some((since, n, _)) = b.empty.pop_front_if(|&mut (since, _, at)| trim || since + KEPT <= now || card::is_done_with(at))
+        {
             // (Used again since: if it ran empty again, that is written down behind this one.)
             let again = !trim && b.blocks[n as usize].emptied > since;
             if b.blocks[n as usize].pieces == 0
@@ -340,8 +340,10 @@ impl Field {
         }
         if !b.gone.is_empty() {
             let done = self.mapper.done();
-            while freed.len() < most && b.gone.front().is_some_and(|(sent, _)| *sent <= done) {
-                freed.push(b.gone.pop_front().expect("just seen").1);
+            while freed.len() < most
+                && let Some((_, heap)) = b.gone.pop_front_if(|(sent, _)| *sent <= done)
+            {
+                freed.push(heap);
             }
         }
         drop(b);

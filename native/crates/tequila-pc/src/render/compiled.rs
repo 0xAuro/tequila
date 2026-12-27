@@ -176,11 +176,16 @@ impl Coming {
         self.finish(std::iter::once(name));
     }
 
-    fn finish(&self, done: impl ExactSizeIterator<Item = Name>) {
+    fn finish(&self, done: impl Iterator<Item = Name>) {
         self.names.write(|names| {
-            let drained = done.len();
+            let mut drained = 0;
             for name in done {
-                let count = names.get_mut(&name).expect("an outstanding pipeline");
+                let Some(count) = names.get_mut(&name) else {
+                    // It was never counted in, so the number of those that wait must not go down for it either.
+                    tracing::warn!("PC renderer: a pipeline was written that nobody waited for: {name:032x}");
+                    continue;
+                };
+                drained += 1;
                 *count -= 1;
                 if *count == 0 {
                     names.remove(&name);
@@ -266,9 +271,10 @@ fn entry(name: Name, p: Place) -> [u8; ENTRY] {
 }
 
 fn read_entry(e: &[u8; ENTRY]) -> Option<(Name, Place)> {
-    let word = |at: usize| u64::from_le_bytes(e[at..at + 8].try_into().expect("eight bytes"));
-    let name = Name::from_le_bytes(e[..16].try_into().expect("sixteen bytes"));
-    (word(40) == sum(&e[..40])).then(|| (name, Place { at: word(16), len: word(24), sum: word(32) }))
+    let (name, rest) = e.split_first_chunk()?;
+    let [at, len, of_blob, all] = *rest.as_chunks().0 else { return None };
+    let place = Place { at: u64::from_le_bytes(at), len: u64::from_le_bytes(len), sum: u64::from_le_bytes(of_blob) };
+    (u64::from_le_bytes(all) == sum(&e[..40])).then(|| (Name::from_le_bytes(*name), place))
 }
 
 fn write_all(file: &File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
