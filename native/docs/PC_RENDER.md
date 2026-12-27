@@ -1135,7 +1135,10 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_ASYNC_COMPUTE=0` | the launcher CPU profile can select direct dispatch queues and lists at startup. The default uses compute queues. The title's own async setting is separate |
 | `LARP_MIP_BIAS` | stable by default, auto, auto-soft, off or a numeric offset clamped to ±16. Zero keeps the sampler's secondary bias |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
-| `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F3, F9) are there from the start |
+| `LARP_PERF_OVERLAY=mini`, `=full` | the figures (F3, F9) are there from the start: the thin strip, or all of them |
+| `LARP_PERF_MINI=0` | F9's first size is the small card of before instead of the thin strip |
+| `LARP_PANEL_CORNER` | the corner of F9's panels: `top-left`, `top-right`, `bottom-left`, `bottom-right` |
+| `LARP_PANEL_SMALL_DETAIL=0` | the strip without the frame time, the 1% low and the RAM |
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=0` | Slanted surfaces use 16 samples by default, including trilinear samplers. Set `LARP_ANISO_ALL=0` to restrict this to anisotropic samplers or `LARP_ANISO_16=0` to use the engine's settings. |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 60 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |

@@ -74,6 +74,8 @@ const NO_POOL_WARN_SHARE: f64 = 0.40;
 /// F9 display mode mirrored from [`super::perf::Size`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HudMode {
+    /// The thin strip ([`super::minibar`]), which this file does not lay out.
+    Mini,
     Simple,
     Full,
 }
@@ -725,7 +727,7 @@ impl Pen<'_> {
 
 fn pad_x(mode: HudMode) -> f32 {
     match mode {
-        HudMode::Simple => 12.0,
+        HudMode::Mini | HudMode::Simple => 12.0,
         HudMode::Full => 14.0,
     }
 }
@@ -842,7 +844,7 @@ fn vram_block_h(vram: &VramInfo) -> f32 {
 
 fn logical_height(snap: &PerfSnapshot, theme: &GlassTheme) -> f32 {
     let w = match snap.mode {
-        HudMode::Simple => SIMPLE_W,
+        HudMode::Mini | HudMode::Simple => SIMPLE_W,
         HudMode::Full => FULL_W,
     };
     let mut pen = Pen {
@@ -868,7 +870,7 @@ impl HudLayout {
         theme: &GlassTheme,
     ) -> Option<Self> {
         let logical_w = match snap.mode {
-            HudMode::Simple => SIMPLE_W,
+            HudMode::Mini | HudMode::Simple => SIMPLE_W,
             HudMode::Full => FULL_W,
         };
         let logical_h = logical_height(snap, theme);
@@ -1050,6 +1052,9 @@ pub(crate) fn render_perf_hud_for_output(
     panel_percent: u32,
     theme: &GlassTheme,
 ) -> Option<(Canvas, u32)> {
+    if snap.mode == HudMode::Mini {
+        return super::minibar::render(snap, (out_w, out_h), dpi, client_height, panel_percent, theme);
+    }
     let layout = HudLayout::compute(snap, out_w, out_h, dpi, client_height, panel_percent, theme)?;
     let canvas = paint_hud(snap, &layout, theme);
     Some((canvas, layout.inset))
@@ -2095,7 +2100,7 @@ pub(crate) fn render_alert_for_output(
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::overlay::advisor::{GpuFix, Usage, VramFix};
     use crate::overlay::theme::OverlayPalette;
@@ -2461,7 +2466,7 @@ mod tests {
         }
     }
 
-    fn encode_png_rgb(width: u32, height: u32, rgb: &[[u8; 3]]) -> Vec<u8> {
+    pub(crate) fn encode_png_rgb(width: u32, height: u32, rgb: &[[u8; 3]]) -> Vec<u8> {
         let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
         for y in 0..height as usize {
             raw.push(0);

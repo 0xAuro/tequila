@@ -1,4 +1,4 @@
-//! Tequila's own panels: F9 (off, small, full), F10 (the settings), the alerts F11 dismisses and the pipelines' progress. They are painted by
+//! Tequila's own panels: F9 (off, the thin strip, full), F10 (the settings), the alerts F11 dismisses and the pipelines' progress. They are painted by
 //! `tequila-overlay`, out of the sources of the other way to run the game, so that both look and behave the same.
 //!
 //! `LARP_F1_MENU=1` brings the imported menu instead, with its pages for the trainer and more (`docs/F1_MENU.md`).

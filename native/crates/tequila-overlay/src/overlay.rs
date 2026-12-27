@@ -9,6 +9,8 @@ pub mod advisor;
 mod canvas;
 #[path = "../../../../crates/larp-gpu/src/overlay/font.rs"]
 mod font;
+#[path = "../../../../crates/larp-gpu/src/overlay/minibar.rs"]
+mod minibar;
 #[path = "../../../../crates/larp-gpu/src/overlay/pagefile.rs"]
 mod pagefile;
 #[path = "../../../../crates/larp-gpu/src/overlay/perf.rs"]
@@ -944,12 +946,17 @@ pub fn lay(size: [u32; 2]) -> Vec<Laid> {
         }
         let at = match place {
             Place::Middle => Some(((width - w) / 2, (height - h) / 2)),
-            Place::Corner => Some((inset, corner_y(width, height, w, h, inset, room.reserve_alert))),
+            Place::Corner => {
+                let top = corner_y(width, height, w, h, inset, room.reserve_alert);
+                Some(minibar::place(minibar::corner(), size, [w, h], inset, top))
+            }
             Place::Top => Some(((width - w) / 2, inset)),
             Place::Alert => alert_at(width, height, room, w, h, inset).map(|(_, x, y)| (x, y)),
         };
         let Some((x, y)) = at else { continue };
         match place {
+            // (In another corner it is in no alert's way.)
+            Place::Corner if minibar::corner() != [false; 2] => {}
             Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
             Place::Top => room.top_bottom = y + h,
             Place::Middle | Place::Alert => {}

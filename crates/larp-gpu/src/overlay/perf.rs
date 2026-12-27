@@ -26,7 +26,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[path = "panel.rs"]
 mod panel_tests;
 
-/// The panel's size: off, simple (FPS, frame time, 1% low), or full.
+/// The panel's size: off, simple (the thin [`super::minibar`], or the small card
+/// with `LARP_PERF_MINI=0`), or full.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
@@ -64,22 +65,28 @@ fn toggles() -> u32 {
     TOGGLES.load(Ordering::Acquire)
 }
 
+/// Whether what shows at `size` is the thin strip.
+fn is_mini(size: Size) -> bool {
+    size == Size::Simple && super::minibar::wanted() && !super::legacy_menu_forced()
+}
+
 /// Whether the panel shows (simple or full).
 pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
 }
 
 /// Whether the panel as it shows now names `d`: problems, the simple one only
-/// those of memory.
+/// those of memory. The strip has no room for words: the advisor's own alert says them.
 pub(super) fn names(d: &super::advisor::Diagnosis) -> bool {
     match Size::of(toggles()) {
         Size::Off => false,
+        size if is_mini(size) => false,
         Size::Simple => d.is_memory(),
         Size::Full => d.is_problem(),
     }
 }
 
-/// Cycles the performance overlay: Off -> Simple -> Full -> Off.
+/// Cycles the performance overlay: Off -> mini bar -> Full -> Off.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
@@ -619,7 +626,7 @@ mod sampler {
     };
     use super::super::{
         Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone,
-        legacy_menu_forced, mark_shown, prepare_corner, prepare_corner_tequila,
+        legacy_menu_forced, mark_shown, minibar, prepare_corner, prepare_corner_tequila,
     };
     use crate::console::Console;
     use crate::hostmem::{self, NoPoolHint, Place, Pool};
@@ -828,6 +835,8 @@ mod sampler {
     fn draw_panels() {
         let mut legacy_panel: Option<(u32, Panel)> = None;
         let mut tequila_snap: Option<(u32, PerfSnapshot)> = None;
+        // What the strip that is up says, and for which output.
+        let mut strip: Option<(u32, CornerOutput, minibar::Key)> = None;
         loop {
             let (session, output, figures) = {
                 let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -856,6 +865,14 @@ mod sampler {
                     if *made_for != session {
                         return None;
                     }
+                    let says = (snap.mode == HudMode::Mini).then(|| (session, out, minibar::key(snap)));
+                    if says.is_some() && says == strip {
+                        let up = WORK.lock().unwrap_or_else(|e| e.into_inner()).drawn.clone();
+                        if up.is_some() {
+                            return up;
+                        }
+                    }
+                    strip = says;
                     prepare_corner_tequila(snap, out)
                 }
             }));
@@ -1314,6 +1331,7 @@ mod sampler {
         fn snapshot(&self) -> PerfSnapshot {
             let mode = match Size::of(self.toggles) {
                 Size::Full => HudMode::Full,
+                size if super::is_mini(size) => HudMode::Mini,
                 _ => HudMode::Simple,
             };
 
@@ -1424,7 +1442,7 @@ mod sampler {
             };
 
             // RAM & VRAM.
-            let (ram_used_gb, ram_free_gb) = if mode == HudMode::Full {
+            let (ram_used_gb, ram_free_gb) = if mode != HudMode::Simple {
                 (
                     Some(gb(crate::host::private_resident()) as f32),
                     crate::host::available_physical_ram().map(|b| gb(b) as f32),
@@ -1805,6 +1823,14 @@ mod sampler {
         }
 
         #[test]
+        fn f9_goes_from_nothing_to_the_strip_to_all_and_back() {
+            let cycle: Vec<_> = (0..7).map(Size::of).collect();
+            use Size::{Full, Off, Simple};
+            assert_eq!(cycle, [Off, Simple, Full, Off, Simple, Full, Off]);
+            assert_eq!([Off, Simple, Full].map(super::super::is_mini), [false, true, false]);
+        }
+
+        #[test]
         fn tequila_snapshot_captures_headline_rate_lows_jitter_and_mode() {
             let t0 = Instant::now();
             let mut s = Sampler::new(Size::Full as u32, t0);
@@ -1828,9 +1854,9 @@ mod sampler {
 
             s.switch_session(Size::Simple as u32);
             let simple = s.snapshot();
-            assert_eq!(simple.mode, HudMode::Simple);
+            assert_eq!(simple.mode, HudMode::Mini);
             assert!(simple.framewarp.is_none());
-            assert!(simple.ram_used_gb.is_none());
+            assert!(simple.ram_used_gb.is_some());
         }
     }
 }
