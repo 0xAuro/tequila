@@ -876,7 +876,8 @@ pub(super) fn roomy() -> bool {
 /// the frame is followed all the same). `slept`: how long the driver just held
 /// it, in microseconds.
 pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
-    let before = us(Instant::now());
+    let ready = Instant::now();
+    let before = us(ready);
     let at = if keep {
         let mut hold = hold();
         if hold.stuck() {
@@ -887,7 +888,9 @@ pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
         None
     };
     if let Some(at) = at {
-        super::pace::sleep_to(Instant::now() + Duration::from_micros((at - before) as u64), Duration::from_micros(500));
+        // (From when it was ready: what the plan took, or the wait for the hold's lock, is not held on top.)
+        let from = if super::pace::opt2() { ready } else { Instant::now() };
+        super::pace::hold_to(from + Duration::from_micros((at - before) as u64));
     }
     let now = us(Instant::now());
     let held = if at.is_some() { now - before } else { 0 };
@@ -986,6 +989,7 @@ fn follow() {
     // SAFETY: this thread's own. (How late it is, the hold takes for the card's.)
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let Some(f) = FOLLOWS.wait() else { return };
+    let mut through = Vec::new();
     loop {
         let next = {
             let mut s = f.sent.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1004,10 +1008,10 @@ fn follow() {
             return;
         }
         let mut s = f.sent.lock().unwrap_or_else(PoisonError::into_inner);
-        let through: Vec<_> = std::iter::from_fn(|| s.1.pop_front_if(|s| s.0 <= done)).collect();
+        through.extend(std::iter::from_fn(|| s.1.pop_front_if(|s| s.0 <= done)));
         drop(s);
         let mut hold = hold();
-        through.into_iter().for_each(|(number, sent)| hold.landed(number, sent, now));
+        through.drain(..).for_each(|(number, sent)| hold.landed(number, sent, now));
     }
 }
 
@@ -1400,6 +1404,26 @@ mod tests {
             }
             let after = t.age(WINDOW);
             assert!(after < calm + 2_000, "{after} after {calm}");
+        }
+    }
+
+    /// One frame the card takes long for is late itself; the hold makes none behind it late as well.
+    #[test]
+    fn one_slow_frame_of_the_card_is_not_paid_for_twice() {
+        // As without a limit, and at 60, 30 and 25 frames a second.
+        for card in [9_000, 16_667, 33_333, 40_000] {
+            let mut t = Title::new(MARGIN_US);
+            for i in 0..300 {
+                t.frame(card / 3 + jitter(i, 300), card / 4, card, true);
+            }
+            let (calm, from) = (t.age(50), t.shown.len());
+            t.frame(card / 3, card / 4, 2 * card, true);
+            for i in 0..100 {
+                t.frame(card / 3 + jitter(i, 300), card / 4, card, true);
+            }
+            let after: Vec<_> = t.shown[from..].windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(after.iter().all(|a| (a - card).abs() < 50), "{card}: {after:?}");
+            assert!(t.age(50) < calm + 1_000, "{card}: {} after {calm}", t.age(50));
         }
     }
 

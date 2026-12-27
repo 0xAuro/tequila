@@ -106,6 +106,32 @@ mod place {
     pub(super) const DESCRIBE_DRAW_CALL: [u8; 5] = [0xE8, 0x08, 0x01, 0x59, 0x03];
 }
 
+/// The log's many lines, put together at the end of a frame every so many. All of them in one frame made that one late, every few seconds, so each
+/// frame puts one part of them together. (`LARP_PC_PACE_OPT2=0`: all at once.)
+#[derive(Default)]
+pub(super) struct Report {
+    /// The parts that are still to come.
+    left: AtomicUsize,
+}
+
+impl Report {
+    pub(super) const PARTS: usize = 28;
+
+    /// The parts for this frame. `begins`: the lines are due again; what is left of the last ones comes before them then.
+    pub(super) fn parts(&self, begins: bool, spread: bool) -> impl Iterator<Item = usize> + use<> {
+        let left = self.left.load(Relaxed);
+        let next = Self::PARTS - left;
+        let (rest, new) = match (begins, spread) {
+            (true, true) => (next..Self::PARTS, 0..1),
+            (true, false) => (next..Self::PARTS, 0..Self::PARTS),
+            (false, _) => (next..Self::PARTS.min(next + 1), 0..0),
+        };
+        let left = if begins { Self::PARTS - new.end } else { left.saturating_sub(1) };
+        self.left.store(left, Relaxed);
+        rest.chain(new)
+    }
+}
+
 struct State {
     base: usize,
     r: Arc<Renderer>,
@@ -123,6 +149,7 @@ struct State {
     unsaid: Mutex<String>,
     sheets: Mutex<Sheets>,
     panics: AtomicU64,
+    report: Report,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -1058,9 +1085,10 @@ extern "system" fn frame_ends() -> u64 {
         }
         super::work::frame();
         s.forgotten();
-        if s.frame_end.says() {
+        let mut parts = s.report.parts(s.frame_end.says(), super::pace::opt2()).peekable();
+        if parts.peek().is_some() {
             let began = std::time::Instant::now();
-            s.say();
+            parts.for_each(|part| s.say(part));
             super::slow::spent(super::slow::On::Report, began.elapsed());
         }
     });
@@ -1087,34 +1115,57 @@ impl State {
         }
     }
 
-    fn say(&self) {
-        let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
+    /// One of the [`Report::PARTS`] parts of the log's lines, in their order.
+    fn say(&self, part: usize) {
         let r = &self.r;
-        for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), r.rays.line(), r.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()] {
-            tracing::info!("PC renderer: {line}");
+        let ours = |line: String| tracing::info!("PC renderer: {line}");
+        let other = |line: Option<String>| line.into_iter().for_each(|line| tracing::info!("{line}"));
+        match part {
+            0 => ours(r.line()),
+            1 => ours(r.kept.line()),
+            2 => ours(r.space.line()),
+            3 => ours(r.textures.line()),
+            4 => ours(r.views.line()),
+            5 => ours(r.programs.line()),
+            6 => ours(r.rays.line()),
+            7 => ours(r.buffers.line()),
+            8 => ours(self.lists.line()),
+            9 => ours(self.screen.line()),
+            10 => ours(self.given_back.line()),
+            11 => ours(r.views.files.line()),
+            // SAFETY: the engine's image.
+            12 => ours(unsafe { self.pool.line(self.base) }),
+            13 => ours(self.device.line()),
+            // SAFETY: as above.
+            14 => ours(unsafe { self.left.line() }),
+            // SAFETY: as above.
+            15 => ours(unsafe { self.stock.line() }),
+            16 => ours(self.turns.line()),
+            17 => other(crate::system::line()),
+            18 => other(crate::system::others()),
+            19 => other(crate::engine::order::line()),
+            20 => other(super::reflex::line()),
+            21 => other(super::tickhold::line()),
+            22 => other(super::warp::line()),
+            23 => other(super::ledger::line()),
+            24 => crate::engine::jobs::lines().into_iter().for_each(|line| tracing::info!("{line}")),
+            25 => clock::running().into_iter().for_each(|clock| ours(clock.line())),
+            26 => self.say_unsaid(),
+            _ => {
+                let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
+                let panics = self.panics.load(Relaxed);
+                tracing::info!("PC renderer: {}; {contexts} contexts, {panics} panics; {}", self.frame_end.line(), r.ends.line());
+            }
         }
-        // SAFETY: the engine's image.
-        unsafe {
-            tracing::info!("PC renderer: {}", self.pool.line(self.base));
-            tracing::info!("PC renderer: {}", self.device.line());
-            tracing::info!("PC renderer: {}", self.left.line());
-            tracing::info!("PC renderer: {}", self.stock.line());
-            tracing::info!("PC renderer: {}", self.turns.line());
-        }
-        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), super::reflex::line(), super::tickhold::line(), super::warp::line(), super::ledger::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
-            tracing::info!("{line}");
-        }
-        if let Some(clock) = clock::running() {
-            tracing::info!("PC renderer: {}", clock.line());
-        }
+    }
+
+    fn say_unsaid(&self) {
         if let Some(c) = self.r.space.cached().filter(|c| c.watched()) {
             let last = std::mem::take(&mut *self.unsaid.lock().unwrap_or_else(|e| e.into_inner()));
             tracing::info!("PC renderer: when the frame heaps last turned, the engine had not said it is done with {last}");
             let who: Vec<_> = c.who().iter().map(|(by, n, bytes)| format!("+{by:#x} {n}x {} KiB", bytes >> 10)).collect();
             tracing::info!("PC renderer: who said it is done with memory since the last line: {}", who.join(", "));
         }
-        let panics = self.panics.load(Relaxed);
-        tracing::info!("PC renderer: {}; {contexts} contexts, {panics} panics; {}", self.frame_end.line(), r.ends.line());
     }
 }
 
@@ -1294,7 +1345,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
     }) {
         return Err(format!("the engine's function for {} at {:#x} does not begin as it should (another change of it?)", h.name, h.rva));
     }
-    let state = State { base, r, lists, screen, device, pool: Pool::default(), left: Left::new(base), given_back: GivenBack::new(base + rva::VIEW_POOL), stock: Stock::new(base), turns: Turns::new(base), contexts: RwLock::default(), frame_end: FrameEnd::new(), unsaid: Mutex::default(), sheets: Mutex::default(), panics: AtomicU64::new(0) };
+    let state = State { base, r, lists, screen, device, pool: Pool::default(), left: Left::new(base), given_back: GivenBack::new(base + rva::VIEW_POOL), stock: Stock::new(base), turns: Turns::new(base), contexts: RwLock::default(), frame_end: FrameEnd::new(), unsaid: Mutex::default(), sheets: Mutex::default(), panics: AtomicU64::new(0), report: Report::default() };
     if STATE.set(state).is_err() {
         return Err("the PC renderer is installed already".into());
     }
