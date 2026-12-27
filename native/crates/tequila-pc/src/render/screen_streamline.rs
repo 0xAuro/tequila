@@ -209,6 +209,7 @@ impl Tally {
 
 /// What goes with the window's buffers while they are Streamline's. (It goes before they do: DLSS's pictures have to be off by then.)
 pub(super) struct Through {
+    pub(super) panels: Panels,
     /// What the window shows, without what lies over the picture. There since Streamline was first told of a frame.
     bare: Option<ID3D12Resource>,
     /// Where its view lies.
@@ -216,6 +217,63 @@ pub(super) struct Through {
     /// The engine's picture in a texture of ours, for Frame Warp to turn.
     own: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     flow: Flow,
+}
+
+/// Publish a complete set at a time. A menu can be much larger than the initial
+/// upload page. While the driver allocates it, keep presenting the last complete
+/// set. Always publish the pending set before asking the painter for another.
+#[derive(Default)]
+pub(super) struct Panels {
+    pub(super) shown: Vec<Arc<Pane>>,
+    pending: Option<(Vec<Arc<Pane>>, Receiver<Uploaded>)>,
+}
+
+impl Panels {
+    pub(super) fn ready(
+        &mut self,
+        sheets: &mut Vec<Sheet>,
+        growth: &Growth,
+        done: u64,
+        painted: impl FnOnce() -> Vec<Arc<Pane>>,
+    ) -> Result<Vec<Arc<Pane>>, String> {
+        if self.pending.is_none() {
+            let panes = painted();
+            let mut missing = Vec::new();
+            for pane in &panes {
+                if sheets.iter().any(|s| s.holds(pane)) || missing.iter().any(|p| Arc::ptr_eq(p, pane)) {
+                    continue;
+                }
+                // Neither the displayed set nor an earlier member of the next one may be overwritten.
+                let spare = sheets.iter_mut().find(|s| {
+                    s.until <= done && s.texels >= pane.texels.len() && !self.shown.iter().chain(&panes).any(|p| s.holds(p))
+                });
+                if let Some(s) = spare {
+                    s.write(pane);
+                } else {
+                    missing.push(pane.clone());
+                }
+            }
+            if missing.is_empty() {
+                self.shown = panes;
+            } else {
+                self.pending = Some((panes, Sheets::request(growth, missing)?));
+            }
+        }
+        if let Some((_, ready)) = &self.pending {
+            let made = match ready.try_recv() {
+                Ok(made) => made,
+                Err(mpsc::TryRecvError::Empty) => return Ok(self.shown.clone()),
+                Err(mpsc::TryRecvError::Disconnected) => Err("the panel upload thread stopped".into()),
+            };
+            let (panes, _) = self.pending.take().unwrap();
+            let made = made?;
+            // Keep the previous set as spares for the next repaint, as well as every live list's sheets.
+            sheets.retain(|s| s.offset != 0 || s.until > done || self.shown.iter().chain(&panes).any(|p| s.holds(p)));
+            sheets.extend(made);
+            self.shown = panes;
+        }
+        Ok(self.shown.clone())
+    }
 }
 
 /// A present while DLSS's pictures are asked for.
@@ -340,12 +398,13 @@ impl Through {
     /// `view`: a place for one in the heap of the window's.
     pub(super) fn new(view: D3D12_CPU_DESCRIPTOR_HANDLE) -> Through {
         streamline::window_is(true);
-        Through { bare: None, view, own: None, flow: Flow { waits: 1, ..Flow::default() } }
+        Through { panels: Panels::default(), bare: None, view, own: None, flow: Flow { waits: 1, ..Flow::default() } }
     }
 
     /// The buffers are about to be others, and the card is through with all of it.
     pub(super) fn changes(&mut self) {
         streamline::resizing();
+        self.panels = Panels::default();
         (self.bare, self.own) = (None, None);
         // (The next present is told no more than that. It has nothing before it.)
         self.flow = Flow { asked: self.flow.asked, frees: self.flow.frees, waits: 1, ..Flow::default() };
@@ -655,6 +714,44 @@ mod tests {
         let next = flow.start(WHOLE, Some(SIZES), false, true, true);
         assert!(next.earlier.is_some());
         assert_eq!(finish(flow, next, true, true, true), Does::Makes);
+    }
+
+    #[test]
+    fn a_slow_panel_upload_never_blocks_streamline_or_drops_a_painted_set() {
+        let Some(gpu) = super::super::super::testgpu::Gpu::get() else { return };
+        let mut slots = PanelSlots::default();
+        let mut sheets = Sheets::default();
+        slots.prewarm(&gpu.device, &mut sheets).unwrap();
+        let mut panels = Panels::default();
+        // Hold the allocation request indefinitely on the test thread.
+        let (growth, jobs) = mpsc::channel();
+        let hud = Arc::new(Pane { size: [64, 32], at: [0; 2], texels: vec![0xff00_ff00; 64 * 32] });
+        let menu = Arc::new(Pane { size: [320, 180], at: [0; 2], texels: vec![0x8000_0080; 320 * 180] });
+        let shown = panels.ready(&mut sheets.all, &growth, 0, || vec![hud.clone()]).unwrap();
+        assert!(Arc::ptr_eq(&shown[0], &hud));
+        let at = Sheet::of(&mut sheets, &gpu.device, &hud, 0).unwrap();
+        // SAFETY: one live upload page with the sheet behind all the CBVs.
+        assert_eq!(at, unsafe { slots.pages[0].0.GetGPUVirtualAddress() } + SHEET_OFFSET as u64);
+        sheets.all[0].until = 1;
+        let shown = panels.ready(&mut sheets.all, &growth, 0, || vec![menu.clone(), hud.clone()]).unwrap();
+        assert_eq!(shown.len(), 1);
+        let (requested, send) = jobs.try_recv().unwrap();
+        assert_eq!(requested.len(), 1);
+        assert!(Arc::ptr_eq(&requested[0], &menu));
+        for _ in 0..100 {
+            let shown = panels.ready(&mut sheets.all, &growth, 1, || unreachable!()).unwrap();
+            assert_eq!(shown.len(), 1);
+            assert!(Arc::ptr_eq(&shown[0], &hud));
+        }
+        let made = Sheets::request(sheets.growth.as_ref().unwrap(), requested).unwrap().recv().unwrap();
+        send.send(made).unwrap();
+        let shown = panels.ready(&mut sheets.all, &growth, 1, || unreachable!()).unwrap();
+        assert_eq!(shown.len(), 2);
+        assert!(Arc::ptr_eq(&shown[0], &menu) && Arc::ptr_eq(&shown[1], &hud));
+        assert!(shown.iter().all(|p| sheets.all.iter().any(|s| s.holds(p))));
+        assert!(panels.ready(&mut sheets.all, &growth, 1, Vec::new).unwrap().is_empty());
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
