@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12GraphicsCommandList7};
 use windows::core::Interface;
 
+use crate::render::decode;
+
 use super::{Acquire, Card, Going, Instant, Landing, Open, Order, Relaxed, Release, Submission, lock, overlap};
 
 pub(super) struct Options {
@@ -14,6 +16,7 @@ pub(super) struct Options {
     prepare: bool,
     direct: bool,
     coalesce: bool,
+    compare_once: bool,
 }
 
 impl Options {
@@ -27,6 +30,7 @@ impl Options {
             prepare: on("LARP_PC_SUBMIT_PREPARE"),
             direct: on("LARP_PC_SUBMIT_UPCAST"),
             coalesce: on("LARP_PC_SUBMIT_COALESCE"),
+            compare_once: decode::optimized(),
         }
     }
 
@@ -162,8 +166,9 @@ impl Submission {
         }
         let Order::Run(next) = orders.as_mut_slice().first_mut()? else { return None };
         let touch = next.touch.as_deref()?;
+        let apart = if self.options.compare_once { independent } else { independent_each };
         if !next.marks.is_empty()
-            || previous.any(|p| !p.marks.is_empty() || p.touch.as_deref().is_none_or(|other| !independent(other, touch)))
+            || previous.any(|p| !p.marks.is_empty() || p.touch.as_deref().is_none_or(|other| !apart(other, touch)))
             || !self.goes_ahead(g, next)
         {
             return None;
@@ -176,7 +181,8 @@ impl Submission {
         } else {
             *prepared -= 1;
         }
-        let Some(Order::Run(next)) = orders.next() else { unreachable!() };
+        // (The run seen above: nothing took from the orders since.)
+        let Some(Order::Run(next)) = orders.next() else { return None };
         self.counts.coalesced.fetch_add(1, Relaxed);
         Some((next, list))
     }
@@ -207,7 +213,22 @@ impl Submission {
 /// Two ExecuteCommandLists calls imply a boundary even without a queue wait. Remove it only for buffer copies
 /// with known, non-conflicting ranges. Frame addresses and some destinations of texture readbacks are omitted from Touch.
 fn independent(a: &overlap::Touch, b: &overlap::Touch) -> bool {
-    let known = |t: &overlap::Touch| t.is_all(false) && t.reads.is_empty() && !t.heaps && !t.wrote_own && !t.copied_own && !t.bytes_written.is_empty();
+    // Ranges meet only where all of the one side's together meet all of the other's: most lists of copies are told apart by that alone.
+    let meet = |x: &[overlap::Bytes], y: &[overlap::Bytes]| {
+        let around = |all: &[overlap::Bytes]| all.iter().fold((u64::MAX, 0), |(from, to), r| (from.min(r[0]), to.max(r[1])));
+        let ((x_from, x_to), (y_from, y_to)) = (around(x), around(y));
+        x_from < y_to && y_from < x_to && x.iter().any(|v| y.iter().any(|w| v[0] < w[1] && w[0] < v[1]))
+    };
+    known(a) && known(b) && !meet(&a.bytes_written, &b.bytes_written) && !meet(&a.bytes_written, &b.bytes_read) && !meet(&b.bytes_written, &a.bytes_read)
+}
+
+/// The list says all it touches, and that is ranges of buffers alone.
+fn known(t: &overlap::Touch) -> bool {
+    t.is_all(false) && t.reads.is_empty() && !t.heaps && !t.wrote_own && !t.copied_own && !t.bytes_written.is_empty()
+}
+
+/// [`independent`] with every range held against every other (`LARP_PC_COMMANDS_OPT=0`).
+fn independent_each(a: &overlap::Touch, b: &overlap::Touch) -> bool {
     let conflicts = |x: &overlap::Touch, y: &overlap::Touch| {
         x.bytes_written.iter().any(|w| y.bytes_read.iter().chain(&y.bytes_written).any(|r| w[0] < r[1] && r[0] < w[1]))
     };
@@ -236,6 +257,40 @@ mod tests {
         ] {
             assert!(!independent(&a, &b) && !independent(&b, &a));
         }
+    }
+
+    /// Compared once or each with each, two lists get the same answer: every pair of small ranges, empty and inverted ones among them, and lists of several.
+    #[test]
+    fn ranges_compared_once_give_the_same_answer() {
+        let touch = |read: &[[u64; 3]], written: &[[u64; 3]]| overlap::Touch { bytes_read: read.to_vec(), bytes_written: written.to_vec(), ..Default::default() };
+        let mut state = 0x9e37_79b9u32;
+        let mut next = |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            u64::from(state % below)
+        };
+        let mut lists = vec![touch(&[], &[]), touch(&[[0, u64::MAX, 0]], &[[u64::MAX - 1, u64::MAX, 0]])];
+        for from in 0..6 {
+            for to in 0..6 {
+                lists.push(touch(&[[from, to, 0]], &[[7, 8, 0]]));
+                lists.push(touch(&[[9, 10, 0]], &[[from, to, 0]]));
+            }
+        }
+        for _ in 0..400 {
+            let mut some = |most| (0..next(most)).map(|_| { let from = next(120); [from, from + next(6), 0] }).collect::<Vec<_>>();
+            let (read, written) = (some(5), some(4));
+            lists.push(touch(&read, &written));
+        }
+        let mut found = [0; 2];
+        for a in &lists {
+            for b in &lists {
+                let answer = independent_each(a, b);
+                assert_eq!(independent(a, b), answer, "{:?} {:?} and {:?} {:?}", a.bytes_read, a.bytes_written, b.bytes_read, b.bytes_written);
+                found[usize::from(answer)] += 1;
+            }
+        }
+        assert!(found.iter().all(|&n| n > 1000), "{found:?}");
     }
 
     #[test]
