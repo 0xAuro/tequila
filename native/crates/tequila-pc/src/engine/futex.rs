@@ -1001,7 +1001,7 @@ mod tests {
 
         fn take(&self) -> bool {
             let more = |t| (t < self.pushed.load(Ordering::SeqCst)).then_some(t + 1);
-            self.taken.fetch_update(Ordering::SeqCst, Ordering::SeqCst, more).is_ok()
+            self.taken.try_update(Ordering::SeqCst, Ordering::SeqCst, more).is_ok()
         }
 
         fn works(self: &Arc<Self>, i: usize, opt: bool, timeout_ms: u32) -> std::thread::JoinHandle<()> {

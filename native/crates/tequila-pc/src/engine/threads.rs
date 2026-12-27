@@ -46,7 +46,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Site, Subrender, Table};
 
@@ -1086,7 +1086,7 @@ unsafe fn activate_prepared(base: usize) -> Result<(), String> {
         }
     }
     LIVE.set(live).map_err(|_| "recording threads: already installed")?;
-    let live = LIVE.get().expect("just installed");
+    let live = LIVE.get().ok_or("recording threads: lost what was just installed")?;
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {
             // SAFETY: elements of an array of ours.
@@ -1140,7 +1140,7 @@ unsafe fn activate_prepared(base: usize) -> Result<(), String> {
 }
 
 fn active_pool() -> Option<&'static Live> {
-    (expanded() || beside::get().is_some()).then(|| LIVE.get().expect("installed"))
+    if expanded() || beside::get().is_some() { LIVE.get() } else { None }
 }
 
 /// With five private workers only the frame hook is needed here. order::install owns

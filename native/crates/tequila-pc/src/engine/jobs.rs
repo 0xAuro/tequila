@@ -11,6 +11,9 @@
 //! `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
 //! `LARP_PC_JOB_ADAPTIVE=1` keeps that budget for the first workers looking for a job. Once several are idle the rest may sleep after 15 us.
+//!
+//! How many look on is only counted when something asks for it, a limit of workers or adaptive polling. All of them write that count, and without
+//! either nobody reads it. `LARP_PC_JOBS_OPT2=0` counts them always, as before.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -205,7 +208,9 @@ struct State {
     now: AtomicUsize,
     /// Since when, and what had been taken out of each queue then.
     since: Mutex<(Instant, Vec<u32>)>,
-    /// How many look on just now.
+    /// Count those that look on even if nothing asks how many there are (`LARP_PC_JOBS_OPT2=0`).
+    always_counted: bool,
+    /// How many look on just now, of those that are counted ([`State::counts_lookers`]).
     looking: Alone,
 }
 
@@ -249,7 +254,16 @@ impl State {
             std::hint::spin_loop();
         }
         let ticks = (ticks() - from) as f64 / (at.elapsed().as_secs_f64() * 1e6);
-        State { looks, full: None, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)) }
+        State {
+            looks,
+            full: None,
+            ticks: ticks.max(1.0) as u64,
+            base,
+            now: AtomicUsize::new(LOADING),
+            since: Mutex::new((at, Vec::new())),
+            always_counted: false,
+            looking: Alone(AtomicU32::new(0)),
+        }
     }
 
     fn look(&self, turn: usize) -> Look {
@@ -261,6 +275,11 @@ impl State {
             Some(full) if ahead >= full && self.now.load(Relaxed) != LOADING => micros.min(SHORT_US),
             _ => micros,
         }
+    }
+
+    /// Whether anything depends on how many look on. ([`ALL`] is more than the two pools have workers.)
+    fn counts_lookers(&self, look: Look) -> bool {
+        self.always_counted || self.full.is_some() || look.at_once < ALL
     }
 
     /// What has been taken out of each queue of the two pools so far.
@@ -363,14 +382,17 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
     let (take, pool) = unsafe { (std::mem::transmute::<usize, Take>(TAKE.load(Relaxed)), &*pool) };
     // SAFETY: as above.
     let job = unsafe { take(pool) };
+    // (A pool with one worker has work now and then: that one sleeps.)
+    if job != 0 || pool.count <= 1 {
+        return job;
+    }
     match STATE.get() {
-        // (A pool with one worker has work now and then: that one sleeps.)
-        Some(state) if job == 0 && pool.count > 1 => {
+        Some(state) => {
             let turn = state.now.load(Relaxed);
             // SAFETY: as above.
             MINE.with(|mine| unsafe { look_on(state, state.look(turn), pool, take, |what, n| mine.add(turn, what, n)) })
         }
-        _ => job,
+        None => job,
     }
 }
 
@@ -385,7 +407,8 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         return 0;
     }
     let mut found = 0;
-    let ahead = state.looking.0.fetch_add(1, Relaxed);
+    let counted = state.counts_lookers(look);
+    let ahead = if counted { state.looking.0.fetch_add(1, Relaxed) } else { 0 };
     if ahead < look.at_once {
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
@@ -425,7 +448,9 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         count(if found != 0 { What::Found } else { What::Nothing }, 1);
         count(What::Looked, gone);
     }
-    state.looking.0.fetch_sub(1, Relaxed);
+    if counted {
+        state.looking.0.fetch_sub(1, Relaxed);
+    }
     found
 }
 
@@ -484,6 +509,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
     let mut state = State::new(base, looks);
+    state.always_counted = !super::enabled("LARP_PC_JOBS_OPT2");
     if state.looks.iter().any(|l| l.micros > SHORT_US)
         && std::env::var("LARP_PC_JOB_ADAPTIVE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     {
@@ -587,7 +613,7 @@ mod tests {
     /// As the engine's, but a job is the number of its queue and how many there were before it.
     unsafe extern "system" fn take(pool: *const Pool) -> usize {
         for (number, q) in unsafe { &*pool }.queues().iter().enumerate().rev() {
-            let one = q.taken.fetch_update(AcqRel, Acquire, |taken| (taken != q.put.load(Acquire)).then(|| taken + 1));
+            let one = q.taken.try_update(AcqRel, Acquire, |taken| (taken != q.put.load(Acquire)).then(|| taken + 1));
             if let Ok(before) = one {
                 return (number + 1) * 1000 + before as usize;
             }
@@ -646,6 +672,30 @@ mod tests {
         assert_eq!(look_for(&state, Look { micros: 0, at_once: ALL }, &pools[0]), (0, [0; WHATS]));
         assert_eq!(state.looking.0.load(Relaxed), 4);
         assert_eq!(look_for(&state, Look { micros: 100, at_once: 5 }, &pools[0]).0, 3000);
+    }
+
+    #[test]
+    fn who_looks_on_is_counted_only_where_it_matters() {
+        let mut state = State::new(0, vec![USUAL]);
+        let limited = Look { micros: 30, at_once: 4 };
+        assert_eq!([USUAL, limited].map(|l| state.counts_lookers(l)), [false, true]);
+        state.full = Some(2);
+        assert!(state.counts_lookers(USUAL), "adaptive polling reads the count");
+        (state.full, state.always_counted) = (None, true);
+        assert!(state.counts_lookers(USUAL), "LARP_PC_JOBS_OPT2=0");
+
+        // The job and what is counted for the log are the same either way, and the count comes out even.
+        for always_counted in [false, true] {
+            state.always_counted = always_counted;
+            let pools = pools([8, 5]);
+            pools[1].queues()[2].put.store(1, Relaxed);
+            let (job, counts) = look_for(&state, USUAL, &pools[0]);
+            assert_eq!((job, counts[What::Found as usize], counts[What::Nothing as usize]), (3000, 1, 0));
+            let (job, counts) = look_for(&state, USUAL, &pools[0]);
+            assert_eq!((job, counts[What::Found as usize], counts[What::Nothing as usize]), (0, 0, 1));
+            assert!(counts[What::Looked as usize] >= u64::from(USUAL.micros) * state.ticks);
+            assert_eq!(state.looking.0.load(Relaxed), 0);
+        }
     }
 
     #[test]
