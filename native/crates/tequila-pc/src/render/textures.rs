@@ -7,6 +7,7 @@
 //! there without a barrier, on any queue (`barriers.rs` moves it out and home within a list).
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64,
@@ -221,7 +222,7 @@ impl InPlace {
 
     /// The card has memory of its own there: whether that may go soon, and the rows are to be brought there at a later frame's end.
     pub(crate) fn waits(&self) -> bool {
-        self.waited.fetch_update(AcqRel, Acquire, |n| (n < Self::WAITS).then_some(n + 1)).is_ok()
+        self.waited.try_update(AcqRel, Acquire, |n| (n < Self::WAITS).then_some(n + 1)).is_ok()
     }
 
     /// The title's memory there is shown to the card from now on, for as long as the engine has the texture. `Ok(false)`: not now, because the card
@@ -242,7 +243,7 @@ impl InPlace {
     /// is written more than once in a frame; and whether something of this frame's may yet come behind this.
     pub(super) fn again(&self, frame: u64, goes_late: bool) -> [bool; 2] {
         let mut late = false;
-        let first = self.last.fetch_update(AcqRel, Acquire, |was| {
+        let first = self.last.try_update(AcqRel, Acquire, |was| {
             late = was == frame << 1 | 1;
             (was >> 1 != frame).then_some(frame << 1 | u64::from(goes_late && !self.often.load(Relaxed)))
         });
@@ -695,11 +696,11 @@ impl Copies {
         }
     }
 
-    fn take(&self, desc: &D3D12_RESOURCE_DESC1) -> Option<ID3D12Resource> {
+    fn take(&self, desc: &D3D12_RESOURCE_DESC1) -> Option<Spare> {
         let mut ready = self.ready.try_lock().ok()?;
         let i = ready.iter().position(|s| s.desc == *desc)?;
         self.hits.fetch_add(1, Relaxed);
-        ready.remove(i).map(|s| s.resource)
+        ready.remove(i)
     }
 
     fn request(&self, desc: D3D12_RESOURCE_DESC1, bytes: u64) {
@@ -799,9 +800,30 @@ struct Live {
     index: Option<Index>,
 }
 
+enum Published {
+    Already(Arc<Tex>),
+    New { replaced: Option<Arc<Tex>> },
+}
+
 impl Live {
-    fn insert(&mut self, object: usize, tex: &Arc<Tex>) -> Option<Arc<Tex>> {
-        let before = self.by_object.insert(object, tex.clone());
+    // A concurrent creation may have won while the driver was working. Reuse
+    // the probe under the write lock for both that check and publication.
+    fn publish(&mut self, object: usize, tex: &Arc<Tex>, opt2: bool) -> Published {
+        let before = if opt2 {
+            match self.by_object.entry(object) {
+                Entry::Occupied(e) if e.get().fits(&tex.title) => return Published::Already(e.get().clone()),
+                Entry::Occupied(mut e) => Some(e.insert(tex.clone())),
+                Entry::Vacant(e) => {
+                    e.insert(tex.clone());
+                    None
+                }
+            }
+        } else {
+            if let Some(first) = self.by_object.get(&object).filter(|t| t.fits(&tex.title)) {
+                return Published::Already(first.clone());
+            }
+            self.by_object.insert(object, tex.clone())
+        };
         if let Some(index) = &mut self.index {
             if let Some(old) = &before {
                 index.objects.remove(&old.id);
@@ -810,14 +832,21 @@ impl Live {
             index.objects.insert(tex.id, object);
             index.bytes += tex.bytes;
         }
-        before
+        Published::New { replaced: before }
     }
 
-    fn remove(&mut self, object: usize, id: u32) -> Option<Arc<Tex>> {
-        if self.by_object.get(&object)?.id != id {
-            return None;
-        }
-        let tex = self.by_object.remove(&object)?;
+    fn remove(&mut self, object: usize, id: u32, opt2: bool) -> Option<Arc<Tex>> {
+        let tex = if opt2 {
+            match self.by_object.entry(object) {
+                Entry::Occupied(e) if e.get().id == id => e.remove(),
+                _ => return None,
+            }
+        } else {
+            if self.by_object.get(&object)?.id != id {
+                return None;
+            }
+            self.by_object.remove(&object)?
+        };
         if let Some(index) = &mut self.index {
             index.objects.remove(&id);
             index.bytes -= tex.bytes;
@@ -904,6 +933,7 @@ type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
 /// See the module.
 pub(crate) struct Textures {
     cards: Cards,
+    opt2: bool,
     /// None when disabled or when making test textures unrelated to the engine.
     trackers: Option<usize>,
     live: RwLock<Live>,
@@ -999,12 +1029,13 @@ impl Textures {
             let r = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut s).cast(), size_of_val(&s) as u32) };
             r.is_err() || s.Support1.0 & both != both
         });
-        let on = |name| !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let on = super::dlss_inputs::says;
         let device: ID3D12Device10 = device.cast().map_err(err("the device is no ID3D12Device10"))?;
         let share_casts = on("LARP_PC_TEXTURES_CASTS");
         let copies = if on("LARP_PC_TEX_HITCH_OPT") { Copies::new(device.clone(), share_casts) } else { None };
         Ok(Textures {
             cards: Cards { stand_in, device, share_casts, sizes: AllocationSizes::default(), copies },
+            opt2: on("LARP_PC_TEXTURES_OPT2"),
             trackers: None,
             live: RwLock::new(Live { by_object: Map::default(), index: on("LARP_PC_TEXTURES_INDEX").then(Index::default) }),
             targets: RwLock::default(),
@@ -1115,8 +1146,14 @@ impl Textures {
         let copies = self.cards.copies.as_ref().filter(|_| flags == 0 && title.samples == 1);
         let original = desc(format, flags);
         let mut used = format;
+        let mut prepared_bytes = None;
         let mut made = match copies.and_then(|copies| copies.take(&original)) {
-            Some(ready) => Ok(Some(ready)),
+            Some(ready) => {
+                // The producer received the size of this exact description on
+                // this device. Even a cache hit would take a read lock and hash it.
+                prepared_bytes = self.opt2.then_some(ready.bytes);
+                Ok(Some(ready.resource))
+            }
             None => card::again(|| create(format, flags, &list), || {
                 if let Some(copies) = &self.cards.copies {
                     copies.release();
@@ -1149,7 +1186,7 @@ impl Textures {
             }
             info.SizeInBytes
         };
-        let mut all = bytes(used, flags);
+        let mut all = prepared_bytes.unwrap_or_else(|| bytes(used, flags));
         if let Some(copies) = refill {
             copies.request(original, all);
         }
@@ -1188,8 +1225,9 @@ impl Textures {
     fn in_place(&self, t: &Tex, object: usize, words: &[u32; 14]) -> Option<InPlace> {
         /// `D3D12_TEXTURE_LAYOUT_ROW_MAJOR`, and the console's own word for it.
         const PLAIN: [u32; 2] = [1, 0x100];
-        let simple = t.title.mips == 1 && t.title.depth <= 1 && t.title.samples == 1 && !t.depth() && family(t.format) == family(pc_format(t.title.format));
-        if !PLAIN.contains(&words[11]) || !simple {
+        if !PLAIN.contains(&words[11]) || t.title.mips != 1 || t.title.depth > 1 || t.title.samples != 1
+            || t.depth() || family(t.format) != family(pc_format(t.title.format))
+        {
             return None;
         }
         let Some(What::Texture { address, .. }) = resources::what(object) else { return None };
@@ -1216,7 +1254,11 @@ impl Textures {
     /// The texture of the title's object at `object`, if something was done with it already. (One of another object that had the address
     /// before goes.)
     pub(crate) fn fitting(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
-        let t = self.get(object)?;
+        self.check_fit(object, words, self.get(object)?)
+    }
+
+    /// A view that already looked up this object can check the very same Arc.
+    pub(super) fn check_fit(&self, object: usize, words: &[u32; 14], t: Arc<Tex>) -> Option<Arc<Tex>> {
         if t.fits(&Shape::of(words)) {
             return Some(t);
         }
@@ -1229,13 +1271,20 @@ impl Textures {
     ///
     /// It is made outside the lock: that takes 0.05 to 0.5 ms, and every draw of every other list looks textures up meanwhile. When two lists want
     /// the same one at the same time, the one that is there first stays.
+    #[inline]
     pub(crate) fn of(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
         let shape = Shape::of(words);
-        let there = |all: &Live| all.by_object.get(&object).filter(|t| t.fits(&shape)).cloned();
-        let known = there(&self.live.read().unwrap_or_else(|e| e.into_inner()));
-        if known.is_some() {
-            return known;
+        {
+            let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = live.by_object.get(&object).filter(|t| t.fits(&shape)) {
+                return Some(t.clone());
+            }
         }
+        self.create(object, words, shape)
+    }
+
+    #[cold]
+    fn create(&self, object: usize, words: &[u32; 14], shape: Shape) -> Option<Arc<Tex>> {
         let began = Instant::now();
         let made = self.make_with_clear(shape, self.initial_clear(object, shape.flags));
         let took = began.elapsed();
@@ -1249,14 +1298,14 @@ impl Textures {
                 let t = Arc::new(t);
                 #[cfg(test)]
                 tests::MEANWHILE.take().into_iter().for_each(|f| f());
-                let before = {
-                    let mut all = self.live.write().unwrap_or_else(|e| e.into_inner());
-                    if let Some(first) = there(&all) {
+                let published = self.live.write().unwrap_or_else(|e| e.into_inner()).publish(object, &t, self.opt2);
+                let before = match published {
+                    Published::Already(first) => {
                         // (Nobody has seen this one.)
                         self.counts.given_up.fetch_add(t.bytes, Relaxed);
                         return Some(first);
                     }
-                    all.insert(object, &t)
+                    Published::New { replaced } => replaced,
                 };
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
@@ -1289,30 +1338,45 @@ impl Textures {
     }
     /// The last one it made there, for a view that names it by the address.
     pub(crate) fn target_at(&self, address: u64) -> Option<usize> {
+        if self.opt2 && address == 0 {
+            return None;
+        }
         self.targets.read().unwrap_or_else(|e| e.into_inner()).get(&address).copied()
     }
 
     /// The engine gave up an object, whose memory is at `address`: its texture goes when the last list and view that hold it are done, and no view
     /// finds it by the address.
     pub(crate) fn let_go(&self, object: usize, address: u64) {
+        // Neither address book admits zero. Other objects may have reused a
+        // nonzero address between the shared lookup and taking the write lock.
+        if address != 0 || !self.opt2 {
+            self.forget_address(object, address);
+        }
+        if let Some(id) = self.id_of(object) {
+            self.released(object, id);
+        }
+    }
+
+    fn forget_address(&self, object: usize, address: u64) {
         for book in [&self.targets, &self.copied] {
             // (Most stand in neither.)
             let its = |all: &Map<u64, usize>| all.get(&address) == Some(&object);
             if its(&book.read().unwrap_or_else(|e| e.into_inner())) {
                 let mut all = book.write().unwrap_or_else(|e| e.into_inner());
-                if its(&all) {
+                if self.opt2 {
+                    if let Entry::Occupied(e) = all.entry(address) && *e.get() == object {
+                        e.remove();
+                    }
+                } else if its(&all) {
                     all.remove(&address);
                 }
             }
-        }
-        if let Some(id) = self.get(object).map(|t| t.id) {
-            self.released(object, id);
         }
     }
 
     /// Texture `id` is an object's no longer: it goes as said above. (The object may have another by now.)
     fn released(&self, object: usize, id: u32) {
-        let removed = self.live.write().unwrap_or_else(|e| e.into_inner()).remove(object, id);
+        let removed = self.live.write().unwrap_or_else(|e| e.into_inner()).remove(object, id, self.opt2);
         if let Some(t) = removed {
             self.counts.released.fetch_add(1, Relaxed);
             self.retire(t);
@@ -1323,11 +1387,29 @@ impl Textures {
     pub(crate) fn wrote(&self, these: Vec<Arc<Tex>>) {
         if !these.is_empty() {
             let mut all = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
-            for t in these {
-                // (The last that was written goes last: two may lie in the same memory.)
+            self.merge_written(&mut all, these);
+        }
+    }
+
+    fn merge_written(&self, all: &mut Vec<Arc<Tex>>, these: Vec<Arc<Tex>>) {
+        // written() hands off the allocation every frame. The first list's
+        // tracker normally supplies distinct IDs, so keep its allocation.
+        if self.opt2 && all.is_empty() && !these.is_empty()
+            && these.iter().enumerate().all(|(i, t)| !these[..i].iter().any(|o| o.id == t.id))
+        {
+            *all = these;
+            return;
+        }
+        for t in these {
+            // The last write goes last: two textures may lie in the same memory.
+            if self.opt2 {
+                if let Some(i) = all.iter().position(|o| o.id == t.id) {
+                    all.remove(i);
+                }
+            } else {
                 all.retain(|o| o.id != t.id);
-                all.push(t);
             }
+            all.push(t);
         }
     }
 
@@ -1404,15 +1486,23 @@ impl Textures {
             }
             still && !std::mem::replace(ended, true)
         });
-        self.wrote(due);
         let mut left = Vec::new();
-        self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| {
-            let wanted = t.in_place.as_ref().is_some_and(InPlace::wanted);
-            if !wanted {
-                left.push(t.clone());
-            }
-            wanted
-        });
+        if self.opt2 {
+            // Merge and partition under one lock. Move the old references out
+            // before left_out, which can itself enqueue a new write.
+            let mut all = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
+            self.merge_written(&mut all, due);
+            left.extend(all.extract_if(.., |t| !t.in_place.as_ref().is_some_and(InPlace::wanted)));
+        } else {
+            self.wrote(due);
+            self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| {
+                let wanted = t.in_place.as_ref().is_some_and(InPlace::wanted);
+                if !wanted {
+                    left.push(t.clone());
+                }
+                wanted
+            });
+        }
         left.iter().for_each(|t| self.left_out(t, GRAPHICS));
     }
 
@@ -1546,6 +1636,16 @@ impl Textures {
         self.live.read().unwrap_or_else(|e| e.into_inner()).by_object.get(&object).cloned()
     }
 
+    /// Checking identity or existence does not need a temporary strong owner.
+    #[inline]
+    pub(super) fn id_of(&self, object: usize) -> Option<u32> {
+        if self.opt2 {
+            self.live.read().unwrap_or_else(|e| e.into_inner()).by_object.get(&object).map(|t| t.id)
+        } else {
+            self.get(object).map(|t| t.id)
+        }
+    }
+
     /// A texture in memory at `address` is ours because something is copied into it.
     pub(crate) fn copied(&self, address: u64, object: usize) {
         if address != 0 {
@@ -1554,8 +1654,11 @@ impl Textures {
     }
     /// Its object, for a view that names it by the address.
     pub(crate) fn copied_at(&self, address: u64) -> Option<usize> {
+        if self.opt2 && address == 0 {
+            return None;
+        }
         let object = *self.copied.read().unwrap_or_else(|e| e.into_inner()).get(&address)?;
-        self.get(object).map(|_| object)
+        self.id_of(object).map(|_| object)
     }
 
     /// A frame ended: what was released [`FRAMES`] ago is used by no list.
@@ -1898,6 +2001,7 @@ mod tests {
     fn copies_use_fresh_exact_resources_without_waiting_or_reusing_live_pixels() {
         let Some(gpu) = Gpu::get() else { return };
         let mut all = Textures::new(&gpu.device).unwrap();
+        assert_eq!(all.opt2, super::super::dlss_inputs::says("LARP_PC_TEXTURES_OPT2"));
         let shape = words(3, 256, 256, 1, 9, 78, 1, 0);
         let first = all.of(1, &shape).unwrap();
         assert_eq!(all.cards.copies.is_some(), super::super::dlss_inputs::says("LARP_PC_TEX_HITCH_OPT"));
@@ -1916,12 +2020,15 @@ mod tests {
         }
         let other = all.of(2, &words(3, 256, 256, 1, 8, 78, 1, 0)).unwrap();
         assert_eq!(other.title.mips, 8);
+        let before = all.cards.sizes.hits.load(Relaxed);
         let next = all.of(3, &shape).unwrap();
         assert_ne!(first.id, next.id);
         assert_ne!(first.resource, next.resource);
         assert_eq!((first.title, &first.casts, first.bytes), (next.title, &next.casts, next.bytes));
         assert_eq!(all.bytes_there(), first.bytes * 2 + other.bytes);
         if let Some(copies) = &all.cards.copies {
+            let queried = !all.opt2 && super::super::files::stream_opt();
+            assert_eq!(all.cards.sizes.hits.load(Relaxed) - before, u64::from(queried));
             assert_eq!(copies.hits.load(Relaxed), 1);
             assert_eq!(copies.ready.lock().unwrap().len(), 2);
             copies.release();
@@ -2196,6 +2303,109 @@ mod tests {
     }
 
     #[test]
+    fn opt2_matches_lookup_replacement_and_address_reuse_with_and_without_the_index() {
+        let Some(gpu) = Gpu::get() else { return };
+        let run = |opt2, indexed: bool| {
+            let mut all = Textures::new(&gpu.device).unwrap();
+            all.opt2 = opt2;
+            all.live.get_mut().unwrap().index = indexed.then(Index::default);
+            let address = 0x8000;
+            let mut desc = words(3, 64, 32, 1, 0, 28, 1, TARGET);
+            assert!(all.get(1).is_none() && all.fitting(1, &desc).is_none());
+            let first = all.of(1, &desc).unwrap();
+            desc[7] = 1 | first.title.mips << 16;
+            assert!(Arc::ptr_eq(&first, &all.of(1, &desc).unwrap()));
+            assert!(Arc::ptr_eq(&first, &all.fitting(1, &desc).unwrap()));
+            all.made_at(address, 1);
+            all.copied(address, 1);
+            assert_eq!((all.target_at(address), all.copied_at(address)), (Some(1), Some(1)));
+            assert_eq!((all.target_at(0), all.copied_at(0)), (None, None));
+            desc[4] *= 2;
+            let next = all.of(1, &desc).unwrap();
+            all.released(1, first.id);
+            assert_eq!(all.id_of(1), Some(next.id));
+            assert!(all.numbered(first.id).is_none());
+            assert!(Arc::ptr_eq(&next, &all.numbered(next.id).unwrap()));
+            let other = all.of(2, &desc).unwrap();
+            all.made_at(address, 2);
+            all.copied(address, 2);
+            all.let_go(1, address);
+            assert_eq!((all.target_at(address), all.copied_at(address)), (Some(2), Some(2)));
+            assert_eq!((all.bytes_there(), all.given_up()), (other.bytes, first.bytes + next.bytes));
+            desc[6] *= 2;
+            assert!(all.fitting(2, &desc).is_none());
+            assert_eq!(all.copied_at(address), None);
+            all.let_go(2, address);
+            assert_eq!(all.target_at(address), None);
+            assert_eq!(all.bytes_there(), 0);
+            (0..FRAMES).for_each(|_| all.frame());
+            assert_eq!((all.given_up(), all.waiting.load(Relaxed)), (0, 0));
+            let c = &all.counts;
+            [&c.made, &c.released, &c.again, &c.failed].map(|n| n.load(Relaxed))
+        };
+        for indexed in [false, true] {
+            assert_eq!(run(false, indexed), [3, 2, 2, 0]);
+            assert_eq!(run(true, indexed), [3, 2, 2, 0]);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn row_lists_keep_last_write_order_and_in_place_retry_limits_in_both_modes() {
+        use crate::render::resources::tests::plain;
+        let Some(gpu) = Gpu::get() else { return };
+        let mut desc = words(3, 33, 8, 1, 1, 28, 1, TARGET);
+        desc[11] = 0x100;
+        let memory = [0u8; 2048];
+        let address = memory.as_ptr() as u64;
+        for opt2 in [false, true] {
+            let mut all = Textures::new(&gpu.device).unwrap();
+            all.opt2 = opt2;
+            let objects = std::array::from_fn(|_| plain(desc, address));
+            let [a, b, c] = objects.map(|o| all.of(o, &desc).unwrap());
+            let p = a.in_place.as_ref().unwrap();
+            assert_eq!((p.rows.address, p.rows.footprint.RowPitch, p.rows.bytes), (address, 256, 2048));
+            for _ in 0..InPlace::WAITS {
+                assert!(p.waits());
+            }
+            assert!(!p.waits() && !p.waits());
+            assert_eq!(p.again(1, true), [false, false]);
+            assert_eq!(p.again(1, false), [true, true]);
+            assert_eq!(p.again(2, true), [true, false]);
+            assert_eq!(p.again(2, false), [true, false]);
+
+            let ids = || all.written().iter().map(|t| t.id).collect::<Vec<_>>();
+            let first = vec![a.clone(), b.clone(), c.clone()];
+            let storage = first.as_ptr();
+            all.wrote(first);
+            if opt2 {
+                assert_eq!(all.wrote.lock().unwrap().as_ptr(), storage);
+            }
+            all.wrote(vec![b.clone(), a.clone(), b.clone()]);
+            assert_eq!(ids(), [c.id, a.id, b.id]);
+            all.wrote(vec![a.clone(), b.clone(), a.clone()]);
+            assert_eq!(ids(), [b.id, a.id]);
+            all.once_more(&a);
+            all.choose();
+            assert!(!all.has_written());
+            all.wrote(vec![a.clone(), c.clone()]);
+            all.choose();
+            assert_eq!(ids(), [c.id, a.id]);
+            resources::nobody_has(objects[0]);
+            p.copies.store(UNASKED, Relaxed);
+            all.wrote(vec![a.clone(), b.clone()]);
+            all.choose();
+            assert_eq!(ids(), [b.id]);
+            assert_eq!(p.owed.load(Relaxed), GRAPHICS);
+            for o in objects {
+                all.let_go(o, address);
+                assert_eq!(crate::render::objects::tests::call!(o, 0x10), 0);
+            }
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
     fn writable_srgb_defaults_to_srgb_for_reading_and_rendering_and_plain_for_uavs() {
         let Some(gpu) = Gpu::get() else { return };
         let all = Textures::new(&gpu.device).unwrap();
@@ -2216,6 +2426,42 @@ mod tests {
             assert_eq!(t.view_format(0, true, 0), enabled.then_some(plain));
         }
         assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn unordered_only_srgb_keeps_a_typed_read_view_without_render_target_flags() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut all = Textures::new(&gpu.device).unwrap();
+        let enabled = super::super::dlss_inputs::says("LARP_PC_SRGB_DEFAULT_VIEW");
+        // SAFETY: the heap owns the slot until both descriptor writes finish.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default()
+            }).unwrap()
+        };
+        for opt2 in [false, true] {
+            all.opt2 = opt2;
+            let mut t = all.make(Shape::of(&words(3, 32, 32, 1, 1, 29, 1, UNORDERED))).unwrap();
+            assert_eq!((t.format, t.flags), (28, UNORDERED));
+            assert!(t.target_view(None, false).is_none());
+            let (read, _) = t.view(None, false).unwrap();
+            let (write, _) = t.view(None, true).unwrap();
+            assert_eq!((read[0], write[0]), (if enabled { 29 } else { 28 }, 28));
+            assert_eq!(t.view_format(28, false, 0), Some(28));
+            assert_eq!(t.view_format(29, true, 0), Some(28));
+            // SAFETY: typed views of the live resource in our CPU-only heap.
+            unsafe {
+                let at = heap.GetCPUDescriptorHandleForHeapStart();
+                gpu.device.CreateShaderResourceView(&t.resource, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&read)), at);
+                gpu.device.CreateUnorderedAccessView(&t.resource, None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&write)), at);
+            }
+            // The typeless retry must select concrete views too.
+            t.format = family(28);
+            t.casts = Cow::default();
+            assert_eq!(t.view_format(0, false, 0), enabled.then_some(29));
+            assert_eq!(t.view_format(0, true, 0), enabled.then_some(28));
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// Every kind of texture the game draws into, made on the card, with views of every kind made of it: the debug layer has no word
