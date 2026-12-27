@@ -915,7 +915,6 @@ export default {
   "Graphics quality preset": "グラフィックス品質のプリセット",
   "Grass detail distance": "草の詳細を表示する距離",
   "Grass shadows": "草の影",
-  "HDR10 output (BT.2020 PQ). Requires Windows HDR turned on for your display; falls back cleanly to SDR otherwise.": "HDR10 出力 (BT.2020 PQ)。ディスプレイで Windows の HDR をオンにする必要があります。オフの場合は SDR に切り替わります。",
   "Hair memory budget": "髪のメモリ予算",
   "Hair simulation quality": "髪のシミュレーション品質",
   "Hairline": "細線",

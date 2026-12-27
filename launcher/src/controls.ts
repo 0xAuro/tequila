@@ -736,7 +736,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
-  hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
+  hdr: "HDR10 is the game's own HDR picture. RenoDX HDR rolls bright highlights off softly, keeps their colour and protects contrast in the shadows. Both need an HDR display with HDR turned on in Windows; otherwise the game stays in SDR. Applies on next launch.",
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
@@ -780,7 +780,8 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ],
   hdr: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
-    { value: 'on', label: 'On' },
+    { value: 'on', label: 'HDR10', title: "The game's own HDR picture (BT.2020 PQ)." },
+    { value: 'renodx', label: 'RenoDX HDR', title: "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is." },
   ],
   frame_rate: [
     { value: 'default', label: 'Auto' },

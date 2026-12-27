@@ -118,7 +118,7 @@ pub enum Target {
     /// How the presentation window is shown (`larp_gpu::ask_display_mode`):
     /// 0 windowed, 1 borderless fullscreen (default; Alt+Enter toggles).
     DisplayMode,
-    /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
+    /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10), 2 HDR10 graded in the manner of RenoDX.
     Hdr,
     /// Composite draw distance scale (`object_detail_distance`, `grass_lod`, and inverse
     /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
@@ -813,10 +813,10 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "hdr",
         page: Page::Picture,
-        label: "HDR10",
-        about: "HDR10 output (BT.2020 PQ). Requires Windows HDR turned on for your display; falls back cleanly to SDR otherwise.",
+        label: "HDR",
+        about: "HDR10: the game's own picture. RenoDX HDR: softer highlights that keep their colour, deeper shadows. Needs HDR on in Windows, else SDR.",
         target: Target::Hdr,
-        choices: &[c("off", 0.0), c("on", 1.0)],
+        choices: &[c("off", 0.0), c("on", 1.0), c("renodx", 2.0)],
         when: When::Start("the title queries HDR capability once at startup"),
         env: Some("LARP_HDR"),
     },

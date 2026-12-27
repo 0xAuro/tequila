@@ -321,7 +321,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.output", &["+display_mode", "+hdr", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
             ("look.section.start", &["+skip_intro", "+skip_start", "+dark_title"]),
             ("look.section.power", &["+keep_awake", "+pause_idle", "+record_side"]),
-            ("look.section.achievements", &["+achievements", "+pause_entries"]),
+            ("look.section.achievements", &["+achievements"]),
             ("look.section.screenshots", &["+screenshot_folder"]),
             (
                 "look.section.sound",
@@ -3459,9 +3459,6 @@ fn view(s: &State) -> View {
             }
             if o.key == "mouse_capture" && !mouse::live_enabled() {
                 notes.push(t("look.mouse_capture.needs_mnk").to_owned());
-            }
-            if o.key == "pause_entries" && crate::panels::f1::base::achievements::pause::changed_by_another() {
-                notes.insert(0, t("look.start.pause_entries.changed").to_owned());
             }
             if let Some(note) = waiting(s, i) {
                 notes = vec![t(note).to_owned()];

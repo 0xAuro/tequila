@@ -260,8 +260,8 @@ F9 is read-only apart from cycling Off → Simple → Full → Off. Native impor
 | `Limiter and alerts` | F9 / F10 | G/overlay/tequila_perf.rs:1377 | P/panels/tequila/mod.rs:33 | same — auto, always or off. Diagnosis limited to supplied measurements |
 | `Dismiss / toggle limiter` | F11 | H/modules/gameinput.rs:559 | P/panels/tequila/mod.rs:49 | same — default panels, optional F1 mode has its own controls |
 | `Settings` | Pause | — | P/achievements/pause.rs:855 | same — original title row retained. No classic Tequila pause injection found |
-| `Achievements` | Pause | — | P/achievements/pause.rs:574 | differs — native addition when tracking and pause entries are enabled. Tracking defaults off |
-| `Tequila menu` | Pause | — | P/achievements/pause.rs:1130 | differs — native addition. LARP_PAUSE_ENTRIES overrides the tracking default, opens after resuming |
+| `Achievements` | Pause | — | P/achievements/pause.rs:574 | differs — native addition, only with tracking on and LARP_PAUSE_ENTRIES=1 (off by default) |
+| `Tequila menu` | Pause | — | P/achievements/pause.rs:1130 | differs — native addition. Only with LARP_PAUSE_ENTRIES=1 (off by default), opens after resuming |
 
 ## Presets and profiles
 
@@ -481,7 +481,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_HALF_INDEX` | docs/notes/whiskey-switches.tsv:35 | C/larp-shader/src/emit/bitcode/opt.rs:9566 | C/larp-pack/src/lib.rs:182, C/larp-shader/src/emit/bitcode/opt.rs:9566 | same — shared emitter at pack creation, no runtime toggle |
 | `LARP_HAPTICS_GAIN_DB` | L/process.rs:606 | H/modules/gameinput/haptics.rs:320 | I/haptics.rs:322 | same — −24…+24 dB, applied at startup |
 | `LARP_HAPTICS_LOG` | L/process.rs:612 | H/modules/gameinput/haptics.rs:976 | I/haptics.rs:985 | same — off, applied at startup |
-| `LARP_HDR` | C/larp-game/src/settings.rs:674 | C/larp-game/src/settings.rs:674, H/settings.rs:297 | N/larp-game/src/settings.rs:699, P/settings/mod.rs:120 | same — startup override for hdr |
+| `LARP_HDR` | C/larp-game/src/settings.rs:674 | C/larp-game/src/settings.rs:674, H/settings.rs:297 | N/larp-game/src/settings.rs:699, P/settings/mod.rs:120 | differs — startup override for hdr, also takes hdr10 and renodx |
 | `LARP_HDR_ALIAS_GUARD` | docs/notes/whiskey-switches.tsv:114 | docs/notes/whiskey-switches.tsv:114 | — | does not apply natively — no active classic reader found |
 | `LARP_HDR_PAPER_WHITE` | docs/notes/native-patch-parity.md:294 | C/larp-game/src/settings.rs:731, H/settings.rs:297 | N/larp-game/src/settings.rs:756, P/settings/mod.rs:120 | same — finite, clamped 80–500 |
 | `LARP_HEAP_AHEAD` | CHANGELOG.md:177 | G/heapahead.rs:76 | P/rows.rs:50 | does not apply natively — classic resource translation, paging or pool implementation |
@@ -824,7 +824,6 @@ Classic does not install this menu. F1 is just a key name in C/larp-game/src/pro
 | `F1 / pause_idle` | F10 Native · F1 Display | — | P/panels/f1/look.rs:322, N/larp-game/src/settings.rs:1659 | differs — additional native setting, live · LARP_PAUSE_IDLE_SECS |
 | `F1 / record_side` | F10 Native · F1 Display | — | P/panels/f1/look.rs:322, N/larp-game/src/settings.rs:1668 | differs — additional native setting, next start · LARP_RECORD_SIDE |
 | `F1 / achievements` | F1 Display | — | P/panels/f1/look.rs:323, P/panels/f1/base/begin.rs:12 | differs — next start via environment unless externally fixed |
-| `F1 / pause_entries` | F1 Display | — | P/panels/f1/look.rs:323, P/panels/f1/base/begin.rs:13 | differs — next start via environment unless externally fixed |
 | `F1 / screenshot_folder` | F10 Native · F1 Display | — | P/panels/f1/look.rs:324, N/larp-game/src/settings.rs:1677 | differs — additional native setting, live |
 | `F1 / dsp_gain` | F10 Native · F1 Display | — | P/panels/f1/look.rs:325, N/larp-game/src/settings.rs:1686 | differs — additional native setting, live · LARP_DSP_GAIN |
 | `F1 / panel_shown` | F1 Stats | — | P/panels/f1/look.rs:334, P/panels/f1/base/ready.rs:66 | differs — menu, input or preset action |

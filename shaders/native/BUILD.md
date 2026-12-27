@@ -36,7 +36,7 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
-## Programs new or changed since `207a096c` (156)
+## Programs new or changed since `207a096c` (159)
 
 | DXIL | HLSL source | Profile | Entry | Defines | After dxc | Command |
 |---|---|---|---|---|---|---|
@@ -196,6 +196,9 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 | `rays_instances_vector.dxil` | `native/crates/tequila-pc/shaders/rays.hlsl` | `cs_6_6` | `instances` | `RAYS_VECTOR` | - | `dxc -T cs_6_6 -D RAYS_VECTOR -E instances -Fo rays_instances_vector.dxil native/crates/tequila-pc/shaders/rays.hlsl` |
 | `rays_positions_vector.dxil` | `native/crates/tequila-pc/shaders/rays.hlsl` | `cs_6_6` | `positions` | `RAYS_VECTOR` | - | `dxc -T cs_6_6 -D RAYS_VECTOR -E positions -Fo rays_positions_vector.dxil native/crates/tequila-pc/shaders/rays.hlsl` |
 | `rays_triangles_vector.dxil` | `native/crates/tequila-pc/shaders/rays.hlsl` | `cs_6_6` | `triangles` | `RAYS_VECTOR` | - | `dxc -T cs_6_6 -D RAYS_VECTOR -E triangles -Fo rays_triangles_vector.dxil native/crates/tequila-pc/shaders/rays.hlsl` |
+| `screen_corner.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `vs_6_6` | `corner` | - | - | `dxc -T vs_6_6 -E corner -Qstrip_reflect -Fo screen_corner.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
+| `screen_pane.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `ps_6_6` | `pane` | - | - | `dxc -T ps_6_6 -E pane -Qstrip_reflect -Fo screen_pane.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
+| `screen_texel.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `ps_6_6` | `texel` | - | - | `dxc -T ps_6_6 -E texel -Fo screen_texel.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
 
 ## Programs unchanged since `207a096c`
 
@@ -237,9 +240,6 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 | `rectangles_t4.dxil` | `native/crates/tequila-pc/shaders/rectangles.hlsl` | `gs_6_0` | `main` | `FIRST=float4` | - | `dxc -T gs_6_0 -E main -D FIRST=float4 -Fo rectangles_t4.dxil native/crates/tequila-pc/shaders/rectangles.hlsl` |
 | `rectangles_t4_t4.dxil` | `native/crates/tequila-pc/shaders/rectangles.hlsl` | `gs_6_0` | `main` | `FIRST=float4`, `SECOND=float4` | - | `dxc -T gs_6_0 -E main -D FIRST=float4 -D SECOND=float4 -Fo rectangles_t4_t4.dxil native/crates/tequila-pc/shaders/rectangles.hlsl` |
 | `sampler_places.dxil` | `native/crates/tequila-pc/shaders/sampler_places.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo sampler_places.dxil native/crates/tequila-pc/shaders/sampler_places.hlsl` |
-| `screen_corner.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `vs_6_6` | `corner` | - | - | `dxc -T vs_6_6 -E corner -Qstrip_reflect -Fo screen_corner.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
-| `screen_pane.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `ps_6_6` | `pane` | - | - | `dxc -T ps_6_6 -E pane -Qstrip_reflect -Fo screen_pane.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
-| `screen_texel.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `ps_6_6` | `texel` | - | - | `dxc -T ps_6_6 -E texel -Fo screen_texel.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
 | `sheet_range.dxil` | `native/crates/tequila-pc/shaders/sheet.hlsl` | `cs_6_6` | `range` | - | - | `dxc -T cs_6_6 -E range -Fo sheet_range.dxil native/crates/tequila-pc/shaders/sheet.hlsl` |
 | `sheet_tile.dxil` | `native/crates/tequila-pc/shaders/sheet.hlsl` | `cs_6_6` | `tile` | - | - | `dxc -T cs_6_6 -E tile -Fo sheet_tile.dxil native/crates/tequila-pc/shaders/sheet.hlsl` |
 | `wake.dxil` | `native/crates/tequila-pc/shaders/wake.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Qstrip_reflect -Fo wake.dxil native/crates/tequila-pc/shaders/wake.hlsl` |

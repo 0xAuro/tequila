@@ -1029,8 +1029,6 @@ export default {
   "Graphics settings": "그래픽 설정",
   "Grass detail distance": "잔디 세부 묘사 거리",
   "Grass shadows": "잔디 그림자",
-  "HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).": "HDR10 출력(BT.2020 PQ)입니다. HDR 디스플레이에서 Windows HDR이 켜져 있어야 하며, 미지원 시 자동으로 SDR로 전환됩니다 (다음 실행 시 적용).",
-  "HDR10 output (BT.2020 PQ). Requires Windows HDR turned on for your display; falls back cleanly to SDR otherwise.": "HDR10 출력(BT.2020 PQ)입니다. 디스플레이에 Windows HDR이 켜져 있어야 하며 미지원 시 SDR로 자동 전환됩니다.",
   "Hair memory budget": "머리카락 메모리 할당량",
   "Hair simulation quality": "머리카락 시뮬레이션 품질",
   "Hairline": "구분선",

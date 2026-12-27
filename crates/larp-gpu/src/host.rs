@@ -15350,7 +15350,7 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    pub(crate) fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
         let Some((submitted, sent, native)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None, None) else {
             return 0;
@@ -21967,6 +21967,9 @@ impl Host {
         // presentation. The title keeps its unmodified image and temporal history.
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
         let shown = enhanced.as_deref().unwrap_or(shown);
+        // RenoDX HDR's grading of a scene with no interface in it yet, for all of them too.
+        let graded = crate::planes::grade_presented(self, shown, size, format);
+        let shown = graded.as_deref().unwrap_or(shown);
         let texture = &shown.texture;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
@@ -22021,7 +22024,7 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
-            if let Some(scene) = enhanced.as_ref() {
+            for scene in [&enhanced, &graded].into_iter().flatten() {
                 copy.hold(Box::new(scene.clone()));
             }
             copy.note_gpu_work();

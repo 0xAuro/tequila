@@ -46,7 +46,8 @@ PROFILES = {"compute": "cs_6_6", "pixel": "ps_6_6", "quad-mask-pixel": "ps_6_6",
 
 # Programs changed since BASE outside native_overrides and pt (all of those are new).
 CHANGED = {"clean_pair", "fog_even", "guides", "programs/0e90505eff274aa4", "programs/rays_corners4",
-           "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector"}
+           "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector",
+           "screen_corner", "screen_pane", "screen_texel"}
 
 # Edits of the `dxc -dumpbin` listing before native/tools/meshes/asm.cpp assembles and signs it.
 MAD = (restore_mad,)

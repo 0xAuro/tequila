@@ -362,7 +362,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("default", "look.dlss_preset.default"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")],
         first: Some("LARP_DLSS_PRESET"),
     },
-    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
+    Start { key: "hdr", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "HDR10"), ("2", "RenoDX HDR")], first: Some("LARP_HDR") },
     // F1 > Display and info > Output: HDR's paper white (menus and HUD) and peak brightness,
     // `LARP_HDR_PAPER_WHITE` (at once, a setting of settings.ini) / `LARP_HDR_MAX_NITS` (from the next start).
     Start {
@@ -516,10 +516,9 @@ pub(super) const STARTS: &[Start] = &[
     // F1 > Display and info > Power: the render and recording threads held at highest
     // priority (`crate::panels::f1::base::modules::recordside`); off by default (it can starve the sound threads).
     Start { key: "record_side", store: Store::Menu, values: OFF_ON, first: Some("LARP_RECORD_SIDE") },
-    // F1 > Display and info > Achievements: off, none are kept or shown and the
-    // pause menu has no Achievements entry (`crate::panels::f1::base::achievements::enabled`), from the next start.
+    // F1 > Display and info > Achievements: off, none are kept or shown
+    // (`crate::panels::f1::base::achievements::enabled`), from the next start.
     Start { key: "achievements", store: Store::Menu, values: OFF_ON, first: Some("LARP_ACHIEVEMENTS") },
-    Start { key: "pause_entries", store: Store::Menu, values: OFF_ON, first: Some("LARP_PAUSE_ENTRIES") },
     // F1 > Display and info > Screenshots: where the screenshot key saves
     // (`crate::panels::f1::base::modules::display`, read at each shot).
     Start {

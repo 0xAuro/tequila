@@ -64,7 +64,7 @@ fn buffers_asked(said: Option<&str>) -> u32 {
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
-const TEXEL_WORDS: usize = 20;
+const TEXEL_WORDS: usize = 21;
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
 
@@ -1680,6 +1680,7 @@ impl Pass {
         const UNDER_IS_BRIGHT: u32 = 8;
         const OVER_IS_BRIGHT: u32 = 16;
         const IN_LIGHT: u32 = 32;
+        const RENODX: u32 = 64;
         let pipeline = self.pipeline(device, format, Draw::Picture)?;
         let beside_the_window = n >= IN_THE_AIR as u32;
         if !beside_the_window {
@@ -1710,6 +1711,9 @@ impl Pass {
                 true if !bright => UNDER_IS_BRIGHT,
                 _ => 0,
             };
+            if bright && hdr::is_renodx() {
+                what |= RENODX;
+            }
             if let Some(over) = &laid.over {
                 what |= COVERED
                     | match over.bright {
@@ -1740,6 +1744,7 @@ impl Pass {
             let constants: [u32; TEXEL_WORDS] = [
                 slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top,
                 by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits(), red, green, blue,
+                hdr::peak().to_bits(),
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);

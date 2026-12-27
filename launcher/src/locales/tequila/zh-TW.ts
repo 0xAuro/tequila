@@ -625,4 +625,9 @@ export default {
   "Sound": "音效",
   "Select Native to use the sound options.": "選擇 Native 以使用音效選項。",
   "Another MFG-Unlocker version is installed. Update installs v1.8.2.": "已安裝其他版本的 MFG-Unlocker。更新將安裝 v1.8.2。",
+  "HDR10 is the game's own HDR picture. RenoDX HDR rolls bright highlights off softly, keeps their colour and protects contrast in the shadows. Both need an HDR display with HDR turned on in Windows; otherwise the game stays in SDR. Applies on next launch.": "HDR10 是遊戲本身的 HDR 畫面。RenoDX HDR 會柔和地壓低亮部、保留其色彩，並保護暗部對比。兩者都需要 HDR 顯示器並在 Windows 中開啟 HDR，否則遊戲維持 SDR。下次啟動時生效。",
+  "The game's own HDR picture (BT.2020 PQ).": "遊戲本身的 HDR 畫面（BT.2020 PQ）。",
+  "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is.": "在 HDR10（BT.2020 PQ）上對場景進行感知調校：亮部柔和過渡，保留色相，保護暗部對比且不遺失黑色細節。介面維持不變。",
+  "HDR10": "HDR10",
+  "RenoDX HDR": "RenoDX HDR",
 } satisfies Record<string, string>

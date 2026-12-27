@@ -625,4 +625,9 @@ export default {
   "Sound": "Dźwięk",
   "Select Native to use the sound options.": "Wybierz Native, aby użyć opcji dźwięku.",
   "Another MFG-Unlocker version is installed. Update installs v1.8.2.": "Zainstalowana jest inna wersja MFG-Unlocker. Aktualizacja zainstaluje v1.8.2.",
+  "HDR10 is the game's own HDR picture. RenoDX HDR rolls bright highlights off softly, keeps their colour and protects contrast in the shadows. Both need an HDR display with HDR turned on in Windows; otherwise the game stays in SDR. Applies on next launch.": "HDR10 to własny obraz HDR gry. RenoDX HDR łagodnie wygasza jasne partie, zachowuje ich kolor i chroni kontrast w cieniach. Oba wymagają ekranu HDR z HDR włączonym w systemie Windows; w przeciwnym razie gra pozostaje w SDR. Działa od następnego uruchomienia.",
+  "The game's own HDR picture (BT.2020 PQ).": "Własny obraz HDR gry (BT.2020 PQ).",
+  "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is.": "HDR10 (BT.2020 PQ) z percepcyjną korekcją sceny: łagodnie wygaszane światła, zachowane odcienie i chroniony kontrast cieni bez zlewania czerni. Interfejs pozostaje bez zmian.",
+  "HDR10": "HDR10",
+  "RenoDX HDR": "RenoDX HDR",
 } satisfies Record<string, string>

@@ -109,6 +109,12 @@ impl Opt {
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
+            // The words of the launcher; the file has `off`, `on` and `renodx`.
+            Some(i) if self.def.target == Target::Hdr => match self.def.choices[i].text {
+                "on" => "HDR10".to_owned(),
+                "renodx" => "RenoDX HDR".to_owned(),
+                _ => "Off".to_owned(),
+            },
             Some(i) => self.def.choices[i].text.to_owned(),
             None if self.def.target == Target::UpscalerScale => {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
@@ -255,6 +261,7 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if s.is_default_value(value) {
         return Some(None);
     }
+    let value = s.choice_word(value);
     if let Some(i) = s
         .choices
         .iter()
@@ -365,7 +372,9 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
+        // Off, HDR10 or RenoDX HDR, by the words `larp_gpu::hdr` reads too.
+        Target::Hdr => larp_gpu::hdr::parse_mode(text).map(|mode| f64::from(mode as u8)),
+        Target::RayReconstruction | Target::ScreenEffect(_) => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -457,7 +466,11 @@ fn ours(target: Target, value: Option<f64>) {
         }
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
-        Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::Hdr => larp_gpu::hdr::ask(match value {
+            Some(2.0) => larp_gpu::hdr::Mode::RenoDx,
+            Some(1.0) => larp_gpu::hdr::Mode::Hdr10,
+            _ => larp_gpu::hdr::Mode::Off,
+        }),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),

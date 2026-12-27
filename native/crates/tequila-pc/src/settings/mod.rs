@@ -109,6 +109,16 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 // ---- The file and the environment ---------------------------------------------------------------------------------------------------------
 
+/// The value of `hdr` that a word means, in the file and in `LARP_HDR` alike.
+fn hdr_mode(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0.0),
+        "1" | "on" | "true" | "yes" | "hdr10" => Some(1.0),
+        "2" | "renodx" => Some(2.0),
+        _ => None,
+    }
+}
+
 /// The choice of `of` with this text, or with this number; `Some(None)`: `default`; none: it has no such choice.
 fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     if of.is_default_value(text) {
@@ -119,6 +129,9 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     }
     if of.target == Target::Ours(Ours::PadFirstPerson) {
         return tequila_input::pad_camera::Bind::parse(text).map(|bind| Some(usize::from(bind.choice())));
+    }
+    if of.target == Target::Hdr {
+        return hdr_mode(text).map(|n| Some(n as usize));
     }
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || {
@@ -169,6 +182,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
                 _ => 0.0,
             }),
         },
+        Target::Hdr => hdr_mode(text),
         // (Any rate, not only those of the menus.)
         Target::UpscalerScale => text.parse().ok().filter(|n| (0.33..=1.0).contains(n)),
         // (A percentage may stand there without its sign.)
@@ -514,7 +528,7 @@ fn tell(o: &Opt) {
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
-        Target::Hdr => crate::render::hdr::set(value == Some(1.0)),
+        Target::Hdr => crate::render::hdr::set(crate::render::hdr::Mode::of(value)),
         Target::HdrPaperWhite => crate::render::hdr::set_white(value.map(|v| v as f32)),
         Target::RainFix | Target::WeatherLook => tell_rain(o.def.target, value),
         Target::Reflex => crate::render::reflex::set(value),
@@ -1379,7 +1393,9 @@ mod tests {
         let hdr = opt(&mut all, "hdr");
         assert!(!hdr.select(choice(hdr.def, "off").unwrap()));
         assert_eq!(hdr.value(), Some(1.0));
-        assert_eq!(opt(&mut opts("hdr = off\n"), "hdr").value(), Some(0.0));
+        for (text, value) in [("off", 0.0), ("hdr10", 1.0), ("1", 1.0), ("true", 1.0), ("renodx", 2.0), ("2", 2.0)] {
+            assert_eq!(opt(&mut opts(&format!("hdr = {text}\n")), "hdr").value(), Some(value), "{text}");
+        }
     }
 
     #[test]
@@ -1491,7 +1507,12 @@ mod tests {
             ("display_mode", "fullscreen", Some(1.0)),
             ("resolution", "2560x1440", Some(size(2560, 1440))),
             ("resolution", "2560x1441", None),
+            ("hdr", "off", Some(0.0)),
             ("hdr", "true", Some(1.0)),
+            ("hdr", "hdr10", Some(1.0)),
+            ("hdr", "RenoDX", Some(2.0)),
+            ("hdr", "2", Some(2.0)),
+            ("hdr", "3", None),
             ("upscaler", "off", Some(0.0)),
             ("first_person", "1", Some(1.0)),
             ("exposure", "-0.3", Some(-0.3)),

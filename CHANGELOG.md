@@ -1,6 +1,6 @@
 # Changelog — Tequila
 
-## v0.8.0 — Smoother native version, Marketplace, sound settings and settings search
+## v0.8.0 (2026-12-27) — Smoother native version, Marketplace, sound settings and settings search
 
 ### Native version: smoother and faster
 - **Fewer stutters on the first drives.** 659 more pipelines are compiled before play (by Ememas07 in #156), and a new version prepares its own programs once instead of compiling them while you play.
@@ -11,6 +11,7 @@
 - **8 GB cards:** Ray Reconstruction no longer switches on and off when memory is short.
 
 ### Picture
+- **RenoDX HDR**, next to HDR10: choose **Off**, **HDR10** or **RenoDX HDR** in the launcher, in the native version and in Classic. It rolls bright highlights off softly, keeps their colour and protects contrast in the shadows. HDR10 stays as it was.
 - **Sharp Sun & Night Shadows**, a new option in Settings → Graphics, off by default: sharper shadows from the sun with a wider range, and crisper shadows from lamps at night (by Peacerabbit).
 - **Televisions and the beginning of a new game are no longer green** (from Darner and LMB).
 - **Clouds:** an older shader pack or folder no longer brings the blocks back.
@@ -21,6 +22,7 @@
 - **F9** starts as a thin strip in the corner. Press it again for the full panel.
 - **F3** switches DLSS 5 neural rendering on and off while you play.
 - **5.1 and 7.1 outputs** get surround sound and not headphone stereo (#103).
+- **The game's own pause menu is back as it was**, without entries for Trophies and the Tequila menu. **F1** still opens the Tequila menu.
 
 ### Mods
 - **Marketplace**, a new page in the launcher: add the address of a mod source, then browse, install, update and remove its mods. It comes without any source. A source on the web cannot reach into your own network, and one that does not answer no longer stops the update check of the others.
@@ -37,6 +39,7 @@
 - **`--play`** starts the game with your saved settings and without the launcher's window (#97).
 - **Force Ray Reconstruction & Max RT**, a new option.
 - **Moving saves** waits for an antivirus or OneDrive that has one open.
+- **Discord Rich Presence is off by default.** You turn it on in the launcher under Settings.
 
 ## v0.7.2 (2026-12-26) — Trophies, fixes for the native version, mods and Series S
 

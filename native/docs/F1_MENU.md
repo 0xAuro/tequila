@@ -386,7 +386,6 @@ What the two do in Darner (`crates/darner-gpu/src/mfg.rs`, `slfg.rs`, `apps/darn
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | ACHIEVEMENTS | menu `achievements` | nat-ext |
-| PAUSE MENU ENTRIES | menu `pause_entries` | nat-ext (named as missing there) |
 
 ### SCREENSHOTS
 

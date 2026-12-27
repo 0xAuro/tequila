@@ -1025,8 +1025,6 @@ export default {
   "Graphics settings": "图形设置",
   "Grass detail distance": "草地细节显示距离",
   "Grass shadows": "草地阴影",
-  "HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).": "HDR10 输出（BT.2020 PQ）。需要 HDR 显示器并在 Windows 中启用 HDR，否则回退到 SDR（下次启动生效）。",
-  "HDR10 output (BT.2020 PQ). Requires Windows HDR turned on for your display; falls back cleanly to SDR otherwise.": "HDR10 输出（BT.2020 PQ）。需要为显示器启用 Windows HDR，否则自动回退到 SDR。",
   "Hair memory budget": "毛发内存预算",
   "Hair simulation quality": "毛发模拟质量",
   "Hairline": "细边框",

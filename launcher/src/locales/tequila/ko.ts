@@ -625,4 +625,9 @@ export default {
   "Sound": "소리",
   "Select Native to use the sound options.": "소리 옵션을 사용하려면 Native를 선택하세요.",
   "Another MFG-Unlocker version is installed. Update installs v1.8.2.": "다른 버전의 MFG-Unlocker가 설치되어 있습니다. 업데이트하면 v1.8.2가 설치됩니다.",
+  "HDR10 is the game's own HDR picture. RenoDX HDR rolls bright highlights off softly, keeps their colour and protects contrast in the shadows. Both need an HDR display with HDR turned on in Windows; otherwise the game stays in SDR. Applies on next launch.": "HDR10은 게임 고유의 HDR 화면입니다. RenoDX HDR은 밝은 부분을 부드럽게 줄이고 색을 유지하며 어두운 부분의 대비를 보호합니다. 둘 다 HDR 디스플레이와 Windows의 HDR 켜기가 필요하며, 그렇지 않으면 SDR로 유지됩니다. 다음 실행 시 적용됩니다.",
+  "The game's own HDR picture (BT.2020 PQ).": "게임 고유의 HDR 화면입니다(BT.2020 PQ).",
+  "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is.": "HDR10(BT.2020 PQ)에 지각 기반 장면 보정을 더합니다. 하이라이트를 부드럽게 줄이고 색조를 유지하며, 검은색 뭉개짐 없이 어두운 부분의 대비를 보호합니다. 인터페이스는 그대로입니다.",
+  "HDR10": "HDR10",
+  "RenoDX HDR": "RenoDX HDR",
 } satisfies Record<string, string>

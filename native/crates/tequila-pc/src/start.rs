@@ -276,7 +276,10 @@ fn set_up() -> Result<Option<usize>, String> {
         panels::install();
         advice::begins();
         achievements::install(base, &game.storage);
-        achievements::pause::install(base, image.info().size_of_image as usize);
+        // (The game's own pause menu stays untouched unless asked for.)
+        if achievements::pause::asked() {
+            achievements::pause::install(base, image.info().size_of_image as usize);
+        }
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         player::photos::install(base);

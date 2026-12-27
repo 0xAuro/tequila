@@ -1043,8 +1043,6 @@ export default {
   "Graphics settings": "Настройки графики",
   "Grass detail distance": "Дальность детализации травы",
   "Grass shadows": "Тени от травы",
-  "HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).": "Вывод HDR10 (BT.2020 PQ). Включите HDR в Windows и используйте HDR-дисплей. В остальных случаях используется SDR. Применяется при следующем запуске.",
-  "HDR10 output (BT.2020 PQ). Requires Windows HDR turned on for your display; falls back cleanly to SDR otherwise.": "Вывод HDR10 (BT.2020 PQ). Требуется включить HDR для дисплея в Windows. В остальных случаях используется SDR.",
   "Hair memory budget": "Память для волос",
   "Hair simulation quality": "Качество симуляции волос",
   "Hairline": "Тонкая граница",

@@ -268,6 +268,7 @@ fn parse_value<'a>(def: &FileSetting, value: &'a str) -> Option<&'a str> {
     if let Some(free) = def.free {
         return Some(value).filter(|value| free(value));
     }
+    let value = SETTINGS.iter().find(|s| s.key == def.key).map_or(value, |s| s.choice_word(value));
     def.choices
         .iter()
         .find(|choice| choice.text.eq_ignore_ascii_case(value))
@@ -1302,5 +1303,22 @@ mod tests {
             assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
         }
         assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+    }
+
+    #[test]
+    fn each_hdr_mode_is_kept_in_settings_ini_under_its_word() {
+        for mode in ["on", "renodx"] {
+            let temp = tempfile::tempdir().unwrap();
+            let loaded = save(temp.path(), &Values::from([("hdr".into(), mode.into())])).unwrap();
+            assert_eq!(loaded.get("hdr").map(String::as_str), Some(mode));
+            let text = std::fs::read_to_string(path(temp.path())).unwrap();
+            assert!(text.lines().any(|l| l.trim() == format!("hdr = {mode}")), "{text}");
+        }
+        // What a player may have written there by hand.
+        for (written, mode) in [("hdr10", "on"), ("1", "on"), ("true", "on"), ("RenoDX", "renodx"), ("2", "renodx"), ("0", "off")] {
+            let read = parse(&format!("[picture]\nhdr = {written}\n"));
+            assert_eq!(read.get("hdr").map(String::as_str), Some(mode), "{written}");
+        }
+        assert!(rewrite("", &Values::from([("hdr".into(), "3".into())])).is_err());
     }
 }

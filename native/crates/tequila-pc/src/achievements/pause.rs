@@ -1,5 +1,5 @@
 //! Two entries in the game's pause menu, before its Settings row: "Achievements" opens their page ([`super::page`]), "Darner menu" the settings'.
-//! (Darner's `achievements/pause.rs`, GPL-3.0-or-later.) `LARP_PAUSE_ENTRIES=0`: neither; without achievements only the second.
+//! (Darner's `achievements/pause.rs`, GPL-3.0-or-later.) Only with `LARP_PAUSE_ENTRIES=1`: by default the game's menu is left as it is. Without achievements only the second.
 //!
 //! Each entry is a copy that the engine's own code makes of the Settings row, with its own memory in place of what it shares with that row and its
 //! text key changed to one of ours; the engine's text lookup, looked at on its way in, answers our two keys. Two callbacks of the page (pointers in
@@ -305,25 +305,13 @@ fn swap_slot(at: usize, old: usize, new: usize) -> bool {
     }
 }
 
-/// The program was another one where the entries go, as a mod's changes would make it.
-static CHANGED: AtomicBool = AtomicBool::new(false);
-
-/// Whether the entries are missing because of that. (The menu says so.)
-pub(crate) fn changed_by_another() -> bool {
-    CHANGED.load(O)
-}
-
 /// Puts ours in place; without it the game's menu stays as it is.
 ///
 /// # Safety
 /// The program of this build is mapped at `base` and nothing of it runs yet.
 /// `size`: of the game's program as it was; the one that runs has something of ours behind it, which its own head counts too.
 pub(crate) unsafe fn install(base: usize, size: usize) {
-    if !entries_on(std::env::var("LARP_PAUSE_ENTRIES").ok().as_deref(), super::wanted()) {
-        return tracing::info!("pause menu entries: none (LARP_PAUSE_ENTRIES=1 puts them there)");
-    }
     if !layout_ok(base, size) {
-        CHANGED.store(true, O);
         return tracing::warn!("pause menu entries: none: the program is another one here, as a mod's changes would make it");
     }
     BASE.store(base, O);
@@ -1184,12 +1172,13 @@ pub(crate) fn first_look(confirms: bool, held: bool) -> Look {
     look
 }
 
-/// Whether there are entries: where the achievements are kept, for Tequila has none in the game's menu by itself. `LARP_PAUSE_ENTRIES` says otherwise.
-fn entries_on(value: Option<&str>, achievements: bool) -> bool {
-    match value.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(value) => !matches!(value, "0" | "off" | "false"),
-        None => achievements,
-    }
+/// Whether the entries were asked for with `LARP_PAUSE_ENTRIES`. Without it nothing of the game's menu is touched.
+pub(crate) fn asked() -> bool {
+    entries_on(std::env::var("LARP_PAUSE_ENTRIES").ok().as_deref())
+}
+
+fn entries_on(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
 #[cfg(test)]
@@ -1197,11 +1186,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pause_menu_entries_are_on_unless_switched_off() {
-        assert!(entries_on(None, true) && !entries_on(None, false) && !entries_on(Some(""), false));
-        assert!(entries_on(Some("1"), false));
-        assert!(!entries_on(Some(" 0 "), true));
-        assert!(!entries_on(Some("off"), true));
+    fn the_pause_menu_is_the_games_own_unless_asked_otherwise() {
+        assert_eq!([None, Some(""), Some(" 0 "), Some("off"), Some("false"), Some("2")].map(entries_on), [false; 6]);
+        assert_eq!([Some("1"), Some(" ON "), Some("true")].map(entries_on), [true; 3]);
     }
 
     #[test]
