@@ -269,7 +269,7 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
   `d3bf7d8dc468a3d7.pixel.hlsl`, which is not in the repository. The commands below fail until it is added, and
   `--check` fails for it. The file they were made with has the git blob hash `9d79edafe5a656feddcf7ce2723af1d6d16f1057`
   (LF line ends). The version in commit `934d72a5` is another one and gives other programs.
-- `64ea0f3428db6a24.quad-mask-pixel`: made with `-D QUAD=1`, but the source tests `QUAD_MASK`. The tracked program is
+- `64ea0f3428db6a24.quad-mask-pixel`: made with `-D QUAD_MASK=1`, but the source tests `QUAD_MASK`. The tracked program is
   therefore byte for byte the pixel program and has no coverage mask. `-D QUAD_MASK=1` compiles the masked path.
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.

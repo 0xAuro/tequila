@@ -5,7 +5,6 @@
 // foliage pair. This material ends the volume test at the first matching grid.
 // Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo b0e293b1b8fa5a77.pixel.dxil shaders/native/b0e293b1b8fa5a77.pixel.hlsl
 // Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo b0e293b1b8fa5a77.quad-mask-pixel.dxil shaders/native/b0e293b1b8fa5a77.pixel.hlsl
-// Known gap: the included d3bf7d8dc468a3d7.pixel.hlsl is not in the repository (see BUILD.md).
 #define VOXEL_FADE_ONLY
 #include "d3bf7d8dc468a3d7.pixel.hlsl"
 
