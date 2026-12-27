@@ -45,7 +45,8 @@ STAGES = {"Compute": "compute", "Pixel": "pixel", "Quad": "quad-mask-pixel", "Me
 PROFILES = {"compute": "cs_6_6", "pixel": "ps_6_6", "quad-mask-pixel": "ps_6_6", "mesh": "ms_6_6"}
 
 # Programs changed since BASE outside native_overrides and pt (all of those are new).
-CHANGED = {"clean_pair", "fog_even", "guides", "programs/0e90505eff274aa4", "programs/rays_corners4",
+CHANGED = {"clean_pair", "fog_even", "guides", "programs/0e90505eff274aa4", "programs/34fb51b8a0312e82",
+           "programs/rays_corners4",
            "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector",
            "screen_corner", "screen_pane", "screen_texel"}
 
@@ -172,6 +173,8 @@ def others():
         add(f"warp_own_{part}", f"-T cs_6_0 -E main -D {part.upper()}", "warp_own")
     add("programs/0e90505eff274aa4", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug",
         "programs/0e90505eff274aa4.compute")
+    add("programs/34fb51b8a0312e82", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis",
+        "programs/34fb51b8a0312e82.compute")
     add("programs/rays_corners4", "-T cs_6_6 -E corners4", "programs/rays")
 
     # pt/compile_shaders.sh has the same list.

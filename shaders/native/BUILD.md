@@ -36,7 +36,7 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
-## Programs new or changed since `207a096c` (157)
+## Programs new or changed since `207a096c` (158)
 
 | DXIL | HLSL source | Profile | Entry | Defines | After dxc | Command |
 |---|---|---|---|---|---|---|
@@ -166,6 +166,7 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 | `fog_even.dxil` | `native/crates/tequila-pc/shaders/fog_even.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo fog_even.dxil native/crates/tequila-pc/shaders/fog_even.hlsl` |
 | `guides.dxil` | `native/crates/tequila-pc/shaders/guides.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo guides.dxil native/crates/tequila-pc/shaders/guides.hlsl` |
 | `programs/0e90505eff274aa4.dxil` | `native/crates/tequila-pc/shaders/programs/0e90505eff274aa4.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Fo 0e90505eff274aa4.dxil native/crates/tequila-pc/shaders/programs/0e90505eff274aa4.compute.hlsl` |
+| `programs/34fb51b8a0312e82.dxil` | `native/crates/tequila-pc/shaders/programs/34fb51b8a0312e82.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -Fo 34fb51b8a0312e82.dxil native/crates/tequila-pc/shaders/programs/34fb51b8a0312e82.compute.hlsl` |
 | `programs/rays_corners4.dxil` | `native/crates/tequila-pc/shaders/programs/rays.hlsl` | `cs_6_6` | `corners4` | - | - | `dxc -T cs_6_6 -E corners4 -Fo rays_corners4.dxil native/crates/tequila-pc/shaders/programs/rays.hlsl` |
 | `pt/pt_ao_apply.dxil` | `native/crates/tequila-pc/shaders/pt/pt_ao_apply.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -I native/crates/tequila-pc/shaders/pt -Fo pt_ao_apply.dxil native/crates/tequila-pc/shaders/pt/pt_ao_apply.hlsl` |
 | `pt/pt_ao_trace.dxil` | `native/crates/tequila-pc/shaders/pt/pt_standalone_ao.hlsl` | `cs_6_6` | `main` | `HALF_RES_TRACE` | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -D HALF_RES_TRACE -I native/crates/tequila-pc/shaders/pt -Fo pt_ao_trace.dxil native/crates/tequila-pc/shaders/pt/pt_standalone_ao.hlsl` |

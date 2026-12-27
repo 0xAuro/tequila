@@ -641,4 +641,7 @@ export default {
   "Don't show this again": "Bunu bir daha gösterme",
   "Play anyway": "Yine de oyna",
   "Force on and play": "Zorla aç ve oyna",
+  "Steady Indirect Light": "Sabit dolaylı ışık",
+  "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "Duvarlardan ve zeminlerden yansıyan ışığı sabit tutar; böylece yumuşak lekeler DLSS ile veya kamera dönerken yanıp sönmez. Araçların arkasında ışık veya gölge izi kalıyorsa kapatın (sonraki başlatmada uygulanır).",
+  "Only with the native engine.": "Yalnızca yerel motorla.",
 } satisfies Record<string, string>

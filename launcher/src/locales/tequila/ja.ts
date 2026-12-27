@@ -641,4 +641,7 @@ export default {
   "Don't show this again": "今後表示しない",
   "Play anyway": "このままプレイ",
   "Force on and play": "強制オンにしてプレイ",
+  "Steady Indirect Light": "間接光の安定化",
+  "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "壁や床から反射する光を安定させ、DLSS使用時やカメラの回転中にぼんやりした斑点がちらつくのを防ぎます。車両の後ろに光や影の尾が残る場合はオフにしてください (次回起動時に適用)。",
+  "Only with the native engine.": "ネイティブエンジンでのみ有効です。",
 } satisfies Record<string, string>

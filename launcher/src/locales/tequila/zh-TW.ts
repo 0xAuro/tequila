@@ -641,4 +641,7 @@ export default {
   "Don't show this again": "不再顯示",
   "Play anyway": "仍然開始遊戲",
   "Force on and play": "強制開啟並開始遊戲",
+  "Steady Indirect Light": "穩定間接光照",
+  "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "使牆面和地面反射的光保持穩定，避免使用 DLSS 或轉動鏡頭時柔和光斑閃爍。如果車輛後方出現光影拖尾，請關閉此項（下次啟動時生效）。",
+  "Only with the native engine.": "僅適用於原生引擎。",
 } satisfies Record<string, string>

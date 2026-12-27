@@ -641,4 +641,7 @@ export default {
   "Don't show this again": "Não mostrar novamente",
   "Play anyway": "Jogar mesmo assim",
   "Force on and play": "Forçar e jogar",
+  "Steady Indirect Light": "Luz indireta estável",
+  "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "Mantém estável a luz refletida por paredes e pisos, para que manchas suaves não pisquem com o DLSS ou quando a câmera gira. Desative se a luz ou a sombra deixar rastros atrás dos veículos (aplica-se na próxima inicialização).",
+  "Only with the native engine.": "Somente com o motor nativo.",
 } satisfies Record<string, string>

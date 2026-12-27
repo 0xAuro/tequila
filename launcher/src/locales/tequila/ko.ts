@@ -641,4 +641,7 @@ export default {
   "Don't show this again": "다시 표시하지 않기",
   "Play anyway": "그대로 플레이",
   "Force on and play": "강제로 켜고 플레이",
+  "Steady Indirect Light": "간접광 안정화",
+  "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "벽과 바닥에서 반사되는 빛을 안정시켜 DLSS 사용 시나 카메라가 회전할 때 흐릿한 얼룩이 깜박이지 않게 합니다. 차량 뒤에 빛이나 그림자 잔상이 남으면 끄세요 (다음 실행 시 적용).",
+  "Only with the native engine.": "네이티브 엔진에서만 작동합니다.",
 } satisfies Record<string, string>

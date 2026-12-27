@@ -641,4 +641,7 @@ export default {
   "Don't show this again": "Nie pokazuj ponownie",
   "Play anyway": "Graj mimo to",
   "Force on and play": "Wymuś i graj",
+  "Steady Indirect Light": "Stabilne światło pośrednie",
+  "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "Utrzymuje stabilne światło odbite od ścian i podłóg, aby miękkie plamy nie migały z DLSS ani przy obrocie kamery. Wyłącz, jeśli światło lub cień ciągnie się za pojazdami (zmiana po ponownym uruchomieniu gry).",
+  "Only with the native engine.": "Tylko z silnikiem natywnym.",
 } satisfies Record<string, string>
