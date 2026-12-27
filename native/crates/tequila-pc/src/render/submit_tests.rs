@@ -3,6 +3,33 @@ use super::super::testgpu::Gpu;
 use super::*;
 
 #[test]
+fn copied_warns_for_a_dropped_submission_and_a_returned_pair() {
+    use crate::render::recorder::assert_warns;
+
+    let Some(b) = twins::bench() else { return };
+    let (tex, known, _out) = twins::movie(&b);
+    let twin = known.twin(tex.id, overlap::RAYS).unwrap();
+    let owners = || (Arc::strong_count(&tex), Arc::strong_count(twin));
+    let before = owners();
+    let open = b.s.open(false).unwrap();
+    let pairs = Arc::new(Mutex::new(Vec::new()));
+    let dropped = TwinLists(Arc::downgrade(&pairs));
+    drop(pairs);
+    assert_warns("outlived its recording submission", || dropped.copied(&open.list, &tex, twin));
+    assert_eq!(owners(), before);
+
+    // The exact interface is still in the pool, but no longer recording.
+    let list = open.list.clone();
+    // SAFETY: return this fresh, empty list without ever submitting it.
+    unsafe { list.Close() }.unwrap();
+    b.s.waste(open);
+    let lists = TwinLists(Arc::downgrade(&b.s.pairs));
+    assert_warns("no recording pair", || lists.copied(&list, &tex, twin));
+    assert_eq!(owners(), before);
+    assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
 fn repeated_word_wakes_keep_one_fence_wait_until_any_queue_advances() {
     let mut wait = FenceWait::default();
     let mut done = [0; CARDS];
@@ -65,23 +92,27 @@ fn the_cpu_profile_can_turn_async_dispatches_off() {
 struct Bench {
     gpu: Gpu,
     s: Arc<Submission>,
-    places: ID3D12Resource,
+    // Independent words really are independent resources. D3D12 tracks
+    // simultaneous queue access at buffer granularity, even for disjoint bytes.
+    places: [ID3D12Resource; 8],
 }
 
 impl Bench {
     fn new() -> Option<Bench> {
         let gpu = Gpu::get()?;
         let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
-        let places = own_buffer(&gpu.device, 1024).unwrap();
+        let places = std::array::from_fn(|_| own_buffer(&gpu.device, 256).unwrap());
         Some(Bench { gpu, s, places })
     }
 
     fn put(&self, numbers: &[u32]) {
-        self.gpu.write_buffer(&self.places, 0, &numbers.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<_>>());
+        for (place, number) in self.places[..numbers.len()].iter().zip(numbers) {
+            self.gpu.write_buffer(place, 0, &number.to_le_bytes());
+        }
     }
 
     fn has(&self, n: usize) -> Vec<u32> {
-        self.gpu.read_buffer(&self.places, 0, 4 * n as u64).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+        self.places[..n].iter().map(|place| u32::from_le_bytes(self.gpu.read_buffer(place, 0, 4).try_into().unwrap())).collect()
     }
 
     /// A closed list that copies the number at `from` to `to`.
@@ -98,17 +129,13 @@ impl Bench {
             NumBarriers: 1,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
         }];
-        // SAFETY: a fresh list of ours; a buffer that lives as long as the test. (By way of a third place: a buffer is not copied onto itself.)
+        assert_ne!(from, to);
+        // SAFETY: a fresh list and distinct buffers that live through the test.
         unsafe {
-            let between = own_buffer(&self.gpu.device, 256).unwrap();
             o.list.Barrier(&group);
-            o.list.CopyBufferRegion(&between, 0, &self.places, 4 * from, 4);
-            o.list.Barrier(&group);
-            o.list.CopyBufferRegion(&self.places, 4 * to, &between, 0, 4);
+            o.list.CopyBufferRegion(&self.places[to as usize], 0, &self.places[from as usize], 0, 4);
             o.list.Barrier(&group);
             o.list.Close().unwrap();
-            // (It goes when the process does.)
-            std::mem::forget(between);
         }
         Order::Run(o)
     }
@@ -123,9 +150,8 @@ impl Bench {
         }
     }
 
-    /// (The layer looks at whole buffers: numbers of one that two queues are at, each at its own, are too near to each other for it.)
     fn quiet(&self) {
-        let said: Vec<_> = self.gpu.complaints().into_iter().filter(|c| !c.contains("is still referenced by")).collect();
+        let said = self.gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }
 }
@@ -591,12 +617,12 @@ fn the_next_frame_waits_for_the_end_of_the_last_only_where_they_meet() {
     overlap::is_ready(true);
     b.put(&[1, 2, 3, 4, 0, 0, 0, 0]);
     // SAFETY: a plain question.
-    let va = unsafe { b.places.GetGPUVirtualAddress() };
+    let va = |i: u64| unsafe { b.places[i as usize].GetGPUVirtualAddress() };
     let copy = |compute: bool, from: u64, to: u64| {
         let Order::Run(mut open) = b.copy(compute, from, to) else { unreachable!() };
         let mut touch = Box::new(overlap::Touch { program: 7, ..Default::default() });
-        touch.bytes(va + 4 * from, 4, false);
-        touch.bytes(va + 4 * to, 4, true);
+        touch.bytes(va(from), 4, false);
+        touch.bytes(va(to), 4, true);
         open.touch = Some(touch);
         open
     };
@@ -658,9 +684,14 @@ fn the_next_frame_waits_for_the_end_of_the_last_only_where_they_meet() {
 fn the_lights_measure_is_brought_when_a_frame_has_no_end() {
     let Some(b) = Bench::new() else { return };
     overlap::is_ready(true);
-    b.put(&[1, 0, 0, 0, 2, 0, 0, 0]);
+    b.put(&[1]);
+    // The two sixteen-byte measurements share one buffer, separate from the list markers.
+    let measures_buffer = own_buffer(&b.gpu.device, 32).unwrap();
+    let mut values = [0; 32];
+    (values[0], values[16]) = (1, 2);
+    b.gpu.write_buffer(&measures_buffer, 0, &values);
     // SAFETY: a plain question.
-    let va = unsafe { b.places.GetGPUVirtualAddress() };
+    let va = unsafe { measures_buffer.GetGPUVirtualAddress() };
     let heap = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() };
     // SAFETY: a plain creation, and a plain question; the heap lives as long as the test.
     let heap: ID3D12DescriptorHeap = unsafe { b.gpu.device.CreateDescriptorHeap(&heap) }.unwrap();
@@ -670,7 +701,7 @@ fn the_lights_measure_is_brought_when_a_frame_has_no_end() {
         let Order::Run(mut open) = b.copy(false, 0, 7) else { unreachable!() };
         let mut touch = Box::new(overlap::Touch { program: overlap::MEASURES, ..Default::default() });
         touch.bytes(va + to, 16, true);
-        touch.later = Some(overlap::Later { buffer: b.places.clone(), from: to, va: va + to, place: 0, at, address: to, buffers: std::sync::Weak::new() });
+        touch.later = Some(overlap::Later { buffer: measures_buffer.clone(), from: to, va: va + to, place: 0, at, address: to, buffers: std::sync::Weak::new() });
         open.touch = Some(touch);
         Order::Run(open)
     };
@@ -789,6 +820,7 @@ fn what_the_end_leaves_alone_goes_ahead_of_it() {
     b.until("the frame without an end", || done.now() == 5);
     overlap::is_ready(false);
     assert!(lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
+    b.quiet();
 }
 
 /// Lists begun, sent and given back by three threads at once while two follow the queues: what each keeps is there until its batch is through, is gone

@@ -315,11 +315,18 @@ impl TwinLists {
     /// Recorder::aside passes only the D3D12 list into the DLSS callback.
     /// Pin both sides on that list, even if setup fails before send_alone.
     pub(super) fn copied(&self, list: &ID3D12GraphicsCommandList7, tex: &Arc<super::textures::Tex>, twin: &Arc<overlap::Twin>) {
-        let pairs = self.0.upgrade().expect("a recording submission");
+        let Some(pairs) = self.0.upgrade() else {
+            tracing::warn!("PC renderer: overlap copy outlived its recording submission");
+            return;
+        };
         let mut pairs = lock(&pairs);
         // Open holds a clone of this exact interface. COM equality would
         // QueryInterface twice for every other list under the pairs lock.
-        let pair = pairs.iter_mut().find(|p| p.begun && p.list.as_raw() == list.as_raw()).expect("the recording pair");
+        let Some(pair) = pairs.iter_mut().find(|p| p.begun && p.list.as_raw() == list.as_raw()) else {
+            drop(pairs);
+            tracing::warn!("PC renderer: no recording pair for overlap copy");
+            return;
+        };
         pair.textures.push(tex.clone());
         pair.twins.push(twin.clone());
     }
@@ -1932,7 +1939,7 @@ mod tests {
             use std::sync::{RwLock, mpsc};
             use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
 
-            fn bench() -> Option<Bench> {
+            pub(super) fn bench() -> Option<Bench> {
                 let b = Bench::new();
                 if std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1") {
                     b.as_ref().expect("D3D12 test device").gpu.device.cast::<ID3D12InfoQueue>().expect("D3D12 debug layer");
@@ -1940,7 +1947,7 @@ mod tests {
                 b
             }
 
-            fn movie(b: &Bench) -> (Arc<Tex>, overlap::Known, Tex) {
+            pub(super) fn movie(b: &Bench) -> (Arc<Tex>, overlap::Known, Tex) {
                 let textures = Textures::new(&b.gpu.device).unwrap();
                 let shape = Shape { dimension: 3, width: 1088, height: 1088, depth: 1, mips: 1, format: 28, samples: 1, flags: TARGET };
                 let tex = Arc::new(textures.make(shape).unwrap());
@@ -2275,10 +2282,10 @@ mod tests {
                 t.state(&tex, Range::whole(&tex), true, true);
                 t.emit_said(&o.list);
                 assert!(t.can_wait());
-                // SAFETY: separate DWORDs of a live default buffer. Use real work
+                // SAFETY: separate live default buffers. Use real work
                 // on each side of the queue wait, in two different executions.
                 unsafe {
-                    let at = b.places.GetGPUVirtualAddress() + name * 4;
+                    let at = b.places[name as usize].GetGPUVirtualAddress();
                     o.list.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: name as u32 }, None);
                     o.list.Close().unwrap();
                 }
@@ -2308,7 +2315,7 @@ mod tests {
             next.emit_said(&async_list.list);
             // SAFETY: matching live buffer and command list, ordered after the signal.
             unsafe {
-                async_list.list.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: b.places.GetGPUVirtualAddress(), Value: 3 }, None);
+                async_list.list.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: b.places[0].GetGPUVirtualAddress(), Value: 3 }, None);
                 next.leave();
                 next.emit_said(&async_list.list);
                 async_list.list.Close().unwrap();

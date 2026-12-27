@@ -16,6 +16,83 @@ use super::super::testgpu::Gpu;
 use super::super::textures::{DEPTH, TARGET, UNORDERED};
 use super::*;
 
+/// Observe only this thread and require exactly the expected warning.
+pub(in crate::render) fn assert_warns(expected: &str, record: impl FnOnce()) {
+    use tracing::{Event, Level, Metadata, Subscriber, span, subscriber};
+
+    #[derive(Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for Warnings {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> subscriber::Interest {
+            subscriber::Interest::sometimes()
+        }
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            *meta.level() == Level::WARN
+        }
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "message" {
+                    self.0.lock().unwrap().push(format!("{value:?}"));
+                }
+            });
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id { span::Id::from_u64(1) }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    let warnings = Warnings::default();
+    let messages = warnings.0.clone();
+    subscriber::with_default(warnings, record);
+    let messages = messages.lock().unwrap();
+    assert!(matches!(&messages[..], [message] if message.contains(expected)), "expected {expected:?}, got {messages:?}");
+}
+
+#[test]
+fn missing_commands_warn_and_leave_the_binding_dirty() {
+    let mut set = Set::default();
+    assert_warns("without an open list", || {
+        set.set(|| commands(&None, None), 0, 2, Kind::Constants, 256, true);
+    });
+    assert_eq!((set.bound_mask, set.cbv_mask), (0, 0));
+    assert!(set.changed(2, 256), "the next list still needs the setter");
+}
+
+#[test]
+fn a_run_without_tracking_warns_and_does_not_leak_into_the_next_run() {
+    let Some(mut d) = Desk::new("lost-run-tracking", &[], &[]) else { return };
+    let shape = Shape { dimension: 3, width: 8, height: 8, depth: 1, mips: 1, format: 28, samples: 1, flags: TARGET };
+    let tex = Arc::new(d.r.textures.make(shape).unwrap());
+    let known = overlap::Known::for_test(&d.gpu.device, &tex, Default::default());
+    let twin = known.twin(tex.id, overlap::RAYS).unwrap();
+    let replacement = || overlap::Instead {
+        tex: tex.clone(), twin: twin.clone(), program: overlap::RAYS, at: Default::default(), words: [0; 10],
+    };
+    assert_warns("without an open list", || assert!(d.rec.copy_bytes(RESULTS, HIGH, 4).is_err()));
+    // SAFETY: this desk owns the context and records on this thread.
+    unsafe { assert!(d.rec.begin()) };
+    d.rec.open.as_mut().unwrap().touch = None;
+    d.rec.run_copies.push((0, replacement()));
+    assert_warns("lost its overlap tracking", || d.rec.finish_run_copies(0));
+    assert!(d.rec.run_copies.is_empty());
+    assert_eq!(Arc::strong_count(twin), 1);
+
+    d.rec.open.as_mut().unwrap().touch = Some(Box::default());
+    d.rec.run_copies.push((1, replacement()));
+    d.rec.finish_run_copies(2);
+    let touch = d.rec.open.as_ref().unwrap().touch.as_ref().unwrap();
+    assert_eq!(touch.instead.len(), 1);
+    assert_eq!(touch.instead[0].at, d.r.views.place(3));
+    assert!(Arc::ptr_eq(&touch.instead[0].twin, twin));
+    d.rec.end();
+    assert_eq!(Arc::strong_count(twin), 1);
+    assert_eq!(d.gpu.complaints(), Vec::<String>::new());
+    assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
+}
+
 thread_local! {
     static STATE_CALLS: std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(None) };
 }
@@ -1609,7 +1686,7 @@ fn a_copy_into_a_texture_at_home_waits_for_its_readers() {
     let to = d.end(0, texture, [0; 2], [0, 0, 0, 8, 8, 1], 0);
     // SAFETY: the context's thread. Consume any initial wait as for the draw that reads the texture.
     unsafe { assert!(d.rec.begin()) };
-    d.rec.tracker.emit_said(&d.rec.list());
+    d.rec.tracker.emit_said(&d.rec.list().expect("open copy list"));
     let before = d.rec.tracker.counts.emitted;
     d.rec.inbox.put([Said::Texture {
         sync: [0x10, 0x200], access: [0x80, 0x400], layouts: [6, 8], object, sub: [u32::MAX, 0, 0, 0, 0, 0],

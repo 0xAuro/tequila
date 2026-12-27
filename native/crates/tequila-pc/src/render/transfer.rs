@@ -107,7 +107,11 @@ impl Uploads {
         let mut gone = Vec::new();
         let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         while c.used.front().is_some_and(|(since, _)| since + FRAMES <= now) {
-            let (_, m) = c.used.pop_front().expect("just seen");
+            let Some((_, m)) = c.used.pop_front() else {
+                drop(c);
+                tracing::warn!("PC renderer: retired upload missing from the used queue");
+                return;
+            };
             if m.bytes == CHUNK && c.free.len() < KEPT { c.free.push(m) } else { gone.push(m) }
         }
         drop(c);
@@ -167,7 +171,11 @@ impl Queries {
                 let mut h: Option<ID3D12QueryHeap> = None;
                 // SAFETY: a plain creation.
                 unsafe { device.CreateQueryHeap(&desc, &mut h) }.map_err(err("a heap for the clock"))?;
-                self.clock.get_or_init(|| h.expect("it was made")).clone()
+                let Some(h) = h else {
+                    tracing::warn!("PC renderer: CreateQueryHeap returned no timestamp heap");
+                    return Err("no heap for the clock".into());
+                };
+                self.clock.get_or_init(|| h).clone()
             }
         };
         Ok((heap, self.asked.fetch_add(1, Relaxed) % Self::CLOCKS))
@@ -394,7 +402,8 @@ impl Recorder {
             }
             self.put(at::WORKED, 1u8);
             self.barriers();
-            let (r, list) = (self.shared(), self.list());
+            let r = self.shared();
+            let Some(list) = self.list() else { return };
             if let Err(why) = self.bind_targets(&list) {
                 r.why(&format!("a clear: {why}"));
                 return;
@@ -489,6 +498,7 @@ impl Recorder {
 
     /// Copies bytes from one title address to another.
     pub(crate) fn copy_bytes(&mut self, to: u64, from: u64, len: u64) -> Result<(), String> {
+        let list = self.list().ok_or("no list for a buffer copy")?;
         let r = self.shared();
         let (mut to, mut from, mut len) = (r.space.title_address(to), r.space.title_address(from), len);
         self.reach("a copy", to, len);
@@ -498,7 +508,6 @@ impl Recorder {
             touch.bytes(r.space.va(to), len, true);
             touch.bytes(r.space.va(from), len, false);
         }
-        let list = self.list();
         self.release_for_write(Some(&list));
         self.tracker.emit_transfer(&list);
         while len != 0 {
@@ -598,12 +607,12 @@ impl Recorder {
 
     /// These textures go to where the title's processor reads them, in the open list.
     fn put_all_in_place(&mut self, written: &[Arc<Tex>]) {
+        let Some(list) = self.list() else { return };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         if let Some(touch) = self.touch() {
             written.iter().for_each(|t| touch.reads(t.id, By::Copy));
         }
         self.mark(clock::ROWS, || "rows for the title's processor".into());
-        let list = self.list();
         self.release_for_write(Some(&list));
         let scoped = optimized();
         // emit() would mark the whole list opaque even with a scoped wait after the copies.
@@ -729,7 +738,7 @@ impl Recorder {
         }
         at.Footprint.RowPitch = pitch;
         let sides = [(&side, [[level, 1], [slice, 1], [0, 1]])];
-        let list = self.visit(&sides);
+        let list = self.visit(&sides)?;
         let bytes = u64::from(pitch) * u64::from(rows);
         // (Whose memory that is, or until when, nobody says.)
         let shown = self.shared().space.show(to, bytes, Wants::Always("rows for the processor"));
@@ -787,12 +796,12 @@ impl Recorder {
             let r = self.shared();
             let whole = r.space.run(address, len) >= len;
             let Some((from, at)) = r.space.place_of_any(address).filter(|_| whole) else { return r.why("a ring's buffer in pieces") };
-            let number = self.open.as_ref().expect("a list is open").number;
-            let Some((to, place)) = rings::place(&r.device, number, object, address, len) else { return };
+            let Some(open) = self.open.as_ref().or_else(missing_list) else { return };
+            let Some((to, place)) = rings::place(&r.device, open.number, object, address, len) else { return };
+            let list = open.list.clone();
             if let Some(touch) = self.touch() {
                 touch.bytes(r.space.va(address), len, false);
             }
-            let list = self.list();
             // (Programs or a copy wrote it. The engine does not say that a copy reads it: it knows of none.)
             const WROTE: [u32; 2] = [
                 (D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0) as u32,
@@ -837,6 +846,7 @@ impl Recorder {
 
     /// Bytes of the processor's into a buffer.
     unsafe fn bytes_in(&mut self, to: usize, from: usize) -> Result<(), String> {
+        let list = self.list().ok_or("no list for a buffer update")?;
         // SAFETY: the caller's; the processor's bytes are there for the call.
         unsafe {
             let (address, _) = self.buffer_of(get(to + end::OBJECT))?;
@@ -849,7 +859,6 @@ impl Recorder {
             if let Some(touch) = self.touch() {
                 touch.bytes(r.space.va(address), len, true);
             }
-            let list = self.list();
             self.release_for_write(Some(&list));
             self.tracker.emit_transfer(&list);
             while len != 0 {
@@ -900,7 +909,7 @@ impl Recorder {
             let part = parts(n, to_side.shape()).map(|[first, _]| [first, 1]);
             self.fits(&to_side, part[2][0], &from_spot)?;
             let to_spot = self.spot(&to_side, part.map(|p| p[0]), true)?.api();
-            let list = self.visit(&[(&to_side, part)]);
+            let list = self.visit(&[(&to_side, part)])?;
             if matches!(to_side, Side::Rows(..)) {
                 self.release_for_write(Some(&list));
             }
@@ -929,7 +938,7 @@ impl Recorder {
             {
                 let whole = |s: &Side| parts(u32::MAX, s.shape());
                 let sides = [(&to_side, whole(&to_side)), (&from_side, whole(&from_side))];
-                self.visit(&sides).CopyResource(&a.resource, &b.resource);
+                self.visit(&sides)?.CopyResource(&a.resource, &b.resource);
                 self.wrote(&to_side);
                 self.leave(&sides);
                 return Ok(());
@@ -979,7 +988,7 @@ impl Recorder {
                 }
                 cut => cut,
             };
-            let list = self.visit(&sides);
+            let list = self.visit(&sides)?;
             if matches!(to_side, Side::Rows(..)) {
                 self.release_for_write(Some(&list));
             }
@@ -996,25 +1005,27 @@ impl Recorder {
     }
 
     /// A new texture of ours begins as the one of the files that it takes the place of.
-    fn filled_from(&mut self, new: &Arc<Tex>, file: &ID3D12Resource, usage: Use<'_>) {
+    fn filled_from(&mut self, new: &Arc<Tex>, file: &ID3D12Resource, usage: Use<'_>) -> Result<(), String> {
         // SAFETY: plain queries of live textures.
         let (a, b) = unsafe { (new.resource.GetDesc(), file.GetDesc()) };
         let shape = |d: &D3D12_RESOURCE_DESC| (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels);
         if shape(&a) != shape(&b) || family(new.format) != family(b.Format.0 as u32) {
-            return self.r.why("a texture of the files' that is copied into, of another shape than its object");
+            self.r.why("a texture of the files' that is copied into, of another shape than its object");
+            return Ok(());
         }
         // Keep file validation, view replacement and the actual copy's tracking. Only the
         // redundant initialization goes away, and only under the exact CopyResource predicate.
         if usage.replaces(new) {
-            return;
+            return Ok(());
         }
         let side = Side::Ours(new.clone());
         let sides = [(&side, parts(u32::MAX, side.shape()))];
-        let list = self.visit(&sides);
+        let list = self.visit(&sides)?;
         // SAFETY: two textures of one shape; whoever gave the file's keeps it until the list has run.
         unsafe { list.CopyResource(&new.resource, file) };
         self.wrote(&side);
         self.leave(&sides);
+        Ok(())
     }
 
     /// What an engine's texture is for a copy.
@@ -1046,7 +1057,7 @@ impl Recorder {
                         None => r.views.whole_in_memory(address, &desc, true),
                     };
                     if let Some(file) = file {
-                        self.filled_from(&t, file.resource(), usage);
+                        self.filled_from(&t, file.resource(), usage)?;
                     }
                     r.textures.copied(address, api);
                     r.views.became_ours(api, address);
@@ -1071,7 +1082,10 @@ impl Recorder {
     unsafe fn spot<'a>(&'a self, side: &'a Side, [mip, slice, plane]: [u32; 3], destination: bool) -> Result<Spot<'a>, String> {
         let [mips, slices, _] = side.shape();
         let Side::Rows(object, address, _) = side else {
-            let resource = side.resource().expect("a texture");
+            let Some(resource) = side.resource() else {
+                tracing::warn!("PC renderer: texture copy endpoint has no resource");
+                return Err("missing texture copy resource".into());
+            };
             return Ok(Spot { resource, rows: None, part: mip + mips * (slice + slices * plane) });
         };
         // As the engine lays it out: the resource, the kind, the offset, the format, width, height, depth and the rows' pitch.
@@ -1112,7 +1126,8 @@ impl Recorder {
     }
 
     /// Brings the parts of our textures home for a copy; the list to record it in.
-    fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> ID3D12GraphicsCommandList7 {
+    fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> Result<ID3D12GraphicsCommandList7, &'static str> {
+        let list = self.list().ok_or("no list for a texture copy")?;
         for (side, part) in sides {
             if let Side::Ours(t) = side {
                 self.tracker.visit(t, range(*part));
@@ -1121,9 +1136,8 @@ impl Recorder {
                 }
             }
         }
-        let list = self.list();
         self.tracker.emit_transfer(&list);
-        list
+        Ok(list)
     }
 
     fn wrote(&mut self, side: &Side) {
@@ -1211,7 +1225,8 @@ impl Recorder {
             }
             match self.query_heap(q) {
                 Ok((heap, kind)) => {
-                    self.list().BeginQuery(&heap, kind, n);
+                    let Some(list) = commands(&self.open, None) else { return };
+                    list.BeginQuery(&heap, kind, n);
                     self.asking.push(Asking { heap, kind, n });
                     self.worked = true;
                 }
@@ -1234,11 +1249,13 @@ impl Recorder {
             match self.query_heap(q) {
                 Ok((heap, kind)) => match self.asking.iter().position(|a| a.n == n && a.heap == heap) {
                     Some(k) => {
+                        let Some(list) = commands(&self.open, None) else { return };
                         self.asking.swap_remove(k);
-                        self.list().EndQuery(&heap, kind, n);
+                        list.EndQuery(&heap, kind, n);
                     }
                     None if kind == D3D12_QUERY_TYPE_TIMESTAMP => {
-                        self.list().EndQuery(&heap, kind, n);
+                        let Some(list) = commands(&self.open, None) else { return };
+                        list.EndQuery(&heap, kind, n);
                         self.worked = true;
                     }
                     None => self.r.why("a query that ended in another list than it began in"),
@@ -1271,10 +1288,9 @@ impl Recorder {
         // SAFETY: the caller's; the engine's own function that notes who was asked.
         unsafe {
             let to = get::<u64>(q + ANSWERS) + 8 * u64::from(i);
-            if self.begin_apart(true) {
+            if self.begin_apart(true) && let Some(list) = self.list() {
                 let r = self.shared();
                 self.barriers();
-                let list = self.list();
                 self.tracker.emit(&list);
                 self.reach("a clock's result", to, 8);
                 self.answers_at(to, 8);
@@ -1334,7 +1350,7 @@ impl Recorder {
                 return r.why("answers to queries without a buffer");
             };
             self.barriers();
-            let list = self.list();
+            let Some(list) = self.list() else { return give_back(&RUNS, runs) };
             self.tracker.emit(&list);
             self.release_for_write(Some(&list));
             for &(from, count) in &runs {
@@ -1441,10 +1457,10 @@ mod tests {
                     for n in first..=1 {
                         let set = &mut sets[n];
                         for param in [0, 1] {
-                            set.set(|| &list, n, param, Kind::Constants, input.GetGPUVirtualAddress() + 256 * u64::from(param), true);
+                            set.set(|| Some(&list), n, param, Kind::Constants, input.GetGPUVirtualAddress() + 256 * u64::from(param), true);
                             set.remember(param, 5, param, 4, 0);
                         }
-                        set.set(|| &list, n, 2, Kind::Unordered, result.GetGPUVirtualAddress() + pass * 16, true);
+                        set.set(|| Some(&list), n, 2, Kind::Unordered, result.GetGPUVirtualAddress() + pass * 16, true);
                         assert_eq!(set.cbv_mask, 3);
                     }
                     list.Dispatch(1, 1, 1);
@@ -1461,7 +1477,7 @@ mod tests {
                     }
                     // Read both released slots before rebinding. Cache invalidation
                     // alone would leave the old input visible to this dispatch.
-                    sets[1].set(|| &list, 1, 2, Kind::Unordered, result.GetGPUVirtualAddress() + 48 + pass * 16, true);
+                    sets[1].set(|| Some(&list), 1, 2, Kind::Unordered, result.GetGPUVirtualAddress() + 48 + pass * 16, true);
                     list.Dispatch(1, 1, 1);
                     let write = if pass == 0 { D3D12_RESOURCE_STATE_COPY_DEST } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
                     list.ResourceBarrier(&[transition(&input, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, write)]);

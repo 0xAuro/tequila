@@ -127,6 +127,39 @@ pub(super) struct Bench {
     used: u64,
 }
 
+/// Validate before publishing a build, so a missing allocation never becomes a GPU address.
+pub(super) fn build_scratch(bench: &mut Option<Bench>) -> Result<&mut Bench, &'static str> {
+    bench.as_mut().ok_or_else(|| {
+        tracing::warn!("PC renderer: missing scratch for a ray structure build");
+        "no scratch for a structure"
+    })
+}
+
+pub(super) fn reset_build_scratch(bench: &mut Option<Bench>) {
+    if let Some(bench) = bench {
+        bench.used = 0;
+    } else {
+        tracing::warn!("PC renderer: missing scratch after inline ray structure builds");
+    }
+}
+
+impl Bench {
+    /// Room on the bench, which was seen to have it.
+    fn reserve(&mut self, bytes: u64) -> u64 {
+        let at = self.used;
+        self.used = (at + bytes).next_multiple_of(256);
+        debug_assert!(self.used <= self.bytes);
+        self.va + at
+    }
+
+    /// Bytes at a title address, taken to the bench. Where they are then.
+    fn take(&mut self, batch: &mut Batch, from: u64, len: u64) -> u64 {
+        let to = self.reserve(len);
+        batch.taken.push(Taken { from, to, len });
+        to
+    }
+}
+
 // Only inline work on the same queue can rely on build barriers. Deferred
 // builds read scratch prepared on graphics, so even another deferred build
 // must wait for the previous Beside list before overwriting its inputs.
@@ -543,7 +576,7 @@ impl Recorder {
             self.barriers();
             self.traces();
             let r = self.shared();
-            let list = self.list();
+            let Some(list) = self.list() else { return };
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
             self.tracker.emit(&list);
@@ -667,7 +700,8 @@ impl Recorder {
             }
             self.barriers();
             self.traces();
-            let (list, r) = (self.list(), self.shared());
+            let Some(list) = self.list() else { return };
+            let r = self.shared();
             self.tracker.memory();
             self.tracker.emit(&list);
             for (end, buffer, bytes) in r.rays.all() {
@@ -687,15 +721,6 @@ impl Recorder {
         self.reach("a ray structure's input", address, len);
         self.reads_at(address, len);
         space.va(address)
-    }
-
-    /// Room on the bench, which was seen to have it.
-    fn bench(&mut self, bytes: u64) -> u64 {
-        let b = self.bench.as_mut().expect("a bench");
-        let at = b.used;
-        b.used = (at + bytes).next_multiple_of(256);
-        debug_assert!(b.used <= b.bytes);
-        b.va + at
     }
 
     /// Adds a job to those that can run beside each other. What is in the way of it runs first.
@@ -764,6 +789,7 @@ impl Recorder {
         let needs = notes + 512 + descriptions + taken_bytes + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
+        let bench = build_scratch(&mut self.bench)?;
         if reuse && batch.builds.capacity() == 0 {
             batch.builds = self.spare.groups.pop().unwrap_or_default();
         }
@@ -779,9 +805,9 @@ impl Recorder {
             let [mut numbers_at, mut corners_at] = batch.places[i];
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let to = self.bench(numbers);
+                let to = bench.reserve(numbers);
                 let (from, at) = split(numbers_at);
-                let end = self.end_of(g.numbers_at(), at);
+                let end = Self::end_of(&r.space, g.numbers_at(), at);
                 let words = RunWords::new([g.triangles(), at, end, g.counts().1, u32::from(g.turned())], reuse);
                 batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
                 numbers_at = to;
@@ -790,18 +816,18 @@ impl Recorder {
                     r.why("a geometry whose triangles are turned and not packed");
                 }
                 if numbers_at != 0 && taken(g, 0) != 0 {
-                    numbers_at = self.take(batch, g.numbers_at(), g.bytes()[0]);
+                    numbers_at = bench.take(batch, g.numbers_at(), g.bytes()[0]);
                 }
             }
             if corners != 0 {
-                let to = self.bench(corners);
+                let to = bench.reserve(corners);
                 let (from, at) = split(corners_at - SMALL_HEAD);
-                let end = self.end_of(g.corners_at() - SMALL_HEAD, at);
+                let end = Self::end_of(&r.space, g.corners_at() - SMALL_HEAD, at);
                 let words = RunWords::new([g.counts().1, at, end, g.stride() as u32, 0], reuse);
                 batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) });
                 corners_at = to;
             } else if corners_at != 0 && taken(g, 1) != 0 {
-                corners_at = self.take(batch, g.corners_at(), g.bytes()[1]);
+                corners_at = bench.take(batch, g.corners_at(), g.bytes()[1]);
             }
             // (Rows of four floats, in the record itself.)
             let rows = match g.transform() {
@@ -812,7 +838,7 @@ impl Recorder {
             let moved = if g.transform() == 0 {
                 0
             } else {
-                let (at, to) = self.room(48, 16);
+                let (at, to) = Self::room_in(r, &mut self.piece, 48, 16);
                 // SAFETY: room for them.
                 unsafe { to.cast::<[f32; 12]>().write_unaligned(rows) };
                 r.views.tables.va + at
@@ -837,13 +863,13 @@ impl Recorder {
             let (table, [low, high, entries]) = all.places();
             let (from, at) = split(instances);
             let words = RunWords::new([job.of.count, at, place, low, high, entries], reuse);
-            let beside = self.bench(descriptions);
+            let beside = bench.reserve(descriptions);
             build.instances = beside;
             batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, groups: job.of.count.div_ceil(THREADS) });
         }
-        build.notes = self.bench(notes);
+        build.notes = bench.reserve(notes);
         if job.size_to != 0 {
-            build.size = Some((self.bench(8), job.size_to));
+            build.size = Some((bench.reserve(8), job.size_to));
         }
         batch.builds.push(build);
         if rays::cpu_opt2() {
@@ -895,8 +921,7 @@ impl Recorder {
     }
 
     /// How far a program of ours may read from an address of the engine's on, counted from the 16 bytes it lies in (`at` behind them).
-    fn end_of(&self, address: u64, at: u32) -> u32 {
-        let space = &self.shared().space;
+    fn end_of(space: &Space, address: u64, at: u32) -> u32 {
         (space.room(space.title_address(address)) + u64::from(at)).min(0xffff_fff0) as u32 & !3
     }
 
@@ -951,13 +976,6 @@ impl Recorder {
         };
         blocked.fetch_add(1, Relaxed);
         false
-    }
-
-    /// Bytes at a title address, taken to the bench. Where they are then.
-    fn take(&mut self, batch: &mut Batch, from: u64, len: u64) -> u64 {
-        let to = self.bench(len);
-        batch.taken.push(Taken { from, to, len });
-        to
     }
 
     /// What comes next in the list reads or changes structures: those that are being built are waited for ([`Open::traces`]), and those that
@@ -1039,7 +1057,7 @@ impl Recorder {
             return;
         }
         let r = self.shared();
-        let list = self.list();
+        let Some(list) = self.list() else { return };
         if !batch.unpacking.is_empty() || !batch.beside.is_empty() || !batch.taken.is_empty() {
             self.mark(clock::UNPACKING, || "structures for rays: unpacking".into());
         }
@@ -1108,7 +1126,7 @@ impl Recorder {
             unsafe { self.builds(std::slice::from_ref(&batch.builds), self.compute_queue) };
             self.tracker.memory();
             r.rays.counts.in_line.fetch_add(1, Relaxed);
-            self.bench.as_mut().expect("build scratch").used = 0;
+            reset_build_scratch(&mut self.bench);
             self.spare.clear(&mut batch.builds);
             self.spare.targets.clear();
         } else {
@@ -1126,7 +1144,7 @@ impl Recorder {
 
     /// Records builds, each group behind the one before it.
     unsafe fn builds(&mut self, groups: &[Vec<Build>], compute: bool) {
-        let list = self.list();
+        let Some(list) = self.list() else { return };
         rays::build_barrier(&list, Edge::BeforeBuild, compute);
         for group in groups {
             // SAFETY: the caller's.

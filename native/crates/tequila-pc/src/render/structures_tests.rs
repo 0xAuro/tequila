@@ -4,6 +4,18 @@ use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TOP};
 use super::super::super::records;
 use super::*;
 
+#[test]
+fn missing_build_scratch_warns_without_returning_a_gpu_address() {
+    use super::super::structures::{build_scratch, reset_build_scratch};
+
+    let mut bench = None;
+    assert_warns("missing scratch for a ray structure build", || {
+        assert!(build_scratch(&mut bench).is_err());
+    });
+    assert_warns("missing scratch after inline ray structure builds", || reset_build_scratch(&mut bench));
+    assert!(bench.is_none());
+}
+
 const TRACES: u64 = 0x7ace;
 /// A ray for each of eight places along x, two apart. For each: how far away it hit and what (a hundred numbers of instances, geometries and
 /// triangles), and the hit triangle's corners as they are kept in the pool.
