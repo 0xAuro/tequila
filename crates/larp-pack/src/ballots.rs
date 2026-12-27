@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use larp_shader::emit::container_digest;
 use larp_shader::{Container, FourCC};
 
 const MODULE_BLOCK: u64 = 8;
@@ -22,6 +23,8 @@ const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
+/// Blocks a module nests at most. (What `larp-shader` writes has three.)
+const DEEPEST: u32 = 16;
 
 const BIN_ADD: u64 = 0;
 const BIN_AND: u64 = 10;
@@ -36,7 +39,8 @@ const DXOP_WAVE_ACTIVE_BALLOT: u32 = 116;
 
 /// Patches a DXBC container's pixel DXIL so single-word `waveActiveBallot` uses inspect
 /// both the low and high 32-bit ballot words. Returns `None` if nothing needed patching
-/// or if the bitcode is not in the unabbreviated form `larp-shader` emits.
+/// or if the container is not, byte for byte, in the form `larp-shader` emits: what would not
+/// come out as it was without a change is not changed.
 pub(crate) fn look_at_both_ballot_words(container: &[u8]) -> Option<Vec<u8>> {
     let parsed = Container::parse(container).ok()?;
     let dxil = parsed.part(FourCC::DXIL)?.data;
@@ -55,32 +59,44 @@ pub(crate) fn look_at_both_ballot_words(container: &[u8]) -> Option<Vec<u8>> {
     let bitcode = dxil.get(bc_start..bc_end)?;
 
     let patched_bc = patch_bitcode(bitcode)?;
-
-    let mut new_dxil = Vec::with_capacity(bc_start + patched_bc.len());
-    new_dxil.extend_from_slice(&dxil[..bc_start]);
-    new_dxil.extend_from_slice(&patched_bc);
-    while new_dxil.len() % 4 != 0 {
-        new_dxil.push(0);
+    // A digest of the program would be another one now. (`larp-shader` leaves it at nought.)
+    if parsed.part(FourCC::HASH).is_some_and(|p| p.data.iter().any(|&b| b != 0)) {
+        return None;
     }
-    let size_dwords = (new_dxil.len() / 4) as u32;
-    new_dxil[4..8].copy_from_slice(&size_dwords.to_le_bytes());
-    new_dxil[20..24].copy_from_slice(&(patched_bc.len() as u32).to_le_bytes());
-
-    let parts: Vec<([u8; 4], &[u8])> = parsed
-        .parts
-        .iter()
-        .map(|p| {
-            if p.fourcc == FourCC::DXIL {
-                (p.fourcc.0, new_dxil.as_slice())
-            } else {
-                (p.fourcc.0, p.data)
-            }
-        })
-        .collect();
-    Some(rebuild_container(&parts))
+    if with_program(&parsed, &with_bitcode(&dxil[..bc_start], bitcode)) != parsed.raw {
+        return None;
+    }
+    let new_dxil = with_bitcode(&dxil[..bc_start], &patched_bc);
+    let out = with_program(&parsed, &new_dxil);
+    let again = Container::parse(&out).ok()?;
+    let whole = again.size == out.len()
+        && again.digest == container_digest(&out)
+        && again.parts.len() == parsed.parts.len()
+        && again.parts.iter().zip(&parsed.parts).all(|(new, old)| {
+            new.fourcc == old.fourcc && new.data == if old.fourcc == FourCC::DXIL { &new_dxil[..] } else { old.data }
+        });
+    whole.then_some(out)
 }
 
-#[derive(Clone, Debug)]
+/// The `DXIL` part with this `head` (all before the bitcode) and bitcode.
+fn with_bitcode(head: &[u8], bitcode: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(head.len() + bitcode.len() + 3);
+    out.extend_from_slice(head);
+    out.extend_from_slice(bitcode);
+    out.resize(out.len().next_multiple_of(4), 0);
+    let dwords = (out.len() / 4) as u32;
+    out[4..8].copy_from_slice(&dwords.to_le_bytes());
+    out[20..24].copy_from_slice(&(bitcode.len() as u32).to_le_bytes());
+    out
+}
+
+/// The container with another `DXIL` part.
+fn with_program(of: &Container<'_>, dxil: &[u8]) -> Vec<u8> {
+    let parts: Vec<_> = of.parts.iter().map(|p| (p.fourcc.0, if p.fourcc == FourCC::DXIL { dxil } else { p.data })).collect();
+    rebuild_container(&parts)
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum Item {
     Block { id: u64, abbrev: u32, items: Vec<Item> },
     Record { code: u64, ops: Vec<u64> },
@@ -113,7 +129,7 @@ impl<'a> BitReader<'a> {
     }
 
     fn bits_left(&self) -> usize {
-        self.data.len() * 8 - self.pos
+        (self.data.len() * 8).saturating_sub(self.pos)
     }
 
     fn read(&mut self, n: u32) -> Option<u64> {
@@ -134,6 +150,9 @@ impl<'a> BitReader<'a> {
     }
 
     fn vbr(&mut self, width: u32) -> Option<u64> {
+        if !(2..=32).contains(&width) {
+            return None;
+        }
         let mut out = 0u64;
         let mut shift = 0u32;
         let mask = (1u64 << (width - 1)) - 1;
@@ -158,41 +177,32 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    fn parse_block(&mut self, abbrev: u32) -> Option<Vec<Item>> {
+    /// The block whose id comes next, behind its `ENTER_SUBBLOCK`; `depth`: how many are around it.
+    fn block(&mut self, depth: u32) -> Option<Item> {
+        if depth >= DEEPEST {
+            return None;
+        }
+        let id = self.vbr(8)?;
+        let abbrev = u32::try_from(self.vbr(4)?).ok().filter(|a| (2..=32).contains(a))?;
+        self.align32();
+        let len_words = self.read(32)? as usize;
+        let end = self.pos.checked_add(len_words.checked_mul(32)?)?;
+        if end > self.data.len() * 8 {
+            return None;
+        }
         let mut items = Vec::new();
         loop {
-            let code_id = self.read(abbrev)?;
-            match code_id {
+            match self.read(abbrev)? {
                 0 => {
                     self.align32();
-                    return Some(items);
+                    return (self.pos == end).then_some(Item::Block { id, abbrev, items });
                 }
-                1 => {
-                    let id = self.vbr(8)?;
-                    let sub_abbrev = self.vbr(4)? as u32;
-                    if sub_abbrev == 0 || sub_abbrev > 32 {
-                        return None;
-                    }
-                    self.align32();
-                    let len_words = self.read(32)? as usize;
-                    let start = self.pos;
-                    let end = start.checked_add(len_words.checked_mul(32)?)?;
-                    if end > self.data.len() * 8 {
-                        return None;
-                    }
-                    let sub = self.parse_block(sub_abbrev)?;
-                    if self.pos != end {
-                        return None;
-                    }
-                    items.push(Item::Block { id, abbrev: sub_abbrev, items: sub });
-                }
+                1 => items.push(self.block(depth + 1)?),
                 3 => {
                     let code = self.vbr(6)?;
-                    let count = self.vbr(6)? as usize;
-                    let mut ops = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        ops.push(self.vbr(6)?);
-                    }
+                    // (Each takes six bits at least.)
+                    let count = usize::try_from(self.vbr(6)?).ok().filter(|&n| n <= self.bits_left() / 6)?;
+                    let ops = (0..count).map(|_| self.vbr(6)).collect::<Option<_>>()?;
                     items.push(Item::Record { code, ops });
                 }
                 // Abbreviated records (`DEFINE_ABBREV` or abbrev id >= 4) are not emitted by `larp-shader`.
@@ -200,6 +210,25 @@ impl<'a> BitReader<'a> {
             }
         }
     }
+}
+
+/// The blocks of a whole bitcode file.
+fn parse_bitcode(bc: &[u8]) -> Option<Vec<Item>> {
+    let mut reader = BitReader::new(bc.strip_prefix(b"BC\xC0\xDE")?);
+    let mut top = Vec::new();
+    while reader.bits_left() > 0 {
+        if reader.read(2)? != 1 {
+            return None;
+        }
+        top.push(reader.block(0)?);
+    }
+    Some(top)
+}
+
+fn write_bitcode(top: &[Item]) -> Vec<u8> {
+    let mut writer = BitWriter::default();
+    top.iter().for_each(|item| writer.write_item(item));
+    writer.finish()
 }
 
 #[derive(Default)]
@@ -311,7 +340,7 @@ enum Val {
     NewInst(u32),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum InstOp {
     Bin { a: Val, b: Val, op: u64, flags: Option<u64> },
     Cast { v: Val, ty: u64, op: u64 },
@@ -330,7 +359,7 @@ enum InstOp {
     CmpXchg { ptr: Val, cmp: Val, new: Val, rest: [u64; 5] },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct IrInst {
     id: Option<Val>,
     op: InstOp,
@@ -346,34 +375,10 @@ impl IrInst {
 }
 
 fn patch_bitcode(bc: &[u8]) -> Option<Vec<u8>> {
-    let body = bc.strip_prefix(b"BC\xC0\xDE")?;
-    let mut reader = BitReader::new(body);
-    let mut top = Vec::new();
-    while reader.bits_left() >= 2 {
-        let code_id = reader.read(2)?;
-        if code_id != 1 {
-            return None;
-        }
-        let id = reader.vbr(8)?;
-        let abbrev = reader.vbr(4)? as u32;
-        if abbrev == 0 || abbrev > 32 {
-            return None;
-        }
-        reader.align32();
-        let len_words = reader.read(32)? as usize;
-        let end = reader.pos.checked_add(len_words.checked_mul(32)?)?;
-        if end > body.len() * 8 {
-            return None;
-        }
-        let items = reader.parse_block(abbrev)?;
-        if reader.pos != end {
-            return None;
-        }
-        top.push(Item::Block { id, abbrev, items });
-    }
+    let mut top = parse_bitcode(bc)?;
 
     let module_idx = top.iter().position(|it| matches!(it, Item::Block { id: MODULE_BLOCK, .. }))?;
-    let Item::Block { items: module_items, .. } = &mut top[module_idx] else {
+    let Item::Block { items: module_items, .. } = &top[module_idx] else {
         return None;
     };
 
@@ -446,7 +451,7 @@ fn patch_bitcode(bc: &[u8]) -> Option<Vec<u8>> {
             Item::Block { id: VALUE_SYMTAB_BLOCK, items, .. } => {
                 for rec in items {
                     let Item::Record { code: 1, ops } = rec else { continue };
-                    let vid = *ops.first()? as u32;
+                    let vid = u32::try_from(*ops.first()?).ok()?;
                     let name: Vec<u8> = ops[1..].iter().map(|&b| b as u8).collect();
                     if name == b"dx.op.waveActiveBallot" {
                         ballot_fn = Some(vid);
@@ -475,7 +480,7 @@ fn patch_bitcode(bc: &[u8]) -> Option<Vec<u8>> {
     }
 
     // Ensure metadata never references instruction value IDs (so appending constants is safe).
-    for item in module_items.iter() {
+    for item in module_items {
         if let Item::Block { id: METADATA_BLOCK, items, .. } = item {
             for rec in items {
                 if let Item::Record { code: 2, ops } = rec
@@ -491,136 +496,7 @@ fn patch_bitcode(bc: &[u8]) -> Option<Vec<u8>> {
     let Item::Block { items: func_items, .. } = &module_items[func_block_idx] else {
         return None;
     };
-    let Some(Item::Record { code: 1, ops: decl_ops }) = func_items.first() else {
-        return None;
-    };
-    let num_blocks = *decl_ops.first()?;
-
-    let mut insts: Vec<IrInst> = Vec::with_capacity(func_items.len());
-    let mut next_id = old_base;
-    let abs = |cur: u32, rel: u64| -> Option<Val> {
-        let rel = u32::try_from(rel).ok()?;
-        cur.checked_sub(rel).map(Val::Old)
-    };
-    for rec in &func_items[1..] {
-        let Item::Record { code, ops } = rec else { return None };
-        let (produces, op) = match *code {
-            2 => (
-                true,
-                InstOp::Bin {
-                    a: abs(next_id, *ops.first()?)?,
-                    b: abs(next_id, *ops.get(1)?)?,
-                    op: *ops.get(2)?,
-                    flags: ops.get(3).copied(),
-                },
-            ),
-            3 => (true, InstOp::Cast { v: abs(next_id, *ops.first()?)?, ty: *ops.get(1)?, op: *ops.get(2)? }),
-            10 => {
-                if !ops.is_empty() {
-                    return None;
-                }
-                (false, InstOp::Ret)
-            }
-            11 => match ops.as_slice() {
-                [t] => (false, InstOp::Br(*t)),
-                [t, f, c] => (false, InstOp::CondBr { t: *t, f: *f, cond: abs(next_id, *c)? }),
-                _ => return None,
-            },
-            16 => {
-                let ty = *ops.first()?;
-                if (ops.len() - 1) % 2 != 0 {
-                    return None;
-                }
-                let mut incoming = Vec::with_capacity((ops.len() - 1) / 2);
-                for pair in ops[1..].chunks_exact(2) {
-                    let delta = decode_signed(pair[0]);
-                    let val_id = i64::from(next_id).checked_sub(delta)?;
-                    let val_id = u32::try_from(val_id).ok()?;
-                    incoming.push((Val::Old(val_id), pair[1]));
-                }
-                (true, InstOp::Phi { ty, incoming })
-            }
-            20 => (
-                true,
-                InstOp::Load {
-                    ptr: abs(next_id, *ops.first()?)?,
-                    ty: *ops.get(1)?,
-                    align: *ops.get(2)?,
-                    volatile: *ops.get(3)?,
-                },
-            ),
-            26 => (true, InstOp::ExtractVal { agg: abs(next_id, *ops.first()?)?, idx: *ops.get(1)? }),
-            28 => (true, InstOp::Cmp2 { a: abs(next_id, *ops.first()?)?, b: abs(next_id, *ops.get(1)?)?, pred: *ops.get(2)? }),
-            29 => (
-                true,
-                InstOp::Select {
-                    t: abs(next_id, *ops.first()?)?,
-                    f: abs(next_id, *ops.get(1)?)?,
-                    cond: abs(next_id, *ops.get(2)?)?,
-                },
-            ),
-            34 => {
-                let paramattr = *ops.first()?;
-                let flags = *ops.get(1)?;
-                if flags & (1 << 15) == 0 {
-                    return None;
-                }
-                let fn_ty = *ops.get(2)?;
-                let callee = abs(next_id, *ops.get(3)?)?;
-                let mut args = Vec::with_capacity(ops.len().saturating_sub(4));
-                for &raw in &ops[4..] {
-                    args.push(abs(next_id, raw)?);
-                }
-                let is_void = *func_ret_void.get(&fn_ty)?;
-                (!is_void, InstOp::Call { paramattr, flags, fn_ty, callee, args })
-            }
-            38 => (
-                true,
-                InstOp::AtomicRmw {
-                    ptr: abs(next_id, *ops.first()?)?,
-                    val: abs(next_id, *ops.get(1)?)?,
-                    rest: [*ops.get(2)?, *ops.get(3)?, *ops.get(4)?, *ops.get(5)?],
-                },
-            ),
-            43 => {
-                let inbounds = *ops.first()?;
-                let ty = *ops.get(1)?;
-                let ptr = abs(next_id, *ops.get(2)?)?;
-                let mut indices = Vec::with_capacity(ops.len().saturating_sub(3));
-                for &raw in &ops[3..] {
-                    indices.push(abs(next_id, raw)?);
-                }
-                (true, InstOp::Gep { inbounds, ty, ptr, indices })
-            }
-            44 => (
-                false,
-                InstOp::Store {
-                    ptr: abs(next_id, *ops.first()?)?,
-                    val: abs(next_id, *ops.get(1)?)?,
-                    align: *ops.get(2)?,
-                    volatile: *ops.get(3)?,
-                },
-            ),
-            46 => (
-                true,
-                InstOp::CmpXchg {
-                    ptr: abs(next_id, *ops.first()?)?,
-                    cmp: abs(next_id, *ops.get(1)?)?,
-                    new: abs(next_id, *ops.get(2)?)?,
-                    rest: [*ops.get(3)?, *ops.get(4)?, *ops.get(5)?, *ops.get(6)?, *ops.get(7)?],
-                },
-            ),
-            _ => return None,
-        };
-        let id = if produces {
-            let id = Val::Old(next_id);
-            next_id += 1;
-            Some(id)
-        } else {
-            None
-        };
-        insts.push(IrInst { id, op });
-    }
+    let (num_blocks, insts) = decode_function(func_items, old_base, &func_ret_void)?;
 
     // Pass 3: find waveActiveBallot calls that only extract word 0.
     let mut def_idx: HashMap<u32, usize> = HashMap::with_capacity(insts.len());
@@ -793,6 +669,12 @@ fn patch_bitcode(bc: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
+    // Written again without a change it must be what it was: else something in it is not understood.
+    let as_it_was = |v: Val| if let Val::Old(id) = v { Some(id) } else { None };
+    if encode_function(num_blocks, &insts, old_base, as_it_was)? != *func_items || write_bitcode(&top) != bc {
+        return None;
+    }
+
     // Pass 5: build the rewritten instruction stream.
     let mut out_insts: Vec<IrInst> = Vec::with_capacity(insts.len() + rewrites.len() * 4);
     for (idx, mut inst) in insts.into_iter().enumerate() {
@@ -809,7 +691,7 @@ fn patch_bitcode(bc: &[u8]) -> Option<Vec<u8>> {
         }
         // Keep call metadata before pushing `inst` in case we need to clone the call signature.
         let call_meta = match &inst.op {
-            InstOp::Call { paramattr, flags, fn_ty, callee, args } => Some((*paramattr, *flags, *fn_ty, *callee, args[0])),
+            InstOp::Call { paramattr, flags, fn_ty, callee, args } => args.first().map(|&op| (*paramattr, *flags, *fn_ty, *callee, op)),
             _ => None,
         };
         out_insts.push(inst);
@@ -875,6 +757,10 @@ fn patch_bitcode(bc: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
+    let Item::Block { items: module_items, .. } = &mut top[module_idx] else {
+        return None;
+    };
+
     // Pass 6: append any new i32 constants to CONSTANTS_BLOCK and assign new value IDs.
     if !added_consts.is_empty() {
         let Item::Block { items: const_items, .. } = &mut module_items[const_block_idx] else {
@@ -911,14 +797,166 @@ fn patch_bitcode(bc: &[u8]) -> Option<Vec<u8>> {
     };
 
     // Pass 7: re-encode FUNCTION_BLOCK records with new relative value IDs.
-    let mut new_func_items = Vec::with_capacity(out_insts.len() + 1);
-    new_func_items.push(Item::Record { code: 1, ops: vec![num_blocks] });
-    let mut enc_id = new_base;
+    let new_func_items = encode_function(num_blocks, &out_insts, new_base, resolve)?;
+    // What was written says the same as what was meant, and every value it names is there.
+    let (_, again) = decode_function(&new_func_items, new_base, &func_ret_void)?;
+    if !same_function(&again, &out_insts, cur_id, resolve) {
+        return None;
+    }
+
+    if let Item::Block { items, .. } = &mut module_items[func_block_idx] {
+        *items = new_func_items;
+    }
+
+    let out = write_bitcode(&top);
+    (parse_bitcode(&out)? == top).then_some(out)
+}
+
+/// The instructions of a function block whose first value is `base`, and how many basic blocks it has. `None`: something in it is not known here.
+fn decode_function(func_items: &[Item], base: u32, func_ret_void: &HashMap<u64, bool>) -> Option<(u64, Vec<IrInst>)> {
+    let Some(Item::Record { code: 1, ops: decl_ops }) = func_items.first() else {
+        return None;
+    };
+    let num_blocks = *decl_ops.first()?;
+
+    let mut insts: Vec<IrInst> = Vec::with_capacity(func_items.len());
+    let mut next_id = base;
+    let abs = |cur: u32, rel: u64| -> Option<Val> {
+        let rel = u32::try_from(rel).ok()?;
+        cur.checked_sub(rel).map(Val::Old)
+    };
+    for rec in &func_items[1..] {
+        let Item::Record { code, ops } = rec else { return None };
+        let (produces, op) = match *code {
+            2 => (
+                true,
+                InstOp::Bin {
+                    a: abs(next_id, *ops.first()?)?,
+                    b: abs(next_id, *ops.get(1)?)?,
+                    op: *ops.get(2)?,
+                    flags: ops.get(3).copied(),
+                },
+            ),
+            3 => (true, InstOp::Cast { v: abs(next_id, *ops.first()?)?, ty: *ops.get(1)?, op: *ops.get(2)? }),
+            10 => {
+                if !ops.is_empty() {
+                    return None;
+                }
+                (false, InstOp::Ret)
+            }
+            11 => match ops.as_slice() {
+                [t] => (false, InstOp::Br(*t)),
+                [t, f, c] => (false, InstOp::CondBr { t: *t, f: *f, cond: abs(next_id, *c)? }),
+                _ => return None,
+            },
+            16 => {
+                let ty = *ops.first()?;
+                if (ops.len() - 1) % 2 != 0 {
+                    return None;
+                }
+                let mut incoming = Vec::with_capacity((ops.len() - 1) / 2);
+                for pair in ops[1..].chunks_exact(2) {
+                    let delta = decode_signed(pair[0]);
+                    let val_id = i64::from(next_id).checked_sub(delta)?;
+                    let val_id = u32::try_from(val_id).ok()?;
+                    incoming.push((Val::Old(val_id), pair[1]));
+                }
+                (true, InstOp::Phi { ty, incoming })
+            }
+            20 => (
+                true,
+                InstOp::Load {
+                    ptr: abs(next_id, *ops.first()?)?,
+                    ty: *ops.get(1)?,
+                    align: *ops.get(2)?,
+                    volatile: *ops.get(3)?,
+                },
+            ),
+            26 => (true, InstOp::ExtractVal { agg: abs(next_id, *ops.first()?)?, idx: *ops.get(1)? }),
+            28 => (true, InstOp::Cmp2 { a: abs(next_id, *ops.first()?)?, b: abs(next_id, *ops.get(1)?)?, pred: *ops.get(2)? }),
+            29 => (
+                true,
+                InstOp::Select {
+                    t: abs(next_id, *ops.first()?)?,
+                    f: abs(next_id, *ops.get(1)?)?,
+                    cond: abs(next_id, *ops.get(2)?)?,
+                },
+            ),
+            34 => {
+                let paramattr = *ops.first()?;
+                let flags = *ops.get(1)?;
+                if flags & (1 << 15) == 0 {
+                    return None;
+                }
+                let fn_ty = *ops.get(2)?;
+                let callee = abs(next_id, *ops.get(3)?)?;
+                let mut args = Vec::with_capacity(ops.len() - 4);
+                for &raw in &ops[4..] {
+                    args.push(abs(next_id, raw)?);
+                }
+                let is_void = *func_ret_void.get(&fn_ty)?;
+                (!is_void, InstOp::Call { paramattr, flags, fn_ty, callee, args })
+            }
+            38 => (
+                true,
+                InstOp::AtomicRmw {
+                    ptr: abs(next_id, *ops.first()?)?,
+                    val: abs(next_id, *ops.get(1)?)?,
+                    rest: [*ops.get(2)?, *ops.get(3)?, *ops.get(4)?, *ops.get(5)?],
+                },
+            ),
+            43 => {
+                let inbounds = *ops.first()?;
+                let ty = *ops.get(1)?;
+                let ptr = abs(next_id, *ops.get(2)?)?;
+                let mut indices = Vec::with_capacity(ops.len() - 3);
+                for &raw in &ops[3..] {
+                    indices.push(abs(next_id, raw)?);
+                }
+                (true, InstOp::Gep { inbounds, ty, ptr, indices })
+            }
+            44 => (
+                false,
+                InstOp::Store {
+                    ptr: abs(next_id, *ops.first()?)?,
+                    val: abs(next_id, *ops.get(1)?)?,
+                    align: *ops.get(2)?,
+                    volatile: *ops.get(3)?,
+                },
+            ),
+            46 => (
+                true,
+                InstOp::CmpXchg {
+                    ptr: abs(next_id, *ops.first()?)?,
+                    cmp: abs(next_id, *ops.get(1)?)?,
+                    new: abs(next_id, *ops.get(2)?)?,
+                    rest: [*ops.get(3)?, *ops.get(4)?, *ops.get(5)?, *ops.get(6)?, *ops.get(7)?],
+                },
+            ),
+            _ => return None,
+        };
+        let id = if produces {
+            let id = Val::Old(next_id);
+            next_id += 1;
+            Some(id)
+        } else {
+            None
+        };
+        insts.push(IrInst { id, op });
+    }
+    Some((num_blocks, insts))
+}
+
+/// The function block of `insts`, whose first value is `base`.
+fn encode_function(num_blocks: u64, insts: &[IrInst], base: u32, resolve: impl Fn(Val) -> Option<u32>) -> Option<Vec<Item>> {
+    let mut items = Vec::with_capacity(insts.len() + 1);
+    items.push(Item::Record { code: 1, ops: vec![num_blocks] });
+    let mut enc_id = base;
     let rel = |cur: u32, v: Val| -> Option<u64> {
         let a = resolve(v)?;
         cur.checked_sub(a).filter(|&d| d > 0).map(u64::from)
     };
-    for inst in &out_insts {
+    for inst in insts {
         let rec = match &inst.op {
             InstOp::Bin { a, b, op, flags } => {
                 let mut ops = vec![rel(enc_id, *a)?, rel(enc_id, *b)?, *op];
@@ -979,24 +1017,50 @@ fn patch_bitcode(bc: &[u8]) -> Option<Vec<u8>> {
                 Item::Record { code: 46, ops }
             }
         };
-        new_func_items.push(rec);
+        items.push(rec);
         if inst.id.is_some() {
             enc_id += 1;
         }
     }
-
-    if let Item::Block { items, .. } = &mut module_items[func_block_idx] {
-        *items = new_func_items;
-    }
-
-    let mut writer = BitWriter::default();
-    for item in &top {
-        writer.write_item(item);
-    }
-    Some(writer.finish())
+    Some(items)
 }
 
-/// Rebuilds a DXBC container from its parts and computes the standard DXBC MD5 digest.
+/// The values an instruction takes.
+fn operands(op: &InstOp) -> Vec<Val> {
+    match op {
+        InstOp::Bin { a, b, .. } | InstOp::Cmp2 { a, b, .. } => vec![*a, *b],
+        InstOp::Cast { v, .. } => vec![*v],
+        InstOp::Ret | InstOp::Br(_) => Vec::new(),
+        InstOp::CondBr { cond, .. } => vec![*cond],
+        InstOp::Phi { incoming, .. } => incoming.iter().map(|i| i.0).collect(),
+        InstOp::Load { ptr, .. } => vec![*ptr],
+        InstOp::ExtractVal { agg, .. } => vec![*agg],
+        InstOp::Select { t, f, cond } => vec![*t, *f, *cond],
+        InstOp::Call { callee, args, .. } => [*callee].into_iter().chain(args.iter().copied()).collect(),
+        InstOp::AtomicRmw { ptr, val, .. } | InstOp::Store { ptr, val, .. } => vec![*ptr, *val],
+        InstOp::Gep { ptr, indices, .. } => [*ptr].into_iter().chain(indices.iter().copied()).collect(),
+        InstOp::CmpXchg { ptr, cmp, new, .. } => vec![*ptr, *cmp, *new],
+    }
+}
+
+/// Whether `read`, which was read back, is `meant`: the same instructions with the same values, all of them below `end`.
+fn same_function(read: &[IrInst], meant: &[IrInst], end: u32, resolve: impl Fn(Val) -> Option<u32>) -> bool {
+    read.len() == meant.len()
+        && read.iter().zip(meant).all(|(read, meant)| {
+            let (r, m) = (operands(&read.op), operands(&meant.op));
+            std::mem::discriminant(&read.op) == std::mem::discriminant(&meant.op)
+                && read.old_id() == meant.id.and_then(|id| resolve_own(id, &resolve))
+                && r.len() == m.len()
+                && r.iter().zip(m).all(|(&r, m)| matches!(r, Val::Old(id) if id < end && resolve(m) == Some(id)))
+        })
+}
+
+/// The number of the value an instruction makes, not of what stands for it now.
+fn resolve_own(id: Val, resolve: impl Fn(Val) -> Option<u32>) -> Option<u32> {
+    resolve(if let Val::Old(id) = id { Val::RawOld(id) } else { id })
+}
+
+/// Rebuilds a DXBC container from its parts and signs it as the translator does.
 fn rebuild_container(parts: &[([u8; 4], &[u8])]) -> Vec<u8> {
     let first = 32 + 4 * parts.len();
     let total = first + parts.iter().map(|(_, data)| 8 + data.len()).sum::<usize>();
@@ -1016,75 +1080,19 @@ fn rebuild_container(parts: &[([u8; 4], &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(data);
     }
-    let digest = dxbc_md5(&out[20..]);
+    let digest = container_digest(&out);
     out[4..20].copy_from_slice(&digest);
     out
 }
 
-/// DXBC's modified MD5 hash over the container bytes from offset 20 onward.
-fn dxbc_md5(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-    ];
-    let len = data.len();
-    let left = len & 63;
-    let mut tail = Vec::with_capacity(128);
-    tail.extend_from_slice(&data[len - left..]);
-    tail.push(0x80);
-    if left < 56 {
-        tail.resize(56, 0);
-        tail.extend_from_slice(&((len as u32) << 3).to_le_bytes());
-    } else {
-        tail.resize(64, 0);
-        tail.extend_from_slice(&((len as u32) << 3).to_le_bytes());
-        tail.resize(124, 0);
-    }
-    tail.extend_from_slice(&(((len as u32) << 1) | 1).to_le_bytes());
-
-    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    for block in data[..len - left].as_chunks::<64>().0.iter().chain(tail.as_chunks::<64>().0) {
-        let mut x = [0u32; 16];
-        for (o, c) in x.iter_mut().zip(block.as_chunks::<4>().0) {
-            *o = u32::from_le_bytes(*c);
-        }
-        let [mut a, mut b, mut c, mut d] = state;
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let rot = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(x[g]).rotate_left(S[(i / 16) * 4 + i % 4]);
-            (a, b, c, d) = (d, b.wrapping_add(rot), b, c);
-        }
-        for (s, v) in state.iter_mut().zip([a, b, c, d]) {
-            *s = s.wrapping_add(v);
-        }
-    }
-    let mut out = [0u8; 16];
-    for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        o.copy_from_slice(&s.to_le_bytes());
-    }
-    out
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use larp_shader::emit::validator::Validator;
 
     /// Builds a complete, validator-clean PS 6.6 DXIL container in unabbreviated LLVM 3.7 bitcode
     /// (matching `larp-shader`'s exact output format) for each wave-ballot pattern.
-    fn synthetic_pixel_container(pattern: &str) -> Vec<u8> {
+    pub(crate) fn synthetic_pixel_container(pattern: &str) -> Vec<u8> {
         // Types:
         //   0: void
         //   1: i32
@@ -1470,13 +1478,7 @@ mod tests {
         let dxil = parsed.part(FourCC::DXIL).unwrap().data;
         let bc_len = u32::from_le_bytes(dxil[20..24].try_into().unwrap()) as usize;
         let bc = &dxil[24..24 + bc_len];
-        let mut reader = BitReader::new(bc.strip_prefix(b"BC\xC0\xDE").unwrap());
-        assert_eq!(reader.read(2), Some(1));
-        let _id = reader.vbr(8).unwrap();
-        let abbrev = reader.vbr(4).unwrap() as u32;
-        reader.align32();
-        let _len = reader.read(32).unwrap();
-        let items = reader.parse_block(abbrev).unwrap();
+        let Some(Item::Block { items, .. }) = parse_bitcode(bc).unwrap().pop() else { panic!("no module") };
         let mut lo = 0;
         let mut hi = 0;
         for item in items {
@@ -1506,13 +1508,123 @@ mod tests {
             assert_eq!((lo1, hi1), (lo0, lo0), "{pattern}: after=({lo1}, {hi1})");
             // Running again is a no-op because both words are now extracted.
             assert_eq!(look_at_both_ballot_words(&patched), None, "{pattern} must be idempotent");
-            // Container MD5 digest matches.
-            let body_digest = dxbc_md5(&patched[20..]);
-            assert_eq!(&patched[4..20], &body_digest);
         }
         // Already reading both words: untouched.
         let already = synthetic_pixel_container("already_both");
         assert_eq!(look_at_both_ballot_words(&already), None);
+    }
+
+    /// What another implementation of the container's hash (MD5 with the bit count at the front of a last block with room for it) says of a
+    /// container that has this many bytes behind its first twenty.
+    #[test]
+    fn a_container_is_signed_as_direct3d_checks_it() {
+        const SAID: [(usize, &str); 8] = [
+            (64, "f3671e3527a9fe4382ffd2af89578dab"),
+            (119, "a22a1a44e9457dc3d5533cd6e634b9e4"),
+            (120, "bb2020eccd98c419a3b8caa317d5ce7d"),
+            (127, "ac0daecdc73eabd80cc8f0d8871aec35"),
+            (128, "88ad4798e0c71be66e2913f39b25c28e"),
+            (183, "ddf0d47b912515fa440e0f051323b30e"),
+            (184, "385bb4ceb8adbc90deeeb3847e9bbc23"),
+            (1000, "3bc2c114b98660173724a4b9146f6979"),
+        ];
+        for (len, said) in SAID {
+            // One part, whose size makes the rest of the container that long: 12 bytes of header, 4 of the table, 8 of the part's own header.
+            let data: Vec<u8> = (0..len - 24).map(|i| (i * 131 + 17) as u8).collect();
+            let made = rebuild_container(&[(*b"TEST", &data)]);
+            assert_eq!(made.len(), 20 + len);
+            assert_eq!(made[4..20].iter().map(|b| format!("{b:02x}")).collect::<String>(), said, "{len} bytes");
+        }
+    }
+
+    /// A container the translator itself wrote and signed (its shader for the console's rectangles) comes out of here byte for byte, digest and
+    /// all, whether its last block has room for the bit count or not; and so does its bitcode.
+    #[test]
+    fn a_container_of_the_translator_is_built_the_same() {
+        let mut room = [false; 2];
+        for (others, letters) in (0..14u32).flat_map(|n| [1, 9, 17, 25, 33].map(|l| (n, l))) {
+            // A vertex program's outputs: the position, and so many more.
+            let mut osg1 = [1 + others, 8].map(u32::to_le_bytes).concat();
+            let names = 8 + 32 * (1 + others);
+            for i in 0..=others {
+                let (name, index, value) = if i == 0 { (names, 0, 1u32) } else { (names + 12, i, 0) };
+                for v in [0, name, index, value, 3, i] {
+                    osg1.extend_from_slice(&v.to_le_bytes());
+                }
+                osg1.extend_from_slice(&[15, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            osg1.extend_from_slice(b"SV_Position\0");
+            osg1.extend(std::iter::repeat_n(b'T', letters).chain([0]));
+            let theirs = larp_shader::emit::rect_list_gs(&rebuild_container(&[(*b"OSG1", &osg1)]), None).unwrap();
+            let parsed = Container::parse(&theirs).unwrap();
+            let dxil = parsed.part(FourCC::DXIL).unwrap().data;
+            assert!(with_program(&parsed, dxil) == theirs, "{others} {letters}");
+            assert_eq!(write_bitcode(&parse_bitcode(&dxil[24..]).unwrap()), dxil[24..]);
+            room[usize::from((theirs.len() - 20) % 64 < 56)] = true;
+        }
+        assert_eq!(room, [true; 2], "one of the two endings was not seen");
+    }
+
+    /// The same with what Microsoft's compiler signed: the programs of ours this was built with.
+    #[test]
+    fn a_container_of_the_compiler_is_built_the_same() {
+        let mut room = [0; 2];
+        for file in std::fs::read_dir(env!("OUT_DIR")).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "dxil")) {
+            let code = std::fs::read(file).unwrap();
+            let parsed = Container::parse(&code).unwrap();
+            assert!(with_program(&parsed, parsed.part(FourCC::DXIL).unwrap().data) == code);
+            room[usize::from((code.len() - 20) % 64 < 56)] += 1;
+        }
+        assert!(room.iter().all(|&n| n > 0), "{room:?}");
+    }
+
+    /// Bitcode that was cut or has other bits is left alone or, where it still says something, patched; nothing stops.
+    #[test]
+    fn broken_bitcode_is_no_panic() {
+        let whole = synthetic_pixel_container("mbcnt");
+        let parsed = Container::parse(&whole).unwrap();
+        let dxil = parsed.part(FourCC::DXIL).unwrap().data;
+        let bitcode = &dxil[24..];
+        for len in 0..bitcode.len() {
+            assert_eq!(patch_bitcode(&bitcode[..len]), None, "{len}");
+        }
+        for bit in 0..8 * bitcode.len() {
+            let mut other = bitcode.to_vec();
+            other[bit / 8] ^= 1 << (bit % 8);
+            let _ = patch_bitcode(&other);
+        }
+        // A record that says it has 2^60 values.
+        let mut w = BitWriter::default();
+        w.enter(MODULE_BLOCK, 3);
+        w.emit(3, 3);
+        w.vbr(1, 6);
+        w.vbr(1 << 60, 6);
+        w.exit_block();
+        assert_eq!(parse_bitcode(&w.finish()), None);
+        // Blocks in blocks without an end.
+        let mut w = BitWriter::default();
+        (0..100_000).for_each(|_| w.enter(MODULE_BLOCK, 3));
+        (0..100_000).for_each(|_| w.exit_block());
+        assert_eq!(parse_bitcode(&w.finish()), None);
+    }
+
+    /// A container that would not come out as it was is not changed.
+    #[test]
+    fn what_is_not_the_translators_is_left_alone() {
+        let good = synthetic_pixel_container("cmp_zero");
+        assert!(look_at_both_ballot_words(&good).is_some());
+        let mut signed_otherwise = good.clone();
+        signed_otherwise[4] ^= 1;
+        assert_eq!(look_at_both_ballot_words(&signed_otherwise), None);
+        let parsed = Container::parse(&good).unwrap();
+        let mut parts: Vec<_> = parsed.parts.iter().map(|p| (p.fourcc.0, p.data)).collect();
+        parts.insert(0, (*b"HASH", &[0; 20]));
+        assert!(look_at_both_ballot_words(&rebuild_container(&parts)).is_some(), "as the translator writes it");
+        parts[0].1 = &[1; 20];
+        assert_eq!(look_at_both_ballot_words(&rebuild_container(&parts)), None);
+        // Bytes behind the bitcode.
+        let dxil = [parsed.part(FourCC::DXIL).unwrap().data, &[0; 4]].concat();
+        assert_eq!(look_at_both_ballot_words(&with_program(&parsed, &dxil)), None);
     }
 
     #[test]
