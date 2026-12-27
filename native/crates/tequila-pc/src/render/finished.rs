@@ -6,23 +6,26 @@
 //! as Windows offers when it tidies up, there is another file afterwards, and everything is finished once more.
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
+use std::hash::BuildHasherDefault;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::compiled::{HEAD, Name};
 use super::driver::Place;
+use super::fast::Sum;
 use super::prepare::Access;
 
 /// (What the first kind named was not always there: [`super::driver::without_its_own`].)
 const TAG: &[u8; 8] = b"HPCDONE2";
 const EACH: usize = size_of::<Name>();
-const BUFFER: usize = 4096;
+const BUFFER: usize = 64 << 10;
+type Names = HashSet<Name, BuildHasherDefault<Sum>>;
 
 /// See the module.
 pub(super) struct Finished {
     /// The file, written at its end only, and what stands in it.
-    known: Access<(BufWriter<File>, HashSet<Name>)>,
+    known: Access<(BufWriter<File>, Names)>,
     failed: AtomicBool,
 }
 
@@ -35,9 +38,11 @@ impl Finished {
     fn open_with(folder: &Path, head: &[u8; HEAD], place: &Place, fast: bool) -> std::io::Result<Finished> {
         let begins = [&TAG[..], head, &place.made.to_le_bytes()].concat();
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(folder.join(format!("finished-{}.bin", place.name)))?;
-        let (mut have, mut known) = (Vec::new(), HashSet::new());
+        let mut have = Vec::with_capacity(file.metadata()?.len() as usize);
         file.read_to_end(&mut have)?;
+        let mut known = Names::default();
         if let Some(names) = have.strip_prefix(&begins[..]) {
+            known.reserve(names.len() / EACH);
             known.extend(names.as_chunks::<EACH>().0.iter().map(|name| Name::from_le_bytes(*name)));
             // (The last one may have been cut short.)
             let whole = (begins.len() + names.len() / EACH * EACH) as u64;
@@ -103,6 +108,7 @@ mod tests {
             let len = || std::fs::metadata(&file).unwrap().len() as usize - TAG.len() - HEAD - 8;
             let cache = open();
             let page = (BUFFER / EACH) as Name;
+            assert_eq!((BUFFER, page), (65_536, 4096));
             for n in 0..page - 1 {
                 cache.add(n);
                 assert!(cache.has(n));
@@ -122,7 +128,12 @@ mod tests {
             assert!(cache.flush());
             assert_eq!(len(), BUFFER + 2 * EACH);
             drop(cache);
-            assert!(open().has(page + 1));
+            let cache = open();
+            assert!((0..=page + 1).all(|n| cache.has(n)));
+            drop(cache);
+            let bytes = std::fs::read(&file).unwrap();
+            let names = &bytes[TAG.len() + HEAD + 8..];
+            assert!(names.chunks_exact(EACH).enumerate().all(|(i, name)| name == (i as Name).to_le_bytes()));
             std::fs::remove_dir_all(at).unwrap();
         }
     }

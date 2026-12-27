@@ -14,12 +14,16 @@
 //! The four shared descriptors stay put and spilled words have an immutable upload. Other data is volatile by default. With
 //! `LARP_PC_ROOTSIG_STATIC_CBV=1` the recorder rebinds root CBVs before writes so their data can be static while set at execute.
 //! SRVs, UAVs and table data remain volatile, including across copies and compute passes.
+use std::cell::RefCell;
+use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
+
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
 use super::desc::Stage;
-use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
+use super::fast::Map;
+use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, Source, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
 
 /// The words a root signature holds at most.
 pub const MOST_WORDS: u32 = 64;
@@ -52,6 +56,107 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
 }
 
 fn build_with_cbvs(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Result<Signature, String> {
+    static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
+    CACHE.build(stages, inputs, static_cbv)
+}
+
+/// A dense, exact key independent of pack addresses. The lengths delimit every variable-size
+/// field, including each stage's part of `words`. Sampler floats are serialized bit for bit.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+struct Key {
+    layout: Vec<u32>,
+    words: Vec<(u32, Source)>,
+}
+
+impl Key {
+    fn set(&mut self, stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) {
+        let layout = &mut self.layout;
+        layout.clear();
+        self.words.clear();
+        layout.extend([static_cbv as u32, inputs as u32]);
+        for &(stage, b) in stages {
+            let Bindings {
+                stage: declared, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs,
+                raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries,
+            } = b;
+            layout.extend([stage as u32, *declared as u32, *system as u32, *bundle as u32, words.len() as u32]);
+            self.words.extend_from_slice(words);
+            layout.push(static_samplers.len() as u32);
+            for s in static_samplers {
+                layout.push(s.filter);
+                layout.extend(s.address);
+                layout.extend([s.lod_bias.to_bits(), s.max_anisotropy, s.comparison, s.border, s.min_lod.to_bits(), s.max_lod.to_bits()]);
+            }
+            for slots in [root_cbvs, root_srvs, root_uavs] {
+                layout.push(slots.len() as u32);
+                layout.extend(slots.iter().copied().map(u32::from));
+            }
+            layout.push(cbvs.len() as u32);
+            for c in cbvs {
+                layout.extend([c.register.into(), c.slot.into(), c.entry, c.end]);
+            }
+            layout.push(raw_srvs.len() as u32);
+            for s in raw_srvs {
+                layout.extend([s.register.into(), s.slot.into(), s.entry, s.max_bytes]);
+            }
+            layout.push(structures.len() as u32);
+            for s in structures {
+                layout.extend([s.register.into(), s.slot.into(), s.entry, s.places.into()]);
+            }
+            for views in [srvs, uavs] {
+                layout.push(views.len() as u32);
+                for &(register, v) in views {
+                    layout.extend([u32::from_le_bytes([register, v.shift_index, v.slot, v.shape]), v.entry]);
+                }
+            }
+            layout.push(samplers.len() as u32);
+            for s in samplers {
+                layout.extend([s.register.into(), s.slot.into(), s.first, s.count.into()]);
+            }
+            for entries in [halves, slot_entries] {
+                layout.push(entries.len() as u32);
+                for &(slot, entry) in entries {
+                    layout.extend([slot.into(), entry]);
+                }
+            }
+        }
+    }
+}
+
+type Cell = Arc<OnceLock<Result<Signature, String>>>;
+
+#[derive(Default)]
+struct Cache {
+    signatures: RwLock<Map<Key, Cell>>,
+}
+
+impl Cache {
+    fn build(&self, stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Result<Signature, String> {
+        thread_local! {
+            static KEY: RefCell<Key> = RefCell::default();
+        }
+        KEY.with_borrow_mut(|key| {
+            key.set(stages, inputs, static_cbv);
+            let cached = self.signatures.read().unwrap_or_else(PoisonError::into_inner).get(key).cloned();
+            let cell = cached.unwrap_or_else(|| {
+                let mut all = self.signatures.write().unwrap_or_else(PoisonError::into_inner);
+                all.entry(key.clone()).or_default().clone()
+            });
+            // Neither the Win32 call nor waiting for a sibling holds the map lock.
+            let result = cell.get_or_init(|| uncached(stages, inputs, static_cbv));
+            if result.is_err() {
+                // Preserve retries on a transient serializer failure.
+                let mut all = self.signatures.write().unwrap_or_else(PoisonError::into_inner);
+                if all.get(key).is_some_and(|current| Arc::ptr_eq(current, &cell)) {
+                    all.remove(key);
+                }
+            }
+            result.clone()
+        })
+    }
+}
+
+fn uncached(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Result<Signature, String> {
     let mut params = Params { items: Vec::new(), static_cbv };
     let mut plans: Vec<StagePlan> = stages.iter().map(|&(stage, b)| empty(stage, b)).collect();
 
@@ -343,7 +448,6 @@ pub(crate) mod tests {
     use super::super::bindings::tests::{COMPUTE, Data, MESH, PIXEL, TABLE, VERTEX, full, tracing};
     use super::super::created;
     use super::super::pack::{Pack, tests::real};
-    use super::super::plan::Source;
     use super::*;
 
     /// A parameter as D3D12 reads it back out of the bytes: who sees it, its kind, register, space and size.
@@ -468,6 +572,69 @@ pub(crate) mod tests {
         let words: u32 = params.iter().map(|p| match p.kind { "constants" => p.count, "b" | "t" | "u" => 2, _ => 1 }).sum();
         assert_eq!(made.plan.dwords, words);
         assert!(words <= MOST_WORDS);
+    }
+
+    #[test]
+    fn cached_signatures_match_the_serializer_in_both_cbv_modes() {
+        let cache = Cache::default();
+        let b = full().read().unwrap();
+        let stages = [(Stage::Pixel, &b)];
+        let expected = [false, true].map(|fixed| uncached(&stages, false, fixed).unwrap());
+        assert_ne!(expected[0].bytes, expected[1].bytes);
+        let start = std::sync::Barrier::new(22);
+        std::thread::scope(|s| {
+            for _ in 0..22 {
+                s.spawn(|| {
+                    let owned = b.clone();
+                    start.wait();
+                    for fixed in [false, true, false, true] {
+                        let got = cache.build(&[(Stage::Pixel, &owned)], false, fixed).unwrap();
+                        assert_eq!(got, expected[usize::from(fixed)]);
+                    }
+                });
+            }
+        });
+        let all = cache.signatures.read().unwrap();
+        assert_eq!(all.len(), 2);
+        for fixed in [false, true] {
+            let mut key = Key::default();
+            key.set(&stages, false, fixed);
+            let hit = all[&key].get().unwrap().as_ref().unwrap();
+            assert_eq!(hit, &expected[usize::from(fixed)]);
+            read_with_cbvs(&hit.bytes, fixed);
+        }
+    }
+
+    #[test]
+    fn cached_cbv_modes_make_root_signatures_on_the_device() {
+        let Some(device) = crate::d3d::tests::device() else { return };
+        let b = full().read().unwrap();
+        let stages = [(Stage::Pixel, &b)];
+        for fixed in [false, true] {
+            let first = build_with_cbvs(&stages, false, fixed).unwrap();
+            let hit = build_with_cbvs(&stages, false, fixed).unwrap();
+            assert_eq!(hit, first);
+            // SAFETY: the serialized bytes remain alive for the call.
+            unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, &hit.bytes) }.unwrap();
+        }
+        assert_eq!(crate::d3d::tests::complaints(&device), Vec::<String>::new());
+    }
+
+    #[test]
+    fn binding_key_distinguishes_plan_only_changes_and_sampler_bits() {
+        let cache = Cache::default();
+        let mut b = full().read().unwrap();
+        let build = |stage, b: &Bindings, inputs| cache.build(&[(stage, b)], inputs, false).unwrap();
+        let plain = build(Stage::Pixel, &b, false);
+        assert_ne!(build(Stage::Pixel, &b, true).bytes, plain.bytes);
+        assert_ne!(build(Stage::Quad, &b, false).plan, plain.plan);
+        b.cbvs[0].end += 4;
+        let other = build(Stage::Pixel, &b, false);
+        assert_eq!(other.bytes, plain.bytes);
+        assert_ne!(other.plan, plain.plan);
+        b.static_samplers[0].min_lod = -0.0;
+        assert_eq!(build(Stage::Pixel, &b, false), uncached(&[(Stage::Pixel, &b)], false, false).unwrap());
+        assert_eq!(cache.signatures.read().unwrap().len(), 5);
     }
 
     #[test]

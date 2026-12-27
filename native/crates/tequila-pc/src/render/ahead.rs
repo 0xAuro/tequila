@@ -5,9 +5,9 @@
 //! ([`Drawn`]), and the next start makes that at once, as much of it as may stay ([`super::pipelines::KEPT`]), what was drawn with last first.
 //! The rest is a step of its own ([`super::prepare`]), as other games of the PC have it: everything is compiled once and kept on disk
 //! ([`super::compiled`]), and from there a pipeline takes some thousandths of a second.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::hash::Hasher;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -18,7 +18,7 @@ use std::thread::JoinHandle;
 use super::compiled::{NAMELESS, Name, name};
 use super::created;
 use super::desc::Pipeline;
-use super::fast::Sum;
+use super::fast::{Map, Sum};
 use super::pipelines::{key_into, with_key};
 
 const FILE: &str = "drawn.bin";
@@ -34,6 +34,7 @@ const NAMES: [u8; 16] = [0xff; 16];
 /// With more than this of lists in it the file is written anew at a start: in the order they say, without them.
 const LISTS: usize = 256 << 10;
 const WAITING: usize = 1024;
+type Set<T> = HashSet<T, BuildHasherDefault<Sum>>;
 
 /// What was drawn with on Tequila's own long drives through the map, by the classic version and this one: names ([`name_of`]) and nothing else, sixteen
 /// bytes each, what was drawn with in the most runs in front. Whoever goes somewhere new, and fast, would wait for the disk at every other street
@@ -43,7 +44,9 @@ pub(super) const OFTEN: &[u8] = include_bytes!("../often.bin");
 
 /// The pipelines of `all` that `names` has, in its order, without those in `drawn`.
 pub(super) fn often<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted]) -> Vec<Wanted> {
-    let mut place: HashMap<Name, usize> = names.as_chunks::<16>().0.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)).collect();
+    let names = names.as_chunks::<16>().0;
+    let mut place = Map::with_capacity_and_hasher(names.len(), Default::default());
+    place.extend(names.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)));
     // The scan visits both forms of tens of thousands of descriptions. Only matches need owned storage.
     let mut bytes = Vec::with_capacity(1024);
     let mut lookup = |of: &Pipeline, quad| {
@@ -108,7 +111,7 @@ struct Append {
 
 /// Only the writer owns the open file. A full queue can cost a warmup hint, never a draw.
 pub(crate) struct Drawn {
-    known: RwLock<HashSet<Name>>,
+    known: RwLock<Set<Name>>,
     to_write: Option<SyncSender<Append>>,
     writer: Option<JoinHandle<()>>,
     asynchronous: bool,
@@ -121,14 +124,15 @@ pub(crate) struct Drawn {
 struct Said<'a> {
     met: Vec<(Wanted, &'a [u8])>,
     lists: Vec<(usize, Vec<usize>)>,
-    names: HashMap<Name, usize>,
+    names: Map<Name, usize>,
     whole: usize,
 }
 
 impl<'a> Said<'a> {
     fn of(have: &'a [u8]) -> Said<'a> {
-        let mut said = Said::default();
-        let Some(mut rest) = have.strip_prefix(TAG) else { return said };
+        let Some(mut rest) = have.strip_prefix(TAG) else { return Said::default() };
+        // Variable-length records, usually a graphics description of several hundred bytes.
+        let mut said = Said { names: Map::with_capacity_and_hasher(rest.len() / 512, Default::default()), ..Said::default() };
         // (The last one may have been cut short: it is written again when it is drawn with.)
         while let Some((words, kind)) = one(rest) {
             rest = &rest[BEFORE + words.len()..];
@@ -353,8 +357,9 @@ pub(super) fn in_order(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wante
 fn order<T: AsRef<[i32]> + Eq + std::hash::Hash, I: Iterator<Item = u64>>(
     all: Vec<Pipeline>, drawn: Vec<Wanted>, kind: fn(&Pipeline) -> Option<Kind<T>>, programs: fn(&Pipeline) -> I,
 ) -> Vec<(u8, Wanted)> {
-    let seen: HashSet<u64> = drawn.iter().flat_map(|(p, _)| programs(p)).collect();
-    let mut known: HashSet<Name> = drawn.iter().map(|(p, quad)| name_of(p, *quad)).collect();
+    let seen: Set<u64> = drawn.iter().flat_map(|(p, _)| programs(p)).collect();
+    let mut known = Set::with_capacity_and_hasher(drawn.len() + all.len(), Default::default());
+    known.extend(drawn.iter().map(|(p, quad)| name_of(p, *quad)));
     let mut rest: Vec<(u8, Pipeline)> = all
         .into_iter()
         .filter(|p| known.insert(name_of(p, false)))
@@ -365,7 +370,7 @@ fn order<T: AsRef<[i32]> + Eq + std::hash::Hash, I: Iterator<Item = u64>>(
         })
         .collect();
     rest.sort_by_key(|r| r.0);
-    let fading: HashSet<_> = drawn.iter().filter(|(_, quad)| *quad).filter_map(|(p, _)| kind(p)).collect();
+    let fading: Set<_> = drawn.iter().filter(|(_, quad)| *quad).filter_map(|(p, _)| kind(p)).collect();
     let whole = drawn.iter().filter(|(_, quad)| !quad).map(|(p, _)| p).chain(rest.iter().map(|(_, p)| p));
     let fades = whole.filter(|p| kind(p).is_some_and(|k| of_the_world(&k) || fading.contains(&k)) && known.insert(name_of(p, true)));
     let masked: Vec<_> = fades.map(|p| (4, (p.clone(), true))).collect();
@@ -374,6 +379,7 @@ fn order<T: AsRef<[i32]> + Eq + std::hash::Hash, I: Iterator<Item = u64>>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use super::*;
     use crate::render::compiled::tests::folder;
     use crate::render::pipelines::{KEPT, Pipelines, STAYS};

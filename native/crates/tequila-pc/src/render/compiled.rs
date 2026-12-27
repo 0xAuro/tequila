@@ -9,10 +9,10 @@
 //! Both are written at their ends only, a blob before its entry. So what a run leaves that is killed is whole up to some entry, and what
 //! stands behind that one is cut off when the files are opened next. Of two entries with a name the later counts.
 //! Concurrent pipeline index lookups adapted from Ememas07/tequila (GPL-3.0-or-later).
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -20,12 +20,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile};
 use windows::core::{Interface, w};
 
-use super::fast::Sum;
+use super::fast::{Map, Sum};
 use super::prepare::Access;
 use crate::system::{Patience, roomy};
 
@@ -38,8 +40,9 @@ pub(super) const HEAD: usize = 64;
 const ENTRY: usize = 48;
 /// Blobs that wait to be written, at the most. Whoever has one more waits.
 const WAITING: usize = 256;
-const FAST_WAITING: usize = 512;
-const QUEUED_BYTES: usize = 32 << 20;
+const FAST_WAITING: usize = 2048;
+const QUEUED_BYTES: usize = 64 << 20;
+const READ_ENTRIES: usize = 65_536;
 const BATCH_BYTES: usize = 4 << 20;
 const BATCH_ENTRIES: usize = 256;
 /// Others may read the files, not write them.
@@ -54,10 +57,57 @@ struct Place {
     sum: u64,
 }
 
+/// The validated prefix at startup. Both writer modes append beyond this view, even for replacements.
+struct Prefix {
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+}
+
+// SAFETY: the view is read-only, the file denies other writers and only its owner unmaps it.
+unsafe impl Send for Prefix {}
+// SAFETY: all readers borrow the view and the writer never modifies the mapped bytes.
+unsafe impl Sync for Prefix {}
+
+impl Prefix {
+    fn map(code: &File, end: u64) -> windows::core::Result<Self> {
+        // SAFETY: after recovery the file is exactly `end` bytes long. Use the writer's handle
+        // so SHARE_READ can still exclude any other writer. The view retains the mapping.
+        unsafe {
+            let mapping = CreateFileMappingW(HANDLE(code.as_raw_handle()), None, PAGE_READONLY, 0, 0, None)?;
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, end as usize);
+            let error = view.Value.is_null().then(windows::core::Error::from_thread);
+            let _ = CloseHandle(mapping);
+            if let Some(why) = error {
+                return Err(why);
+            }
+            Ok(Self { view, len: end as usize })
+        }
+    }
+
+    fn get(&self, place: Place) -> Option<&[u8]> {
+        let end = place.at.checked_add(place.len)?;
+        if end > self.len as u64 {
+            return None;
+        }
+        // SAFETY: this range is wholly within the immutable view, which outlives the borrow.
+        Some(unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>().add(place.at as usize), place.len as usize) })
+    }
+}
+
+impl Drop for Prefix {
+    fn drop(&mut self) {
+        // SAFETY: the writer has joined and the view has no remaining readers.
+        if let Err(why) = unsafe { UnmapViewOfFile(self.view) } {
+            tracing::warn!(%why, "PC renderer: could not unmap the pipeline cache");
+        }
+    }
+}
+
 /// See the module.
 pub(crate) struct Compiled {
+    prefix: Option<Prefix>,
     code: Arc<File>,
-    known: Arc<RwLock<HashMap<Name, Place>>>,
+    known: Arc<RwLock<Map<Name, Place>>>,
     shared_reads: bool,
     /// Names of blobs that wait to be written.
     coming: Arc<Coming>,
@@ -106,13 +156,13 @@ struct Pending {
 
 /// A replacement can arrive before the previous blob of the same name has been written.
 struct Coming {
-    names: Access<HashMap<Name, usize>>,
+    names: Access<Map<Name, usize>>,
     coming_len: AtomicUsize,
 }
 
 impl Coming {
     fn new(fast: bool) -> Self {
-        Self { names: Access::new(HashMap::new(), fast), coming_len: AtomicUsize::new(0) }
+        Self { names: Access::new(Map::default(), fast), coming_len: AtomicUsize::new(0) }
     }
 
     fn begin(&self, name: Name) {
@@ -256,7 +306,7 @@ struct Files<'a> {
 }
 
 impl Files<'_> {
-    fn write_batches(&mut self, waiting: Receiver<Pending>, folder: &Path, known: &RwLock<HashMap<Name, Place>>, coming: &Coming, counts: &Counts) {
+    fn write_batches(&mut self, waiting: Receiver<Pending>, folder: &Path, known: &RwLock<Map<Name, Place>>, coming: &Coming, counts: &Counts) {
         let mut code = Vec::with_capacity(BATCH_BYTES);
         let mut list = Vec::with_capacity(ENTRY * BATCH_ENTRIES);
         let mut places = Vec::with_capacity(BATCH_ENTRIES);
@@ -355,11 +405,12 @@ impl Compiled {
         }
         let code_len = code.metadata().map_err(of)?.len();
         let list_len = list.metadata().map_err(of)?.len();
-        let mut known = HashMap::new();
         let (mut list_end, mut end) = (HEAD as u64, HEAD as u64);
-        // Scan only as far as the first bad record, without first allocating for the entire
-        // (possibly sparse or damaged) file. Even replacements are appended, with no gaps.
-        let mut entries = vec![0; (list_len.saturating_sub(list_end).min((4096 * ENTRY) as u64)) as usize];
+        let count = (list_len - list_end) / ENTRY as u64;
+        // Pre-size for the whole index, but bound speculative allocation for a damaged or sparse list.
+        let capacity = count.min(code_len - end).min(1 << 20) as usize;
+        let mut known = Map::with_capacity_and_hasher(capacity, Default::default());
+        let mut entries = vec![0; count.min(READ_ENTRIES as u64) as usize * ENTRY];
         'scan: while list_len.saturating_sub(list_end) >= ENTRY as u64 {
             let bytes = (list_len - list_end).min(entries.len() as u64) as usize;
             let batch = &mut entries[..bytes - bytes % ENTRY];
@@ -378,6 +429,13 @@ impl Compiled {
             tracing::warn!("PC renderer: incomplete pipeline cache in {}, keeping {} whole entries", folder.display(), (list_end - HEAD as u64) / ENTRY as u64);
         }
         code.set_len(end).and_then(|()| list.set_len(list_end)).map_err(of)?;
+        let prefix = if end >= 4096 && end <= isize::MAX as u64 && super::dlss_inputs::says("LARP_PC_COMPILED_MMAP") {
+            Prefix::map(&code, end).inspect_err(|why| {
+                tracing::warn!(%why, "PC renderer: could not map the pipeline cache, using file reads");
+            }).ok()
+        } else {
+            None
+        };
 
         let (code, known, counts) = (Arc::new(code), Arc::new(RwLock::new(known)), Arc::<Counts>::default());
         let coming = Arc::new(Coming::new(fast));
@@ -418,11 +476,11 @@ impl Compiled {
         };
         let writer = writer.map_err(|e| format!("a thread for pipelines: {e}"))?;
         let shared_reads = super::dlss_inputs::says("LARP_PC_PSO_SHARED_READS");
-        Ok(Compiled { code, known, shared_reads, coming, to_write: Some(to_write), writer: Some(writer), counts })
+        Ok(Compiled { prefix, code, known, shared_reads, coming, to_write: Some(to_write), writer: Some(writer), counts })
     }
 
     // Keep the index locked only for the lookup. File reads and checksums can run concurrently in both modes.
-    fn lookup<T>(&self, read: impl FnOnce(&HashMap<Name, Place>) -> T) -> T {
+    fn lookup<T>(&self, read: impl FnOnce(&Map<Name, Place>) -> T) -> T {
         if self.shared_reads {
             read(&self.known.read().unwrap_or_else(|e| e.into_inner()))
         } else {
@@ -443,8 +501,14 @@ impl Compiled {
             tracing::warn!("PC renderer: cannot read {} bytes of a kept pipeline: {why}", place.len);
             return None;
         }
-        blob.resize(place.len as usize, 0);
-        if read_all(&self.code, &mut blob, place.at).is_err() || sum(&blob) != place.sum {
+        let read = if let Some(bytes) = self.prefix.as_ref().and_then(|p| p.get(place)) {
+            blob.extend_from_slice(bytes);
+            true
+        } else {
+            blob.resize(place.len as usize, 0);
+            read_all(&self.code, &mut blob, place.at).is_ok()
+        };
+        if !read || sum(&blob) != place.sum {
             self.counts.damaged.fetch_add(1, Relaxed);
             return None;
         }
@@ -480,7 +544,7 @@ impl Compiled {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.lookup(HashMap::len)
+        self.lookup(Map::len)
     }
 
     pub(super) fn not_written(&self) -> u64 {
@@ -532,6 +596,55 @@ pub(super) mod tests {
 
     fn blob(n: u8, len: usize) -> Vec<u8> {
         (0..len).map(|i| (i as u8).wrapping_mul(13) ^ n).collect()
+    }
+
+    #[test]
+    fn startup_prefix_survives_appends_and_releases_the_file_on_drop() {
+        use std::io::Seek;
+        let at = folder("compiled-mapped");
+        let head = [3; HEAD];
+        let old = blob(1, 65_537);
+        let end = (HEAD + old.len()) as u64;
+        let mapped = super::super::dlss_inputs::says("LARP_PC_COMPILED_MMAP");
+        for fast in [false, true] {
+            let open = || Compiled::open_with(&at, head, fast).unwrap();
+            {
+                let cache = open();
+                assert!(cache.prefix.is_none());
+                cache.put(1, old.clone());
+            }
+            let mut cache = open();
+            assert_eq!(cache.prefix.as_ref().map(|p| p.len as u64), mapped.then_some(end));
+            // On Windows seek_read advances this handle's file pointer. A mapped hit must not.
+            let mut handle = &*cache.code;
+            handle.rewind().unwrap();
+            assert_eq!(cache.get(1).as_ref(), Some(&old));
+            assert_eq!(handle.stream_position().unwrap(), if mapped { 0 } else { end });
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for n in 2..=64 {
+                        cache.put(n, blob(n as u8, 4097));
+                    }
+                });
+                for _ in 0..32 {
+                    assert_eq!(cache.get(1).as_ref(), Some(&old));
+                }
+            });
+            cache.put(1, blob(99, 39));
+            assert!(cache.close());
+            assert_eq!(cache.prefix.as_ref().map(|p| p.len as u64), mapped.then_some(end));
+            assert_eq!(cache.get(1), Some(blob(99, 39)));
+            assert!((2..=64).all(|n| cache.get(n) == Some(blob(n as u8, 4097))));
+            drop(cache);
+            {
+                let cache = open();
+                assert_eq!(cache.get(1), Some(blob(99, 39)));
+                assert_eq!(cache.get(64), Some(blob(64, 4097)));
+            }
+            // Windows refuses truncation while a view is still mapped.
+            File::create(at.join(CODE)).unwrap();
+            std::fs::remove_dir_all(&at).unwrap();
+        }
     }
 
     #[test]
@@ -593,7 +706,7 @@ pub(super) mod tests {
         });
         assert!(cache.close());
         assert_eq!(cache.coming.coming_len.load(Acquire), 0);
-        assert!(cache.coming.names.read(HashMap::is_empty));
+        assert!(cache.coming.names.read(Map::is_empty));
         assert_eq!((cache.len(), cache.not_written()), (4097, 0));
         assert_eq!(cache.counts.written.load(Relaxed), 8192);
         assert!((0..4096).all(|name: Name| cache.get(name).as_deref() == Some(&name.to_le_bytes()[..])));
@@ -666,7 +779,8 @@ pub(super) mod tests {
         drop(open());
         let mut code = head.to_vec();
         let mut list = head.to_vec();
-        for n in 0..4097 {
+        let last = READ_ENTRIES as Name;
+        for n in 0..=last {
             let blob = (n as u32).to_le_bytes();
             list.extend(entry(n, Place { at: code.len() as u64, len: 4, sum: sum(&blob) }));
             code.extend(blob);
@@ -678,10 +792,10 @@ pub(super) mod tests {
             Place { at: end, len: u64::MAX, sum: 0 },
         ] {
             std::fs::write(at.join(CODE), &code).unwrap();
-            std::fs::write(at.join(LIST), [&list[..], &entry(4096, bad), &[1; 9]].concat()).unwrap();
+            std::fs::write(at.join(LIST), [&list[..], &entry(last, bad), &[1; 9]].concat()).unwrap();
             let kept = open();
-            assert_eq!(kept.len(), 4097);
-            assert_eq!(kept.get(4096), Some(4096u32.to_le_bytes().to_vec()));
+            assert_eq!(kept.len(), READ_ENTRIES + 1);
+            assert_eq!(kept.get(last), Some((last as u32).to_le_bytes().to_vec()));
             assert_eq!(std::fs::metadata(at.join(LIST)).unwrap().len(), list.len() as u64);
             assert_eq!(std::fs::metadata(at.join(CODE)).unwrap().len(), end);
         }
@@ -733,9 +847,11 @@ pub(super) mod tests {
         all(&open(1), 20);
 
         // A blob that is not what was written is none.
+        let place = open(1).lookup(|all| all[&7]);
+        let code = OpenOptions::new().write(true).open(at.join(CODE)).unwrap();
+        write_all(&code, &[1, 2, 3], place.at + 500).unwrap();
+        drop(code);
         let kept = open(1);
-        let place = kept.known.read().unwrap_or_else(|e| e.into_inner())[&7];
-        write_all(&kept.code, &[1, 2, 3], place.at + 500).unwrap();
         assert!(kept.get(7).is_none() && kept.get(8).is_some() && kept.counts.damaged.load(Relaxed) == 1);
         drop(kept);
         // Another driver: nothing of it is of use.
