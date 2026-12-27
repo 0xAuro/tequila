@@ -482,7 +482,7 @@ fn the_mouse_turns_pages_and_changes_rows() {
 }
 
 #[test]
-fn f9_shows_a_little_then_all_then_nothing() {
+fn f9_shows_a_strip_then_a_little_then_all_then_nothing() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let output = [3840, 2160];
     const GB: u64 = 1 << 30;
@@ -519,6 +519,9 @@ fn f9_shows_a_little_then_all_then_nothing() {
     run(700);
     overlay::lay(output);
     run(4000);
+    assert_eq!(seen("f9-strip", output).len(), off + 1);
+    more_figures();
+    run(1500);
     assert_eq!(seen("f9-small", output).len(), off + 1);
     more_figures();
     run(1500);
