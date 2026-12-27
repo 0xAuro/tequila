@@ -77,7 +77,7 @@ const HEAP: u64 = 4 << 20;
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
-/// ... and so many heaps with nothing in them stay for good with trimming off.
+/// ... and so many empty heaps stay available at normal pressure.
 const SPARE: usize = 12;
 
 /// The worker's refill threshold must not undo the trim on the next round.
@@ -91,22 +91,12 @@ struct Reserve {
 impl Reserve {
     fn for_budget(pressure: Pressure, enabled: bool, trim_empty: bool, prompt: bool, tune: bool) -> Self {
         let tiles = (HEAP / GRANULE) as usize;
-        if enabled && trim_empty && prompt {
-            // Give bursts time to reuse empty heaps unless memory is tight. Rollback trims to one at once on every card.
-            let spare = match (tune, pressure) {
-                (true, Pressure::Normal) => 4,
-                (true, Pressure::Small) => 2,
-                _ => 1,
-            };
-            return Self { spare, low: spare * tiles, immediate: spare == 1 };
-        }
-        match (enabled, pressure, trim_empty) {
-            // limit::pressure includes card::short(). Cap both spare heaps and the refill threshold.
-            (true, Pressure::Tight, _) => Self { spare: 2, low: 2 * tiles, immediate: true },
-            (true, Pressure::Small, true) => Self { spare: 3, low: 3 * tiles, immediate: false },
-            (true, Pressure::Normal, true) => Self { spare: 4, low: 4 * tiles, immediate: false },
-            (true, Pressure::Small, false) => Self { spare: 6, low: 4 * tiles, immediate: false },
-            _ => Self { spare: SPARE, low: LOW, immediate: false },
+        // SPARE_TUNE=0 still requests prompt trimming, always respecting the burst reserve.
+        let immediate = enabled && trim_empty && prompt && !tune;
+        match (enabled, pressure) {
+            (true, Pressure::Tight) => Self { spare: 4, low: 2 * tiles, immediate: true },
+            (true, Pressure::Small) => Self { spare: 6, low: 4 * tiles, immediate },
+            _ => Self { spare: SPARE, low: LOW, immediate },
         }
     }
 
@@ -266,9 +256,6 @@ impl Tiles {
     fn dealt(heap: Heap) -> Tiles {
         Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (HEAP / GRANULE) as usize] }
     }
-    fn there(&self) -> &Heap {
-        self.heap.as_ref().expect("a heap something lies in is there")
-    }
 }
 
 /// A granule of a window: its step, how many granules the window begins earlier, and the number in it.
@@ -348,6 +335,10 @@ struct Hold {
 }
 
 impl Backing {
+    fn heap(&self, n: u32) -> Result<&Heap, String> {
+        self.heaps.get(n as usize).and_then(|t| t.heap.as_ref()).ok_or_else(|| format!("buffer tile refers to missing heap {n}"))
+    }
+
     fn free_in(&mut self, spill: bool) -> &mut BTreeSet<(u32, u32)> {
         if spill { &mut self.beside } else { &mut self.free }
     }
@@ -368,6 +359,15 @@ impl Backing {
     /// Return a dealt tile. Whole heaps (including the frame arena) are never part of the free list.
     fn return_tile(&mut self, g: u64, now: u64) -> bool {
         let Some(&tile) = self.places.get(&g) else { return false };
+        let spill = match self.heap(tile.0) {
+            Ok(heap) => heap.spill,
+            Err(why) => {
+                // Clear the stale address without putting a nonexistent tile back in either pool.
+                tracing::error!(why, granule = g, "PC renderer: retiring a tile without backing");
+                self.places.remove(&g);
+                return true;
+            }
+        };
         let heap = &mut self.heaps[tile.0 as usize];
         if heap.shows.is_empty() {
             return false;
@@ -377,7 +377,6 @@ impl Backing {
         if heap.used == 0 {
             self.empty.push_back((now, tile.0, Instant::now()));
         }
-        let spill = heap.there().spill;
         self.free_in(spill).insert(tile);
         true
     }
@@ -1876,7 +1875,7 @@ impl Space {
         self.counts.over_seams.fetch_add(over_seam.len() as u64, Relaxed);
         for g in fresh {
             let (heap, tile) = b.places[&g];
-            let heap = b.heaps[heap as usize].there();
+            let heap = b.heap(heap)?;
             let cpu = heap.cpu + tile as usize * GRANULE as usize;
             if instead && self.shown_at(g) != 0 {
                 // (What else lies there and was never announced is there still. If some of it cannot be read, nobody ever wrote it.)
@@ -1907,18 +1906,19 @@ impl Space {
         // (A call takes as many as there are of one window and one heap, and costs as much as for one.)
         let of = |r: &Run| (r.window, r.earlier, r.heap);
         runs.sort_by_key(of);
-        // Creating a window is the only fallible step. Resolve all of them before enqueueing the first mapping, so
-        // a failure cannot leave a pending mapping to a tile returned by back_with.
-        let window = |r: &Run| (r.window, r.earlier);
-        if window(&runs[0]) != window(&runs[runs.len() - 1]) {
-            for some in runs.chunk_by(|a, b| window(a) == window(b)) {
+        // Resolve every window and heap before enqueueing the first mapping. A failure must
+        // not leave a pending mapping to a tile returned by back_with.
+        if of(&runs[0]) != of(&runs[runs.len() - 1]) {
+            for some in runs.chunk_by(|a, b| of(a) == of(b)) {
+                b.heap(some[0].heap)?;
                 self.window_from(some[0].window, some[0].earlier)?;
             }
         }
         for some in runs.chunk_by(|a, b| of(a) == of(b)) {
+            let heap = b.heap(some[0].heap)?;
             let w = self.window_from(some[0].window, some[0].earlier)?;
             let rows: Vec<Row> = some.iter().map(|r| Row { to: r.to, from: r.from, tiles: r.tiles }).collect();
-            self.mapper.map(&w.resource, Some(&b.heaps[some[0].heap as usize].there().heap), &rows);
+            self.mapper.map(&w.resource, Some(&heap.heap), &rows);
         }
         for r in &runs {
             for i in 0..r.tiles {
@@ -1954,8 +1954,10 @@ impl Space {
         let card = (read / GRANULE).min(tiles);
         let own = tiles - card;
         let heaps = self.in_a_row(card * GRANULE, own * GRANULE)?;
-        let cpu = heaps[0].1.cpu;
-        let on_card = if heaps[0].1.local { card * GRANULE } else { 0 };
+        let (_, first_heap) = heaps.first().ok_or("no heap for the frame arena")?;
+        let cpu = first_heap.cpu;
+        let upload = first_heap.gpu_upload;
+        let on_card = if first_heap.local { card * GRANULE } else { 0 };
         let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose().inspect_err(|_| self.unaccount_arena(&heaps))?;
         let copy_local = copy.as_ref().is_some_and(|h| h.local);
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
@@ -1973,7 +1975,6 @@ impl Space {
             }
         }
         self.map(&mut b, runs)?;
-        let upload = b.heaps[first as usize].there().gpu_upload;
         for (tile, g) in (from..to).enumerate() {
             b.held.entry(g).or_default().users += 1;
             let offset = tile as u64 * GRANULE;
@@ -2295,12 +2296,9 @@ impl Space {
 
     /// Publish one dirty span, never the clean gaps between spans of an unlock.
     #[inline]
-    fn to_card(&self, address: u64, len: u64) {
-        if !self.staged {
-            return;
-        }
-        if len == 0 {
-            return;
+    fn to_card(&self, address: u64, len: u64) -> Result<(), String> {
+        if !self.staged || len == 0 {
+            return Ok(());
         }
         let b = self.lock();
         let end = address + len;
@@ -2309,7 +2307,7 @@ impl Space {
             let Some(&(heap, tile)) = b.places.get(&g).filter(|_| self.shown_at(g) == 0) else { continue };
             let start = address.max(g * GRANULE);
             let len = end.min((g + 1) * GRANULE) - start;
-            if let Some(bytes) = b.heaps[heap as usize].there().bytes(tile, start % GRANULE, len) {
+            if let Some(bytes) = b.heap(heap)?.bytes(tile, start % GRANULE, len) {
                 copies.push(bytes);
             }
         }
@@ -2319,6 +2317,7 @@ impl Space {
             wc_fence();
             self.mapper.copy(copies);
         }
+        Ok(())
     }
 
     /// Where the processor finds the byte at a title address (as far as its granule goes).
@@ -2422,8 +2421,7 @@ impl Space {
                 }
             }
         }
-        self.to_card(address, len);
-        Ok(())
+        self.to_card(address, len)
     }
 
     pub(super) fn finish_write_batch(&self, written: Written<'_>, address: u64, len: u64, copied: u64) {
@@ -2452,10 +2450,10 @@ impl Space {
         let mib = |v: &AtomicU64| v.load(Relaxed) >> 20;
         let (for_good, (dealt, empty, half, shared)) = {
             let b = self.lock();
-            let of = b.heaps.iter().filter(|t| t.heap.is_some() && !t.shows.is_empty());
-            let heaps = of.fold((0, 0, 0, 0), |(n, empty, half, shared), t| {
-                let used = u64::from(t.used) * GRANULE;
-                let fallback = !t.there().local && !t.there().spill;
+            let of = b.heaps.iter().filter(|t| !t.shows.is_empty()).filter_map(|t| Some((t.used, t.heap.as_ref()?)));
+            let heaps = of.fold((0, 0, 0, 0), |(n, empty, half, shared), (tiles, heap)| {
+                let used = u64::from(tiles) * GRANULE;
+                let fallback = !heap.local && !heap.spill;
                 (n + (HEAP >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < HEAP / 2), shared + u64::from(fallback) * (HEAP >> 20))
             });
             (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
@@ -2783,7 +2781,7 @@ mod tests {
         };
         // SAFETY: our own bytes, as many as there are.
         let write = |at: u64, bytes: &[u8]| unsafe { space.write(at, bytes.as_ptr(), bytes.len() as u64) }.expect("written");
-        assert!(space.lock().heaps.iter().all(|t| t.there().on_card.is_some()), "memory of the card's behind it");
+        assert!(space.lock().heaps.iter().all(|t| t.heap.as_ref().is_some_and(|h| h.on_card.is_some())), "memory of the card's behind it");
         assert_eq!(space.bytes_on_card(), HEAP);
         assert_eq!(space.counts.spilled.load(Relaxed), 0);
         assert!(!space.direct_upload(address, len));
@@ -2851,9 +2849,9 @@ mod tests {
         let value = space.mapper.sent();
         {
             let b = space.lock();
-            assert!(b.heaps.iter().all(|h| h.there().on_card.is_none()));
+            assert!(b.heaps.iter().all(|t| t.heap.as_ref().is_some_and(|h| h.on_card.is_none())));
             // The direct path must not need this lock even for a nonempty span.
-            space.to_card(at, GRANULE);
+            space.to_card(at, GRANULE).unwrap();
         }
         // SAFETY: the source holds all the bytes and the destination is ours.
         unsafe { space.write(at, [0x5a; 48].as_ptr(), 48) }.unwrap();
@@ -3019,18 +3017,14 @@ mod tests {
         let of_c = put(c, 3, 100);
         assert_eq!(space.short(c, 64), Some(short), "a second address is used again");
         assert!(seen(short, 64) == of_c[..64]);
-        if reserve.immediate {
-            assert_eq!(seen(b + GRANULE, 64), [0; 64], "the empty heap was unmapped");
-        } else {
-            assert_eq!(seen(b + GRANULE, 64), of_b[GRANULE as usize..][..64]);
-        }
+        // Even immediate trimming keeps these three heaps until more than the reserve is idle.
+        assert_eq!(seen(b + GRANULE, 64), of_b[GRANULE as usize..][..64]);
         space.let_go(spare, keep as u64 * HEAP);
         frames(FRAMES + KEPT - 1);
-        let before_flush = if reserve.immediate { (1, 2) } else { (3, 0) };
-        assert_eq!(there(), before_flush);
+        assert_eq!(there(), (3, 0));
         frames(FRAMES + 1);
         // (When the queue has come by: it is told of what was mapped when lists are submitted.)
-        assert_eq!(there(), before_flush);
+        assert_eq!(there(), (3, 0));
         gpu.run(|_| {});
         frames(1);
         assert_eq!(there(), (1, 2), "the two empty heaps above the reserve went");
@@ -3053,18 +3047,26 @@ mod tests {
     }
 
     #[test]
-    fn spare_and_refill_shrink_together_without_refilling_the_trimmed_heaps() {
+    fn normal_pressure_keeps_the_stock_burst_reserve() {
+        assert_eq!((SPARE, LOW), (12, 512));
+        assert_eq!(LOW as u64 * GRANULE, 32 << 20);
+        assert_eq!(Reserve::for_budget(Pressure::Normal, true, true, true, true), Reserve { spare: 12, low: 512, immediate: false });
+    }
+
+    #[test]
+    fn spare_and_refill_respect_the_floors_with_every_trim_setting() {
         let original = Reserve { spare: SPARE, low: LOW, immediate: false };
         let tiles = (HEAP / GRANULE) as usize;
-        for (pressure, old, low, keep, tuned) in [(Pressure::Normal, 12, 8, 4, 4), (Pressure::Small, 6, 4, 3, 2), (Pressure::Tight, 2, 2, 2, 1)] {
-            let immediate = pressure == Pressure::Tight;
-            assert_eq!(Reserve::for_budget(pressure, true, true, true, true), Reserve { spare: tuned, low: tuned * tiles, immediate });
-            assert_eq!(Reserve::for_budget(pressure, true, true, true, false), Reserve { spare: 1, low: tiles, immediate: true });
-            for tune in [false, true] {
-                assert_eq!(Reserve::for_budget(pressure, true, true, false, tune), Reserve { spare: keep, low: keep * tiles, immediate });
-                for trim in [false, true] {
-                    assert_eq!(Reserve::for_budget(pressure, true, false, trim, tune), Reserve { spare: old, low: low * tiles, immediate });
-                    assert_eq!(Reserve::for_budget(pressure, false, trim, true, tune), original);
+        for (pressure, spare, low) in [(Pressure::Normal, 12, 8), (Pressure::Small, 6, 4), (Pressure::Tight, 4, 2)] {
+            for trim in [false, true] {
+                for prompt in [false, true] {
+                    for tune in [false, true] {
+                        let immediate = pressure == Pressure::Tight || (trim && prompt && !tune);
+                        let reserve = Reserve::for_budget(pressure, true, trim, prompt, tune);
+                        assert_eq!(reserve, Reserve { spare, low: low * tiles, immediate });
+                        assert!(reserve.low <= reserve.spare * tiles);
+                        assert_eq!(Reserve::for_budget(pressure, false, trim, prompt, tune), original);
+                    }
                 }
             }
         }
@@ -3168,7 +3170,7 @@ mod tests {
         {
             let mut b = space.lock();
             space.back_with(&mut b, at, 2 * GRANULE, false, |_| space.heap_of(HEAP, SPILL, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)).unwrap();
-            let heap = b.heaps[b.places[&(seam / GRANULE)].0 as usize].there();
+            let heap = b.heap(b.places[&(seam / GRANULE)].0).unwrap();
             assert!(heap.spill && !heap.gpu_upload);
             // SAFETY: a query on the heap that backs the mapped granule.
             let props = unsafe { heap.heap.GetDesc().Properties };
@@ -3292,10 +3294,25 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_heap_rejects_the_whole_batch_before_mapping_any_tiles() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).unwrap();
+        let mut b = space.lock();
+        b.heaps.push(Tiles::dealt(space.heap(HEAP).unwrap()));
+        b.heaps.push(Tiles { heap: None, used: 0, shows: Vec::new() });
+        let runs = (0..2).map(|heap| Run { window: 1, earlier: 0, to: heap, heap, from: 0, tiles: 1 }).collect();
+        let before = space.mapper.sent();
+        assert!(space.map(&mut b, runs).is_err());
+        assert_eq!(space.mapper.sent(), before);
+        assert!(b.shown.is_empty());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
     fn pressure_can_return_untouched_worker_heaps_but_not_a_live_tile() {
         let Some(gpu) = Gpu::get() else { return };
         let space = Space::new(&gpu.device).unwrap();
-        for _ in 0..6 {
+        for _ in 0..14 {
             assert!(space.stock(space.heap(HEAP).unwrap()));
         }
         let at = 3 << 30;
@@ -3307,13 +3324,13 @@ mod tests {
             let mut b = space.lock();
             let before = b.heaps.len();
             assert_eq!(b.empty.len(), before);
-            // Five idle heaps survive the burst. Each delayed trim restarts the wait for the spares, but Tight need not wait.
+            // One live heap and thirteen idle. Each delayed trim restarts the wait for the spares, but Tight need not wait.
             for (pressure, now, idle) in [
-                (Pressure::Normal, KEPT - 1, 5),
-                (Pressure::Normal, KEPT, 4),
-                (Pressure::Small, 2 * KEPT - 1, 4),
-                (Pressure::Small, 2 * KEPT, 2),
-                (Pressure::Tight, 2 * KEPT, 1),
+                (Pressure::Normal, KEPT - 1, 13),
+                (Pressure::Normal, KEPT, 12),
+                (Pressure::Small, 2 * KEPT - 1, 12),
+                (Pressure::Small, 2 * KEPT, 6),
+                (Pressure::Tight, 2 * KEPT, 4),
             ] {
                 let reserve = Reserve::for_budget(pressure, true, true, true, true);
                 space.heaps_go(&mut b, now, reserve);
@@ -3321,11 +3338,11 @@ mod tests {
                 assert_eq!(b.free.len(), (idle + 1) * (HEAP / GRANULE) as usize - 1);
                 assert!(space.refill(&b, reserve).is_none());
             }
-            assert_eq!(b.empty.len(), 1);
+            assert_eq!(b.empty.len(), 4);
         }
         gpu.run(|_| {});
         space.frame();
-        assert_eq!(space.counts.heaps.load(Relaxed), 2 * HEAP);
+        assert_eq!(space.counts.heaps.load(Relaxed), 5 * HEAP);
         let (window, offset) = space.place(at).unwrap();
         assert_eq!(gpu.read_buffer(window, offset, 64), bytes);
         assert_eq!(gpu.complaints(), Vec::<String>::new());

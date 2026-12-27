@@ -11,7 +11,7 @@
 //! is said once, DLSS makes the picture alone. From Darner's `dlss/rr.rs` and Tequila's `rr.rs`, `rr/convert.rs`, `rrdecode.rs` (GPL-3.0-or-later).
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -111,7 +111,7 @@ impl Backoff {
 
     #[cfg(test)]
     pub(super) fn failed(&self) -> u32 {
-        self.streak.lock().unwrap().failed
+        self.streak.lock().unwrap_or_else(|e| e.into_inner()).failed
     }
 
     /// A successful picture or an explicit change of setting. Whether we recovered.
@@ -145,7 +145,9 @@ pub(crate) fn ask(on: bool) {
             super::raw::reset_backoff();
         }
     }
-    if !on {
+    if on {
+        held(&PRESSURE).reset_trips(now_ms());
+    } else {
         held(&PRESSURE).short_since = None;
     }
     if changed {
@@ -210,6 +212,11 @@ const NEEDS_CARD: u64 = 19 << 29;
 const STAYS_AWAY_MS: u64 = 15_000;
 const GRACE_MS: u64 = 250;
 const RECOVER_MS: u64 = 2_000;
+// SR frees roughly 670 MiB. Allow 768 MiB for RR on top of card::short's 768 MiB margin.
+const RR_RECOVERY_HEADROOM: u64 = 1536 << 20;
+const RETRIP_MS: u64 = 30_000;
+const STABLE_MS: u64 = 60_000;
+const COOLDOWN_MS: [u64; 4] = [RECOVER_MS, 15_000, 60_000, 300_000];
 
 fn forced(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
@@ -238,39 +245,68 @@ fn no_room(room: u64, generates: bool, exhausted: bool, was: bool, now: u64, las
     if room != 0 && room < NEEDS_CARD && (generates || exhausted) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
 }
 
-#[derive(Default)]
 struct Pressure {
+    guard: bool,
     hard: Option<u64>,
     short_since: Option<u64>,
     soft_until: u64,
+    recovered_at: Option<u64>,
+    trips: usize,
 }
 
-static PRESSURE: Mutex<Pressure> = Mutex::new(Pressure { hard: None, short_since: None, soft_until: 0 });
+static PRESSURE: LazyLock<Mutex<Pressure>> = LazyLock::new(|| Mutex::new(Pressure::new(dlss_inputs::says("LARP_PC_RR_THRASH_GUARD"))));
 
 impl Pressure {
-    fn update(&mut self, room: u64, generates: bool, short: bool, now: u64, memory: impl FnOnce() -> Option<[u64; 2]>) -> bool {
+    fn new(guard: bool) -> Self {
+        Self { guard, hard: None, short_since: None, soft_until: 0, recovered_at: None, trips: 0 }
+    }
+
+    fn reset_trips(&mut self, now: u64) {
+        self.trips = 0;
+        self.recovered_at = None;
+        // An explicit retry cancels the extra delay but still needs real headroom.
+        self.soft_until = self.soft_until.min(now.saturating_add(RECOVER_MS));
+    }
+
+    fn update(&mut self, room: u64, generates: bool, short: bool, now: u64, memory: impl Fn() -> Option<[u64; 2]>) -> bool {
+        let was = self.hard.is_some() || self.soft_until != 0;
         if room == 0 {
             // A failed query establishes neither sustained pressure nor recovery.
             self.short_since = None;
-            return self.hard.is_some() || self.soft_until != 0;
+            return was;
+        }
+        if self.recovered_at.is_some_and(|at| now.saturating_sub(at) >= STABLE_MS) {
+            self.reset_trips(now);
         }
         let warning = room < NEEDS_CARD && short;
-        // card::look gives us the budget alone. Only re-query usage on a small
-        // card's warning, when it matters whether the budget is already spent.
+        // card::look gives us the budget alone. Query usage only for exhaustion or a due retry.
         let exhausted = warning && !generates && memory().is_some_and(|[used, budget]| budget != 0 && used >= budget);
         let (hard, last) = no_room(room, generates, exhausted, self.hard.is_some(), now, self.hard.unwrap_or_default());
         self.hard = hard.then_some(last);
-        if warning {
-            if now.saturating_sub(*self.short_since.get_or_insert(now)) >= GRACE_MS || self.soft_until != 0 {
-                self.soft_until = now.saturating_add(RECOVER_MS);
-            }
+        let sustained = if warning {
+            now.saturating_sub(*self.short_since.get_or_insert(now)) >= GRACE_MS
         } else {
             self.short_since = None;
-            if now >= self.soft_until {
-                self.soft_until = 0;
-            }
+            false
+        };
+        // Count only a new rr_no_room after rr_room_ok. Neither repeated warnings
+        // nor time spent on SR count towards the next trip or a stable minute.
+        let retrip = !was && (hard || sustained) && self.recovered_at.take().is_some_and(|at| now.saturating_sub(at) <= RETRIP_MS);
+        if retrip {
+            self.trips = (self.trips + 1).min(COOLDOWN_MS.len() - 1);
         }
-        hard || self.soft_until != 0
+        if retrip || sustained || (warning && self.soft_until != 0) {
+            self.soft_until = now.saturating_add(COOLDOWN_MS[self.trips]);
+        } else if self.soft_until != 0 && now >= self.soft_until
+            && (!self.guard || (!hard && !short && memory().is_some_and(|[used, budget]| budget.saturating_sub(used) >= RR_RECOVERY_HEADROOM)))
+        {
+            self.soft_until = 0;
+        }
+        let paused = hard || self.soft_until != 0;
+        if self.guard && was && !paused {
+            self.recovered_at = Some(now);
+        }
+        paused
     }
 }
 
@@ -890,9 +926,13 @@ pub(super) fn guides_in<'a>(
         flags |= ROUGH_IN_NORMAL;
     }
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    turn_batch(batch.list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
     let words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
-    held(&PASS).as_mut().expect("made ahead").run_with(device, batch, &words, &reads, &writes, &[], render.map(|s| s.div_ceil(8)));
+    {
+        let mut slot = held(&PASS);
+        let Some(pass) = slot.as_mut() else { return Err("Ray Reconstruction guide pass is unavailable".into()) };
+        turn_batch(batch.list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
+        pass.run_with(device, batch, &words, &reads, &writes, &[], render.map(|s| s.div_ceil(8)));
+    }
     let mut home = guides.each_ref().map(|g| (g, Is::Written, Is::Home));
     let done = raw.map(|raw| {
         home[2].1 = Is::Read;
@@ -914,7 +954,9 @@ fn refusals_retry_after_a_pause_or_immediately_on_request() {
     let was = asked();
     let there = THERE.swap(true, Relaxed);
     let used = USED.load(Relaxed);
+    held(&PRESSURE).trips = 3;
     ask(true);
+    assert_eq!(held(&PRESSURE).trips, 0);
     for _ in 0..29 {
         refused("temporary failure");
         assert!(on());
@@ -1061,6 +1103,10 @@ mod pressure_tests {
         Some([ROOM - (512 << 20), ROOM])
     }
 
+    fn roomy() -> Option<[u64; 2]> {
+        Some([ROOM - RR_RECOVERY_HEADROOM, ROOM])
+    }
+
     #[test]
     fn bypassing_the_budget_guard_requires_an_explicit_opt_in() {
         assert!(["1", " On ", "TRUE", "yes"].into_iter().all(forced));
@@ -1075,7 +1121,7 @@ mod pressure_tests {
 
     #[test]
     fn isolated_warnings_never_disable_rr_or_accumulate() {
-        let mut p = Pressure::default();
+        let mut p = Pressure::new(true);
         for start in [0, 1_000, 12_000, 14_000] {
             assert!(!p.update(ROOM, false, true, start, short));
             assert!(!p.update(ROOM, false, true, start + GRACE_MS - 1, short));
@@ -1085,30 +1131,30 @@ mod pressure_tests {
 
     #[test]
     fn sustained_warning_requires_stable_headroom_to_resume() {
-        let mut p = Pressure::default();
+        let mut p = Pressure::new(true);
         assert!(!p.update(ROOM, false, true, 0, short));
         assert!(p.update(ROOM, false, true, GRACE_MS, short));
         assert!(p.update(ROOM, false, false, GRACE_MS + 100, short));
         assert!(p.update(ROOM, false, true, 500, short));
-        assert!(p.update(ROOM, false, false, 500 + RECOVER_MS - 1, short));
-        assert!(!p.update(ROOM, false, false, 500 + RECOVER_MS, short));
+        assert!(p.update(ROOM, false, false, 500 + RECOVER_MS - 1, roomy));
+        assert!(!p.update(ROOM, false, false, 500 + RECOVER_MS, roomy));
         assert!(!p.update(ROOM, false, true, 501 + RECOVER_MS, short));
     }
 
     #[test]
     fn exhausted_budget_and_generated_frames_pause_immediately() {
         for (generates, used) in [(false, ROOM), (false, ROOM + 1), (true, 0)] {
-            let mut p = Pressure::default();
+            let mut p = Pressure::new(true);
             assert!(p.update(ROOM, generates, !generates, 0, || Some([used, ROOM])));
             assert!(p.update(ROOM, generates, !generates, 500, || Some([used, ROOM])));
-            assert!(p.update(ROOM, false, false, 499 + STAYS_AWAY_MS, short));
-            assert!(!p.update(ROOM, false, false, 500 + STAYS_AWAY_MS, short));
+            assert!(p.update(ROOM, false, false, 499 + STAYS_AWAY_MS, || panic!("still in the hard hold")));
+            assert!(!p.update(ROOM, false, false, 500 + STAYS_AWAY_MS, roomy));
         }
     }
 
     #[test]
     fn missing_budget_neither_starts_a_pause_nor_clears_one() {
-        let mut p = Pressure::default();
+        let mut p = Pressure::new(true);
         assert!(!p.update(0, true, true, 0, || panic!("no budget")));
         assert!(!p.update(NEEDS_CARD, true, true, 1, || panic!("large card")));
         assert!(!p.update(ROOM, false, true, 2, short));
