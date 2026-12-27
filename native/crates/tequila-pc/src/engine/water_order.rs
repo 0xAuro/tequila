@@ -767,7 +767,7 @@ impl GateStatus for AtomicU8 {
     }
 
     fn fetch_update_acqrel(&self, f: impl FnMut(u8) -> Option<u8>) -> Result<u8, u8> {
-        self.fetch_update(AcqRel, Acquire, f)
+        self.try_update(AcqRel, Acquire, f)
     }
 }
 

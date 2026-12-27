@@ -96,7 +96,7 @@ impl Switch {
 
     pub(crate) fn set(&self, enabled: bool) {
         let enabled = u64::from(enabled);
-        let _ = self.cell().fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        let _ = self.cell().try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
             (old & 1 != enabled).then(|| old.wrapping_add(2) & !1 | enabled)
         });
     }

@@ -299,7 +299,7 @@ pub(super) fn made(it: bool) {
 
 /// Multiple passes and even late reports from a parallel list count at most once per frame.
 fn count_failure(backoff: &rr::Backoff, last: &AtomicU64, frame: u64, now_ms: u64, recover: bool) -> Option<u64> {
-    if recover && last.fetch_update(Relaxed, Relaxed, |old| (old == u64::MAX || frame > old).then_some(frame)).is_err() {
+    if recover && last.try_update(Relaxed, Relaxed, |old| (old == u64::MAX || frame > old).then_some(frame)).is_err() {
         return None;
     }
     backoff.fail(now_ms, recover)
