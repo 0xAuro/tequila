@@ -11,10 +11,12 @@
 //! which a thread sees to ([`Submission::work`]): the engine's processor looks at some, and at the words of the batches.
 //! `LARP_PC_SUBMIT_REUSE_WAIT=0` registers a new queue wait on every CPU wake and polling timeout.
 //! `LARP_PC_SUBMIT_OPT=0`: among others, words whose places in the table of known ones collide are looked up under the lock, and memory
-//! follows the fences under the lock whoever writes a word needs.
+//! follows the fences under the lock whoever writes a word needs. What lists kept for the card is dropped under the lock whoever begins one needs, what
+//! they touched under their queue's, and who begins a frame is woken under the one of what is to land.
 //!
 //! A list and its memory are used again when the card is through with their batch. What was used last is used next, so that few are in use. To begin
 //! them anew takes the driver up to half a millisecond after a long list, so a thread of its own does it ahead ([`Submission::make_ready`]).
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
@@ -163,11 +165,8 @@ impl Word {
 
     fn advance_soon(&self, value: u64) -> bool {
         // (Only the thread that follows the queues says so, and who sets a fence nobody waits for that way.)
-        if !Self::there(self.soon.load(Relaxed), value) {
-            self.soon.store(value, Release);
-            return true;
-        }
-        false
+        // (In one step: should two follow them, the value never falls.)
+        self.soon.fetch_update(Release, Relaxed, |now| (!Self::there(now, value)).then_some(value)).is_ok()
     }
 
     /// Whether `now` is at least `value`, as the engine compares it: 56 bits, which may begin anew.
@@ -264,6 +263,47 @@ struct Pair {
     /// Overlap copies and views are borrowed by D3D12 until this list's landing.
     twins: Vec<Arc<overlap::Twin>>,
     textures: Vec<Arc<super::textures::Tex>>,
+}
+
+/// What pairs kept for the card, on its way out. To drop the last of a texture or a room calls the driver or takes another lock: none of that
+/// under the lock of the pairs, which every thread that begins a list needs. The vectors here and in the pairs keep their room.
+#[derive(Default)]
+struct Left {
+    endings: Vec<Box<Split>>,
+    holds: Vec<super::shelf::Room>,
+    twins: Vec<Arc<overlap::Twin>>,
+    textures: Vec<Arc<super::textures::Tex>>,
+}
+
+impl Left {
+    /// Takes all the pair has, if it has anything. (Only once the card is through with it, or it will not run.)
+    fn take(&mut self, pair: &mut Pair) -> bool {
+        if pair.ending.is_none() && pair.holds.is_empty() && pair.twins.is_empty() && pair.textures.is_empty() {
+            return false;
+        }
+        self.endings.extend(pair.ending.take());
+        self.holds.append(&mut pair.holds);
+        self.twins.append(&mut pair.twins);
+        self.textures.append(&mut pair.textures);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.endings.clear();
+        self.holds.clear();
+        self.twins.clear();
+        self.textures.clear();
+    }
+}
+
+/// What the lists of a call said they touch: it is dropped when the queue's lock is free again.
+#[allow(clippy::vec_box, reason = "they come in boxes")]
+type Touched = Vec<Box<overlap::Touch>>;
+
+thread_local! {
+    /// The thread's own vectors for these, empty between two uses.
+    static LEFT: Cell<Left> = const { Cell::new(Left { endings: Vec::new(), holds: Vec::new(), twins: Vec::new(), textures: Vec::new() }) };
+    static TOUCHED: Cell<Touched> = const { Cell::new(Vec::new()) };
 }
 
 /// A published copy can outlive the snapshot that introduced it. Keep its
@@ -487,14 +527,16 @@ impl Submission {
     /// The engine's queue `which` is given a list with this in it. (It may stay here until [`Self::sent`].)
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
         let card = &self.cards[which];
+        // (In front of the lock: these go when that is free again. What the queue is given stays under it, for the lock's order is the queue's.)
+        let mut touched = TOUCHED.take();
+        let mut orders = orders.into_iter();
         let mut g = lock(&card.going);
-        if !orders.is_empty() {
+        if !orders.as_slice().is_empty() {
             // Even a wait or write with no lists needs its own completion point.
             g.idle_since = None;
         }
         // (The list that was given up last: builds that read what it was to write are given up with it.)
         let mut without = 0;
-        let mut orders = orders.into_iter();
         let mut prepared = 0;
         while let Some(order) = orders.next() {
             match order {
@@ -534,10 +576,13 @@ impl Submission {
                                 }
                             }
                             if which == 0 && g.end && self.goes_ahead(&mut g, &open) {
-                                self.runs_ahead(&mut g, open, list, &mut orders, &mut prepared);
+                                self.runs_ahead(&mut g, open, list, &mut orders, &mut prepared, &mut touched);
                                 continue;
                             }
                             self.keeps_apart(which, &mut g, &mut open);
+                            if self.signals.optimize {
+                                touched.extend(open.touch.take());
+                            }
                             g.led = open.leads.map(|s| (open.name, s));
                             super::listing::ran(open.name, which);
                             super::neural::ran(open.name);
@@ -602,6 +647,9 @@ impl Submission {
                 Order::Note { address, value } => g.batch.notes.push((address, value)),
             }
         }
+        drop(g);
+        touched.clear();
+        TOUCHED.set(touched);
     }
 
     /// Lists that waited for a word to go in front of them go out with the next call.
@@ -634,11 +682,12 @@ impl Submission {
     /// Builds run beside the graphics queue, behind all it was given so far.
     fn beside(&self, which: usize, g: &mut Going, open: Open) {
         let card = &self.cards[BESIDE];
-        let kind = lock(&self.pairs)[open.number].kind;
-        let (true, Ok(list)) = (which == 0 && kind == card.kind, self.options.command(&open)) else {
-            return self.lost(open, &self.counts.wrong);
-        };
-        lock(&self.pairs)[open.number].sent = true;
+        let list = self.options.command(&open).ok().filter(|_| {
+            let pair = &mut lock(&self.pairs)[open.number];
+            pair.sent = which == 0 && pair.kind == card.kind;
+            pair.sent
+        });
+        let Some(list) = list else { return self.lost(open, &self.counts.wrong) };
         self.flush(which, g);
         let mut b = lock(&card.going);
         b.signalled += 1;
@@ -756,7 +805,7 @@ impl Submission {
 
     /// So it runs on the engine's queue, behind what was in front of the end: the next frame may write that early on. The end's queue tells the processor
     /// of both.
-    fn runs_ahead(&self, g: &mut Going, open: Open, list: commands::Command, orders: &mut std::vec::IntoIter<Order>, prepared: &mut usize) {
+    fn runs_ahead(&self, g: &mut Going, open: Open, list: commands::Command, orders: &mut std::vec::IntoIter<Order>, prepared: &mut usize, touched: &mut Touched) {
         self.flush(0, g);
         let card = &self.cards[0];
         g.signalled += 1;
@@ -771,7 +820,10 @@ impl Submission {
             let Some(next) = self.adjacent_copy(g, previous, orders, prepared) else { break };
             group[i] = Some(next);
         }
-        for (open, list) in group.into_iter().flatten() {
+        for (mut open, list) in group.into_iter().flatten() {
+            if self.signals.optimize {
+                touched.extend(open.touch.take());
+            }
             super::listing::ran(open.name, 0);
             labels::went("ahead", 0, open.name, n);
             g.group.push(Some(list.take(open.list)));
@@ -857,12 +909,14 @@ impl Submission {
                 0 if end.n != 0 => Side::After,
                 _ => Side::Neither,
             };
-            let (anew, views) = end.of.sorts_out(&self.device, touch, side);
+            let (anew, mut views) = end.of.sorts_out(&self.device, touch, side);
             self.overlaps.shown_anew.fetch_add(anew, Relaxed);
-            let pair = &mut lock(&self.pairs)[open.number];
-            for view in views {
-                pair.twins.push(view.twin);
-                pair.textures.push(view.tex);
+            if !views.is_empty() {
+                let pair = &mut lock(&self.pairs)[open.number];
+                for view in views.drain(..) {
+                    pair.twins.push(view.twin);
+                    pair.textures.push(view.tex);
+                }
             }
         }
         if let Some(touch) = open.touch.as_deref_mut()
@@ -996,9 +1050,11 @@ impl Submission {
                 return Err(e.to_string());
             }
         };
-        let pair = &mut lock(&self.pairs)[end.number];
-        pair.sent = true;
-        pair.ending = g.led.take().map(|(_, split)| split);
+        {
+            let pair = &mut lock(&self.pairs)[end.number];
+            pair.sent = true;
+            pair.ending = g.led.take().map(|(_, split)| split);
+        }
         g.group.push(Some(list.take(end.list)));
         g.batch.ran.push((end.number, end.marks));
         self.counts.ran[0].fetch_add(1, Relaxed);
@@ -1111,13 +1167,30 @@ impl Submission {
         let (beside, last) = (done[BESIDE], done[LAST]);
         for (which, (card, &done)) in self.cards.iter().zip(&done).enumerate() {
             let mut landing = lock(&card.landing);
-            if which == 0 {
+            let tell = |word: &Word, value: u64| {
+                labels::went("soon", 0, word.address(), value);
+                self.counts.soon.fetch_add(1, Relaxed);
+                word.soon(value);
+            };
+            if which == 0 && self.signals.optimize {
+                // (To wake a thread is a call of Windows': whoever signals a batch must not wait for that.)
+                let next = |landing: &mut Landings| {
+                    let mut through = landing.pending.iter_mut().take_while(|l| l.n <= done && l.beside <= beside);
+                    through.find(|l| l.soon && l.word.is_some()).and_then(|l| {
+                        l.soon = false;
+                        l.word.clone()
+                    })
+                };
+                while let Some((word, value)) = next(&mut landing) {
+                    drop(landing);
+                    tell(&word, value);
+                    landing = lock(&card.landing);
+                }
+            } else if which == 0 {
                 for l in landing.pending.iter_mut().take_while(|l| l.n <= done && l.beside <= beside).filter(|l| l.soon) {
                     l.soon = false;
                     if let Some((word, value)) = &l.word {
-                        labels::went("soon", 0, word.address(), *value);
-                        self.counts.soon.fetch_add(1, Relaxed);
-                        word.soon(*value);
+                        tell(word, *value);
                     }
                 }
             }
@@ -1135,7 +1208,14 @@ impl Submission {
                     }
                 }
                 if self.options.retire && !l.batch.ran.is_empty() {
-                    self.retire(card.kind, &l.batch.ran);
+                    if self.signals.optimize {
+                        for some in l.batch.ran.chunks(32) {
+                            self.let_go(some.iter().map(|r| r.0));
+                        }
+                        self.unused(card.kind, l.batch.ran.iter().map(|r| r.0));
+                    } else {
+                        self.retire(card.kind, &l.batch.ran);
+                    }
                 }
                 for &(address, value) in &l.batch.notes {
                     if word(address & !7).is_some() {
@@ -1147,7 +1227,8 @@ impl Submission {
                     labels::went("through", card.kind, word.address(), value);
                     word.reached(value);
                 }
-                let spare = self.options.reuse.then(|| l.batch.empty());
+                // (What is not used again goes here, not under the lock.)
+                let spare = Some(l.batch.empty()).filter(|_| self.options.reuse);
                 landing = lock(&card.landing);
                 if let Some(batch) = spare {
                     landing.recycle(batch);
@@ -1223,15 +1304,56 @@ impl Submission {
         self.counts.longest.fetch_max(since.elapsed().as_micros() as u64, Relaxed);
     }
 
+    /// The card is through with these pairs, or they will not run: what they kept goes, and nobody waits for that. They count as begun until it is
+    /// gone, so that who asks whether all lists are through ([`Self::through`], [`Lists::still`]) hears nothing sooner than before.
+    /// The kind of the last one.
+    fn let_go(&self, numbers: impl Iterator<Item = usize> + Clone) -> usize {
+        let mut left = LEFT.take();
+        let (oldest, kind) = loop {
+            let (mut oldest, mut kind, mut any) = (None::<Instant>, 0, false);
+            let mut pairs = lock(&self.pairs);
+            for number in numbers.clone() {
+                let pair = &mut pairs[number];
+                // ([`TwinLists::retire`] may give one that still counts as begun another copy meanwhile: they are looked at until nothing is left.)
+                if left.take(pair) {
+                    any = true;
+                } else {
+                    Self::release(pair);
+                }
+                oldest = Some(oldest.map_or(pair.since, |o| o.min(pair.since)));
+                kind = pair.kind;
+            }
+            drop(pairs);
+            if !any {
+                break (oldest, kind);
+            }
+            left.clear();
+        };
+        LEFT.set(left);
+        if let Some(since) = oldest {
+            self.lasted(since);
+        }
+        kind
+    }
+
+    /// Whoever wants a list may have these now.
+    fn unused(&self, kind: usize, numbers: impl Iterator<Item = usize>) {
+        lock(&self.free[kind]).extend(numbers);
+        *lock(&self.more.0) = true;
+        self.more.1.notify_one();
+    }
+
     fn give_back(&self, pair: usize) {
+        if self.signals.optimize {
+            let kind = self.let_go(std::iter::once(pair));
+            return self.unused(kind, std::iter::once(pair));
+        }
         let (since, kind) = {
             let pair = &mut lock(&self.pairs)[pair];
             (Self::release(pair), pair.kind)
         };
         self.lasted(since);
-        lock(&self.free[kind]).push(pair);
-        *lock(&self.more.0) = true;
-        self.more.1.notify_one();
+        self.unused(kind, std::iter::once(pair));
     }
 
     /// Begins a pair anew that nobody uses.
@@ -1295,7 +1417,13 @@ impl Submission {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let all = |v: &[AtomicU64]| v.iter().map(|v| n(v).to_string()).collect::<Vec<_>>().join("+");
-        let (open, oldest) = lock(&self.pairs).iter().filter(|p| p.begun).fold((0, Duration::ZERO), |(n, o), p| (n + 1, o.max(p.since.elapsed())));
+        // (Not in the line itself: the lock would be held until all of that is written.)
+        let (made, open, oldest) = {
+            let pairs = lock(&self.pairs);
+            let begun = || pairs.iter().filter(|p| p.begun).map(|p| p.since);
+            (pairs.len(), begun().count(), begun().min())
+        };
+        let oldest = oldest.map_or(Duration::ZERO, |since| since.elapsed());
         self.overlaps.all().iter().for_each(|l| tracing::info!("PC renderer: beside the end of a frame: {l}"));
         format!(
             "lists: {} run in {} calls, on the graphics queue, the four compute queues, the one for builds beside them ({} times a list waited for \
@@ -1313,7 +1441,7 @@ impl Submission {
             n(&c.late),
             n(&c.microseconds) as f64 / 1000.0,
             n(&c.signals),
-            lock(&self.pairs).len(),
+            made,
             n(&c.unready),
             n(&c.waited) as f64 / 1000.0,
             c.longest.swap(0, Relaxed) / 1000,
@@ -1366,12 +1494,16 @@ impl Lists for Submission {
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind_of, &allocator, None).map_err(err("a list"))?;
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
-        let mut pairs = lock(&self.pairs);
-        pairs.push(Pair {
+        let pair = Pair {
             allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now(), ending: None,
             holds: Vec::new(), twins: Vec::new(), textures: Vec::new(),
-        });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() })
+        };
+        let number = {
+            let mut pairs = lock(&self.pairs);
+            pairs.push(pair);
+            pairs.len() - 1
+        };
+        Ok(Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() })
     }
 
     fn send(&self, open: Open, token: usize) {
@@ -1733,10 +1865,10 @@ impl Signals {
 
     fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
+        let known = lock(&self.all).len();
         format!(
-            "{} words between the queues: {} waits, {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
+            "{known} words between the queues: {} waits, {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
              writes of less than was there, {} words whose memory was gone; {} waits already complete",
-            lock(&self.all).len(),
             n(&self.waits),
             n(&self.writes),
             n(&self.told),
@@ -1819,20 +1951,25 @@ mod tests {
             // Observe the real COM lifetime as well as the Rust owner. The
             // callback owns the sender and holds no reference to the resource.
             fn destruction(resource: &ID3D12Resource) -> mpsc::Receiver<()> {
+                let (tx, rx) = mpsc::channel();
+                when_destroyed(resource, move || _ = tx.send(()));
+                rx
+            }
+
+            fn when_destroyed(resource: &ID3D12Resource, f: impl FnOnce() + Send + 'static) {
+                type Then = Box<dyn FnOnce() + Send>;
                 unsafe extern "system" fn destroyed(data: *mut std::ffi::c_void) {
                     // SAFETY: D3D invokes this once with the registered box.
-                    let sender = unsafe { Box::from_raw(data.cast::<mpsc::Sender<()>>()) };
-                    let _ = sender.send(());
+                    let then = unsafe { Box::from_raw(data.cast::<Then>()) };
+                    then();
                 }
-                let (tx, rx) = mpsc::channel();
                 let notifier = resource.cast::<ID3DDestructionNotifier>().unwrap();
-                let data = Box::into_raw(Box::new(tx));
+                let data = Box::into_raw(Box::new(Box::new(f) as Then));
                 // SAFETY: on success ownership passes to destroyed.
                 if let Err(e) = unsafe { notifier.RegisterDestructionCallback(Some(destroyed), data.cast()) } {
                     drop(unsafe { Box::from_raw(data) });
                     panic!("watching the texture: {e}");
                 }
-                rx
             }
 
             struct Gate(ID3D12Fence);
@@ -1936,6 +2073,81 @@ mod tests {
                 for rx in gone {
                     rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 }
+                assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+            }
+
+            /// The last of a texture goes when the card is through with the list, and whoever begins another meanwhile does not wait for that.
+            /// (Switched off, it goes under the lock.)
+            #[test]
+            fn what_a_list_kept_goes_behind_its_fence_and_outside_the_lock() {
+                for (optimize, retire) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let Some(mut b) = bench() else { return };
+                    let s = Arc::get_mut(&mut b.s).unwrap();
+                    (s.signals.optimize, s.options.retire) = (optimize, retire);
+                    let (tex, known, _out) = movie(&b);
+                    let twin = known.twin(tex.id, overlap::RAYS).unwrap();
+                    let (tx, rx) = mpsc::channel();
+                    for resource in [&tex.resource, &twin.twin] {
+                        let (tx, pairs) = (tx.clone(), Arc::downgrade(&b.s.pairs));
+                        when_destroyed(resource, move || {
+                            // (A lock this very thread holds is not to be had either.)
+                            let begun = pairs.upgrade().and_then(|pairs| pairs.try_lock().ok().map(|p| p[0].begun));
+                            let _ = tx.send(begun);
+                        });
+                    }
+                    let gate = Gate::new(&b, &[(0, 1)]);
+                    let open = b.s.open(false).unwrap();
+                    assert_eq!(open.number, 0);
+                    overlap::copy(&open.list, &known, &tex, &twin.twin);
+                    unsafe { open.list.Close() }.unwrap();
+                    drop((tex, known));
+                    let done = Arc::<Word>::default();
+                    b.s.go(0, vec![Order::Run(open)]);
+                    b.s.signal(0, &done, 1);
+                    for _ in 0..20 {
+                        b.s.land();
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(rx.try_recv().is_err() && !b.s.through(Instant::now()));
+                    gate.pass(1);
+                    b.until("the copy", || done.now() == 1);
+                    let kept = [(); 2].map(|_| rx.recv_timeout(Duration::from_secs(2)).unwrap());
+                    assert_eq!(kept, [optimize.then_some(true); 2], "optimize {optimize}, retire {retire}");
+                    assert!(b.s.through(Instant::now()));
+                    assert_eq!(*lock(&b.s.free[0]), [0]);
+                    assert_eq!(b.gpu.complaints(), Vec::<String>::new());
+                }
+            }
+
+            /// A copy may be retired while what a list kept is on its way out. That list still counts as begun, gets a share, and lets go of that too.
+            #[test]
+            fn a_copy_retired_while_a_list_lets_go_goes_with_it() {
+                let Some(mut b) = bench() else { return };
+                Arc::get_mut(&mut b.s).unwrap().signals.optimize = true;
+                let (tex, known, _out) = movie(&b);
+                let (other, others, _) = movie(&b);
+                let late = others.twin(other.id, overlap::RAYS).unwrap().clone();
+                drop((other, others));
+                let (weak, gone) = (Arc::downgrade(&late), destruction(&late.twin));
+                let twin = known.twin(tex.id, overlap::RAYS).unwrap();
+                let (tx, rx) = mpsc::channel();
+                let lists = TwinLists(Arc::downgrade(&b.s.pairs));
+                when_destroyed(&twin.twin, move || {
+                    lists.retire(&late);
+                    let _ = tx.send(Arc::strong_count(&late));
+                });
+                let open = b.s.open(false).unwrap();
+                overlap::copy(&open.list, &known, &tex, &twin.twin);
+                unsafe { open.list.Close() }.unwrap();
+                drop((tex, known));
+                let done = Arc::<Word>::default();
+                b.s.go(0, vec![Order::Run(open)]);
+                b.s.signal(0, &done, 1);
+                b.until("the copy", || done.now() == 1);
+                assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2, "the list took its share");
+                assert!(weak.upgrade().is_none());
+                gone.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(lock(&b.s.pairs).iter().all(|p| !p.begun && p.twins.is_empty() && p.textures.is_empty()));
                 assert_eq!(b.gpu.complaints(), Vec::<String>::new());
             }
 

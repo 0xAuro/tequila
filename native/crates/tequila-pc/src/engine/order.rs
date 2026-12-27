@@ -92,8 +92,6 @@ struct Tally {
 }
 
 impl Tally {
-    const NONE: Tally = Tally { frames: 0, jobs: 0, done: [0; 600], rest: 0, last: [0; KINDS] };
-
     /// So many of a hundred frames were done after so many milliseconds.
     fn within(&self, of_hundred: u32) -> f32 {
         let wanted = (self.frames * of_hundred).div_ceil(100);
@@ -103,6 +101,85 @@ impl Tally {
             seen >= wanted
         });
         at.unwrap_or(self.done.len()) as f32 / 10.0
+    }
+}
+
+/// Where frames are counted. Whoever counts one never waits: that is the engine's render thread, about to queue a frame. A line takes one of two sides whole
+/// while frames go on at the other, so every frame is in exactly one line, with all that is said of it.
+#[derive(Default)]
+struct Tallies {
+    /// Which side is counted at (the highest bit), and how many began to count there.
+    began: AtomicU64,
+    sides: [Side; 2],
+    /// Lines come one after the other. No frame takes this.
+    lines: Mutex<()>,
+}
+
+/// As [`Tally`].
+struct Side {
+    /// How many are done counting here.
+    over: AtomicU64,
+    frames: AtomicU32,
+    jobs: AtomicU64,
+    done: [AtomicU32; 600],
+    rest: AtomicU64,
+    last: [AtomicU32; KINDS],
+}
+
+impl Default for Side {
+    fn default() -> Side {
+        Side {
+            over: AtomicU64::new(0),
+            frames: AtomicU32::new(0),
+            jobs: AtomicU64::new(0),
+            done: [const { AtomicU32::new(0) }; 600],
+            rest: AtomicU64::new(0),
+            last: [const { AtomicU32::new(0) }; KINDS],
+        }
+    }
+}
+
+impl Tallies {
+    /// The bit that says which side.
+    const SIDE: u32 = 63;
+
+    /// A frame of so many jobs was done after `done` microseconds, `rest` before the next one began, and a job of the kind `last` ended it.
+    fn count(&self, jobs: u32, done: u32, rest: u64, last: usize) {
+        // (Acquire: what a line took from this side before is nought here.)
+        let side = &self.sides[(self.began.fetch_add(1, Acquire) >> Self::SIDE) as usize];
+        side.frames.fetch_add(1, Relaxed);
+        side.jobs.fetch_add(u64::from(jobs), Relaxed);
+        side.done[(done as usize / 100).min(side.done.len() - 1)].fetch_add(1, Relaxed);
+        side.rest.fetch_add(rest, Relaxed);
+        side.last[last % KINDS].fetch_add(1, Relaxed);
+        side.over.fetch_add(1, Release);
+    }
+
+    /// All frames since the last time.
+    fn take(&self) -> Tally {
+        let _one = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        // (Only who has that lock changes the side.)
+        let which = self.began.load(Relaxed) >> Self::SIDE;
+        let began = self.began.swap((which ^ 1) << Self::SIDE, AcqRel) & !(1 << Self::SIDE);
+        let side = &self.sides[which as usize];
+        // Who began to count here is done in no time, unless it lost its processor.
+        let mut looks = 0u32;
+        while side.over.load(Acquire) != began {
+            looks += 1;
+            if looks < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+        }
+        side.over.store(0, Relaxed);
+        Tally {
+            frames: side.frames.swap(0, Relaxed),
+            jobs: side.jobs.swap(0, Relaxed),
+            done: std::array::from_fn(|i| side.done[i].swap(0, Relaxed)),
+            rest: side.rest.swap(0, Relaxed),
+            last: std::array::from_fn(|i| side.last[i].swap(0, Relaxed)),
+        }
     }
 }
 
@@ -131,7 +208,7 @@ struct State {
     last: AtomicU32,
     /// How many threads are in a job they took ahead of its turn.
     ahead: AtomicU32,
-    tally: Mutex<Tally>,
+    tally: Tallies,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -342,7 +419,7 @@ impl State {
             jobs: AtomicU32::new(0),
             last: AtomicU32::new(0),
             ahead: AtomicU32::new(0),
-            tally: Mutex::new(Tally::NONE),
+            tally: Tallies::default(),
         }
     }
 
@@ -364,13 +441,7 @@ impl State {
         if done == 0 || now - before > 1_000_000 {
             return;
         }
-        let mut t = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
-        t.frames += 1;
-        t.jobs += u64::from(jobs);
-        let slot = (done as usize / 100).min(t.done.len() - 1);
-        t.done[slot] += 1;
-        t.rest += (now - before).saturating_sub(u64::from(done));
-        t.last[last as usize % 256] += 1;
+        self.tally.count(jobs, done, (now - before).saturating_sub(u64::from(done)), last as usize % 256);
     }
 
     /// The worker holds the queue lock and has returned its previous loan.
@@ -518,7 +589,7 @@ impl State {
     }
 
     fn line(&self) -> Option<String> {
-        let t = std::mem::replace(&mut *self.tally.lock().unwrap_or_else(PoisonError::into_inner), Tally::NONE);
+        let t = self.tally.take();
         if t.frames == 0 {
             return None;
         }
@@ -786,7 +857,7 @@ mod tests {
             assert_eq!(phases.ring.task_id, std::mem::offset_of!(Job, kind));
             let threads = Box::new(workers);
             let state = State::new(&phases.ring, phases.names, [0, std::ptr::from_ref(&*threads) as usize], on, tune, LONG, None);
-            let mut ring = Ring { words: vec![0; phases.ring.len + 8], jobs: Vec::new(), _threads: threads, state };
+            let ring = Ring { words: vec![0; phases.ring.len + 8], jobs: Vec::new(), _threads: threads, state };
             ring.set(phases.ring.read_at, read);
             ring
         }
@@ -800,10 +871,9 @@ mod tests {
             unsafe { ((self.lock() + offset) as *const u32).read() }
         }
 
-        fn set(&mut self, offset: usize, value: u32) {
-            let at = (self.words.as_mut_ptr() as usize + self.state.ring.slots_before + offset) as *mut u32;
+        fn set(&self, offset: usize, value: u32) {
             // SAFETY: as above.
-            unsafe { at.write(value) };
+            unsafe { ((self.lock() + offset) as *mut u32).write(value) };
         }
 
         /// As the render thread queues them; `None`: a thread that takes it is to sleep.
@@ -828,7 +898,7 @@ mod tests {
         }
 
         /// What a thread of the engine's does once it has the lock: the kind of job it has then, and what we think it has.
-        fn take(&mut self) -> (Option<u32>, Option<Took>) {
+        fn take(&self) -> (Option<u32>, Option<Took>) {
             let r = self.state.ring;
             // SAFETY: a ring of ours.
             let took = match unsafe { self.state.take(self.lock(), 0) } { Comes::Job(t) => Some(t), Comes::Rest => None, Comes::Later => unreachable!() };
@@ -1154,5 +1224,91 @@ mod tests {
         assert!(line.starts_with("recording: 4 frames of 2 jobs; all done "), "{line}");
         assert!(line.contains("last done: lighting 100 %; the longest: lighting "), "{line}");
         assert_eq!(s.line(), None);
+    }
+
+    /// Frames counted by several threads while two others take lines: each is in one line, whole.
+    #[test]
+    fn every_frame_is_in_one_line_with_all_that_is_said_of_it() {
+        const THREADS: usize = 4;
+        const FRAMES: u32 = 20_000;
+        // (Each thread's frames end after a time of its own, with a kind of its own.)
+        const DONE: [(u32, usize); THREADS] = [(350, 3), (4_000, 40), (59_800, 598), (u32::MAX, 599)];
+        let (tallies, over) = (Tallies::default(), AtomicUsize::new(0));
+        let whole = |t: Tally| {
+            assert_eq!((t.jobs, t.rest), (u64::from(t.frames) * 50, u64::from(t.frames) * 7));
+            assert_eq!([t.done.iter().sum::<u32>(), t.last.iter().sum()], [t.frames; 2]);
+            for (kind, (_, slot)) in DONE.into_iter().enumerate() {
+                assert_eq!(t.done[slot], t.last[kind]);
+            }
+            t.frames
+        };
+        let taken: u32 = std::thread::scope(|scope| {
+            let lines = [(); 2].map(|_| {
+                scope.spawn(|| {
+                    let mut frames = 0;
+                    while over.load(Acquire) < THREADS {
+                        frames += whole(tallies.take());
+                    }
+                    frames
+                })
+            });
+            for (kind, (done, _)) in DONE.into_iter().enumerate() {
+                let (tallies, over) = (&tallies, &over);
+                scope.spawn(move || {
+                    (0..FRAMES).for_each(|_| tallies.count(50, done, 7, kind));
+                    over.fetch_add(1, Release);
+                });
+            }
+            lines.map(|l| l.join().unwrap()).iter().sum()
+        });
+        assert_eq!(taken + whole(tallies.take()), THREADS as u32 * FRAMES);
+        assert_eq!(tallies.take().frames, 0);
+    }
+
+    #[test]
+    fn a_frame_begins_while_a_line_is_taken() {
+        let ring = Ring::new(0, true);
+        let s = &ring.state;
+        let line = s.tally.lines.lock().unwrap();
+        for _ in 0..3 {
+            s.begins();
+            s.jobs.store(5, Relaxed);
+            s.last.store(1_000 * 256 + 1, Relaxed);
+        }
+        drop(line);
+        let t = s.tally.take();
+        assert_eq!((t.frames, t.jobs, t.done[10], t.last[1]), (2, 10, 2, 2));
+    }
+
+    /// Workers that take jobs of one ring under the engine's lock and record them at once: every job once, never too many ahead of their turn, and every
+    /// credit given back.
+    #[test]
+    fn workers_at_once_record_every_job_once_and_give_back_their_credits() {
+        for tune in [false, true] {
+            let mut ring = Ring::with_workers(120, true, tune, 6);
+            ring.takes(&[(3, 9_000), (17, 6_000), (40, 2_000), (41, 2_000), (55, 7_000)]);
+            ring.queue(&(0..60).map(Some).collect::<Vec<_>>());
+            let (ring, engines) = (&ring, Mutex::new(()));
+            let seen = [const { AtomicU32::new(0) }; 60];
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| loop {
+                        let took = {
+                            let _locked = engines.lock().unwrap();
+                            if ring.at(ring.state.ring.count_at) == 0 {
+                                break;
+                            }
+                            let (kind, took) = ring.take();
+                            assert_eq!(kind, took.map(|t| t.kind as u32));
+                            assert!(ring.state.ahead.load(Relaxed) <= ahead_limit(6, tune));
+                            took.unwrap()
+                        };
+                        ring.state.record(took, || seen[took.kind].fetch_add(1, Relaxed));
+                    });
+                }
+            });
+            assert!(seen.iter().all(|n| n.load(Relaxed) == 1));
+            assert_eq!(ring.state.ahead.load(Relaxed), 0);
+        }
     }
 }

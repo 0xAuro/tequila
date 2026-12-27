@@ -791,6 +791,59 @@ fn what_the_end_leaves_alone_goes_ahead_of_it() {
     assert!(lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
 }
 
+/// Lists begun, sent and given back by three threads at once while two follow the queues: what each keeps is there until its batch is through, is gone
+/// before anybody hears of that, and needs no new memory from the second time on.
+#[test]
+fn what_lists_keep_goes_with_their_batch_while_others_begin_some() {
+    const ROUNDS: u64 = 200;
+    for optimize in [false, true] {
+        let Some(mut b) = Bench::new() else { return };
+        Arc::get_mut(&mut b.s).unwrap().signals.optimize = optimize;
+        let done: [Arc<Word>; 3] = Default::default();
+        let over = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| while over.load(Acquire) < 3 {
+                    b.s.land();
+                });
+            }
+            for which in 0..3 {
+                let (s, gpu, done, over) = (&b.s, &b.gpu.device, &done[which], &over);
+                scope.spawn(move || {
+                    // (Each its own, to see what is left of a batch.)
+                    let shelf = crate::render::shelf::Shelf::default();
+                    let began = Instant::now();
+                    let (mut wrong, mut rooms) = (0, HashMap::new());
+                    for n in 1..=ROUNDS {
+                        let mut open = s.open(which != 0).unwrap();
+                        // SAFETY: a fresh list of ours, with no commands.
+                        unsafe { open.list.Close() }.unwrap();
+                        let number = open.number;
+                        open.holds.extend((0..3).map(|_| shelf.take(gpu, 512).unwrap().0));
+                        open.touch = Some(Box::default());
+                        s.go(which, vec![Order::Run(open)]);
+                        wrong += u64::from(shelf.used() == 0);
+                        s.signal(which, done, n);
+                        while done.now() < n && began.elapsed() < Duration::from_secs(60) {
+                            std::hint::spin_loop();
+                        }
+                        wrong += u64::from(shelf.used() != 0);
+                        // (The other two take turns with theirs.)
+                        if which == 0 {
+                            let room = lock(&s.pairs)[number].holds.capacity();
+                            wrong += u64::from(room < 3 || *rooms.entry(number).or_insert(room) != room);
+                        }
+                    }
+                    over.fetch_add(1, Release);
+                    assert_eq!((wrong, done.now()), (0, ROUNDS));
+                });
+            }
+        });
+        assert!(lock(&b.s.pairs).iter().all(|p| !p.begun && !p.sent && p.holds.is_empty()));
+        b.quiet();
+    }
+}
+
 /// A list nobody on the card waits for runs behind the word that others wait for. The engine hears of the batch only when that is through too.
 #[test]
 fn a_late_list_runs_behind_the_word_and_belongs_to_its_batch() {
