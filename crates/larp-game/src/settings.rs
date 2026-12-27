@@ -527,6 +527,8 @@ pub const PRESENTATION_SETTINGS: &[Setting<PresentationTarget>] = &[
 ];
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Ray Reconstruction that is never paused for low memory (`LARP_RR_FORCE=1`).
+pub const RR_FORCE: &str = "force on";
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -854,9 +856,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "ray_reconstruction",
         page: Page::Picture,
         label: "Ray Reconstruction",
-        about: "Use DLSS to denoise ray-traced reflections and shadows. Requires nvngx_dlssd.dll. The title's spatial filters are configured at startup.",
+        about: "DLSS cleans up ray tracing. Force on: not paused at low VRAM, also for Max RT (next start). Can overfill VRAM and stutter.",
         target: Target::RayReconstruction,
-        choices: TitleChoices::Fixed(&[c("off", 0.0), c("on", 1.0)]),
+        choices: TitleChoices::Fixed(&[c("off", 0.0), c("on", 1.0), c(RR_FORCE, 2.0)]),
         when: When::Now,
         env: Some("LARP_RR"),
     },

@@ -78,8 +78,23 @@ struct Bootstrap {
 
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
+    let _lock = state.settings_io.lock().unwrap();
     let (config, notice) = match Config::load(&state.base) {
-        Ok(config) => (config, None),
+        Ok(mut config) => {
+            // (Left as it is where the settings cannot be written: the game still gets the variable.)
+            let moved = config::data_dir(&config.paths.data_dir)
+                .and_then(|dir| settings::take_over_rr_force(&dir, &mut config.launch));
+            match moved {
+                Ok(true) => {
+                    if let Err(error) = config.save(&state.base) {
+                        eprintln!("launcher: Force Ray Reconstruction could not be saved: {error:#}");
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!("launcher: Force Ray Reconstruction stays a switch of its own: {error:#}"),
+            }
+            (config, None)
+        }
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     Bootstrap {

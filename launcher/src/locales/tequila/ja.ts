@@ -630,4 +630,6 @@ export default {
   "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is.": "HDR10 (BT.2020 PQ) に、見た目の明るさに合わせたシーンの調整を加えます。ハイライトをなめらかに抑え、色相を保ち、黒つぶれなしで暗部のコントラストを守ります。インターフェースは変わりません。",
   "HDR10": "HDR10",
   "RenoDX HDR": "RenoDX HDR",
+  "Force on": "強制オン",
+  "DLSS Ray Reconstruction cleans up ray tracing instead of the game's own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card's memory and cause stutter.": "DLSS Ray Reconstruction が、ゲーム内蔵のデノイザーに代わってレイトレーシングのノイズを除去します。Runtimes の nvngx_dlssd.dll が必要です。「強制オン」にすると、フレーム生成やメモリ不足で一時停止される 10 GB 未満のカードでも、Max Ray Tracing とともに有効のままになります。カードのメモリがあふれ、カクつくことがあります。",
 } satisfies Record<string, string>

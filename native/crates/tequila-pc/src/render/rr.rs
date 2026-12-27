@@ -226,7 +226,29 @@ fn forced_from(rr_force: Option<&str>, force_rt: Option<&str>) -> bool {
     rr_force.is_some_and(forced) || force_rt.is_some_and(forced)
 }
 
+/// The player chose "force on".
+static FORCE: AtomicBool = AtomicBool::new(false);
+/// This run's Max Ray Tracing was only possible because it is forced. The engine stays changed until the end, and without Ray Reconstruction
+/// nothing cleans its rays: so another choice may not let it step aside before the next start.
+static FORCE_HELD: AtomicBool = AtomicBool::new(false);
+
+/// "force on" (`true`), or one of the other choices.
+pub(crate) fn ask_force(on: bool) {
+    if FORCE.swap(on, Relaxed) != on {
+        super::dlss::log_state("rr_ask_force");
+    }
+}
+
+pub(super) fn hold_force() {
+    FORCE_HELD.store(true, Relaxed);
+}
+
+/// It never steps aside: chosen, or by `LARP_RR_FORCE=1` or `LARP_FORCE_RT=1`.
 pub(super) fn force_enabled() -> bool {
+    FORCE.load(Relaxed) || FORCE_HELD.load(Relaxed) || forced_by_environment()
+}
+
+fn forced_by_environment() -> bool {
     static FORCED: OnceLock<bool> = OnceLock::new();
     *FORCED.get_or_init(|| {
         let rr = std::env::var("LARP_RR_FORCE").ok();
@@ -311,7 +333,7 @@ impl Pressure {
 }
 
 /// A frame ended, and so much of the card's memory is ours to use. On a small card Super Resolution and the engine's own filters take its place while
-/// pictures are generated or memory is short. (`LARP_RR_FORCE=1`: never.) From Tequila's `rr.rs` (GPL-3.0-or-later).
+/// pictures are generated or memory is short. (Forced, [`force_enabled`]: never.) From Tequila's `rr.rs` (GPL-3.0-or-later).
 pub(super) fn has_room(room: u64, short: bool) {
     // card::look calls us once per engine frame, including after a switch away from DLSS.
     // Poll even when RR is disabled, forced, unavailable or the budget query failed.
@@ -320,6 +342,11 @@ pub(super) fn has_room(room: u64, short: bool) {
         return;
     }
     if force_enabled() {
+        // (Chosen while it had stepped aside: it is back at once.)
+        if NO_ROOM.swap(false, Relaxed) {
+            tracing::info!("Ray Reconstruction: forced on, it is back");
+            super::dlss::log_state("rr_room_ok");
+        }
         return;
     }
     let generates = room != 0 && room < NEEDS_CARD && super::generate::wanted().is_ok_and(|n| n > 0);
@@ -329,7 +356,7 @@ pub(super) fn has_room(room: u64, short: bool) {
     drop(pressure);
     match (was, is) {
         (false, true) => tracing::info!(
-            "Ray Reconstruction: {} MiB of the card's memory are less than it needs while {}: Super Resolution takes its place (LARP_RR_FORCE=1: it does not)",
+            "Ray Reconstruction: {} MiB of the card's memory are less than it needs while {}: Super Resolution takes its place (Ray Reconstruction on \"force on\": it does not)",
             room >> 20,
             if generates { "pictures are generated" } else { "memory is short" }
         ),
@@ -986,6 +1013,17 @@ fn refusals_retry_after_a_pause_or_immediately_on_request() {
         BACKOFF.until.store(0, Relaxed);
         BACKOFF.reset();
     }
+    // Forced, it is back at once from where memory was short; Max Ray Tracing that needed the force holds it.
+    assert!(!forced_by_environment(), "the test needs an environment without it");
+    NO_ROOM.store(true, Relaxed);
+    ask_force(true);
+    has_room(8 << 30, true);
+    assert!(force_enabled() && !no_room_active());
+    ask_force(false);
+    assert!(!force_enabled());
+    hold_force();
+    assert!(force_enabled(), "until the next start");
+    FORCE_HELD.store(false, Relaxed);
     THERE.store(there, Relaxed);
     ASKED.store(was, Relaxed);
     USED.store(used, Relaxed);
