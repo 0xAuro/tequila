@@ -78,6 +78,8 @@ pub enum Target {
     /// The size its model works at, each side as a part of the picture's
     /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75 or 0.5.
     NeuralRenderingScale,
+    /// How DLSS 5's model works on the picture, each 0 to 1.
+    NrLevel(NrLevel),
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -195,6 +197,31 @@ pub enum Ours {
     HdrPeak,
 }
 
+/// What DLSS 5's model is told of its work ([`Target::NrLevel`]). From Beer 0.15.6's rows for it
+/// (`dlss_nr_intensity`, `_structure`, `_tone`, `_skin`; GPL-3.0-or-later), with the defaults Tequila always gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NrLevel {
+    /// How much of its change the picture gets.
+    Intensity,
+    /// Fine detail.
+    Structure,
+    /// Light and dark, area by area.
+    Tone,
+    /// Fine detail of skin; below 0: as the model likes.
+    Skin,
+}
+
+impl NrLevel {
+    /// The text of what it is if nothing is chosen.
+    pub const fn usual(self) -> &'static str {
+        match self {
+            NrLevel::Intensity | NrLevel::Structure => "100%",
+            NrLevel::Tone => "0%",
+            NrLevel::Skin => "auto",
+        }
+    }
+}
+
 impl Target {
     /// The text of what the layer does with one of its own options left
     /// at default; `None` for a field of the title's, whose default is the
@@ -217,6 +244,7 @@ impl Target {
             Target::RrPreset => Some("auto"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
+            Target::NrLevel(of) => Some(of.usual()),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -273,6 +301,7 @@ impl Target {
             | Target::Fsr4Int8
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NrLevel(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -698,6 +727,18 @@ const PERCENT: &[Choice] = &[
     c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60), c("65%", 0.65),
     c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
 ];
+/// Levels of DLSS 5's model.
+const NR_LEVELS: &[Choice] = &[
+    c("0%", 0.00), c("5%", 0.05), c("10%", 0.10), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25), c("30%", 0.30),
+    c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60), c("65%", 0.65),
+    c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
+];
+const NR_SKIN: &[Choice] = &[
+    c("auto", -1.0),
+    c("0%", 0.00), c("5%", 0.05), c("10%", 0.10), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25), c("30%", 0.30),
+    c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60), c("65%", 0.65),
+    c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
+];
 
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
@@ -753,7 +794,7 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 125;
+pub const TEQUILAS: usize = 129;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -1063,6 +1104,46 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_WARP_MAX_DEG"),
+    },
+    Setting {
+        key: "nr_intensity",
+        page: Page::Picture,
+        label: "NR Intensity",
+        about: "How strongly DLSS 5 changes the picture. 100% is its full effect, 0% leaves the picture as it was.",
+        target: Target::NrLevel(NrLevel::Intensity),
+        choices: NR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_structure",
+        page: Page::Picture,
+        label: "NR Local Structure",
+        about: "How much DLSS 5 works on fine detail such as textures, edges and hair. Lower is softer. Skin has its own row.",
+        target: Target::NrLevel(NrLevel::Structure),
+        choices: NR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_tone",
+        page: Page::Picture,
+        label: "NR Local Tone",
+        about: "How much DLSS 5 lightens and darkens parts of the picture. 0% leaves that to the game's own lighting.",
+        target: Target::NrLevel(NrLevel::Tone),
+        choices: NR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_skin",
+        page: Page::Picture,
+        label: "NR Skin Structure",
+        about: "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
+        target: Target::NrLevel(NrLevel::Skin),
+        choices: NR_SKIN,
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "texture_detail",

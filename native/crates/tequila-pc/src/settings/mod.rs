@@ -138,7 +138,7 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
         let n = match of.target {
             Target::Warmth => part(text, -1.0, 1.0)?,
             Target::Darkening if text.parse() == Ok(-1.0) => -1.0,
-            Target::Darkening | Target::NrColorTone => part(text, 0.0, 1.0)?,
+            Target::Darkening | Target::NrColorTone | Target::NrLevel(_) => part(text, 0.0, 1.0)?,
             _ => text.parse::<f64>().ok()?,
         };
         of.choices.iter().position(|c| (c.value - n).abs() < 1e-4)
@@ -523,6 +523,7 @@ fn tell(o: &Opt) {
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
         Target::NeuralRendering => crate::render::neural::ask(value == Some(1.0)),
         Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
+        Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),

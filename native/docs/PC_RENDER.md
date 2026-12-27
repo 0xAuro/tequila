@@ -905,6 +905,10 @@ The file of the same name that Darner's releases come with is refused by NGX, so
 looked for in the folders above, then in the game's folder beside `darner.exe` and in `dlss5-compat` there. The calls go through `tequila_nvngx.dll`, which
 the program has in it and writes beside itself. `LARP_DLSS5_DIRECT=0` leaves that file out.
 
+`nr_intensity`, `nr_structure`, `nr_tone` (0% to 100% in 5% steps; default 100%, 100% and 0%) and `nr_skin` (the same, or `auto`, the
+default) are given to the model with each picture. They are in F10 with either version of the game and in the F1 **DLSS 5** tab; levels an
+older version kept in `dlss5.ini` go over to `settings.ini` at the first start.
+
 F10 **Native** and the F1 **DLSS 5** tab share two live `settings.ini` choices. `nr_passes` runs the model 1 to 10 times per picture (default 1).
 Each pass has its own temporal history and reads the previous result. Additional passes cost GPU time and memory. If only some fit, the log and
 menu report how many ran. `nr_color_tone` blends in the model's colours from 0% to 100% in 5% steps (default 100%). At 0% the model still changes
