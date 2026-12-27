@@ -14,6 +14,9 @@
 //!
 //! Its thread begins to ask when Windows reports a change of outputs or when a stream breaks off, and there is neither if none was ever begun, or if
 //! another program had the right output for itself and gives it back. So somebody here tells the engine then ([`watch`]).
+//!
+//! The player may have chosen an output ([`crate::choice`]). It goes before the one Windows names; while it is not there, or does not work, everything
+//! is as above, and as soon as it lets others in the engine is told to begin anew. The same telling makes a change of the choice count at once.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Condvar, Mutex};
@@ -28,7 +31,8 @@ use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInst
 use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
 use windows::core::{GUID, HSTRING, Interface};
 
-use crate::{guard, lock, program};
+use crate::choice::{self, Speakers};
+use crate::{guard, level, lock, program, proxy};
 
 /// The engine's function: its object, the output, whether that is worn on the head, whether it is another than before, its settings; whether it
 /// worked ([`yes`]).
@@ -61,11 +65,111 @@ pub unsafe extern "system" fn begin(this: *mut c_void, output: *mut c_void, worn
         0 => 0,
         // SAFETY: the engine's function, whose place this one took, and its own arguments.
         engines => unsafe {
-            let seen = guard(Seen::default(), || IMMDevice::from_raw_borrowed(&output).map(see).unwrap_or_default());
+            // (What is chosen from here on asks for another beginning.)
+            lock(&WATCH).anew = None;
+            let engines = std::mem::transmute::<usize, Begin>(engines);
             let asked = asked(std::env::var("LARP_AUDIO_HEADPHONES").ok().as_deref());
-            begin_with(std::mem::transmute::<usize, Begin>(engines), asked, seen, this, output, worn, changed, settings)
+            if let Some(answer) = guard(None, || on_the_chosen(engines, asked, this, output, worn, changed, settings)) {
+                if yes(answer) {
+                    became(this, Now::Plays);
+                }
+                return answer;
+            }
+            let seen = guard(Seen::default(), || IMMDevice::from_raw_borrowed(&output).map(see).unwrap_or_default());
+            begin_with(engines, asked, seen, this, output, worn, changed, settings)
         },
     }
+}
+
+/// Begins on the output the player chose, if he did, it is there and it works; none: it is the turn of the one Windows names. (A failure that will pass,
+/// for some outputs take a moment between two beginnings, is the answer for as long as the engine has patience.)
+///
+/// # Safety
+/// The engine's function and arguments.
+unsafe fn on_the_chosen(
+    engines: Begin,
+    asked: Option<bool>,
+    this: *mut c_void,
+    named: *mut c_void,
+    engine_says: u32,
+    changed: u32,
+    settings: *const c_void,
+) -> Option<u32> {
+    let chosen = choice::output()?;
+    let output = by_id(&chosen.id).filter(there);
+    // SAFETY: the output is the engine's as long as it is in here.
+    let of_windows = unsafe { IMMDevice::from_raw_borrowed(&named) }.and_then(id_of);
+    if of_windows.is_some_and(|id| id.eq_ignore_ascii_case(&chosen.id)) {
+        return None;
+    }
+    let Some(output) = output else {
+        say_once(&chosen, "is not there");
+        return None;
+    };
+    rich_again(Some(&output));
+    let seen = see(&output);
+    let worn = seen.worn(asked, engine_says);
+    say_how(seen, asked, yes(worn));
+    // SAFETY: by contract; the output is held until it is done.
+    let begin = || unsafe { call(engines, this, output.as_raw(), worn, changed, settings) };
+    let mut answer = begin();
+    if !yes(answer) {
+        // SAFETY: the engine's switch.
+        answer = unsafe { in_stereo(program::stereo_switch(), begin) };
+        if yes(answer) {
+            stereo_for(id_of(&output));
+        }
+    }
+    if !yes(answer) {
+        if FAILED.load(Relaxed) < PATIENCE {
+            FAILED.fetch_add(1, Relaxed);
+            return Some(0);
+        }
+        say_once(&chosen, "does not play the game's sound now");
+        return None;
+    }
+    *lock(&MISSED) = None;
+    tracing::info!("sound: plays on {}, which the player chose (worn on the head: {}, another than before: {})", chosen.name, yes(worn), yes(changed));
+    FAILED.store(0, Relaxed);
+    Some(answer)
+}
+
+/// The chosen output that was last said to be missing: the engine may ask ten times a second.
+static MISSED: Mutex<Option<String>> = Mutex::new(None);
+
+fn say_once(chosen: &choice::Output, why: &str) {
+    if lock(&MISSED).replace(chosen.id.clone()).as_ref() != Some(&chosen.id) {
+        tracing::warn!("sound: {}, which the player chose, {why}: the sound goes there as soon as it can", chosen.name);
+    }
+}
+
+/// How it is once the engine plays on the output Windows names, or on another in its place: as it should be, unless the player chose one that is none of
+/// these.
+fn now_on(output: Option<&IMMDevice>) -> Now {
+    match choice::output() {
+        Some(chosen) if output.and_then(id_of).is_none_or(|id| !id.eq_ignore_ascii_case(&chosen.id)) => Now::Elsewhere(chosen.id),
+        _ => Now::Plays,
+    }
+}
+
+/// The engine's function with an output as the player wants it seen ([`proxy`]), else as it is.
+///
+/// # Safety
+/// The engine's function and arguments.
+unsafe fn call(engines: Begin, this: *mut c_void, output: *mut c_void, worn: u32, changed: u32, settings: *const c_void) -> u32 {
+    // SAFETY: the output is somebody's as long as it is in here.
+    let around = guard(None, || unsafe { IMMDevice::from_raw_borrowed(&output) }.and_then(proxy::around));
+    level::over(around.is_some());
+    if let Some(around) = around {
+        // SAFETY: by contract; the engine keeps nothing of the output itself.
+        let answer = unsafe { engines(this, around.as_raw(), worn, changed, settings) };
+        if yes(answer) {
+            return answer;
+        }
+        level::over(false);
+    }
+    // SAFETY: by contract.
+    unsafe { engines(this, output, worn, changed, settings) }
 }
 
 /// What `LARP_AUDIO_HEADPHONES` asks for: `1` headphones, `0` loudspeakers, and nothing (`auto`) that each output is taken for what it is.
@@ -79,18 +183,26 @@ fn asked(value: Option<&str>) -> Option<bool> {
 
 /// What tells whether an output is worn on the head.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Seen {
+pub struct Seen {
     /// Windows' `EndpointFormFactor`.
-    form: Option<u32>,
+    pub form: Option<u32>,
     /// How many channels Windows mixes for it.
-    channels: Option<u16>,
+    pub channels: Option<u16>,
+    /// It is a controller, two of whose four channels shake it.
+    pad: bool,
+    /// The loudspeakers the player chose.
+    speakers: Speakers,
 }
 
 impl Seen {
-    /// Whether it is worn on the head: as `asked`, else by its form, else not if it has more than two channels, else as the engine says (`otherwise`).
+    /// Whether it is worn on the head: not with the loudspeakers of 5.1 or 7.1 chosen, which the engine does not mix for ears; as `asked`, else by its
+    /// form, else not if it has more than two channels, else as the engine says (`otherwise`).
     fn worn(self, asked: Option<bool>, otherwise: u32) -> u32 {
         match (asked, self.form) {
+            _ if matches!(self.speakers, Speakers::Surround51 | Speakers::Surround71) => 0,
             (Some(asked), _) => u32::from(asked),
+            // (For ears the engine gives it two channels, and those are its loudspeaker's.)
+            (None, _) if self.pad => 1,
             (None, Some(3 | 5)) => 1,
             (None, Some(1 | 2 | 7..=9)) => 0,
             _ if self.channels.is_some_and(|channels| channels > 2) => 0,
@@ -142,14 +254,14 @@ unsafe fn begin_with(
     let worn = seen.worn(asked, engine_says);
     guard((), || say_how(seen, asked, yes(worn)));
     // SAFETY: by contract; only the output and how it is worn may be others.
-    let begin = move |output, worn| unsafe { engines(this, output, worn, changed, settings) };
+    let begin = move |output, worn| unsafe { call(engines, this, output, worn, changed, settings) };
     // SAFETY: the output is the engine's as long as it is in here.
     let named = unsafe { IMMDevice::from_raw_borrowed(&output) };
     guard((), || rich_again(named));
     let mut answer = begin(output, worn);
     if yes(answer) {
         tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
-        became(this, Now::Plays);
+        became(this, guard(Now::Plays, || now_on(named)));
     } else if let (true, say) = others_too(FAILED.fetch_add(1, Relaxed)) {
         answer = guard(0, || {
             let (answer, now) = elsewhere(named, worn, &|seen| seen.worn(asked, engine_says), program::stereo_switch(), &begin, say);
@@ -171,7 +283,7 @@ enum Now {
     Plays,
     /// No output would.
     Silent,
-    /// It plays on another one, for somebody has the one Windows names for himself: this one.
+    /// It plays on another one, for somebody has the one Windows names for himself, or the one the player chose is not there: this one.
     Elsewhere(String),
 }
 
@@ -179,11 +291,13 @@ struct Watch {
     /// The engine's object of the last try.
     object: usize,
     now: Now,
+    /// Something was chosen then for which the engine has to begin anew, and it has not yet.
+    anew: Option<Instant>,
     /// There is somebody who watches.
     watched: bool,
 }
 
-static WATCH: Mutex<Watch> = Mutex::new(Watch { object: 0, now: Now::Plays, watched: false });
+static WATCH: Mutex<Watch> = Mutex::new(Watch { object: 0, now: Now::Plays, anew: None, watched: false });
 static BECAME: Condvar = Condvar::new();
 /// The outputs are looked at so often while something is not as it should be.
 const LOOKS: Duration = Duration::from_secs(2);
@@ -212,12 +326,30 @@ impl Back {
 fn became(this: *mut c_void, now: Now) {
     let mut watch = lock(&WATCH);
     (watch.object, watch.now) = (this as usize, now);
-    if watch.now != Now::Plays && !watch.watched {
+    let needed = watch.now != Now::Plays;
+    somebody_watches(watch, needed);
+}
+
+fn somebody_watches(mut watch: std::sync::MutexGuard<Watch>, needed: bool) {
+    if needed && !watch.watched {
         watch.watched = std::thread::Builder::new().name("sound: outputs".into()).spawn(|| guard((), self::watch)).is_ok();
     }
     drop(watch);
     BECAME.notify_one();
 }
+
+/// The player chose something that counts from the engine's next beginning on: it is told to begin anew. (Nothing if it never began: then it will.)
+pub fn begin_anew() {
+    let mut watch = lock(&WATCH);
+    if watch.object != 0 {
+        watch.anew = Some(Instant::now());
+        somebody_watches(watch, true);
+    }
+}
+
+/// The engine takes no word of it while it begins an output, so it is told again this often, and no longer than that.
+const TELLS: Duration = Duration::from_millis(250);
+const FOR: Duration = Duration::from_secs(10);
 
 /// Tells the engine to begin anew: every so often while it is silent, and as soon as it can have the output Windows names when it plays on another.
 fn watch() {
@@ -227,16 +359,29 @@ fn watch() {
     loop {
         let (object, now) = {
             let mut watch = lock(&WATCH);
-            while watch.now == Now::Plays {
+            while watch.now == Now::Plays && watch.anew.is_none() {
                 watch = BECAME.wait(watch).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(since) = watch.anew {
+                let object = watch.object;
+                watch.anew = Some(since).filter(|since| since.elapsed() < FOR);
+                drop(watch);
+                program::outputs_changed(object);
+                std::thread::sleep(TELLS);
+                continue;
+            }
+            // (A choice does not wait for the look.)
+            let (watch, late) = BECAME.wait_timeout_while(watch, LOOKS, |watch| watch.anew.is_none()).unwrap_or_else(|e| e.into_inner());
+            if !late.timed_out() {
+                continue;
             }
             (watch.object, watch.now.clone())
         };
-        std::thread::sleep(LOOKS);
         let tells = match &now {
             Now::Plays => false,
             Now::Silent => true,
-            Now::Elsewhere(id) => by_id(id).is_some_and(|output| lets_others(&output)) && back.may(Instant::now()),
+            // (One without spatial sound would refuse again, with a second of silence for the asking.)
+            Now::Elsewhere(id) => by_id(id).is_some_and(|output| lets_others(&output) && look_at(&output).0.formats > 0) && back.may(Instant::now()),
         };
         let mut watch = lock(&WATCH);
         if !tells || watch.now != now {
@@ -246,7 +391,7 @@ fn watch() {
             back.last = Some(Instant::now());
             // (What the engine begins next says how it is then.)
             watch.now = Now::Plays;
-            tracing::info!("sound: the output Windows names is free again");
+            tracing::info!("sound: the right output is free again, or there");
         }
         drop(watch);
         program::outputs_changed(object);
@@ -261,8 +406,17 @@ fn by_id(id: &str) -> Option<IMMDevice> {
     }
 }
 
+/// Whether an output is plugged in and on.
+fn there(output: &IMMDevice) -> bool {
+    // SAFETY: Windows' interface.
+    unsafe { output.GetState() }.is_ok_and(|state| state == DEVICE_STATE_ACTIVE)
+}
+
 /// Whether an output plays what several programs give it. It does not while one of them has it for itself, nor while it is not quite there yet.
 fn lets_others(output: &IMMDevice) -> bool {
+    if !there(output) {
+        return false;
+    }
     // SAFETY: Windows' interfaces; the format is Windows' own and is freed. Nothing is played: the stream goes before it began.
     unsafe {
         let Ok(client) = output.Activate::<IAudioClient>(CLSCTX_ALL, None) else { return false };
@@ -285,8 +439,8 @@ fn rich_again(named: Option<&IMMDevice>) {
     }
 }
 
-fn stereo_for(output: &Output) {
-    *lock(&STEREO) = Some(output.id.clone());
+fn stereo_for(id: Option<String>) {
+    *lock(&STEREO) = Some(id);
 }
 
 /// What an output says of itself.
@@ -298,6 +452,8 @@ struct Output {
     form: Option<u32>,
     /// How many formats of spatial sound it has.
     formats: u32,
+    /// It is a controller's.
+    pad: bool,
 }
 
 impl Output {
@@ -305,9 +461,11 @@ impl Output {
         self.name.as_deref().unwrap_or("an output without a name")
     }
 
-    /// Which are tried first: headphones and headsets, then loudspeakers, then the other real ones, then all of which one cannot tell.
+    /// Which are tried first: headphones and headsets, then loudspeakers, then the other real ones, then all of which one cannot tell, and
+    /// controllers last.
     fn rank(&self) -> u8 {
         match self.form {
+            _ if self.pad => 4,
             Some(3 | 5) => 0,
             Some(1) => 1,
             Some(2 | 6..=9) => 2,
@@ -364,8 +522,8 @@ fn elsewhere(
             let answer = unsafe { in_stereo(switch, || begin(named.as_raw(), worn)) };
             if yes(answer) {
                 tracing::info!("sound: plays on {} in stereo", output.name());
-                stereo_for(&output);
-                return (answer, Now::Plays);
+                stereo_for(output.id.clone());
+                return (answer, now_on(Some(named)));
             }
         }
         failed = output.id;
@@ -382,20 +540,20 @@ fn elsewhere(
     let outputs: Vec<Output> = devices.iter().map(|device| look_at(device).0).collect();
     for at in in_order(&outputs, failed.as_deref()) {
         let (output, raw) = (&outputs[at], devices[at].as_raw());
-        let worn = how(Seen { form: output.form, channels: channels_of(&devices[at]) });
+        let worn = how(see(&devices[at]));
         let mut answer = begin(raw, worn);
         if !yes(answer) {
             // SAFETY: the engine's switch.
             answer = unsafe { in_stereo(switch, || begin(raw, worn)) };
             if yes(answer) {
-                stereo_for(output);
+                stereo_for(output.id.clone());
             }
         }
         if yes(answer) {
             tracing::info!("sound: plays on {} instead (form {:?}, worn on the head: {})", output.name(), output.form, yes(worn));
             // (Only what is in the way of the right one can go.)
             let right = failed.filter(|_| named.is_some_and(|named| !lets_others(named)));
-            return (answer, right.map_or(Now::Plays, Now::Elsewhere));
+            return (answer, right.map_or_else(|| now_on(Some(&devices[at])), Now::Elsewhere));
         }
     }
     if say {
@@ -405,7 +563,7 @@ fn elsewhere(
 }
 
 /// The outputs that are there.
-fn outputs() -> windows::core::Result<Vec<IMMDevice>> {
+pub fn outputs() -> windows::core::Result<Vec<IMMDevice>> {
     // SAFETY: Windows' interface for it; the engine has begun COM on this thread, since it came with an output.
     unsafe {
         let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -456,25 +614,50 @@ fn name_and_form(device: &IMMDevice) -> (Option<String>, Option<u32>) {
     (name, form)
 }
 
-/// How many channels Windows mixes for an output.
-fn channels_of(device: &IMMDevice) -> Option<u16> {
-    // SAFETY: Windows' interfaces; the format is Windows' own and is freed. No stream is begun.
+/// How many channels Windows mixes for an output, and which, if it says so.
+fn mix_of(device: &IMMDevice) -> Option<(u16, Option<u32>)> {
+    // SAFETY: Windows' interfaces; the format is Windows' own and is freed. No stream is begun. The longer kind of format, which says that it is one,
+    // has the mask after the twenty bytes of the shorter.
     unsafe {
         let format = device.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?.GetMixFormat().ok()?;
-        let channels = (!format.is_null()).then(|| (*format).nChannels);
+        const LONGER: u16 = 0xFFFE;
+        let mix = (!format.is_null()).then(|| {
+            let mask = ((*format).wFormatTag == LONGER && (*format).cbSize >= 22).then(|| format.cast::<u8>().add(20).cast::<u32>().read_unaligned());
+            ((*format).nChannels, mask)
+        });
         CoTaskMemFree(Some(format.cast()));
-        channels
+        mix
     }
 }
 
-fn see(device: &IMMDevice) -> Seen {
-    Seen { form: name_and_form(device).1, channels: channels_of(device) }
+/// Which loudspeakers Windows mixes for on an output.
+pub fn mask_of(device: &IMMDevice) -> Option<u32> {
+    mix_of(device)?.1
+}
+
+/// Whether it is the output of a DualSense, by its name and channels: two of the four move its actuators.
+fn is_pad(name: Option<&str>, channels: Option<u16>) -> bool {
+    channels == Some(4) && name.map(str::to_ascii_lowercase).is_some_and(|name| name.contains("dualsense") || name.contains("wireless controller"))
+}
+
+pub fn see(device: &IMMDevice) -> Seen {
+    let ((name, form), channels) = (name_and_form(device), mix_of(device).map(|mix| mix.0));
+    Seen { form, channels, pad: is_pad(name.as_deref(), channels), speakers: choice::speakers() }
+}
+
+/// The outputs there are now, by Windows' name for each and the one people see.
+pub fn listed() -> Vec<choice::Output> {
+    // SAFETY: a thread of ours that uses COM for this.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let devices = outputs().unwrap_or_default();
+    devices.iter().filter_map(|device| Some(choice::Output { id: id_of(device)?, name: name_and_form(device).0.unwrap_or_default() })).collect()
 }
 
 /// What the output says, and why it has no format of spatial sound if it has none.
 fn look_at(device: &IMMDevice) -> (Output, Option<windows::core::Error>) {
     let (name, form) = name_and_form(device);
-    let mut output = Output { id: id_of(device), name, form, formats: 0 };
+    let pad = is_pad(name.as_deref(), mix_of(device).map(|mix| mix.0));
+    let mut output = Output { id: id_of(device), name, form, formats: 0, pad };
     // SAFETY: Windows' interfaces.
     unsafe {
         let formats = device
@@ -496,7 +679,7 @@ mod tests {
     use super::*;
 
     fn output(id: &str, form: Option<u32>, formats: u32) -> Output {
-        Output { id: Some(id.into()), name: None, form, formats }
+        Output { id: Some(id.into()), name: None, form, formats, pad: id == "pad" }
     }
 
     #[test]
@@ -510,8 +693,9 @@ mod tests {
             output("loud too", Some(1), 5),
             output("ears", Some(5), 1),
             output("ears too", Some(3), 1),
+            output("pad", Some(5), 9),
         ];
-        assert_eq!(in_order(&outputs, Some("{failed}")), [6, 7, 5, 3, 1, 0]);
+        assert_eq!(in_order(&outputs, Some("{failed}")), [6, 7, 5, 3, 1, 0, 8]);
         // Without a name to go by, none can be left out.
         assert_eq!(in_order(&outputs, None)[0], 2);
         assert!(in_order(&[], None).is_empty());
@@ -549,17 +733,17 @@ mod tests {
 
     #[test]
     fn what_is_worn_on_the_head_is_told_from_what_is_not() {
-        let worn = |form, otherwise| Seen { form, channels: Some(2) }.worn(None, otherwise);
+        let worn = |form, otherwise| Seen { form, channels: Some(2), ..Default::default() }.worn(None, otherwise);
         assert_eq!([worn(Some(3), 0), worn(Some(5), 0), worn(Some(1), 1), worn(Some(9), 1)], [1, 1, 0, 0]);
         assert_eq!([worn(None, 1), worn(None, 0), worn(Some(10), 1), worn(Some(6), 1)], [1, 0, 1, 1]);
         // A headset for games may have more channels than ears.
-        let of_six = |form| Seen { form, channels: Some(6) }.worn(None, 1);
+        let of_six = |form| Seen { form, channels: Some(6), ..Default::default() }.worn(None, 1);
         assert_eq!([Some(3), Some(5)].map(of_six), [1, 1]);
         assert_eq!([Some(1), Some(2), Some(7), Some(8), Some(9)].map(of_six), [0; 5]);
         // What Windows cannot name is told from its channels, and else from what the engine says, all of its bytes.
         assert_eq!([None, Some(0), Some(6), Some(10)].map(of_six), [0; 4]);
         for channels in [None, Some(1), Some(2)] {
-            assert_eq!(Seen { form: Some(10), channels }.worn(None, 0x1234_5601), 0x1234_5601);
+            assert_eq!(Seen { form: Some(10), channels, ..Default::default() }.worn(None, 0x1234_5601), 0x1234_5601);
         }
     }
 
@@ -569,10 +753,23 @@ mod tests {
         assert_eq!(asked(None), None);
         for form in [None, Some(1), Some(3), Some(5), Some(9), Some(10)] {
             for channels in [None, Some(2), Some(6)] {
-                let seen = Seen { form, channels };
+                let seen = Seen { form, channels, ..Default::default() };
                 assert_eq!([seen.worn(asked(Some("1")), 0), seen.worn(asked(Some("0")), 1)], [1, 0]);
             }
         }
+    }
+
+    #[test]
+    fn chosen_loudspeakers_go_before_the_head_and_a_controller_gets_two_channels() {
+        let headphones = |speakers| Seen { form: Some(3), channels: Some(2), speakers, ..Default::default() };
+        let worn = [Speakers::Auto, Speakers::Stereo, Speakers::Surround51, Speakers::Surround71].map(|s| headphones(s).worn(None, 1));
+        assert_eq!(worn, [1, 1, 0, 0]);
+        assert_eq!(headphones(Speakers::Surround71).worn(Some(true), 1), 0);
+        let pad = |name, channels| Seen { form: Some(1), channels, pad: is_pad(Some(name), channels), ..Default::default() }.worn(None, 0);
+        assert_eq!(pad("Speakers (DualSense Wireless Controller)", Some(4)), 1);
+        assert_eq!(pad("Speakers (Wireless Controller)", Some(4)), 1);
+        assert_eq!([pad("Speakers (DualSense Wireless Controller)", Some(2)), pad("Speakers (Quadro)", Some(4))], [0, 0]);
+        assert!(!is_pad(None, Some(4)));
     }
 
     #[test]
@@ -617,7 +814,7 @@ mod tests {
         assert_eq!((CALLS.get(), FAILED.load(Relaxed)), (1 + PATIENCE as usize, PATIENCE));
         assert_eq!((begin(1), FAILED.load(Relaxed)), (0x101, 0));
         // The first call already has what the output is and not what the engine says. (The test's function works only for what is worn.)
-        let (hdmi, headset) = (Seen { form: Some(9), channels: Some(6) }, Seen { form: Some(5), channels: Some(2) });
+        let (hdmi, headset) = (Seen { form: Some(9), channels: Some(6), ..Default::default() }, Seen { form: Some(5), channels: Some(2), ..Default::default() });
         assert_eq!((begin_as(None, hdmi, 1), begin_as(None, headset, 0)), (0, 0x101));
         assert_eq!((begin_as(Some(true), hdmi, 0), begin_as(Some(false), headset, 1)), (0x101, 0));
         FAILED.store(0, Relaxed);

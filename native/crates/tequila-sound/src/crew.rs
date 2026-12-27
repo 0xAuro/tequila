@@ -8,7 +8,7 @@
 //! voice ever waits for another one's decoding. The threads run as long as the program does.
 //!
 //! `LARP_XMA_PRIORITY` selects `time_critical`, `highest`, `above_normal` (the default) or `normal`. `LARP_AUDIO_PRIORITY=0` takes precedence and
-//! leaves them at normal priority. The mixer has its own scheduling policy.
+//! leaves them at normal priority. The mixer has its own scheduling policy, and "Real-time audio" puts these threads beside it ([`crate::scheduling`]).
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -147,18 +147,19 @@ impl Sound {
         let said = |name| std::env::var(name).ok();
         let (priority, asked) = priority(said("LARP_AUDIO_PRIORITY").as_deref(), said("LARP_XMA_PRIORITY").as_deref());
         for n in 1..=count {
-            if let Err(e) = std::thread::Builder::new().name(format!("tequila sound {n}")).spawn(move || self.run(priority)) {
+            if let Err(e) = std::thread::Builder::new().name(format!("tequila sound {n}")).spawn(move || self.run(priority, asked)) {
                 tracing::error!("sound: thread {n} of {count} did not begin: {e}");
             }
         }
         tracing::info!("sound: {count} threads decode at priority {}{}", priority.0, if asked { ", as asked" } else { "" });
     }
 
-    fn run(&self, priority: THREAD_PRIORITY) {
+    fn run(&self, priority: THREAD_PRIORITY, asked: bool) {
         // SAFETY: the thread's own handle and a priority there is.
         if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), priority) } {
             tracing::warn!("sound: a decoding thread keeps the usual priority: {e}");
         }
+        crate::scheduling::decoder_is_here(asked);
         if let Some(begins) = self.crew.begins {
             begins();
         }
