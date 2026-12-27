@@ -641,4 +641,7 @@ export default {
   "Don't show this again": "不再顯示",
   "Play anyway": "仍然開始遊戲",
   "Force on and play": "強制開啟並開始遊戲",
+  "AMD Foliage Fix (RX 6000)": "AMD 植被修復 (RX 6000)",
+  "Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.": "僅限 Classic。修復 AMD Radeon RX 6000 (RDNA 2) 顯示卡上樹冠周圍的深色階梯狀輪廓（其他 AMD 顯示卡預設已開啟）。開啟後可能會重新準備著色器；如果發生驅動程式逾時，請關閉此選項。",
+  "Only for AMD Radeon GPUs.": "僅適用於 AMD Radeon 顯示卡。",
 } satisfies Record<string, string>

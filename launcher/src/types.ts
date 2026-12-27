@@ -37,6 +37,7 @@ export interface LaunchOptions {
   texturePolicy: string | null
   quadPrewarm: boolean
   rainBarriers: string | null
+  amdFoliageFix: boolean
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string

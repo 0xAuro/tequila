@@ -17,6 +17,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **NEAT** (`clemthohere/NEAT-Xbox-compatibility-layer`, v0.2.0, GPL-3.0-or-later): opt-in raw sun and lamp shadows for Ray Reconstruction and the RR guide decode fix.
 - **larp-weather-fix** (`sov87`, GPL-3.0-or-later, via larp-more-better): the weather cycle fix.
 - **lmb-sun-shadow-fix** by **Peacerabbit** (`Peacerabbit/lmb-sun-shadow-fix`, v0.8.1-shadowfix-3, GPL-3.0-or-later): opt-in `csm_tuning` sun (CSM) and nighttime local-light shadow sharpness and bubble-radius fixes (`LARP_SHADOW_FIX=1`), in the classic and the native version.
+- **zadyma** (adapting **mati** Classic, GPL-3.0-or-later): Classic AMD RX 6000 (RDNA 2) foliage outline fix launcher switch (`LARP_KILLS_GO_ON=all`).
 - **Beer** (`readmet3xt-lab/Beer-by-Foxhound`), **Darner** (`tyr0nsur/Darner`) and **DarlingLucia** (GPL-3.0-or-later): smaller fixes adapted in earlier releases.
 
 ## Libraries & Community Contributions

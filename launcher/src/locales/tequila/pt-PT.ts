@@ -641,4 +641,7 @@ export default {
   "Don't show this again": "Não mostrar novamente",
   "Play anyway": "Jogar mesmo assim",
   "Force on and play": "Forçar e jogar",
+  "AMD Foliage Fix (RX 6000)": "Correção de folhagem AMD (RX 6000)",
+  "Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.": "Apenas Classic. Corrige os contornos escuros em degrau à volta das copas das árvores em GPUs AMD Radeon RX 6000 (RDNA 2) (outras placas AMD já têm isto ativo por predefinição). Ativar pode voltar a preparar os shaders; desative se ocorrerem timeouts do controlador.",
+  "Only for AMD Radeon GPUs.": "Apenas para GPUs AMD Radeon.",
 } satisfies Record<string, string>;

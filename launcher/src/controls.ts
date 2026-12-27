@@ -90,6 +90,7 @@ export const nativeNotes: Record<string, string> = {
   texturePolicy: noNativeEffect,
   quadPrewarm: noNativeEffect,
   rainBarriers: noNativeEffect,
+  amdFoliageFix: noNativeEffect,
   shaderReplace: noNativeEffect,
   prepareMode: 'Classic only. Native builds its own pipelines with Prepare Shaders or before play.',
   // settings.ini
@@ -134,6 +135,12 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'On by default. Off restores the 0.2 barrier path (diagnostic).',
     control: 'select',
     choices: [['', 'Default (on)'], ['off', 'off']],
+  },
+  {
+    key: 'amdFoliageFix',
+    label: 'AMD Foliage Fix (RX 6000)',
+    description: 'Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.',
+    control: 'toggle',
   },
   {
     key: 'console',
@@ -714,6 +721,7 @@ export const advancedEngineFields: string[] = [
   'texturePolicy',
   'quadPrewarm',
   'rainBarriers',
+  'amdFoliageFix',
   'dstorageCacheGb',
   'scaling_mode',
   'taa',

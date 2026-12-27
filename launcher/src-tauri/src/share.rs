@@ -23,6 +23,7 @@ const LOCAL_LAUNCH: &[&str] = &[
     "engine",
     "resolution",
     "ultrawide",
+    "amdFoliageFix",
     "ultimateEdition",
     "viceCityPack",
     "mfgUnlocker",

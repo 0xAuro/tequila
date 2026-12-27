@@ -641,4 +641,7 @@ export default {
   "Don't show this again": "Bunu bir daha gösterme",
   "Play anyway": "Yine de oyna",
   "Force on and play": "Zorla aç ve oyna",
+  "AMD Foliage Fix (RX 6000)": "AMD Bitki Örtüsü Düzeltmesi (RX 6000)",
+  "Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.": "Yalnızca Classic. AMD Radeon RX 6000 (RDNA 2) GPU'larda ağaç taçlarının çevresindeki koyu, basamaklı kenarları düzeltir (diğer AMD kartlarda varsayılan olarak açıktır). Etkinleştirmek gölgelendiricileri yeniden hazırlayabilir; sürücü zaman aşımı olursa kapatın.",
+  "Only for AMD Radeon GPUs.": "Yalnızca AMD Radeon GPU'lar için.",
 } satisfies Record<string, string>
