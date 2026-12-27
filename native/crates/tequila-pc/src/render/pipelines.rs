@@ -129,6 +129,17 @@ pub struct Made {
     name: Name,
     /// The last turn ([`Pipelines::turn`]) in which a draw wanted it. 0: none did.
     last: AtomicU32,
+    /// Since when a thread makes it, by [`clock`]. 0: none does.
+    since: AtomicU64,
+}
+
+/// What the driver is at for longer than this no draw waits for any more: every frame would, for as long as draws wait.
+const STUCK: Duration = Duration::from_secs(30);
+
+/// Milliseconds, and never few.
+fn clock() -> u64 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 3_600_000
 }
 
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
@@ -340,9 +351,26 @@ impl Made {
         self.state()
     }
 
+    /// Whether it is there after a wait of up to `most`, which ends early where the driver is [`Self::stuck`] at it.
+    pub(super) fn comes(&self, most: Duration) -> bool {
+        let began = Instant::now();
+        let mut done = lock(&self.done);
+        while !*done && !self.is_stuck() {
+            let left = most.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            // (Nobody says when it is stuck.)
+            done = self.told.wait_timeout(done, left.min(Duration::from_secs(1))).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        drop(done);
+        self.state().is_some()
+    }
+
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
         let mut done = lock(&self.done);
+        self.since.store(0, Ordering::Release);
         match result {
             Ok(state) => {
                 let state = State {
@@ -360,7 +388,21 @@ impl Made {
 
     /// For one thread alone: whether it is to make it now. (It stands in two queues when it was asked for ahead of its time first.)
     fn begin(&self) -> bool {
-        self.asked.try_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok()
+        let begins = self.asked.try_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok();
+        if begins {
+            self.since.store(clock(), Ordering::Release);
+        }
+        begins
+    }
+
+    fn is_stuck(&self) -> bool {
+        let since = self.since.load(Ordering::Acquire);
+        since != 0 && clock().saturating_sub(since) > STUCK.as_millis() as u64
+    }
+
+    /// The driver has been at it for so long that it may never be done with it. Then what it is.
+    pub(super) fn stuck(&self) -> Option<String> {
+        self.is_stuck().then(|| self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default())
     }
 
     /// A draw will use the state, if there is one: from here on it stays for [`STAYS`] turns. (A draw writes here first and looks for the state
@@ -413,6 +455,7 @@ impl Made {
             recipe,
             name,
             last: AtomicU32::new(0),
+            since: AtomicU64::new(0),
         }
     }
 }
@@ -2774,6 +2817,24 @@ pub(crate) mod tests {
     }
 
     /// Somebody who draws finds a thread, however much is made ahead.
+    #[test]
+    fn no_draw_waits_for_what_the_driver_is_never_done_with() {
+        let (Some(device), Some(pack)) = (device(), small_pack("stuck")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let made = pipelines.get(&described(V_TRIANGLE, None, depth_alone()), false);
+        assert!(made.stuck().is_none(), "nobody is at it");
+        assert!(made.begin() && made.stuck().is_none(), "it has only just begun");
+        let long = STUCK.as_millis() as u64 + 1000;
+        made.since.store(clock() - long, Ordering::Release);
+        assert_eq!(made.stuck().as_deref(), Some("vertex 0000000000000002"));
+        // Nor does one go on waiting that began before.
+        made.since.store(clock() - long + 2000, Ordering::Release);
+        let began = Instant::now();
+        assert!(made.stuck().is_none() && !made.comes(Duration::from_secs(60)) && began.elapsed() < Duration::from_secs(20));
+        made.finish(Err("at last".into()));
+        assert!(made.stuck().is_none() && made.failed().is_some());
+    }
+
     #[test]
     fn not_all_threads_make_things_ahead() {
         let (Some(device), Some(pack)) = (device(), small_pack("ahead")) else { return };

@@ -420,8 +420,9 @@ sides such a change costs the card 2.6 us, with the use named 0.5 us, whatever e
 
 `recorder.rs`: one for each context of the engine. It opens a list at the first command, compares the context with what the list has, and sets
 what differs. A draw waits for a pipeline that is not made yet, up to a minute (`LARP_PC_RENDER_WAIT=0` leaves it out instead): the engine draws
-many things once and keeps the result, and a draw that is left out is missing for good. What cannot be drawn is counted by reason, and the first of
-each reason is logged.
+many things once and keeps the result, and a draw that is left out is missing for good. Where the driver has been at one pipeline for more than half a
+minute, no draw waits for that one any more: it may never be done with it, and every frame would wait for it again. What cannot be drawn is counted
+by reason, and the first of each reason is logged.
 
 The recorders of the engine's threads share no counts: each has its own and hands them in when a list ends. Adding to a shared one from eight threads
 at each draw cost a third of the frame.
