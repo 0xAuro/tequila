@@ -20,6 +20,12 @@ use crate::title::get;
 const PLACE: usize = 64 << 10;
 const PLACES: usize = 64;
 
+/// Rollback (`LARP_PC_RINGS_OPT=0`) for the storage the mapper keeps between batches, and the pool's search and marks by whole words.
+pub(super) fn opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_RINGS_OPT"))
+}
+
 /// Whether a buffer both use is better off in the card's memory: the bounds of the particles' emitters.
 pub(super) fn alone(count: u32, stride: u16, bind: u16) -> bool {
     (count, stride & 0xfff, bind) == (512, 28, 0x88)
@@ -66,7 +72,7 @@ pub(super) struct Rings {
 
 impl Rings {
     fn over(buffer: Option<ID3D12Resource>, seen: usize, filter: bool, reuse: bool) -> Self {
-        let places = Mutex::new(Places { free: (0..PLACES).rev().collect(), going: Vec::new() });
+        let places = Mutex::new(Places { free: (0..PLACES).rev().collect(), going: Vec::with_capacity(PLACES) });
         Self { buffer, seen, places, pending: filter.then(Pending::default), reuse, back: AtomicU64::new(0), left_out: AtomicU64::new(0) }
     }
 
@@ -86,9 +92,14 @@ impl Rings {
     /// alive through recording. Only the same list can reuse a place before completion: bytes_back orders its copies
     /// with Wait::COPIED. Deliver the latest copy in recording order, including for overlapping destinations.
     fn take(&self, list: usize, object: usize, to: usize, len: usize) -> Option<usize> {
+        // What fits nowhere needs no lock. An earlier copy to the same place stays as it is.
+        if len > PLACE {
+            self.left_out.fetch_add(1, Relaxed);
+            return None;
+        }
         let mut p = self.places();
         let old = p.going.iter().rposition(|g| g.list == list && g.to == to);
-        let place = if len > PLACE || (!self.reuse && p.free.is_empty()) {
+        let place = if !self.reuse && p.free.is_empty() {
             None
         } else if let Some(i) = old && self.reuse {
             Some(p.going.remove(i).place)
@@ -319,6 +330,31 @@ mod tests {
             assert_eq!(out, [4, 4, 4, 4, 2, 2, 0, 0]);
             assert_eq!((r.back.load(Relaxed), r.places().free.len()), (2, PLACES));
         }
+    }
+
+    #[test]
+    fn the_books_never_grow_and_what_is_too_large_needs_no_lock() {
+        let mut card = vec![0u8; PLACE * PLACES];
+        let r = Rings::over(None, card.as_mut_ptr() as usize, true, true);
+        let books = |p: &Places| (p.free.as_ptr(), p.free.capacity(), p.going.as_ptr(), p.going.capacity());
+        let before = books(&r.places());
+        let mut out = [0u8; PLACES];
+        let to = out.as_mut_ptr() as usize;
+        for _ in 0..3 {
+            for n in 0..PLACES {
+                let at = r.take(n, n + 1, to + n, 1).unwrap();
+                card[at] = n as u8 + 1;
+            }
+            assert_eq!(r.take(PLACES, 1, to, 1), None);
+            (0..PLACES).rev().for_each(|n| r.finish(n, true));
+            assert!((0..PLACES).all(|n| out[n] == n as u8 + 1));
+            out.fill(0);
+        }
+        assert_eq!(books(&r.places()), before);
+        let held = r.places();
+        assert_eq!(r.take(1, 1, to, PLACE + 1), None);
+        drop(held);
+        assert_eq!(r.left_out.load(Relaxed), 4);
     }
 
     #[test]

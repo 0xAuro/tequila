@@ -55,6 +55,8 @@ struct CopyList {
 #[derive(Default)]
 struct Copier {
     under_way: VecDeque<CopyList>,
+    /// The empty storage of a finished batch's copies, for the next pending one.
+    spare: Vec<Bytes>,
 }
 
 impl Copier {
@@ -66,6 +68,12 @@ impl Copier {
         reuse
     }
 
+    /// The same, but for the caller to drop, outside of the submitter's lock.
+    fn finished(&mut self, done: u64) -> Vec<CopyList> {
+        let count = self.under_way.iter().take_while(|c| c.value <= done).count();
+        self.under_way.drain(..count).collect()
+    }
+
     fn run(&mut self, mapper: &Mapper, value: u64, copies: Vec<Bytes>) -> Result<(), String> {
         // SAFETY: only this submitter records lists. The fence covers every use of a recycled allocator.
         // Both buffers remain alive through execution and the ranges are within their respective heaps.
@@ -73,6 +81,10 @@ impl Copier {
             let (memory, list) = if let Some(used) = self.retire(mapper.done()) {
                 used.memory.Reset().map_err(err("the copies' memory"))?;
                 used.list.Reset(&used.memory, None).map_err(err("the copies' list"))?;
+                if mapper.recycle {
+                    self.spare = used._copies;
+                    self.spare.clear();
+                }
                 (used.memory, used.list)
             } else {
                 let mut device: Option<ID3D12Device> = None;
@@ -161,6 +173,10 @@ pub(crate) struct Mapper {
     reuse: bool,
     shared_refs: bool,
     release_after_unlock: bool,
+    /// The storage of a batch's references and copies serves the next ones, and finished copies go outside of `telling` (`LARP_PC_RINGS_OPT`).
+    recycle: bool,
+    /// Always empty: only its allocation is of use. Never held together with a wait for another lock.
+    sources: Mutex<Vec<(ID3D12Resource, Option<ID3D12Heap>)>>,
     stream: bool,
     /// A successful queue Wait orders all later submissions to that same queue. Keep the COM reference
     /// with its high-water mark so a new queue at a recycled address cannot inherit it.
@@ -234,14 +250,19 @@ fn disjoint(rows: &[(usize, usize, Row)], groups: &mut Groups, mut issue: impl F
         r.from.checked_add(r.tiles)?;
     }
     order.sort_unstable_by_key(|&i| (rows[i].0, rows[i].2.to));
+    let mut mixed = false;
     for pair in order.windows(2) {
-        let (buffer, _, prev) = rows[pair[0]];
-        let (other, _, next) = rows[pair[1]];
+        let (buffer, heap, prev) = rows[pair[0]];
+        let (other, another, next) = rows[pair[1]];
         if buffer == other && prev.to + prev.tiles > next.to {
             return None;
         }
+        mixed |= buffer == other && heap != another;
     }
-    order.sort_unstable_by_key(|&i| (rows[i].0, rows[i].1, rows[i].2.to));
+    // With one heap for each buffer they are in this order already.
+    if mixed {
+        order.sort_unstable_by_key(|&i| (rows[i].0, rows[i].1, rows[i].2.to));
+    }
     let batches = order.chunk_by(|&a, &b| rows[a].0 == rows[b].0 && rows[a].1 == rows[b].1);
     // No call until every row has passed the overlap check.
     for batch in batches {
@@ -285,6 +306,8 @@ impl Mapper {
             reuse: enabled("LARP_PC_MAP_SCRATCH"),
             shared_refs: enabled("LARP_PC_MAP_REFS"),
             release_after_unlock: enabled("LARP_PC_MAP_RELEASE"),
+            recycle: super::rings::opt() && enabled("LARP_PC_MAP_SCRATCH"),
+            sources: Mutex::default(),
             stream: super::files::stream_opt(),
             ordered: Default::default(),
             completed: AtomicU64::new(0),
@@ -386,6 +409,10 @@ impl Mapper {
             p.wanted = false;
             let batch = std::mem::take(&mut p.batch);
             p.batch.rows = std::mem::take(&mut scratch.pending_rows);
+            p.batch.copies = std::mem::take(&mut scratch.copier.spare);
+            if self.recycle && let Ok(mut spare) = self.sources.try_lock() {
+                p.batch.sources = std::mem::take(&mut spare);
+            }
             (batch, p.value - 1)
         };
         let acquired = Instant::now();
@@ -412,11 +439,16 @@ impl Mapper {
         let done = unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the mapping's signal"));
         self.told.store(value, Release);
         // The next submitter need not wait for the potentially long list of COM releases.
+        let mut sources = asked.sources;
         if !self.release_after_unlock {
-            drop(asked.sources);
+            sources.clear();
         }
         drop(scratch);
         self.submit_us.fetch_max(acquired.elapsed().as_micros() as u64, Relaxed);
+        sources.clear();
+        if self.recycle && let Ok(mut spare) = self.sources.try_lock() {
+            std::mem::swap(&mut *spare, &mut sources);
+        }
         match (copied, done) {
             (Err(copy), Err(signal)) => Err(format!("{copy}; {signal}")),
             (copied, done) => copied.and(done),
@@ -541,7 +573,14 @@ impl Mapper {
 
     /// Unmapping can be the last use of a heap. Do not keep its buffers until another upload arrives.
     pub(super) fn retire_copies(&self) {
-        self.telling.lock().unwrap_or_else(|e| e.into_inner()).copier.retire(self.done());
+        let mut scratch = self.telling.lock().unwrap_or_else(|e| e.into_inner());
+        if self.recycle {
+            let finished = scratch.copier.finished(self.done());
+            drop(scratch);
+            drop(finished);
+        } else {
+            scratch.copier.retire(self.done());
+        }
     }
 
     // Darner 6decdd9 (GPL-3.0-or-later).
@@ -797,6 +836,65 @@ pub(super) mod tests {
         worker.join().unwrap();
         m.settle();
         assert!(m.telling.lock().unwrap().copier.under_way.is_empty());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_batchs_storage_serves_again_without_keeping_references() {
+        use super::super::testgpu::committed;
+
+        let Some(gpu) = Gpu::get() else { return };
+        for recycle in [false, true] {
+            let mut m = Arc::into_inner(Mapper::new(&gpu.device).unwrap()).unwrap();
+            m.recycle = recycle;
+            let mut reserved: Option<ID3D12Resource> = None;
+            // SAFETY: a plain creation.
+            unsafe { gpu.device.CreateReservedResource(&buffer_desc(64 << 16, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut reserved) }.unwrap();
+            let reserved = reserved.unwrap();
+            let buffer = || committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 64, D3D12_RESOURCE_FLAG_NONE);
+            let (from, to) = (buffer(), buffer());
+            // SAFETY: a reference taken and given back; the caller's keeps the object alive.
+            let references = |r: &ID3D12Resource| unsafe {
+                let vtable = Interface::vtable(r);
+                (vtable.base__.base__.base__.base__.AddRef)(r.as_raw());
+                (vtable.base__.base__.base__.base__.Release)(r.as_raw())
+            };
+            let before = [&reserved, &from, &to].map(references);
+            gpu.write_buffer(&from, 0, &[1; 64]);
+            gpu.write_buffer(&to, 0, &[0; 64]);
+            let mut storage = Vec::new();
+            for turn in 0..6u8 {
+                gpu.write_buffer(&from, 0, &[turn + 1; 64]);
+                for tile in 0..4 {
+                    m.map(&reserved, None, &[Row { to: 2 * tile, from: 0, tiles: 1 }]);
+                }
+                // (With a gap, so they stay two.)
+                m.copy([0, 32].map(|at| Bytes { from: from.clone(), to: to.clone(), at, len: 16 }));
+                let n = m.sent();
+                m.tell().unwrap();
+                while m.done() < n {
+                    std::thread::yield_now();
+                }
+                let read = gpu.read_buffer(&to, 0, 64);
+                assert_eq!([read[0], read[16], read[47], read[48]], [turn + 1, 0, turn + 1, 0]);
+                let kept = m.sources.lock().unwrap();
+                assert!(kept.is_empty());
+                assert_eq!(kept.capacity() != 0, recycle);
+                storage.push(kept.as_ptr() as usize);
+                assert_eq!(references(&reserved), before[0], "nothing of a batch that was told is kept");
+                let copies = m.pending().batch.copies.capacity();
+                assert!(m.pending().batch.is_empty() && m.pending().batch.copies.is_empty());
+                // The first list gives its storage back when the second runs, and that one is for the third batch.
+                assert_eq!(copies != 0, recycle && turn >= 2);
+            }
+            // Two allocations change places: one is told while the other gathers.
+            if recycle {
+                assert_eq!(storage[2..4], storage[4..6]);
+            }
+            m.settle();
+            assert!(m.telling.lock().unwrap().copier.under_way.is_empty());
+            assert_eq!([&reserved, &from, &to].map(references), before);
+        }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
