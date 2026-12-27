@@ -202,8 +202,10 @@ fn free_place(places: &Places) -> usize {
             free.extend(Box::leak(more).iter().map(|r| r.as_ptr() as usize));
             *all += AT_ONCE;
         }
-        if free.len() >= AT_ONCE {
-            return free.pop_front().expect("there are more than one");
+        if free.len() >= AT_ONCE
+            && let Some(place) = free.pop_front()
+        {
+            return place;
         }
         drop(p);
         more = Some(Box::new_zeroed_slice(AT_ONCE));
@@ -468,6 +470,25 @@ pub(super) mod tests {
         assert_eq!((what(o), name.what()), (Some(What::Buffer { address: 0x9000, bytes: 64 }), None));
         assert_eq!(Name::of(o).what(), what(o));
         assert_ne!(Name::of(o), name);
+    }
+
+    /// Whoever panics with the places in hand takes none of them along.
+    #[test]
+    fn places_are_dealt_out_after_a_panic_with_the_lock() {
+        let places = Places::default();
+        let first = free_place(&places);
+        let panicked = std::thread::scope(|s| {
+            let holder = s.spawn(|| {
+                let _held = places.lock().unwrap();
+                panic!("on purpose, with the places locked");
+            });
+            holder.join().is_err()
+        });
+        assert!(panicked && places.is_poisoned());
+        let second = free_place(&places);
+        assert!(first != 0 && second != 0 && first != second);
+        let (free, all) = &*places.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!((free.len(), *all), (2 * AT_ONCE - 2, 2 * AT_ONCE));
     }
 
     /// Many threads at once: no place is given out twice, none is used again before as many rest as there should, and each lock that was open is

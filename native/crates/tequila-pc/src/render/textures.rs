@@ -657,8 +657,7 @@ impl Copies {
                 {
                     let mut ready = pool.lock().unwrap_or_else(|e| e.into_inner());
                     held = ready.iter().map(|s| s.bytes).sum::<u64>();
-                    while ready.front().is_some_and(|s| held > limit || s.since.elapsed() >= Duration::from_secs(10)) {
-                        let old = ready.pop_front().expect("the front");
+                    while let Some(old) = ready.pop_front_if(|s| held > limit || s.since.elapsed() >= Duration::from_secs(10)) {
                         held -= old.bytes;
                         gone.push(old);
                     }
@@ -1609,7 +1608,11 @@ impl Textures {
             if let Some(retired) = &self.retired_bytes {
                 // Keep the deque allocation and FIFO order. Only the original prefix is examined.
                 for _ in 0..gone.len() {
-                    if let Some(g) = keep(gone.pop_front().expect("one of the original entries")) {
+                    let Some(g) = gone.pop_front() else {
+                        tracing::warn!("PC renderer: fewer textures given up than were counted");
+                        break;
+                    };
+                    if let Some(g) = keep(g) {
                         gone.push_back(g);
                     }
                 }

@@ -4,7 +4,7 @@
 //! made, or between a lock and its unlock. The card gets a copy then, at the same address of its own space ([`Space`]). Memory in which both
 //! are to see each other's writes at any time is shown to the card where it is, and nothing is ever copied. But only what was opened for that when it
 //! was new ([`pieces`]). The dents of a car are such buffers in streamed memory: they get a copy when the engine has filled them ([`Buffers::filled`]).
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
@@ -94,8 +94,18 @@ impl Books {
 
     fn drain(&mut self, address: u64, len: u64, gone: &mut Vec<(usize, Record)>) {
         let end = address.saturating_add(len.max(1));
-        while let Some(&(_, object)) = self.by_address.range((address, 0)..(end, 0)).next() {
-            gone.push((object, self.remove(object).expect("indexed object")));
+        while let Some(&(at, object)) = self.by_address.range((address, 0)..(end, 0)).next() {
+            // (The entry goes in any case, or the search would find it for ever.)
+            self.by_address.remove(&(at, object));
+            match self.by_object.entry(object) {
+                hash_map::Entry::Occupied(e) if e.get().address == at => {
+                    let record = e.remove();
+                    self.held -= usize::from(!record.shown);
+                    gone.push((object, record));
+                }
+                // One that lies elsewhere by now stays: this memory is not its own.
+                _ => tracing::warn!("PC renderer: no buffer {object:#x} at {at:#x} any more, its address is forgotten"),
+            }
         }
     }
 }
@@ -1371,6 +1381,22 @@ mod tests {
             assert_eq!(books.drain(200, 1)[0].0, 5);
             assert!(books.shards.iter().all(|b| b.lock().unwrap().by_address.is_empty()));
         }
+    }
+
+    #[test]
+    fn an_address_without_its_buffer_is_forgotten() {
+        let mut books = Books::default();
+        books.insert(1, Record { address: 100, len: 64, shown: false });
+        books.insert(3, Record { address: 500, len: 64, shown: false });
+        // Object 2 is gone, and object 3 lies elsewhere.
+        books.by_address.extend([(90, 2), (110, 3)]);
+        let mut gone = Vec::new();
+        books.drain(80, 100, &mut gone);
+        assert_eq!(gone, [(1, Record { address: 100, len: 64, shown: false })]);
+        assert_eq!((books.held, &books.by_address), (1, &BTreeSet::from([(500, 3)])));
+        books.drain(500, 1, &mut gone);
+        assert_eq!((gone.len(), gone[1].0, books.held), (2, 3, 0));
+        assert!(books.by_object.is_empty() && books.by_address.is_empty());
     }
 
     #[test]

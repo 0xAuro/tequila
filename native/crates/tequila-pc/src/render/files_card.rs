@@ -1144,7 +1144,10 @@ impl Card {
         let mut list = Vec::new();
         let mut left = 0;
         for go in goes {
-            let j = jobs.pop_front().expect("one of those just seen");
+            let Some(j) = jobs.pop_front() else {
+                tracing::warn!("PC renderer: fewer jobs for files' textures than were looked at");
+                break;
+            };
             if go {
                 pace.spent += if j.kept.is_some() { j.bytes() } else { 0 };
                 list.push(j);
@@ -1192,7 +1195,10 @@ impl Card {
                     jobs.rotate_right(waiting);
                     break;
                 }
-                let j = jobs.pop_front().expect("one of this selection");
+                let Some(j) = jobs.pop_front() else {
+                    tracing::warn!("PC renderer: fewer jobs for files' textures than were counted");
+                    break;
+                };
                 if pick(&j) {
                     bytes += j.bytes();
                     go.push(j);
@@ -1234,15 +1240,17 @@ impl Card {
         }
         let mut room = AT_ONCE.saturating_sub(jobs.iter().map(Job::bytes).sum()).min(1 << 20);
         let was = jobs.len();
-        while room > 0 && jobs.len() - was < 8 && let Some(next) = pending.jobs.front() {
+        while room > 0 && jobs.len() - was < 8 {
+            let fits = |next: &mut Job| {
+                let bytes = next.bytes();
+                bytes <= room && (next.kept.is_none() || bytes == 0 || pace.spent + bytes <= FINER_A_FRAME)
+            };
+            let Some(next) = pending.jobs.pop_front_if(fits) else { break };
             let bytes = next.bytes();
             let finer = next.kept.is_some();
-            if bytes > room || (finer && bytes > 0 && pace.spent + bytes > FINER_A_FRAME) {
-                break;
-            }
             room -= bytes;
             pace.spent += if finer { bytes } else { 0 };
-            jobs.push(pending.jobs.pop_front().expect("just seen"));
+            jobs.push(next);
             if !finer {
                 break;
             }
@@ -1721,22 +1729,19 @@ impl Worker {
         };
         match self.record(card, copies) {
             Ok(Some((value, recorded))) => self.flights.push_back(Flight { value, jobs: Vec::new(), moves, recorded, _held: held }),
-            Ok(None) => unreachable!("moves is nonempty"),
+            // (Nothing was sent: the textures stay where they are.)
+            Ok(None) => tracing::warn!("PC renderer: a list that moves files' textures was left out"),
             Err(why) => card.failed(&why),
         }
     }
 
     /// Everything until the fence's value `reached` is done.
     fn land(&mut self, card: &Card, reached: u64, done: &mut dyn FnMut(Done)) {
-        while let Some(f) = self.flights.front() {
-            if f.value > reached {
-                break;
-            }
+        while let Some(f) = self.flights.pop_front_if(|f| f.value <= reached) {
             if reached == u64::MAX {
                 // SAFETY: our fence; without an event the call returns when it has come so far.
                 let _ = unsafe { card.fence.SetEventOnCompletion(f.value, HANDLE::default()) };
             }
-            let f = self.flights.pop_front().expect("just seen");
             // A move list can only have jobs appended after submission. Publish the moves first.
             for (t, new) in f.moves {
                 card.counts.moved.fetch_add(1, Relaxed);
@@ -2241,6 +2246,49 @@ mod tests {
         card.top_up(&mut worker.pace, &mut upgrades);
         assert_eq!(upgrades.len(), 1, "urgent lists close immediately");
         assert_eq!(card.next(&mut worker.pace)[0].handle, 7);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Of what is under way only that lands which the fence has reached, in order; a list takes along just as many jobs as it has room for.
+    #[test]
+    fn flights_land_as_far_as_the_fence_and_lists_fill_up_to_their_limits() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).unwrap();
+        let mut worker = Worker::default();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let tex = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 0);
+        let chunk = card.room(16, true).unwrap().0;
+        // (None of these is ever recorded.)
+        let job = |handle, bytes| {
+            let uploads = vec![Upload { chunk: chunk.clone(), parts: Vec::new(), bytes }];
+            Job { handle, into: tex.clone(), uploads, kept: Some((tex.clone(), Vec::new())), since: Instant::now() }
+        };
+        for value in 1..=3 {
+            worker.flights.push_back(Flight { value, jobs: vec![job(value, 0)], moves: Vec::new(), recorded: card.list().unwrap(), _held: Vec::new() });
+        }
+        let mut land = |reached| {
+            let mut done = Vec::new();
+            worker.land(&card, reached, &mut |d| done.extend(match d { Done::Filled(j) => Some(j.handle), Done::Moved(_) => None }));
+            (done, worker.flights.len(), worker.idle.len())
+        };
+        assert_eq!(land(0), (vec![], 3, 0));
+        assert_eq!(land(2), (vec![1, 2], 1, 2));
+        assert_eq!(land(3), (vec![3], 0, 3));
+        assert_eq!(land(3), (vec![], 0, 3), "nothing is under way");
+
+        // The second fills the frame's bytes to the last one, the third is one too many, and one without bytes behind it does not overtake.
+        let mut pace = Pace { spent: FINER_A_FRAME - 300, ..Pace::default() };
+        lock(&card.pending).jobs.extend([job(1, 100), job(2, 200), job(3, 1), job(4, 0)]);
+        let mut jobs = vec![job(0, 0)];
+        card.top_up(&mut pace, &mut jobs);
+        let left = || lock(&card.pending).jobs.iter().map(|j| j.handle).collect::<Vec<_>>();
+        assert_eq!((jobs.iter().map(|j| j.handle).collect::<Vec<_>>(), left(), pace.spent), (vec![0, 1, 2], vec![3, 4], FINER_A_FRAME));
+        pace.spent = 0;
+        card.top_up(&mut pace, &mut jobs);
+        assert_eq!((jobs.len(), left(), pace.spent), (5, vec![], 1), "it ends where the queue does");
+        lock(&card.pending).jobs.push_back(job(5, (1 << 20) + 1));
+        card.top_up(&mut pace, &mut jobs);
+        assert_eq!((jobs.len(), left()), (5, vec![5]), "more than a list takes along");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
