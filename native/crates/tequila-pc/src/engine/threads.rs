@@ -385,6 +385,18 @@ mod tests {
     }
 
     #[test]
+    fn lighting_split_can_use_five_private_workers_without_forcing_sync() {
+        let private = workers(None, true, false, 8, 12);
+        assert_eq!(private, None);
+        assert_eq!(split_workers(private, false), None);
+        assert_eq!(split_workers(private, true), Some(BUILT));
+        assert_eq!(split_workers(workers(Some("5"), true, true, 8, 24), true), Some(BUILT));
+        assert_eq!(split_workers(workers(None, true, true, 8, 12), true), Some(6));
+        assert_eq!(split_workers(Some(8), false), None);
+        assert_eq!(split_workers(Some(8), true), Some(8));
+    }
+
+    #[test]
     fn lending_scales_with_the_frame_pool_and_honours_explicit_counts() {
         for auto in [None, Some("auto"), Some(""), Some("bad")] {
             assert_eq!([8, 12, 13, 14, 16, 24].map(|n| workers(auto, true, true, 8, n)), [6, 6, 6, 7, 7, 7].map(Some));
@@ -720,7 +732,8 @@ pub(super) fn enter_run_phases() -> impl Drop {
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
-        let Some(live) = LIVE.get() else { return };
+        // LIVE can outlast a failed expansion. Only committed workers need copies and replay.
+        let Some(live) = active_pool() else { return };
         let s = live.table;
         for (i, t) in s.tables.iter().enumerate() {
             if t.fill == Fill::Copy {
@@ -1056,6 +1069,17 @@ pub fn recording_threads(base: usize) {
 /// # Safety
 /// The same verified image as recording_threads, before the title runs.
 pub(super) unsafe fn activate(base: usize) -> Result<(), String> {
+    // SAFETY: the same verified, idle image. Resolve lending before deciding which pool will split.
+    unsafe { activate_prepared(base)? };
+    if active_pool().is_none() && super::split::wanted() {
+        install_split_on_built(base);
+    }
+    Ok(())
+}
+
+/// # Safety
+/// As for [`activate`].
+unsafe fn activate_prepared(base: usize) -> Result<(), String> {
     let Some(mut live) = PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return Ok(()) };
     if live.base != base {
         return Err("recording threads: another image was prepared".into());
@@ -1135,14 +1159,51 @@ pub(super) unsafe fn activate(base: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// How many workers the optional lighting scheduler may use.
+fn active_pool() -> Option<&'static Live> {
+    (expanded() || beside::get().is_some()).then(|| LIVE.get().expect("installed"))
+}
+
+/// With five private workers only the frame hook is needed here. order::install owns
+/// the worker lock and installs the split scheduler once, after checking its original bytes.
+fn install_split_on_built(base: usize) {
+    // A failed count or context patch can leave the frame hook in place.
+    if RUN_PHASES.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let Some(s) = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender) else { return };
+    if let Err(why) = place_run_phases(s, base) {
+        tracing::warn!("lighting split: {why}, keeping default job order");
+    }
+}
+
+fn split_workers(pool: Option<usize>, phases_ready: bool) -> Option<usize> {
+    phases_ready.then(|| pool.unwrap_or(BUILT))
+}
+
+/// How many workers the optional lighting scheduler may use once the frame hook is live.
 pub(super) fn installed_workers() -> Option<usize> {
-    (expanded() || beside::get().is_some()).then(|| BUILT + LIVE.get().expect("installed").added.len())
+    let pool = active_pool().map(|live| BUILT + live.added.len());
+    split_workers(pool, RUN_PHASES.load(Ordering::Acquire) != 0)
 }
 
 /// Only a published lender qualifies. Preparation and even LIVE can precede a failed installation.
 pub(super) fn discrete_lending_workers() -> Option<usize> {
     LIVE.get()?.discrete_lending_workers(beside::get().is_some())
+}
+
+fn place_run_phases(s: &Subrender, base: usize) -> Result<(), String> {
+    let rva = s.run_phases;
+    // SAFETY: the verified image is mapped at base and no title thread runs yet.
+    let end = unsafe { larp_loader::function_ends(base, &[rva as u32]) }[0]
+        .ok_or_else(|| format!("frame_run_render_phases at title+{rva:#x} is no function of the image"))?;
+    // The loader can supply a trampoline before writing the entry jump fails.
+    // Publish it to the scheduler only once both steps succeeded.
+    let original = AtomicUsize::new(0);
+    // SAFETY: the whole function above, with the same signature as run_phases.
+    unsafe { larp_loader::detour_found(base + rva, base + end as usize, run_phases as *const () as usize, &original) }
+        .map_err(|e| format!("frame_run_render_phases at title+{rva:#x} not placed: {e}"))?;
+    RUN_PHASES.store(original.load(Ordering::Acquire), Ordering::Release);
+    Ok(())
 }
 
 /// Expand per-worker data before the sender, mask and worker count are committed.
@@ -1246,6 +1307,5 @@ fn place(s: &'static Subrender, base: usize, tls: u32) -> Result<(), String> {
     }
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
-    detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    Ok(())
+    place_run_phases(s, base)
 }

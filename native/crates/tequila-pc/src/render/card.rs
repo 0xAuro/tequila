@@ -422,6 +422,49 @@ pub(super) fn make() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cvv::probe::{order, tests::adapter};
+
+    #[test]
+    fn automatic_selection_prefers_discrete_cards_then_more_vram() {
+        const GIB: usize = 1 << 30;
+        let rtx = adapter("NVIDIA GeForce RTX 3080", 0x10de, 10 * GIB, 16 * GIB, 1);
+        let b580 = adapter("Intel(R) Arc(TM) B580 Graphics", 0x8086, 12 * GIB, 32 * GIB, 2);
+        let a380 = adapter("Intel Arc A380", 0x8086, 6 * GIB, 32 * GIB, 3);
+        let rx = adapter("AMD Radeon RX 6600", 0x1002, 8 * GIB, 16 * GIB, 4);
+        for gib in [2, 4] {
+            let igpu = adapter("Intel(R) Arc(TM) Graphics", 0x8086, gib * GIB, 8 * GIB, 5);
+            assert_eq!(order(&[igpu, rtx], None, None).unwrap(), [1, 0]);
+            assert_eq!(order(&[igpu, b580], None, None).unwrap(), [1, 0]);
+            assert_eq!(order(&[igpu, rx, rtx, b580, a380], None, None).unwrap(), [3, 2, 1, 4, 0]);
+        }
+        // A large UMA reservation can exceed a discrete card's own memory.
+        for (vendor, name) in [
+            (0x1002, "AMD Radeon(TM) Graphics"), (0x1002, "AMD Radeon 780M Graphics"),
+            (0x8086, "Intel(R) Arc(TM) Graphics"), (0x8086, "Intel UHD Graphics"), (0x8086, "Intel Iris Xe Graphics"),
+        ] {
+            let apu = adapter(name, vendor, 8 * GIB, 8 * GIB, 6);
+            assert_eq!(order(&[apu, a380], None, None).unwrap(), [1, 0], "{name}");
+        }
+        let unnamed = adapter("Intel Graphics", 0x8086, 4 * GIB, 16 * GIB, 7);
+        let discrete = adapter("NVIDIA", 0x10de, 4 * GIB, 16 * GIB, 8);
+        assert_eq!(order(&[unnamed, discrete], None, None).unwrap(), [1, 0]);
+        assert_eq!(order(&[rtx, rtx, discrete], None, None).unwrap(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn explicit_adapter_numbers_and_pinned_luids_bypass_automatic_ranking() {
+        let cards = [
+            adapter("Radeon RX 6600", 0x1002, 8 << 30, 0, 1),
+            adapter("Intel Arc Graphics", 0x8086, 4 << 30, 8 << 30, 2),
+            adapter("RTX 3080", 0x10de, 10 << 30, 0, 3),
+        ];
+        let which = cvv::probe::options("adapter = #1", None, Some("#2")).adapter;
+        assert_eq!(order(&cards, None, None).unwrap(), [2, 0, 1]);
+        assert_eq!(order(&cards, which, None).unwrap(), [1, 0, 2]);
+        assert_eq!(order(&cards, which, Some(1)).unwrap(), [0]);
+        assert_eq!(order(&cards, None, Some(2)).unwrap(), [1]);
+        assert!(order(&cards, which, Some(4)).is_err());
+    }
 
     #[test]
     fn amds_cards_are_told_apart() {

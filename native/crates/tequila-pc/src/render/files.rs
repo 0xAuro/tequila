@@ -54,7 +54,8 @@ const RESERVE: u64 = 1 << 30;
 /// Maximum reserve left for driver, RT, FG and desktop when trimming unused textures.
 const KEPT_RESERVE_MAX: u64 = 2 << 30;
 /// Default caps on unused textures kept for reuse (`LARP_KEPT_MIPS_MB` overrides).
-const KEPT_CAP_SMALL: u64 = 256 << 20;
+const KEPT_CAP_SMALL: u64 = 384 << 20;
+const KEPT_CAP_GUARDED: u64 = 256 << 20;
 const KEPT_CAP_TRIM: u64 = 320 << 20;
 const KEPT_CAP_MIDDLE: u64 = 768 << 20;
 const KEPT_CAP_LARGE: u64 = 1536 << 20;
@@ -80,32 +81,47 @@ fn kept_ceiling(budget: Option<u64>, manual_mb: Option<&str>) -> u64 {
         return mb.saturating_mul(1 << 20);
     }
     match budget {
-        Some(b) if b < (10 << 30) => KEPT_CAP_SMALL,
+        Some(b) if b < (10 << 30) => KEPT_CAP_GUARDED,
         Some(b) if b < (18 << 30) => KEPT_CAP_MIDDLE,
         Some(_) => KEPT_CAP_LARGE,
         None => UNTOLD,
     }
 }
 
-fn kept_most(budget: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64, manual_mb: Option<&str>) -> u64 {
-    let cap = kept_ceiling(budget.map(|(b, _)| b), manual_mb);
-    let room = budget.map_or(UNTOLD, |(budget, used)| {
+fn kept_room(budget: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64) -> u64 {
+    budget.map_or(UNTOLD, |(budget, used)| {
         let others = used.saturating_sub(spare.saturating_add(kept));
         // DXGI's local usage excludes L0 heaps. Keep the old spill penalty only outside the 8 GiB policy.
         let penalty = if limit::tuned(budget) { 0 } else { beside };
         budget.saturating_sub(kept_reserve(budget, super::card::fg_reserve())).saturating_sub(others).saturating_sub(penalty)
-    });
-    room.min(cap)
+    })
 }
 
-/// Limit only the recycle cache. Respect smaller tiers, explicit caps and the existing reserve calculation.
-fn recycle_limit(most: u64, budget: Option<(u64, u64)>, manual_mb: Option<&str>, trim: bool) -> u64 {
-    if trim && budget.is_some_and(|(room, used)| room <= 12 << 30 || room.saturating_sub(used) < 2560 << 20)
-        && manual_mb.and_then(|s| s.trim().parse::<u64>().ok()).is_none()
-    {
-        most.min(KEPT_CAP_TRIM)
-    } else {
-        most
+/// Conservative tier limit, also used when the worker has no pressure sample.
+fn kept_most(budget: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64, manual_mb: Option<&str>) -> u64 {
+    kept_room(budget, spare, kept, beside).min(kept_ceiling(budget.map(|(b, _)| b), manual_mb))
+}
+
+struct Recycle {
+    pressure: Pressure,
+    short: bool,
+    trim: bool,
+}
+
+impl Recycle {
+    /// Allow the tuned 8 GiB tier to exceed the general 320 MiB trim cap only while both
+    /// the upload worker and frame thread have room. Explicit caps still replace all tiers.
+    fn limit(&self, budget: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64, manual_mb: Option<&str>) -> u64 {
+        let automatic = manual_mb.and_then(|s| s.trim().parse::<u64>().ok()).is_none();
+        if automatic && !self.short && self.pressure != Pressure::Tight && budget.is_some_and(|(room, _)| limit::tuned(room)) {
+            return kept_room(budget, spare, kept, beside).min(KEPT_CAP_SMALL);
+        }
+        let most = kept_most(budget, spare, kept, beside, manual_mb);
+        if automatic && self.trim && budget.is_some_and(|(room, used)| room <= 12 << 30 || room.saturating_sub(used) < 2560 << 20) {
+            most.min(KEPT_CAP_TRIM)
+        } else {
+            most
+        }
     }
 }
 
@@ -1360,8 +1376,8 @@ impl Files {
         }
         // The reserve applies to unused textures only. Leave the engine's live streaming pool unchanged.
         let spare = reclaimable(all, spare, super::card::adaptive_trim());
-        let most = kept_most(budget, spare, kept, beside, kept_asked());
-        let most = recycle_limit(most, budget, kept_asked(), super::dlss_inputs::vram_trim());
+        let recycle = Recycle { pressure, short: super::card::short(), trim: super::dlss_inputs::vram_trim() };
+        let most = recycle.limit(budget, spare, kept, beside, kept_asked());
         let target = under_pressure(most, budget, pressure, limit::trims().cache);
         let gone = if stream_opt() { books.store.trim_into(target, Some(&mut retired)) } else { books.store.trim(target) };
         if target < most && kept > target {
@@ -1826,10 +1842,10 @@ mod pressure_tests {
         const MIB: u64 = 1 << 20;
         let budget = Some((7400 * MIB, 6323 * MIB));
         let cap = |beside, manual| kept_most(budget, 0, 0, beside, manual);
-        assert_eq!(KEPT_CAP_SMALL, 256 * MIB);
+        assert_eq!(KEPT_CAP_GUARDED, 256 * MIB);
         if limit::trims().tune_8gb {
-            assert_eq!(cap(0, None), KEPT_CAP_SMALL);
-            assert_eq!(cap(2500 * MIB, None), KEPT_CAP_SMALL);
+            assert_eq!(cap(0, None), KEPT_CAP_GUARDED);
+            assert_eq!(cap(2500 * MIB, None), KEPT_CAP_GUARDED);
             assert_eq!(cap(2500 * MIB, Some("128")), 128 * MIB);
             assert_eq!(cap(2500 * MIB, Some("512")), (1077 - 768) * MIB);
         } else {
@@ -1839,14 +1855,38 @@ mod pressure_tests {
     }
 
     #[test]
+    fn only_calm_eight_gib_budgets_get_the_larger_recycle_cache() {
+        const MIB: u64 = 1 << 20;
+        let warm = if limit::trims().tune_8gb { 384 * MIB } else { 256 * MIB };
+        for trim in [true, false] {
+            let cap = |short, pressure, manual| {
+                Recycle { pressure, short, trim }.limit(Some((8 << 30, 5 << 30)), 0, 0, 0, manual)
+            };
+            assert_eq!(cap(false, Pressure::Small, None), warm);
+            assert_eq!(cap(false, Pressure::Small, Some("bad")), warm);
+            assert_eq!(cap(true, Pressure::Small, None), 256 * MIB);
+            assert_eq!(cap(false, Pressure::Tight, None), 256 * MIB);
+            assert_eq!(cap(true, Pressure::Tight, None), 256 * MIB);
+            assert_eq!(cap(false, Pressure::Small, Some("128")), 128 * MIB);
+            assert_eq!(cap(false, Pressure::Small, Some("512")), 512 * MIB);
+        }
+        if limit::trims().tune_8gb {
+            let calm = Recycle { pressure: Pressure::Small, short: false, trim: true };
+            // The reserve leaves only 309 MiB available, even with a 384 MiB ceiling.
+            assert_eq!(calm.limit(Some((7400 * MIB, 6323 * MIB)), 0, 0, 2500 * MIB, None), 309 * MIB);
+        }
+    }
+
+    #[test]
     fn recycled_mips_keep_a_warm_cache_on_middle_cards_and_low_headroom() {
         const MIB: u64 = 1 << 20;
         let cap = |gib: u64, free: u64, manual, trim| {
             let room = gib << 30;
             let budget = Some((room, room - free));
-            recycle_limit(kept_most(budget, 0, 2048 * MIB, 0, manual), budget, manual, trim)
+            Recycle { pressure: Pressure::sample(room, room - free, false, false).0, short: false, trim }
+                .limit(budget, 0, 2048 * MIB, 0, manual)
         };
-        assert_eq!(cap(8, 3 << 30, None, true), KEPT_CAP_SMALL);
+        assert_eq!(cap(8, 3 << 30, None, true), if limit::trims().tune_8gb { KEPT_CAP_SMALL } else { KEPT_CAP_GUARDED });
         for gib in [10, 11, 12] {
             assert_eq!(cap(gib, 3 << 30, None, true), 320 * MIB);
             assert_eq!(cap(gib, 3 << 30, None, false), KEPT_CAP_MIDDLE);
@@ -1856,7 +1896,7 @@ mod pressure_tests {
             assert_eq!(cap(gib, 2560 * MIB - 1, None, true), 320 * MIB);
             assert_eq!(cap(gib, 2560 * MIB, None, true), kept_ceiling(Some(gib << 30), None));
         }
-        assert_eq!(recycle_limit(UNTOLD, None, None, true), UNTOLD);
+        assert_eq!(Recycle { pressure: Pressure::Normal, short: false, trim: true }.limit(None, 0, 0, 0, None), UNTOLD);
     }
 
     #[test]
@@ -1866,11 +1906,13 @@ mod pressure_tests {
         let cap = |free: u64, was_short, enabled| {
             let used = eight - free * MIB;
             let budget = Some((eight, used));
-            let ordinary = kept_most(budget, 1600 * MIB, KEPT_CAP_SMALL, 0, None);
-            under_pressure(ordinary, budget, Pressure::sample(eight, used, was_short, false).0, enabled)
+            let (pressure, short) = Pressure::sample(eight, used, was_short, false);
+            let ordinary = Recycle { pressure, short, trim: true }.limit(budget, 1600 * MIB, KEPT_CAP_SMALL, 0, None);
+            under_pressure(ordinary, budget, pressure, enabled)
         };
-        assert_eq!(cap(2048, false, true), KEPT_CAP_SMALL);
-        assert_eq!(cap(1536, false, true), KEPT_CAP_SMALL);
+        let calm = if limit::trims().tune_8gb { KEPT_CAP_SMALL } else { KEPT_CAP_GUARDED };
+        assert_eq!(cap(2048, false, true), calm);
+        assert_eq!(cap(1536, false, true), calm);
         if limit::trims().tune_8gb {
             assert_eq!(cap(1077, false, true), KEPT_CAP_SMALL);
             assert_eq!(cap(896, false, true), KEPT_CAP_SMALL);
@@ -1881,7 +1923,7 @@ mod pressure_tests {
             assert_eq!(cap(1024, false, true), 0);
         }
         assert_eq!(cap(512, true, true), 0);
-        assert_eq!(cap(512, true, false), KEPT_CAP_SMALL);
+        assert_eq!(cap(512, true, false), KEPT_CAP_GUARDED);
         assert_eq!(under_pressure(32 * MIB, Some((eight, eight - 1280 * MIB)), Pressure::Tight, true), 32 * MIB);
         assert_eq!(under_pressure(UNTOLD, None, Pressure::Normal, true), UNTOLD);
         let dry = Some((14_808 * MIB, 11_147 * MIB));

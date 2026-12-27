@@ -422,7 +422,7 @@ impl ReaderShield {
         let large = frame_threads > 16;
         if shield::on(asked, large) {
             Self::Full
-        } else if scale && logical >= 16 && shield::on(asked, true) {
+        } else if scale && logical >= 12 && shield::on(asked, true) {
             // On a smaller frame mask, lift just reader zero for urgent textures.
             Self::UrgentMips
         } else {
@@ -936,10 +936,11 @@ mod burst_tests {
     #[test]
     fn urgent_textures_on_reader_zero_use_the_logical_cpu_count() {
         use shield::Lift::{No, Step};
-        for (logical, frames) in [(8, 8), (12, 12), (16, 16), (20, 12), (24, 16)] {
+        for (logical, frames) in [(8, 8), (11, 11), (12, 8), (12, 12), (16, 16), (20, 12), (24, 16)] {
             let shield = ReaderShield::new(logical, frames, true, None);
             let previous = ReaderShield::new(logical, frames, false, None);
-            assert_eq!(shield.lift(0, true, true, Duration::ZERO), if logical >= 16 { Step } else { No });
+            assert_eq!(shield.lift(0, true, true, Duration::ZERO), if logical >= 12 { Step } else { No });
+            assert_eq!(ReaderShield::new(logical, frames, true, Some("off")).lift(0, true, true, Duration::ZERO), No);
             assert_eq!(previous.lift(0, true, true, Duration::ZERO), No);
             for policy in [shield, previous] {
                 assert_eq!(policy.lift(1, true, true, Duration::ZERO), No);
