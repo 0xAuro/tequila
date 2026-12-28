@@ -7,6 +7,8 @@
 ### Launcher
 - **A Developer Mode tip for NVIDIA cards:** with Windows' Developer Mode off, the Play and PC Setup pages say that turning it on lets the game stop the driver's background shader compiler during play, with a button to Windows' Developer Settings. Dismiss it once and it stays away (by Marc Mas).
 - **The controller settings are headed "Controllers"**, as they hold Xbox options beside the DualSense ones (by Marc Mas).
+- **Clear Shader Cache** sits beside Prepare Shaders: after asking once, it removes the compiled shaders and pipelines of both engines while keeping saves, settings, mods, the native program, and driver caches (#85, by thefrizzynero).
+- **Crash advice** names the built-in MFG-Unlocker only when that launch actually loaded it (#214, by SixEyedVixen).
 - **3x and 4x frame generation on RTX 20 and 30 cards:** a `Rtx30FlipMetering` line that was in the MFG Unlocker's settings already, such as `=1` from an older guide, no longer holds the card at 2x. It gives way while 3x or 4x is chosen and comes back at 2x. Choose 3x or 4x before you start the game: the unlocker reads it once. `LARP_MFG_RTX30_DISTINCT=0` keeps your own line (by Marc Mas, reported by DreQuan).
 - **DLSS INT8 (sm86) installed by hand** no longer clashes with the MFG Unlocker, which kept Native from starting. `LARP_FG_THEIRS=0` goes back (#67, by thefrizzynero, reported by Eggman and larks).
 - **Settings from VODKA** stay away after a reset, and a stream budget too large for a card with less than 10 GiB is left out of the start (`LARP_STREAM_BUDGET_FIT=0` keeps it) (#55, by thefrizzynero).
@@ -17,6 +19,11 @@
 - **Less work for every recorded frame:** ordinary buffers are decoded straight from their record, and lighting layouts are tracked only where they matter. `LARP_PC_LIGHTING_OPT=0` goes back (#74, by thefrizzynero, which also covers #207 by Sebastiannnnnnnnnnnnnnnn).
 - **Starts after changing a ray tracing setting back** no longer look through all pipelines again. `LARP_PC_WARM_OPT=0` goes back (#71, by thefrizzynero).
 - **The small figures strip** draws only the words that changed. `LARP_PC_OVERLAY_OPT=0` goes back (#59, by thefrizzynero).
+- **Combined copy lists and ordered queue dependencies** reduce command-list submission and cross-queue wait overhead. `LARP_PC_QUEUE_COALESCE=0` goes back (#75, by thefrizzynero).
+- **Shared ray-structure build inputs** reuse decoded packed indices and positions within a batch and skip redundant bindings and inline barriers. `LARP_PC_RT_OPT=0` goes back (#76, by thefrizzynero).
+- **Fewer idle job polls and exact futex wakes** cut wasted CPU spinning in the job scheduler. `LARP_PC_JOB_OPT=0` goes back (#77, by thefrizzynero).
+- **Fewer idle wakeups** in input, Frame Warp, and the hidden overlay, plus an audio device log line and a one-time warning when voices run dry. `LARP_PAD_IDLE_POLL=0`, `LARP_FRAME_WARP_STILL_SKIP=0`, `LARP_OVERLAY_HIDDEN_SKIP=0`, and `LARP_AUDIO_DEVICE_LOG=0` go back; `LARP_MOUSE_RAW_BATCH=1` opts into batched raw mouse reports (#63, by thefrizzynero).
+- **Sound and film stutters:** skips the reverb sum at zero strength, limits Pro Audio decoders to one on CPUs with up to 16 logical processors (when Real-time audio is enabled), and moves the film-open log outside the film lock. `LARP_PC_AUDIO_OPT=0` goes back (#81, by thefrizzynero).
 
 ### Native version: frame rate and frame generation
 - **DLSS 2x under a frame rate limit:** Reflex paces the frames when the limit holds them back. `LARP_PC_REFLEX_FG_CAP=0` goes back (#69, by thefrizzynero).
@@ -27,15 +34,26 @@
 - **Reflections recover** after global illumination leaves Ultra. `LARP_RT_OWN_TILES=0` goes back (#57, by thefrizzynero, after VK's fix by man4red).
 - **Max Ray Tracing:** no more white dots from endless reflection samples (`LARP_RR_RAW_FINITE=0` goes back) (#66), and lamp shadow tiles and the exposure are read in the right order (#60) (by thefrizzynero).
 - **The saved draw distance** counts from the first picture of the world. `LARP_DRAW_DISTANCE_AT_START=0` goes back (#68, by thefrizzynero).
+- **Concrete road normal gradients** under headlights use explicit parallax UV gradients and bias correction. `LARP_PC_ROAD_NORMALS=0` goes back (#53, by thefrizzynero).
+- **DLSS 5 in HDR** no longer lifts or clips blacks near zero luminance (#89, by thefrizzynero).
 
 ### Native version: memory and stability
 - **Idle DLSS memory** is given back once the graphics card is through with it, and menus no longer start Super Resolution cold (#54, by thefrizzynero).
 - **When the game stands still**, `tequila-native.log` has what every thread is doing. The lines were missing from every report so far (by Marc Mas). It also says how long the graphics card has held a thread and how full the streaming pool is. `LARP_STALL_STACKS=0` leaves the threads out of that second report (#62, by thefrizzynero).
 - **Ray structure builds and packed file reads** are held to VK's v0.9.2 stability rules by tests (#58 and #64, by thefrizzynero).
+- **Lazy depth twins and idle eviction:** depth textures only create writable twins on first shader write, idle twins and abandoned textures leave slots under VRAM pressure, and the `textures` log line reports twin counts and evictions. `LARP_PC_LAZY_DEPTH_TWINS=0` and `LARP_PC_IDLE_TEX_EVICT=0` go back (by Marc Mas).
+- **Deferred D3D12 releases** move retired heaps, file uploads, and ray scratch buffers to a bounded background reaper (`LARP_PC_DEFER_DROP=0` goes back) (#73, by thefrizzynero), flushing synchronously on memory allocation retries and skipping deferral when VRAM is short (by Marc Mas).
+- **Five-thread recording order and watchdog diagnostics:** the title's own five recording threads keep v0.7.2's order (`LARP_PC_ORDER_TUNE=1` opts into the new pick), and the watchdog exit at `tequila.exe+0x23cf683` triggers thread-stack logging (#87, by thefrizzynero).
+- **Command-page lending for out-of-order jobs:** recording jobs only run ahead of turn after borrowing enough command pages from the pool (returning unused pages when done), and 15-second stall reports log unfinished jobs and their page counts. `LARP_PC_ORDER_PAGES=0` goes back (#91, by thefrizzynero).
 
 ### Native version: controls and settings
 - **Xbox controllers:** the trigger vibration is as strong as in v0.7.1 again. `LARP_IMPULSE_COMFORT=1` brings the softer triggers of rc1 and rc2 back, and the launcher's "Xbox impulse triggers" switches them off (by Marc Mas, reported by PropanButanov).
 - **`settings.ini` from VODKA** is taken over with one line in the log instead of a warning for each key (#55, by thefrizzynero).
+- **Scripted minigame cameras** (such as heist safe/hook scenes) route the mouse to the right stick even when the gameplay camera look remains enabled (#84, by thefrizzynero).
+
+### Build and Linux
+- **PGO training builds** compile the same code as profile-use builds by replacing the `pgo-flush` Cargo feature with a linker stand-in (#216, by SixEyedVixen).
+- **Linux README, build script, and wrapper test** use `tequila` naming consistently (#215, by SixEyedVixen).
 
 ### Classic version
 - **Weather** fades where it goes back to the season's schedule, and `LARP_WEATHER=varied` works with the launcher's weather fix on. `LARP_WEATHER_SMOOTH=0` turns the fades off (#56, by thefrizzynero).
