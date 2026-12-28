@@ -2038,8 +2038,9 @@ mod tests {
     #[test]
     fn the_lens_flares_are_held_by_the_size_of_the_first_apply() {
         if std::env::var_os("LARP_LENS_FLARES_ABOVE_RETAIL").is_none() {
-            // (2560x1440 and above is held at 3 with and without an upscaler of ours, 4 only for 2160 lines with one.)
-            assert_eq!(applied("upscaler = off\n", None).1, 3.0);
+            // (3840x2160 is held at 3 even without an external upscaler; 2560x1440 without one stays at 2.)
+            assert_eq!(applied("upscaler = off\n", Some((3840, 2160))).1, 3.0);
+            assert_eq!(applied("upscaler = off\n", None).1, 2.0);
         }
     }
 
