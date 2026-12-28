@@ -686,7 +686,7 @@ impl State {
         tickhold::presented(marked, number);
         let makes = told.as_ref().is_some_and(Turn::makes);
         let out = Out { loose: dlss && chain.streamline.is_some() && through::unsynced(), ..chain.out() };
-        tickhold::synced_to(if makes || out.loose { None } else { refresh::waited(chain.window) });
+        tickhold::synced_to(if makes || chain.intel.is_some() || out.loose { None } else { refresh::waited(chain.window) });
         let began = Instant::now();
         let paced = self.generated.on() || chain.intel.is_some() || makes;
         let (done, mut more) = match &mut chain.intel {

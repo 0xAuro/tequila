@@ -1254,12 +1254,39 @@ fn needs_snapshot(id: u32, late: bool, rays_only: impl FnOnce() -> bool, origina
 }
 
 /// XeSS takes no masks. Once sanitized, color and motion are read only from the private copies.
+#[cfg(test)]
 fn xess_reads<T: Copy>([color, depth, vectors, exposure, light, through]: [Option<T>; 6], [a, b]: [Option<T>; 2], optimize: bool) -> [Option<T>; 8] {
     if optimize {
         [a.or(color), depth, b.or(vectors), exposure, None, None, None, None]
     } else {
         [color, depth, vectors, exposure, light, through, a, b]
     }
+}
+
+/// Builds the unique enhanced-barrier transitions for XeSS's inputs and output.
+/// Engine textures rest at `Is::Home`, while private sanitized copies rest at `sanitize_home`
+/// (`Is::Input` when `LARP_PC_DLSS_SANITIZE_BATCH` is enabled).
+fn xess_barriers<T: PartialEq + Copy>(
+    out: T,
+    engine: impl IntoIterator<Item = T>,
+    clean: impl IntoIterator<Item = T>,
+    sanitize_home: Is,
+) -> ([(T, Is, Is); 9], usize) {
+    let mut changes = [(out, Is::Home, Is::Written); 9];
+    let mut count = 1;
+    let mut push = |texture: T, from: Is| {
+        if !changes[..count].iter().any(|&(seen, ..)| seen == texture) {
+            changes[count] = (texture, from, Is::Read);
+            count += 1;
+        }
+    };
+    for t in engine {
+        push(t, Is::Home);
+    }
+    for t in clean {
+        push(t, sanitize_home);
+    }
+    (changes, count)
 }
 
 /// # Safety
@@ -1547,15 +1574,29 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let clean = if dlss_inputs::cleans_for_others() { dlss_inputs::clean(&renderer.device, &batch, [(&color, render), (&vectors, area)]) } else { [None, None] };
             // (AMD's library turns them itself.)
             let ours = matches!(context, Other::Xess(_));
-            let mut changes = [(&out.resource, Is::Home, Is::Written); 9];
-            let mut count = 1;
+            let (mut changes, count) = if ours {
+                let engine = if pipe_opt() {
+                    [
+                        clean[0].is_none().then_some(textures[0]).flatten(),
+                        textures[1],
+                        clean[1].is_none().then_some(textures[2]).flatten(),
+                        textures[3],
+                        None,
+                        None,
+                    ]
+                } else {
+                    textures
+                };
+                xess_barriers(
+                    &out.resource,
+                    engine.into_iter().flatten(),
+                    clean.iter().flatten(),
+                    dlss_inputs::input_home(),
+                )
+            } else {
+                ([(&out.resource, Is::Home, Is::Written); 9], 0)
+            };
             if ours {
-                for t in xess_reads(textures, clean.each_ref().map(Option::as_ref), pipe_opt()).into_iter().flatten() {
-                    if !changes[..count].iter().any(|&(seen, ..)| seen == t) {
-                        changes[count] = (t, Is::Home, Is::Read);
-                        count += 1;
-                    }
-                }
                 turn_batch(list, &changes[..count]);
             }
             let [a, b, c, d, e, f] = textures;
@@ -1589,7 +1630,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 turn_batch(list, &changes[..count]);
             }
             if made.is_ok() {
-                inputs = super::generate::copied(list, &depth, &vectors, said);
+                inputs = super::generate::copied_with_motion(list, &depth, clean[1].as_ref().unwrap_or(&vectors.resource), said);
             }
             done = Some(made);
             neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
@@ -1746,6 +1787,28 @@ mod tests {
                 assert_eq!(reads(true), [a.unwrap_or(1), 2, b.unwrap_or(3), 4]);
                 assert_eq!(reads(false), (1..=6).chain(a).chain(b).collect::<Vec<_>>());
             }
+        }
+    }
+
+    #[test]
+    fn xess_barriers_restore_sanitized_copies_to_their_own_resting_state() {
+        for sanitize_home in [Is::Input, Is::Home] {
+            let (changes, count) = xess_barriers(99, [1, 2, 3, 4, 2], [7, 8], sanitize_home);
+            assert_eq!(
+                &changes[..count],
+                &[
+                    (99, Is::Home, Is::Written),
+                    (1, Is::Home, Is::Read),
+                    (2, Is::Home, Is::Read),
+                    (3, Is::Home, Is::Read),
+                    (4, Is::Home, Is::Read),
+                    (7, sanitize_home, Is::Read),
+                    (8, sanitize_home, Is::Read),
+                ]
+            );
+            let restored: Vec<_> = changes[..count].iter().map(|&(t, from, to)| (t, to, from)).collect();
+            assert_eq!(restored[5], (7, Is::Read, sanitize_home));
+            assert_eq!(restored[6], (8, Is::Read, sanitize_home));
         }
     }
 

@@ -340,18 +340,32 @@ fn streamline_dir(root: &Path, game_dir: &Path) -> Option<PathBuf> {
 /// loads it with the program in that folder.
 const INT8_PROXIES: [&str; 6] = ["version.dll", "winmm.dll", "dinput8.dll", "dbghelp.dll", "dxgi.dll", "d3d12.dll"];
 
-/// Such a one in `dirs`, if its settings have it make the frames (they do unless they say `Enabled=0`). It and the MFG
-/// Unlocker do not bear each other in one process: the game ends at its start.
+/// Whether a DLSS INT8 `dlssg_sm86.ini` enables frame generation: `Enabled` in `[General]`,
+/// defaulting to enabled when absent (matches `native/crates/tequila-pc/src/render/unlock.rs`).
+fn int8_ini_makes(ini: &str) -> bool {
+    let mut general = false;
+    for line in ini.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if line.starts_with('[') {
+            general = line.to_ascii_lowercase().starts_with("[general]");
+        } else if general
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("enabled")
+        {
+            return !value.trim().starts_with('0');
+        }
+    }
+    true
+}
+
+/// Such a one in `dirs`, if its settings have it make the frames (they do unless they say `Enabled=0` in `[General]`).
+/// It and the MFG Unlocker do not bear each other in one process: the game ends at its start.
 fn own_int8(dirs: &[PathBuf]) -> Option<PathBuf> {
     let is_one = |file: &PathBuf| {
         file.is_file() && fs::read(file).is_ok_and(|bytes| bytes.windows(16).any(|at| at == b"DlssgProxy_Name\0"))
     };
     let makes = |file: &PathBuf| {
         let ini = fs::read(file.with_file_name("dlssg_sm86.ini")).unwrap_or_default();
-        !String::from_utf8_lossy(&ini)
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .any(|(key, value)| key.trim().eq_ignore_ascii_case("enabled") && value.trim().starts_with('0'))
+        int8_ini_makes(&String::from_utf8_lossy(&ini))
     };
     dirs.iter().flat_map(|dir| INT8_PROXIES.map(|name| dir.join(name))).find(|file| is_one(file) && makes(file))
 }
@@ -1497,6 +1511,9 @@ impl Runner {
         } else {
             None
         };
+        if kind == Kind::Play && !changes.is_empty() {
+            settings::save(&config.paths.data_dir, &changes)?;
+        }
         let mut first = prepare_command(&config, &root, kind)?;
         if benchmark {
             ensure!(kind == Kind::Play, "Only a start of the game can be a benchmark");
@@ -1507,7 +1524,6 @@ impl Runner {
         let mut details = false;
         let mut embed_dir: Option<PathBuf> = None;
         if kind == Kind::Play {
-            settings::save(&config.paths.data_dir, &changes)?;
             let off = off("LARP_GPU_CRASH_DETAILS");
             let chosen = given("LARP_D3D12_DRED").is_some()
                 || first.get_envs().any(|(key, _)| key == "LARP_D3D12_DRED");
@@ -2871,9 +2887,12 @@ mod tests {
             fs::write(&file, b"MZ DlssgProxy_Name\0").unwrap();
             assert_eq!(own_int8(&[root.clone(), root.join("mods")]), Some(file.clone()));
             assert_eq!(keys(), [false; 2], "{name}");
-            // It leaves the frames to others.
+            // It leaves the frames to others only when [General] disables it.
             let ini = dir.join("dlssg_sm86.ini");
-            fs::write(&ini, "[General]\r\nEnabled=0\r\n").unwrap();
+            fs::write(&ini, "[Other]\r\nEnabled=0\r\n").unwrap();
+            assert_eq!(own_int8(&[root.clone(), root.join("mods")]), Some(file.clone()), "{name}");
+            assert_eq!(keys(), [false; 2], "{name}");
+            fs::write(&ini, "\u{feff}[general]\r\n enabled = 0 ; off\r\n").unwrap();
             assert_eq!(keys(), [true; 2], "{name}");
             fs::remove_file(ini).unwrap();
             fs::remove_file(file).unwrap();

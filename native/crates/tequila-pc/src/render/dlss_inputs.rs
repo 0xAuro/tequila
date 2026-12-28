@@ -295,11 +295,16 @@ fn batch_inputs() -> bool {
     *BATCH.get_or_init(|| says("LARP_PC_DLSS_SANITIZE_BATCH"))
 }
 
+/// The resting state of private sanitize copies (`Is::Input` when batched, else `Is::Home`).
+pub(super) fn input_home() -> Is {
+    if batch_inputs() { Is::Input } else { Is::Home }
+}
+
 /// Only our private copies have this access pattern. Leave the SDK boundary in COMMON, including
 /// when evaluation is deferred to a different list or an upscaler uses legacy barriers.
 fn input_barriers(list: &ID3D12GraphicsCommandList7, inputs: [Option<&ID3D12Resource>; 2], writing: bool) {
-    let batch = batch_inputs();
-    let home = if batch { Is::Input } else { Is::Home };
+    let home = input_home();
+    let batch = home == Is::Input;
     let (from, to) = if writing { (home, Is::Written) } else { (Is::Written, home) };
     if batch {
         turn_pair(list, inputs, from, to);
