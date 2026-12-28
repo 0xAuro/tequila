@@ -12,8 +12,10 @@
 //   whether a thing moves is told at its own place while the view moves (6363fa6), and the half-size light there is only kept if the pixel that wrote
 //   it was this surface (7023461). From Fidelity (808squigg, GPL-3.0-or-later) 07afc49, bbc8af0 and c1687b4: glossy/translucent resets keep stable
 //   diffuse GI, foreground occlusion rejects reused history, and nearby-motion parallax plus contact light release stale shadow behind vehicles
-//   while same_plane keeps gather fills on the receiver's plane. Tequila's own: a history grows up slowly (hold_grow), and beside
-//   something fast the light keeps no more than with the title's program (HOLD_FAST).
+//   while same_plane keeps gather fills on the receiver's plane. From Fidelity (808squigg, hustler-10: 09f0495d, adapted from Darner a495e066,
+//   ee8dfeb7 by pixzl #1252, and Volteone 8eedc7b, GPL-3.0-or-later): both history searches (hold_search and steady_search) are foliage-only
+//   (surfaceClass == FOLIAGE_CLASS), keeping the foreground veto for class-3 surfaces without the sway bit. Tequila's own: a history grows up
+//   slowly (hold_grow), and beside something fast the light keeps no more than with the title's program (HOLD_FAST).
 //
 // What it is for: the light is gathered by probes 32 drawn pixels apart and is grainy. The title keeps next to no history on small things, and few
 // frames wherever the view moves, so soft spots as large as a probe flash on shelves and caps. With DLSS there are fewer probes on the screen, and Ray
@@ -256,6 +258,10 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
 #define STEADY_CLIP 2.5f
 #define STEADY_CLIP_REL 0.1f
 #define STEADY_CLIP_MIN 5.0f
+
+// Only foliage can recover a missed match from neighbours in the previous frame.
+// The material's sway bit (8) and the class stored in history are distinct.
+static const uint FOLIAGE_CLASS = 3u;
 
 uint steady_class(uint m)
 {
@@ -914,6 +920,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint surfaceClass = select(isMat1, 1u,
         select(isMat2, 2u,
         select((matId3 == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
+    const bool foliage = surfaceClass == FOLIAGE_CLASS;
 
     // Reconstruct linear depth and view/world-relative position.
     float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
@@ -1091,8 +1098,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         // Under the hold the like pixels of all four quarters stand in for the taps (hold_search): the gathers below
         // read these four pixels, weighed by their scores.
         // Neither beside something that moves: what it has just uncovered would take the shade next to it.
+        // Both history searches are foliage-only. Keep the existing
+        // foreground veto for class-3 surfaces without the sway bit.
+        bool canSearch = foliage & !beside & !uncovered & (wSum <= 0.0f) & (normalRejParam > 0.0f);
         [branch]
-        if (held & holdRests & !beside & !uncovered & (wSum <= 0.0f) & (normalRejParam > 0.0f))
+        if (held & holdRests & canSearch)
         {
             float4 foundW;
             float4 foundRelDz;
@@ -1115,7 +1125,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
         [branch]
-        if (!SHORT_HISTORY & !(held & holdRests) & !beside & !uncovered & (wSum <= 0.0f) & (normalRejParam > 0.0f) & (STEADY_MOTION < STEADY_STILL))
+        if (!SHORT_HISTORY & !(held & holdRests) & canSearch & (STEADY_MOTION < STEADY_STILL))
         {
             int2  foundAt;
             float foundRelDz;
