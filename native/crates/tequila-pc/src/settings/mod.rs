@@ -2041,6 +2041,19 @@ mod tests {
         assert!(s.changed.is_empty());
     }
 
+    /// The launcher's Auto leaves the line out, this menu writes `default`: either way the engine's own switch is not touched.
+    #[test]
+    fn motion_blur_on_auto_is_the_engines_own() {
+        for (line, value) in [("", None), ("motion_blur = default", None), ("motion_blur = off", Some(0.0)), ("motion_blur = on", Some(1.0))] {
+            let mut all = opts(line);
+            let blur = opt(&mut all, "motion_blur");
+            assert_eq!(blur.value(), value, "{line}");
+            for own in [None, Some(0.0), Some(1.0)] {
+                assert_eq!(held::held("motion_blur", blur.value(), own), value, "{line}, {own:?}");
+            }
+        }
+    }
+
     #[test]
     fn f7_leaves_a_forced_camera_and_its_saved_choice_alone() {
         let mut all = opts("first_person = on");

@@ -17,7 +17,7 @@
 //! Foxhound's beer (GPL-3.0-or-later). (That the engine frees two of its lists twice when nothing is made larger, see `engine/ultra.rs`, and that water
 //! turns to squares if the size changes in play, which it never does here, LarpSandwich Native by MochaMishu has found too.)
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -451,7 +451,7 @@ fn make_passes(device: &ID3D12Device) -> Result<(), String> {
     let mut passes = held(&PASSES);
     if passes.is_none() {
         *passes = Some(Passes {
-            energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 5, 4, 2, 3)?,
+            energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 6, 4, 2, 3)?,
             layers: Pass::with_buffers(device, include_bytes!("../../shaders/raw_layers.dxil"), 4, 2, 2, 1)?,
             distance: Pass::shared(device, include_bytes!("../../shaders/raw_distance.dxil"), 18, 4, 1)?,
         });
@@ -479,13 +479,21 @@ struct Energy<'a> {
     counted: Option<u64>,
     size: [u32; 2],
     half: bool,
+    /// [`finite_only`].
+    finite: bool,
+}
+
+/// `LARP_RR_RAW_FINITE=0`: a pixel in a place without traced rays keeps an endless sample, as before. It is packed as the brightest there is: a white dot.
+fn finite_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_RR_RAW_FINITE"))
 }
 
 fn energy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) -> Result<(), String> {
     let mut passes = held(&PASSES);
     let pass = &mut passes.as_mut().ok_or("no programs of ours")?.energy;
     let [first, second] = e.writes;
-    let words = [e.size[0], e.size[1], e.half.into(), (first.0 != second.0).into(), e.counted.is_some().into()];
+    let words = [e.size[0], e.size[1], e.half.into(), (first.0 != second.0).into(), e.counted.is_some().into(), e.finite.into()];
     let buffers = [e.scales, e.frame, e.counted.unwrap_or(e.scales)];
     let [samples, rays, surfaces] = e.reads;
     let reads = [Some(samples), Some(rays), Some(surfaces), e.exposure];
@@ -905,6 +913,7 @@ impl Recorder {
                 counted,
                 size,
                 half: grid != size,
+                finite: finite_only(),
             };
             let mut done = Err("no list to be had".to_owned());
             let buffers = [(scales, 8), (frame, u64::from(FRAME_BYTES)), (counted.unwrap_or(0), 12)];

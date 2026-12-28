@@ -1293,6 +1293,8 @@ a few such pictures (`LARP_RR_HOLD_FRAMES`, 8 at the most; 0: none), and those o
 beside Ray Reconstruction's when there is room (`LARP_RR_PREWARM_SR=0`: not; `LARP_DLSS_KEEP_SR=1` or `0`: it always stays, or never). It can be switched while the game runs. The engine's own filters of mirrored light stay on with it, as in
 Tequila; `LARP_TITLE_DENOISERS=reflections` leaves them out from the start, `0` their histories too. How far mirrored light went is copied behind one of
 the engine's programs (`rr_hit.rs`); without it (`LARP_RR_HIT_DISTANCE=0`) every surface is told 64 m.
+With Max Ray Tracing an endless sample of what is mirrored counts as none everywhere (`LARP_RR_RAW_FINITE=0`: not where no ray was traced, as before;
+packed, it was a white dot that nothing behind it could tell from light).
 
 What DLSS, FSR and XeSS read is a copy without texels that are no numbers (`dlss_inputs.rs`; `LARP_DLSS_SANITIZE`, `LARP_DLSS_SANITIZE_FILL`,
 `LARP_UPSCALER_SANITIZE`), and DLSS gets the engine's masks (`LARP_DLSS_BIAS_MASK`, `LARP_DLSS_MASK_COMBINE`). Features are made on a thread as soon as the
