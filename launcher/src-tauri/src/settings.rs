@@ -10,7 +10,7 @@ use serde::Serialize;
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
-pub use title::{Page, RR_FORCE, SETTINGS};
+pub use title::{NR_FORCE, Page, RR_FORCE, SETTINGS};
 
 // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
 // Native-only INI choices share the parser, writer, presets and import validation.
@@ -1129,6 +1129,7 @@ mod tests {
             assert_eq!(values.get("hdr").is_some(), before.contains("hdr"));
         }
         assert!(valid_choice("ray_reconstruction", RR_FORCE));
+        assert!(valid_choice("neural_rendering", NR_FORCE));
     }
 
     #[test]

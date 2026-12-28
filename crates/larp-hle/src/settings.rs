@@ -382,8 +382,8 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         },
         // Off, HDR10 or RenoDX HDR, by the words `larp_gpu::hdr` reads too.
         Target::Hdr => larp_gpu::hdr::parse_mode(text).map(|mode| f64::from(mode as u8)),
-        Target::RayReconstruction if matches!(text.trim().to_ascii_lowercase().as_str(), "2" | "force" | "force on") => Some(2.0),
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::FullReflections => {
+        Target::RayReconstruction | Target::NeuralRendering if matches!(text.trim().to_ascii_lowercase().as_str(), "2" | "force" | "force on") => Some(2.0),
+        Target::RayReconstruction | Target::NeuralRendering | Target::ScreenEffect(_) | Target::FullReflections => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -406,7 +406,6 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         // `perf_alerts` is settings.ini only, like `frame_warp`: no
         // launch variable, nothing in the shader cache's key.
         Target::FirstPersonFov
-        | Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::NrLevel(_)
         | Target::RainFix
@@ -457,7 +456,10 @@ fn ours(target: Target, value: Option<f64>) {
         }
         // Read once, before the replacement shaders open ([`prepare_beer`]).
         Target::BeerRr => larp_gpu::rrraw::ask_beer(value == Some(1.0)),
-        Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
+        Target::NeuralRendering => {
+            larp_gpu::dlss::nr::ask_force(value == Some(2.0));
+            larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0));
+        }
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::NrLevel(of) => {
             use larp_game::settings::NrLevel;
@@ -3017,10 +3019,20 @@ mod tests {
         assert_eq!(def.key, "neural_rendering");
         assert_eq!(def.target.layer_default(), Some("off"));
         assert_eq!(def.choices[0].text, "off");
+        assert_eq!(def.choices[2].text, larp_game::settings::NR_FORCE);
+        assert_eq!(def.env, Some("LARP_NEURAL_RENDERING"));
         assert_eq!(parse(def, "default"), Some(None));
         assert_eq!(parse(def, "off"), Some(Some(0)));
         assert_eq!(parse(def, "on"), Some(Some(1)));
+        assert_eq!(parse(def, "force on"), Some(Some(2)));
+        assert_eq!(parse(def, "2"), Some(Some(2)));
         assert_eq!(parse(def, "unknown"), None);
+        assert_eq!(env_value(def, "off"), Some(0.0));
+        assert_eq!(env_value(def, "on"), Some(1.0));
+        assert_eq!(env_value(def, "force on"), Some(2.0));
+        assert_eq!(env_value(def, "force"), Some(2.0));
+        assert_eq!(env_value(def, "2"), Some(2.0));
+        assert_eq!(env_value(def, "maybe"), None);
     }
 
     #[test]

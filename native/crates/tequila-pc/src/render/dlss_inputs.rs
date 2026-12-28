@@ -22,12 +22,16 @@ pub(super) fn unless_off(value: Option<&str>) -> bool {
     !value.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
 }
 
+pub(super) fn nr_force_env() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| nr_force(std::env::var("LARP_NR_FORCE").ok().as_deref()))
+}
+
 pub(super) fn says(name: &str) -> bool {
     let enabled = unless_off(std::env::var(name).ok().as_deref());
-    // Force keeps the selected model through low-headroom warnings. Use
-    // neural's over-budget policy, retaining device-loss, crash and direct
-    // mode safeguards. This never requests NR on behalf of the player.
-    enabled && !(name == "LARP_PC_NR_PRESSURE" && nr_force(std::env::var("LARP_NR_FORCE").ok().as_deref()))
+    // Force keeps the selected model through low-headroom warnings and
+    // over-budget pauses. This never requests NR on behalf of the player.
+    enabled && !(name == "LARP_PC_NR_PRESSURE" && nr_force_env())
 }
 
 fn nr_force(value: Option<&str>) -> bool {

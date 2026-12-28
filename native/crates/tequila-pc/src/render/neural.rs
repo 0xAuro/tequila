@@ -47,6 +47,8 @@ const TOLD_AFTER: Duration = Duration::from_secs(2);
 // ---- What is wanted -----------------------------------------------------------------------------------------------------------------------
 
 static ASKED: AtomicBool = AtomicBool::new(false);
+/// The player chose Neural Rendering's "force on".
+static FORCE: AtomicBool = AtomicBool::new(false);
 /// How much of the picture's width and height the model works at (bits of a float).
 static PART: AtomicU32 = AtomicU32::new(1f32.to_bits());
 /// Counts how often it was switched: what was refused before is tried again.
@@ -61,6 +63,21 @@ pub(crate) fn ask(on: bool) {
         WORKED.store(false, Relaxed);
         NO_USE.store(false, Relaxed);
     }
+}
+
+/// "force on" (`true`), or one of the other choices. Counts from the next frame on.
+pub(crate) fn ask_force(on: bool) {
+    if FORCE.swap(on, Relaxed) != on {
+        EPOCH.fetch_add(1, Relaxed);
+        NO_USE.store(false, Relaxed);
+    }
+}
+
+/// Whether "force on" or `LARP_NR_FORCE=1` keeps Neural Rendering active through
+/// VRAM pressure, over-budget pauses, guardrails, device-loss/crash auto-disable
+/// and direct/unlocked-FG pauses. Missing DLL/NGX/hardware checks still apply.
+pub(super) fn forced() -> bool {
+    FORCE.load(Relaxed) || super::dlss_inputs::nr_force_env()
 }
 
 pub(crate) fn ask_part(part: f32) {
@@ -93,17 +110,17 @@ pub(crate) fn ask_color(color: f32) {
 /// The model has worked since it was switched on.
 static WORKED: AtomicBool = AtomicBool::new(false);
 
-/// The card's device is gone. If the model had a part in this session, the next start is without it.
+/// The card's device is gone. If the model had a part in this session, the next start is without it (unless forced on).
 pub(super) fn lost() {
-    if ASKED.load(Relaxed) && WORKED.load(Relaxed) {
+    if ASKED.load(Relaxed) && WORKED.load(Relaxed) && !forced() {
         crate::settings::off_after_loss("neural_rendering");
     }
 }
 
 /// The run crashed in the model's library: the next start is without the model, or it would crash again and again. (Tequila leaves it out after any
-/// run that ended without saying goodbye while it was on, the Task Manager's doing too: `nr-session.lock`.) `LARP_NR_GUARDRAILS=0`: it stays on.
+/// run that ended without saying goodbye while it was on, the Task Manager's doing too: `nr-session.lock`.) `LARP_NR_GUARDRAILS=0` or force on: it stays on.
 pub(super) fn crashed(place: &str) {
-    if ASKED.load(Relaxed) && guarded() && is_the_models(place) {
+    if ASKED.load(Relaxed) && guarded() && !forced() && is_the_models(place) {
         crate::settings::off_after_loss("neural_rendering");
     }
 }
@@ -179,9 +196,10 @@ pub(crate) fn status() -> String {
     if !ASKED.load(Relaxed) {
         return "DLSS 5 is off".into();
     }
+    let tag = if forced() { "DLSS 5 (force on)" } else { "DLSS 5" };
     match held(&SESSION).told.last.as_str() {
-        "" => "DLSS 5: no frame yet".into(),
-        state => format!("DLSS 5: {state}"),
+        "" => format!("{tag}: no frame yet"),
+        state => format!("{tag}: {state}"),
     }
 }
 
@@ -651,7 +669,7 @@ static PAST: AtomicBool = AtomicBool::new(false);
 /// there from VODKA v0.8.0; GPL-3.0-or-later.)
 fn beside_unlocked() -> bool {
     static RESTS: OnceLock<bool> = OnceLock::new();
-    *RESTS.get_or_init(|| guarded() && std::env::var("LARP_NR_DIRECT_LEGACY").is_ok_and(|v| v.trim() == "0")) && PAST.load(Relaxed) && super::generate::unlocked()
+    !forced() && *RESTS.get_or_init(|| guarded() && std::env::var("LARP_NR_DIRECT_LEGACY").is_ok_and(|v| v.trim() == "0")) && PAST.load(Relaxed) && super::generate::unlocked()
 }
 
 /// Over its room by so much for so many frames in a row, or by much more once, and the model goes. (To open the phone takes some for a moment.)
@@ -725,6 +743,17 @@ impl Room {
         }
         true
     }
+}
+
+fn check_memory(room: &mut Room, forced: bool, guarded: bool, pressure: bool, there: bool, memory: Option<[u64; 2]>, need: u64, roomy: bool) -> bool {
+    if forced {
+        *room = Room::NEW;
+        return false;
+    }
+    if !guarded {
+        return false;
+    }
+    if pressure { room.pressure(there, memory, need, roomy) } else { room.lacks(there, memory, need, roomy) }
 }
 
 /// What the textures around the model take.
@@ -998,29 +1027,28 @@ pub(super) unsafe fn over(
         s.refuse(key, &format!("it does not take a picture of format {}", key.format));
         return None;
     };
-    if guarded() {
+    let forced_on = forced();
+    let lacks = if guarded() && !forced_on {
         let memory = super::card::memory_used();
         let roomy = !super::card::short();
-        let lacks = if pressure_guard() {
-            let there = s.ahead.busy || s.made.as_ref().is_some_and(|made| made.key == key);
-            s.room.pressure(there, memory, needs(&key), roomy)
-        } else {
-            let there = s.made.is_some();
-            s.room.lacks(there, memory, needs(&key), roomy)
-        };
-        if lacks {
-            // Lists on their way keep their own Arc. Stop recording new copies
-            // for the duration of the pause, including during a background build.
-            if pressure_guard() && !NO_USE.swap(true, AcqRel) {
-                held(&WAY).let_go();
-            }
-            let old = s.made.take();
-            s.last = None;
-            s.say("paused: the card's memory is full; it goes on by itself when there is room", true);
-            drop(s);
-            drop(old);
-            return None;
+        let pressure = pressure_guard();
+        let there = if pressure { s.ahead.busy || s.made.as_ref().is_some_and(|made| made.key == key) } else { s.made.is_some() };
+        check_memory(&mut s.room, false, true, pressure, there, memory, needs(&key), roomy)
+    } else {
+        check_memory(&mut s.room, forced_on, false, false, false, None, 0, true)
+    };
+    if lacks {
+        // Lists on their way keep their own Arc. Stop recording new copies
+        // for the duration of the pause, including during a background build.
+        if pressure_guard() && !NO_USE.swap(true, AcqRel) {
+            held(&WAY).let_go();
         }
+        let old = s.made.take();
+        s.last = None;
+        s.say("paused: the card's memory is full; it goes on by itself when there is room", true);
+        drop(s);
+        drop(old);
+        return None;
     }
     NO_USE.store(false, Release);
     let Some(mut inputs) = inputs else {
@@ -1226,7 +1254,7 @@ mod pressure_tests {
         for _ in 0..STRAINED {
             state.pressure(true, Some([room - (200 << 20), room]), 0, false);
         }
-        assert!(state.pause.is_some_and(|pause| pause.slow));
+        assert!(state.pause.as_ref().is_some_and(|pause| pause.slow));
     }
 
     #[test]
@@ -1238,5 +1266,28 @@ mod pressure_tests {
         let enough = Some([room - (2 << 30), room]);
         assert!((1..ROOMY_FRAMES).all(|_| state.pressure(false, enough, need, true)));
         assert!(!state.pressure(false, enough, need, true));
+    }
+
+    #[test]
+    fn force_on_skips_pressure_and_over_budget_pauses_and_resets_backoff() {
+        let room = 8 << 30;
+        let over = Some([room + FAR_OVER + 1, room]);
+        let mut state = Room::NEW;
+        assert!(check_memory(&mut state, false, true, true, true, over, 512 << 20, false));
+        assert!(state.pause.as_ref().is_some_and(|pause| pause.slow));
+        assert!(check_memory(&mut state, false, true, false, false, over, 512 << 20, false));
+        assert!(!check_memory(&mut state, true, true, true, true, over, 512 << 20, false));
+        assert!(state.pause.is_none() && state.strained == 0 && state.frame == 0 && state.back.is_none());
+        assert!(!check_memory(&mut state, true, true, false, false, over, 512 << 20, false));
+
+        assert!(!super::super::dlss_inputs::nr_force_env(), "test expects LARP_NR_FORCE unset");
+        let before_epoch = EPOCH.load(Relaxed);
+        NO_USE.store(true, Relaxed);
+        ask_force(true);
+        assert!(forced() && !NO_USE.load(Relaxed));
+        assert!(EPOCH.load(Relaxed) > before_epoch);
+        assert!(!beside_unlocked());
+        ask_force(false);
+        assert!(!forced());
     }
 }

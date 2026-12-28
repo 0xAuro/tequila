@@ -426,7 +426,7 @@ function getFieldDimState(key: string): DimState {
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
   }
-  if (key === 'neural_rendering_scale' && settingValue('neural_rendering') !== 'on') {
+  if (key === 'neural_rendering_scale' && !isNeuralRenderingOn(settingValue('neural_rendering'))) {
     return { disabled: true, offHint: 'Turn on Neural Rendering to change its resolution.' }
   }
   if (key === 'frame_warp_reach' && settingValue('frame_warp') !== 'on') {
@@ -832,6 +832,8 @@ function flushSettingWrites(flashLabel?: string): Promise<boolean> {
 
 /** On, or "force on" (never paused for low memory). */
 const isRayReconstructionOn = (value: string | undefined): boolean => value === 'on' || value === 'force on'
+/** On, or "force on" (skips VRAM, guardrail and backoff pauses). */
+const isNeuralRenderingOn = (value: string | undefined): boolean => value === 'on' || value === 'force on'
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
   // The switch of 0.8.0 (Force Ray Reconstruction) is a choice of this setting now: the choice counts alone.
@@ -2313,7 +2315,7 @@ function renderDlssRuntimeCallouts(): string {
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
   const xemfg = config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled
   const xessEngine = config.launch.dlssInt8FgEngine === 'xess' && !getFieldDimState('dlssInt8FgEngine').disabled
-  const nr = settingValue('neural_rendering') === 'on'
+  const nr = isNeuralRenderingOn(settingValue('neural_rendering'))
   const gpu = hardware?.gpu ?? ''
   const features = [
     { enabled: settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: 'Reflex 2 Frame Warp' },
