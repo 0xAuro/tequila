@@ -445,6 +445,13 @@ function getFieldDimState(key: string): DimState {
   if ((key === 'path_tracing' || key === 'standalone_rtao') && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use this DXR 1.1 feature.' }
   }
+  if (key === 'ray_tracing' && config.launch.engine !== 'native') {
+    return { disabled: true, offHint: 'Select Native to turn ray tracing off.' }
+  }
+  if (['path_tracing', 'standalone_rtao', 'beer_rr', 'full_reflections', 'rtFarObjects'].includes(key) &&
+      config.launch.engine === 'native' && settingValue('ray_tracing') === 'off') {
+    return { disabled: true, offHint: 'Turn on Ray Tracing first.' }
+  }
   if (key === 'sharper_textures' && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use Sharper Textures.' }
   }
