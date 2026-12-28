@@ -1903,9 +1903,8 @@ impl Space {
         if local != 0 && self.staged {
             self.mapper.retire_copies();
         }
-        // Keep pc-memory available for refills unless memory is short. Only
-        // that worker can safely release overflow without stalling a frame.
-        if let Some(reaper) = &self.reaper && !(on_worker && card::short()) {
+        // Keep pc-memory available for refills unless memory is short.
+        if let Some(reaper) = &self.reaper && !card::short() {
             let bytes = HEAP * (count + if self.staged { local } else { 0 });
             if let Err(back) = reaper.offer(gone, bytes) && !on_worker {
                 // Already unmapped. Retry from the existing mapper books.

@@ -615,6 +615,9 @@ pub(super) fn empties() {
     if let Some(card) = THE_FILES.get().and_then(Weak::upgrade) {
         card.empties();
     }
+    if let Some(reaper) = Reaper::shared() {
+        reaper.flush();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -798,6 +801,9 @@ impl Card {
                         drop(held.take());
                     }
                     drop(gone);
+                    if let Some(reaper) = &self.reaper {
+                        reaper.flush();
+                    }
                 });
                 let heap = heap.map_err(err("a heap for textures"))?;
                 self.left.fetch_sub(size as i64, Relaxed);

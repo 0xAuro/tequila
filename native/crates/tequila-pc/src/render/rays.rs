@@ -1057,7 +1057,7 @@ impl Rays {
         if done.is_empty() {
             return;
         }
-        if let Some(reaper) = &self.reaper {
+        if let Some(reaper) = &self.reaper && !super::card::short() {
             let back = reaper.buffers(done);
             if !back.is_empty() {
                 // These have already aged through FRAMES. Retry on the next
