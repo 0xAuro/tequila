@@ -67,6 +67,35 @@ const NONE: u32 = u32::MAX;
 const WRITTEN: u32 = 3;
 /// The pixel program of the distant windows' lights (`PS_DistantWindowEmissivesDeferred`), whose draws the card counts.
 const WINDOWS: u64 = 0xa09d_cf11_2c93_45a7;
+
+// VK #4360. Only the indirect window mask reads both the culler's arguments and its visible windows.
+fn window_fence(pixel: Option<u64>, enabled: impl FnOnce() -> bool) -> bool {
+    pixel == Some(WINDOWS) && enabled()
+}
+
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_WINDOW_FENCE"))
+}
+
+/// The cutter reads the counts as a compute SRV before ExecuteIndirect. The trace
+/// also reads the culled tiles. Waits::add folds this into a covering title barrier.
+const LAMP_TILES: Wait = Wait {
+    sync: [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0) as u32],
+    access: [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, (D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0) as u32],
+};
+
+fn lamp_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_LAMP_TILE_FENCE"))
+}
+
+/// The helper dispatches read title buffers outside the ordinary argument walk.
+fn track_helper_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_TRACK_HELPER_READS"))
+}
+
 /// Bytes that are written down of what a program that is looked at reads.
 const LOOKED: u64 = 4096;
 /// Entries of a table whose layout does not say how many it has.
@@ -1563,7 +1592,7 @@ impl Recorder {
     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         // (Which of them it writes nobody says.)
         // SAFETY: the caller's.
-        unsafe { self.aside_with(textures, None, f) }
+        unsafe { self.aside_with(textures, None, &[], f) }
     }
 
     /// The same for work that reads some and writes others, and nothing else that anybody but the recording of a frame's own lists is at: the end of the
@@ -1574,11 +1603,18 @@ impl Recorder {
     #[track_caller]
     pub(super) unsafe fn aside_at(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         // SAFETY: the caller's.
-        unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), f) }
+        unsafe { self.aside_reading(reads, writes, &[], f) }
+    }
+
+    /// As `aside_at`, with (GPU address, length) pairs for root SRVs read by this list.
+    #[track_caller]
+    pub(super) unsafe fn aside_reading(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), buffers, f) }
     }
 
     #[track_caller]
-    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
@@ -1599,6 +1635,11 @@ impl Recorder {
             let (reads, writes) = says.unwrap_or((textures, textures));
             reads.iter().for_each(|t| touch.reads(t.id, By::Ours));
             touch.writes.extend(writes.iter().map(|t| t.id));
+            if !buffers.is_empty() && track_helper_reads() {
+                for &(va, len) in buffers {
+                    touch.bytes(va, len, false);
+                }
+            }
         }
         self.release_for_write(None);
         let Some(list) = commands(&self.open, None) else { return false };
@@ -1994,7 +2035,7 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if matches!(work, Work::Indirect { .. }) && self.hashes()[2] == Some(WINDOWS) {
+            if matches!(work, Work::Indirect { .. }) && window_fence(self.hashes()[2], window_fence_enabled) {
                 self.wait(Wait::WINDOWS);
             }
             let Some(cmd) = commands(&self.open, list) else { return };
@@ -2075,6 +2116,33 @@ impl Recorder {
             let i = pipe.roots(self.ctx)?.table_at(slot)?;
             let record = self.cell(usize::from(pipe != Pipe::Graphics), i, entry).record;
             (record != 0).then_some(record)
+        }
+    }
+
+    /// The record and already resolved heap slot, including a borrowed ready-table view.
+    /// Unlike record_at, distinguish an empty entry from a missing table or an out-of-range index.
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    pub(super) unsafe fn bound_entry(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<(u64, u32)> {
+        // SAFETY: the caller's, for the current layout and its cells.
+        unsafe {
+            let roots = pipe.roots(self.ctx)?;
+            let i = roots.table_at(slot)?;
+            let n = usize::from(pipe != Pipe::Graphics);
+            let table = &self.tables[n][i];
+            let layout = roots.layout(i)?;
+            let size = layout.size();
+            if table.layout != layout.address() || (size != 0 && entry >= size) {
+                return None;
+            }
+            if table.ready != 0 {
+                table.place(entry)?;
+            } else {
+                table.cells.get(entry as usize)?;
+            }
+            let cell = self.cell(n, i, entry);
+            Some((cell.record, cell.slot))
         }
     }
 
@@ -2188,7 +2256,13 @@ impl Recorder {
             if clock::running().is_some() || crash::on() {
                 self.mark_dispatch(object);
             }
-            let mut parts = parts::of(&made.plan, self.hashes()[0], indirect.is_none().then_some(groups[0]));
+            let hash = self.hashes()[0];
+            if indirect.is_some() && hash.is_some_and(raw_shadows::lamp_trace) && lamp_fence_enabled() {
+                // Both stages are legal on a compute queue. Queue this before either
+                // emit_said below, including when no cutting is needed.
+                self.tracker.wait(LAMP_TILES);
+            }
+            let mut parts = parts::of(&made.plan, hash, indirect.is_none().then_some(groups[0]));
             let (mut cut, mut pairs) = (None, 0);
             if (parts > 1 || made.paired)
                 && let Some(address) = indirect
@@ -2375,7 +2449,14 @@ impl Recorder {
         self.reach("arguments of the card's", address, 12);
         let (buffer, at) = r.space.place(address)?;
         // SAFETY: a live buffer; the caller's list.
-        let cut = unsafe { r.parts.cut(commands(&self.open, list)?, buffer.GetGPUVirtualAddress() + at, pairs) };
+        let from = unsafe { buffer.GetGPUVirtualAddress() } + at;
+        // Split lamp shadow and reflection dispatches bypass indirect(). The cutter reads
+        // the original uint3, even though ExecuteIndirect reads only our private copy.
+        if let Some(touch) = self.touch() && track_helper_reads() {
+            touch.bytes(from, 12, false);
+        }
+        // SAFETY: the caller's list and the same live argument buffer.
+        let cut = unsafe { r.parts.cut(commands(&self.open, list)?, from, pairs) };
         self.tracker.cut_arguments();
         self.state = 0;
         self.sets[1].anew(0);

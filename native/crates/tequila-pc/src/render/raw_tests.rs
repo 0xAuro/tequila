@@ -234,11 +234,12 @@ fn even_light_stays_as_bright_as_the_scales_say() {
         let last = grid[0] - 1;
         let rays: Vec<[u8; 4]> = (0..grid[0] * grid[1]).map(|i| if i % grid[0] == last { FILLED } else if i % grid[0] == 0 { NONE } else { RAY }.to_le_bytes()).collect();
         let rays = tex(&gpu, grid, WORDS, &rays.iter().map(|w| &w[..]).collect::<Vec<_>>());
-        for (groups, two) in [(None, true), (Some([3, 2, 1]), false), (Some([0, 2, 1]), true)] {
+        for (groups, two, exposed) in [(None, true, true), (Some([3, 2, 1]), false, true), (Some([0, 2, 1]), true, true), (None, true, false)] {
             let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
             let counted = groups.map(|g| counts(&gpu, g));
             let what = Energy {
-                reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM), (&exposure, DXGI_FORMAT_R32_FLOAT)],
+                reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
+                exposure: exposed.then_some((&exposure, DXGI_FORMAT_R32_FLOAT)),
                 writes: [(&outputs[0], WORDS), (&outputs[usize::from(two)], WORDS)],
                 scales: va(&scales),
                 frame: va(&frame),
@@ -256,7 +257,8 @@ fn even_light_stays_as_bright_as_the_scales_say() {
             for (i, &word) in got[0].iter().enumerate() {
                 let x = i as u32 % size[0] / step;
                 // (Where no ray went the engine's sample stays as it was.)
-                let expected = if x == last { 0 } else if x == 0 { ONE } else { FOUR };
+                // An explicit null exposure preserves traced samples and still clears filled rays.
+                let expected = if x == last { 0 } else if x == 0 || !exposed { ONE } else { FOUR };
                 let close = |a: u32, b: u32| a >> 27 == b >> 27 && (0..3).all(|c| (a >> (9 * c) & 511).abs_diff(b >> (9 * c) & 511) <= 1);
                 assert!(if expected == 0 { word & 0x7ff_ffff == 0 } else { close(word, expected) }, "{grid:?} {i}: {word:08x}, not {expected:08x}");
             }
