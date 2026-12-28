@@ -326,8 +326,11 @@ impl Builtins {
 pub(super) fn ours() -> super::compiled::Name {
     let off = std::env::var("LARP_PC_NATIVE_SHADERS").ok();
     let builtins = Builtins::new(BUILTIN_NATIVE, off.as_deref(), super::is_nvidia());
-    named_by(builtins.shaders, builtins.road_normals)
+    let base = named_by(builtins.shaders, builtins.road_normals);
+    night::named(base, builtins.enabled && night::enabled())
 }
+
+mod night;
 
 fn named_by(shaders: &[BuiltinNative], road_normals: bool) -> super::compiled::Name {
     use super::compiled::{NAMELESS, name};
@@ -474,6 +477,12 @@ impl Pack {
             .unwrap_or_else(|| {
                 // Darner cd1ef4b and 637c992 (GPL-3.0-or-later). Keep swap files, form 83 and explicit exclusions ahead of these.
                 let usual = self.code(entry);
+                if hash == night::PASS && stage == Stage::Pixel && self.builtins.enabled && !theirs::wanted(hash)
+                    && night::enabled() && night::compatible(self.binding_bytes(entry), &usual)
+                {
+                    tracing::info!("PC renderer: RDNA2 night shadow compensation {hash:016x}");
+                    return Code(Source::Renewed(night::DXIL));
+                }
                 if self.builtins.enabled && stage == Stage::Compute && !theirs::wanted(hash)
                     && let Some(new) = super::renewed::of(hash, stage, &usual)
                 {
