@@ -750,6 +750,8 @@ pub(super) fn name(text: &'static str) -> &'static str {
 }
 
 /// A row of the menu's own file as `darner run`'s tests see it.
+// (Darner's tests of its start go through them; `base::begin` has that part here.)
+#[allow(dead_code)]
 pub struct StartRow {
     pub key: &'static str,
     /// The values the menu can keep: every one but the row's default.
@@ -760,6 +762,8 @@ pub struct StartRow {
 /// The rows of the menu's own file that set a variable at the start and can be changed in
 /// this build: `darner run` must hand on every value of `kept`, or the row shows a choice
 /// the run does not make (its tests go through them).
+// (As [`StartRow`].)
+#[allow(dead_code)]
 pub fn start_rows() -> Vec<StartRow> {
     STARTS
         .iter()
@@ -984,6 +988,8 @@ fn adapter_token(cards: &[String], requested: &str, active: Option<&str>) -> Opt
 
 /// Whether a start option's variable, of the value `value`, chooses for it:
 /// set and not blank (cmd keeps the space of `set LARP_CONTROLS= && ...`).
+// (Darner's start asks it; `base::begin` looks for itself here.)
+#[allow(dead_code)]
 pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
@@ -1298,6 +1304,8 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
 /// screen and the next start opens in it. Nothing is kept while the
 /// environment or the command line fixes the option, as it goes first at the
 /// next start anyway.
+// (`system::window` changes the window on Alt+Enter, and does not call this yet: the change is not kept.)
+#[allow(dead_code)]
 pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     let Some(i) = STARTS.iter().position(|o| o.key == "display_mode") else {
         return;
