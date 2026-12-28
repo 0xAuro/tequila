@@ -367,43 +367,45 @@ pub(super) fn behind() -> Duration {
     larp_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background")).filter_map(|t| of(t.id())).sum()
 }
 
-/// Of the processors `allowed` (a bit each) the last core's: the highest two, which Windows numbers side by side for the two hardware threads of one core.
-/// None with fewer than twelve, too few to give a core away.
-fn last_core(allowed: usize) -> Option<usize> {
+fn process_affinity() -> Option<usize> {
+    let (mut process, mut system) = (0, 0);
+    // SAFETY: a plain question about this process.
+    unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) }.ok()?;
+    Some(process)
+}
+
+/// The legacy mask takes the two highest allowed logical processors. They need not share a physical core.
+fn driver_thread_mask(asked: Option<&str>, affinity: impl FnOnce() -> Option<usize>) -> Option<usize> {
+    if !asked.is_some_and(super::rays::enabled) {
+        return None;
+    }
+    let allowed = affinity()?;
     let highest = |mask: usize| 1usize << (usize::BITS - 1 - mask.leading_zeros());
     (allowed.count_ones() >= 12).then(|| highest(allowed) | highest(allowed & !highest(allowed)))
 }
 
-/// Keeps those threads on the last core (`LARP_DRIVER_THREADS=0`: wherever Windows puts them). They never take a processor the game asks for, but one that
-/// runs on the other half of a core takes a part of what the thread there gets done. `known`: those it was done for already.
+/// Leave scheduling to Windows by default (`LARP_DRIVER_THREADS=0`). Confining all compile workers to two logical processors can stall CPU-bound frames.
+/// `LARP_DRIVER_THREADS=1` restores pinning. `known` records the threads already handled.
 ///
 /// From `driver_threads.rs` of LarpSandwich Native by MochaMishu (GPL-3.0-or-later), which measured five of twenty processors busy with it for as long as
 /// somebody played, and frames of 24.3 ms instead of 25.3 with this.
 pub(super) fn aside(known: &mut BTreeSet<u32>) {
-    static CORE: OnceLock<Option<usize>> = OnceLock::new();
-    let core = *CORE.get_or_init(|| {
-        if std::env::var("LARP_DRIVER_THREADS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
-            return None;
-        }
-        let (mut process, mut system) = (0, 0);
-        // SAFETY: a plain question about this process.
-        unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) }.ok()?;
-        last_core(process)
-    });
-    let Some(core) = core else { return };
+    static MASK: OnceLock<Option<usize>> = OnceLock::new();
+    let mask = *MASK.get_or_init(|| driver_thread_mask(std::env::var("LARP_DRIVER_THREADS").ok().as_deref(), process_affinity));
+    let Some(mask) = mask else { return };
     let new: Vec<u32> = larp_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background") && !known.contains(&t.id())).map(|t| t.id()).collect();
-    let kept = new.iter().filter(|&&id| keep_on(id, core)).count();
+    let kept = new.iter().filter(|&&id| keep_on(id, mask)).count();
     if kept > 0 {
-        tracing::info!("PC renderer: {kept} threads the driver compiles with beside the game stay on the last core (processors {core:#x})");
+        tracing::info!("PC renderer: pinned {kept} D3D Background threads to processor mask {mask:#x} (LARP_DRIVER_THREADS=1)");
     }
     known.extend(new);
 }
 
-fn keep_on(id: u32, core: usize) -> bool {
+fn keep_on(id: u32, mask: usize) -> bool {
     // SAFETY: a handle for the one call, closed behind it. (The thread may have ended: then there is none.)
     unsafe {
         let Ok(thread) = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, false, id) else { return false };
-        let done = SetThreadAffinityMask(thread, core) != 0;
+        let done = SetThreadAffinityMask(thread, mask) != 0;
         let _ = CloseHandle(thread);
         done
     }
@@ -577,27 +579,66 @@ mod tests {
     }
 
     #[test]
-    fn the_last_core_is_the_highest_two_processors_allowed() {
-        let of = [0xffff, 0x0fff, 0xffff_ffff, 0b1011_1111_1111_1111, 0x07ff, 0xff, 0].map(last_core);
-        assert_eq!(of, [Some(0xc000), Some(0x0c00), Some(0xc000_0000), Some(0b1010_0000_0000_0000), None, None, None]);
+    fn driver_threads_leave_affinity_alone_unless_explicitly_enabled() {
+        for asked in [None, Some(""), Some("  "), Some("0"), Some("off"), Some(" FaLsE "), Some("no"), Some("auto"), Some("2"), Some("unknown")] {
+            assert_eq!(driver_thread_mask(asked, || panic!("unexpected affinity query for {asked:?}")), None, "{asked:?}");
+        }
     }
 
     #[test]
-    fn a_thread_is_kept_on_a_core() {
+    fn driver_threads_accept_explicit_pinning_overrides() {
+        for value in ["1", " 1 ", "on", " TRUE ", "YeS"] {
+            assert_eq!(driver_thread_mask(Some(value), || Some(0xffff)), Some(0xc000), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn driver_pinning_needs_twelve_allowed_processors_and_uses_the_highest_two() {
+        let pin = |allowed| driver_thread_mask(Some("1"), || allowed);
+        assert_eq!(pin(None), None);
+        for mask in [0, 0xff, 0x07ff, 0x8000_03ff] {
+            assert_eq!(pin(Some(mask)), None, "{mask:#x}");
+        }
+        assert_eq!(pin(Some(0x0fff)), Some(0x0c00));
+        assert_eq!(pin(Some(0x8000_07ff)), Some(0x8000_0400));
+        assert_eq!(pin(Some(usize::MAX)), Some(3 << (usize::BITS - 2)));
+    }
+
+    #[test]
+    fn aside_only_restricts_a_background_worker_on_opt_in() {
+        // Each process caches its choice once. Isolate the environment and use a stand-in for a driver worker.
+        const CHILD: &str = "TEQUILA_TEST_DRIVER_AFFINITY";
+        let Ok(mode) = std::env::var(CHILD) else {
+            let name = "render::driver::tests::aside_only_restricts_a_background_worker_on_opt_in";
+            for value in [None, Some("0"), Some("1")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", name, "--test-threads=2"]).env(CHILD, value.unwrap_or("unset")).env_remove("LARP_DRIVER_THREADS");
+                if let Some(value) = value {
+                    child.env("LARP_DRIVER_THREADS", value);
+                }
+                let result = child.output().unwrap();
+                assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{value:?}: {result:?}");
+            }
+            return;
+        };
+        let Some(allowed) = process_affinity().filter(|&mask| mask != 0) else { return };
         let (tell, id) = std::sync::mpsc::channel();
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        let thread = std::thread::spawn(move || {
-            // SAFETY: a plain question and this thread's own places.
-            unsafe {
-                tell.send(windows::Win32::System::Threading::GetCurrentThreadId()).unwrap();
-                wait.recv().unwrap();
-                SetThreadAffinityMask(windows::Win32::System::Threading::GetCurrentThread(), 1)
-            }
-        });
-        assert!(keep_on(id.recv().unwrap(), 2) && !keep_on(0, 2));
+        let thread = std::thread::Builder::new().name("D3D Background Thread".into()).spawn(move || {
+            // SAFETY: both calls refer to this thread. Restoring the process mask returns the previous mask.
+            tell.send(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }).unwrap();
+            wait.recv().unwrap();
+            unsafe { SetThreadAffinityMask(windows::Win32::System::Threading::GetCurrentThread(), allowed) }
+        }).unwrap();
+        let id = id.recv().unwrap();
+        assert!(keep_on(id, allowed) && !keep_on(0, allowed));
+        let mut known = BTreeSet::new();
+        aside(&mut known);
         go.send(()).unwrap();
-        // (Windows says what it was before.)
-        assert_eq!(thread.join().unwrap(), 2);
+        let pinned = mode == "1" && allowed.count_ones() >= 12;
+        let expected = if pinned { driver_thread_mask(Some("1"), || Some(allowed)).unwrap() } else { allowed };
+        assert_eq!(thread.join().unwrap(), expected);
+        assert_eq!(known.contains(&id), pinned);
     }
 
     #[test]
