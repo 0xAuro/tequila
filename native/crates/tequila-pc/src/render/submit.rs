@@ -10,6 +10,7 @@
 //! ([`Signals`]): the write is a signal, the wait a wait, and either may come first. The memory follows when the card has come that far,
 //! which a thread sees to ([`Submission::work`]): the engine's processor looks at some, and at the words of the batches.
 //! `LARP_PC_SUBMIT_REUSE_WAIT=0` registers a new queue wait on every CPU wake and polling timeout.
+//! `LARP_PC_SUBMIT_DEFER_FENCES=0` polls the end fence on the submitting thread even for dependencies only the follower needs.
 //! `LARP_PC_SUBMIT_OPT=0`: among others, words whose places in the table of known ones collide are looked up under the lock, and memory
 //! follows the fences under the lock whoever writes a word needs. What lists kept for the card is dropped under the lock whoever begins one needs, what
 //! they touched under their queue's, and who begins a frame is woken under the one of what is to land.
@@ -467,6 +468,7 @@ pub(crate) struct Submission {
     dispatch_type: D3D12_COMMAND_LIST_TYPE,
     signals: Signals,
     options: Options,
+    defer_fences: bool,
     pub(crate) counts: Counts,
 }
 
@@ -522,6 +524,7 @@ impl Submission {
             more: Default::default(),
             signals,
             options: Options::new(),
+            defer_fences: super::dlss_inputs::says("LARP_PC_SUBMIT_DEFER_FENCES"),
             counts: Counts::default(),
         })
     }
@@ -645,7 +648,7 @@ impl Submission {
                             let _ = unsafe { last.Wait(&card.done, g.signalled) };
                             self.signals.write(last, address, value, 0);
                         } else {
-                            self.signals.write(&card.queue, address, value, self.ahead(&end));
+                            self.signals.write(&card.queue, address, value, self.dependency(&end));
                         }
                     }
                     drop(end);
@@ -881,6 +884,12 @@ impl Submission {
     /// The signal behind the last end, if the card is not there yet.
     fn ahead(&self, end: &End) -> u64 {
         if end.n == 0 || self.cards[LAST].reached(end.n, self.options.fences) { 0 } else { end.n }
+    }
+
+    /// Only the follower needs this answer. It samples LAST after the engine queues on every pass.
+    /// Carry the actual dependency instead of polling the same fence under the end lock for every write.
+    fn dependency(&self, end: &End) -> u64 {
+        if self.defer_fences && self.options.fences { end.n } else { self.ahead(end) }
     }
 
     /// Whether the last end may still run while the queue `which` goes on.
@@ -1124,7 +1133,8 @@ impl Submission {
         } else {
             {
                 let end = lock(&self.end);
-                landing.last = self.ahead(&end);
+                // Graphics also decides whether to wake the next frame early. Keep its live check.
+                landing.last = if which == 0 { self.ahead(&end) } else { self.dependency(&end) };
                 landing.soon = which == 0 && landing.last != 0 && overlap::runs_on() && end.of_last && end.of.is_apart();
                 if self.signals.optimize && (1..QUEUES).contains(&which) {
                     let wait = end.compute_wait[which];
@@ -1350,8 +1360,10 @@ impl Submission {
     /// Whoever wants a list may have these now.
     fn unused(&self, kind: usize, numbers: impl Iterator<Item = usize>) {
         lock(&self.free[kind]).extend(numbers);
-        *lock(&self.more.0) = true;
-        self.more.1.notify_one();
+        // One reset worker consumes the flag. Until it takes it, another wake has no work to do.
+        if !std::mem::replace(&mut *lock(&self.more.0), true) || !self.signals.optimize {
+            self.more.1.notify_one();
+        }
     }
 
     fn give_back(&self, pair: usize) {
