@@ -227,6 +227,10 @@ fn watch(title: &Title, patience: u32) {
         if dumped != Some(frame) && (stalled || found.iter().any(|(why, _)| *why == Found::Lost)) {
             dumped = Some(frame);
             tracing::warn!(frame, "engine: stalled frame, capturing thread stacks before the watchdog");
+            // (Before the stacks: those take a while, and what holds a frame up may be told from this alone.)
+            if let Some(line) = super::command_pages::stalled(title.base) {
+                tracing::warn!(frame, "engine: {line}");
+            }
             larp_loader::dump_stacks();
         }
         for (found, s) in found {

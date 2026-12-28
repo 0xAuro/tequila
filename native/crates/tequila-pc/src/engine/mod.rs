@@ -13,6 +13,7 @@ pub mod budget;
 mod buffer_deadline;
 mod bvh_pool;
 pub mod color_filter;
+mod command_pages;
 mod crashguard;
 pub mod crowds;
 mod csm_tuning;
