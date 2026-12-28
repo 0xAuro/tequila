@@ -62,8 +62,9 @@ pub const CLASSIC_CHOSEN: &str = "native: classic chosen by the player";
 /// What `tequila.exe` says before the reason it starts the classic version instead.
 pub const NOT_USED: &str = "native: not used:";
 /// So long the game may take to end by itself once its `tequila.exe` is gone: one second for the engine, eight for the
-/// saves (`native/`'s `system::ending`), and some to spare. It is ended only after that.
-pub const ENDS_WITHIN: Duration = Duration::from_secs(12);
+/// saves (`native/`'s `system::ending`), and some to spare. Preparation takes longer: its compiler has 12 seconds to stop
+/// and five more to be gone (`PATIENCE` and `LEAVES` in `native/`'s `render::prepare`). It is ended only after that.
+pub const ENDS_WITHIN: Duration = Duration::from_secs(20);
 
 pub const RUNNING: &str = "The native game is still running. Close it first.";
 
