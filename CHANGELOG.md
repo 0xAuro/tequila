@@ -18,11 +18,11 @@
 
 ### Picture
 - **RenoDX HDR**, next to HDR10: choose **Off**, **HDR10** or **RenoDX HDR** in the launcher, in the native version and in Classic. It rolls bright highlights off softly, keeps their colour and protects contrast in the shadows. HDR10 stays as it was. Uses the tone mapping of RenoDX by clshortfuse.
-- **Yellow filter** (F10, native version and Classic): how much of the game's warm tint stays, from 100% (the game's own look, the default) to 0% (neutral). It applies at once and costs no performance (by Marc Mas, from Beer by Beer-XOF).
-- **DLSS 5 neural rendering has four levels** on the Picture page of F10: Intensity, Local Structure, Local Tone and Skin Structure. The defaults are the model's own (by Marc Mas, options from Beer).
+- **Yellow filter** (F10, native version and Classic): how much of the game's warm tint stays, from 100% (the game's own look, the default) to 0% (neutral). It applies at once and costs no performance (by Ememas07, from Beer by Beer-XOF).
+- **DLSS 5 neural rendering has four levels** on the Picture page of F10: Intensity, Local Structure, Local Tone and Skin Structure. The defaults are the model's own (by Ememas07, options from Beer).
 - **Sharp Sun & Night Shadows**, a new option in Settings → Graphics, off by default: sharper shadows from the sun with a wider range, and crisper shadows from lamps at night (by Peacerabbit).
-- **Steady Indirect Light** (native version, on by default): light coming from other surfaces no longer flashes with DLSS and DLAA, for example on the shelves in shops (by Marc Mas, from Beer, Fidelity and Darner).
-- **Ray-traced reflections reach farther** in the native version: cars and people come into them from farther away, at every quality level (by Marc Mas).
+- **Steady Indirect Light** (native version, on by default): light coming from other surfaces no longer flashes with DLSS and DLAA, for example on the shelves in shops (by Ememas07, from Beer, Fidelity and Darner).
+- **Ray-traced reflections reach farther** in the native version: cars and people come into them from farther away, at every quality level (by Ememas07).
 - **Sharper Textures**, a new option in Settings → Graphics for the native version, off by default: textures are loaded for the resolution of your screen and not for the smaller one DLSS or FSR works at. It uses more video memory.
 - **Experimental Path Tracing** now sits directly under Max Ray Tracing. **Lite** adds contact shadows and guides the reflections. **Full** adds shadows from the sun and light bouncing from surfaces. It needs the native version and DLSS Ray Reconstruction.
 - **Televisions and the beginning of a new game are no longer green** (from Darner and LMB).
@@ -36,12 +36,12 @@
 - **Shader pack:** the changes for AMD apply only to the cards that need them. NVIDIA and Intel cards keep the shaders they had.
 
 ### In the game
-- **Ray Reconstruction: Off, On or Force on**, in the launcher and in the F10 and F1 menus. **Force on** keeps it and Max Ray Tracing active on cards with less than 10 GB. It replaces the older switch in the launcher and takes your choice over (by Marc Mas).
+- **Ray Reconstruction: Off, On or Force on**, in the launcher and in the F10 and F1 menus. **Force on** keeps it and Max Ray Tracing active on cards with less than 10 GB. It replaces the older switch in the launcher and takes your choice over (by Ememas07).
 - **No mouse arrow over the game with Keyboard and mouse off.** It still shows in our own menus and while another program is in front.
 - **F9** starts as a thin strip in the corner. Press it again for a small card, and once more for the full panel.
 - **F3** switches DLSS 5 neural rendering on and off while you play.
-- **DualSense speaker:** all off, only the police radio, or all on. The radio now works alone, while phone and menus stay on your main output (by Marc Mas).
-- **PlayStation triggers no longer vibrate while they zoom the map** (by Marc Mas).
+- **DualSense speaker:** all off, only the police radio, or all on. The radio now works alone, while phone and menus stay on your main output (by Ememas07).
+- **PlayStation triggers no longer vibrate while they zoom the map** (by Ememas07).
 - **5.1 and 7.1 outputs** get surround sound and not headphone stereo (#103).
 - **Weather:** a weather cheat no longer stops the check that frees stuck weather (#108).
 - **The game's own pause menu is back as it was**, without entries for Trophies and the Tequila menu. **F1** still opens the Tequila menu.
@@ -57,16 +57,16 @@
 ### Launcher
 - **Search settings:** one field over all tabs of Settings, in your language and in English. **Ctrl+K** opens it from every page (by Ememas07 in #122).
 - **Settings → Sound** for the native version: output device, volume, mute in the background, speakers, latency, audio cores and real-time audio (from COROQ).
-- **Report a problem:** one click makes an anonymized .zip with logs, crash records, facts about your PC, your settings and the list of your mods, and copies it so you can paste it. Nothing is sent on its own, and it holds no saves, memory dumps, screenshots or game files (by Marc Mas).
+- **Report a problem:** one click makes an anonymized .zip with logs, crash records, facts about your PC, your settings and the list of your mods, and copies it so you can paste it. Nothing is sent on its own, and it holds no saves, memory dumps, screenshots or game files (by Ememas07).
 - **A start that fails says why.** You see the error itself, or what to check when there is none (by Ememas07).
-- **A warning before Max Ray Tracing is lost:** when too little video memory is free, you choose before the start to force it on, play anyway or cancel (by Marc Mas).
-- **Without Resizable BAR** the launcher tells you before Play what to change and where to check it (by Marc Mas).
+- **A warning before Max Ray Tracing is lost:** when too little video memory is free, you choose before the start to force it on, play anyway or cancel (by Ememas07).
+- **Without Resizable BAR** the launcher tells you before Play what to change and where to check it (by Ememas07).
 - **A new folder plays without a visit to Runtimes:** the Direct3D 12 component is put in place on its own (by Ememas07).
 - **`--play`** starts the game with your saved settings and without the launcher's window (#97).
 - **The fog filter** can be set in the launcher and is kept from the start of the game.
 - **Moving saves** waits for an antivirus or OneDrive that has one open.
 - **The opening film** is the first thing you see. The page no longer shows before it.
-- **Taskbar icons** of the launcher and the native window are right again (by Marc Mas).
+- **Taskbar icons** of the launcher and the native window are right again (by Ememas07).
 - **Linux:** the scripts start `tequila.exe` (#25).
 - **Discord Rich Presence is off by default.** You turn it on in the launcher under Settings.
 
