@@ -3354,6 +3354,28 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_from_0_7_2_leaves_the_controllers_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        // As 0.7.2 wrote them: the speaker was a switch, and there was none for the trigger motors.
+        let old = r#"{"launch":{"engine":"native","keyboardMouse":true,"dsTriggers":true,"dsHaptics":true,"dsSpeaker":false,
+            "dsPoliceRadio":true,"dsSpeakerReviewed":true,"dsPs5Feel":"auto","xboxLed":"auto"}}"#;
+        let mut config: Config = serde_json::from_str(old).unwrap();
+        config.paths.game_dir = root.to_path_buf();
+        config.paths.larp_exe = root.join("tequila.exe");
+        config.paths.cache_dir = root.join("cache");
+        config.paths.data_dir = root.join("data");
+        let child = prepare_command(&config, root, Kind::Play).unwrap();
+        for key in [
+            "LARP_MNK", "LARP_NO_PADS", "LARP_DUALSENSE", "LARP_DS_SDL", "LARP_GENERIC_PADS", "LARP_HID_PADS", "LARP_PAD_BUTTONS",
+            "LARP_SDL_PATH", "LARP_TRUEKEYS", "LARP_DS_TRIGGERS", "LARP_DS_HAPTICS", "LARP_IMPULSE_TRIGGERS",
+        ] {
+            assert!(!child.get_envs().any(|(name, value)| name == key && value.is_some()), "{key}");
+        }
+    }
+
+    #[test]
     fn xbox_triggers_reach_the_engine_only_when_off() {
         use std::ffi::OsStr;
         let temp = tempfile::tempdir().unwrap();
