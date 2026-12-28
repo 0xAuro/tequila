@@ -101,10 +101,7 @@ pub(crate) fn begin(game: &Path, size_of_image: u32) {
     }
     let step = step(asked, off(), turned_before, found.is_some());
     if turned_before || step == Step::Load {
-        let dirs = mods_dirs();
-        if pictures_missing(std::iter::once(game).chain(dirs.iter().map(|dir| &**dir))) {
-            tracing::warn!("TrueKeys: {PICTURES} is not in {}: button prompts will be empty. Run its installer again", game.display());
-        }
+        warn_without_pictures(game);
     }
     match (step, found) {
         (Step::Nothing, _) | (Step::Load, None) => {}
@@ -152,6 +149,14 @@ fn mods_dirs() -> Vec<PathBuf> {
 
 /// Its pictures for the prompts, which its installer puts beside its settings.
 const PICTURES: &str = "input_icons_truekeys.gfx";
+
+/// Says so in the log if its pictures are nowhere it may have them: for the copy in the game's folder and for one from a mods folder.
+pub(super) fn warn_without_pictures(game: &Path) {
+    let dirs = mods_dirs();
+    if pictures_missing(std::iter::once(game).chain(dirs.iter().map(|dir| &**dir))) {
+        tracing::warn!("TrueKeys: {PICTURES} is neither in {} nor in a mods folder: button prompts will be empty. Install TrueKeys again", game.display());
+    }
+}
 
 /// Without its pictures it still asks the game for them by their numbers, and every prompt of a key is empty.
 fn pictures_missing<'a>(mut dirs: impl Iterator<Item = &'a Path>) -> bool {

@@ -79,7 +79,7 @@ folder of translated programs).
 | Performance alerts | same | `panels/` |
 | "Pipeline recovery" | not needed (P): in the classic version it only lets more threads compile | `larp-gpu/pipeline/make.rs` |
 | A safe mode | not in either version. When native cannot start, the classic one does, and says why | `apps/larp/src/native.rs` |
-| Mods (`.asi`, `.dll`, `winmm.dll` too) | same, and hooks of ours that most of them clash with are left out while one is loaded (`LARP_MODS_KEEP_JOB_HOOKS`, `LARP_MODS_DISABLE_JOB_HOOKS`). The script hook is native's only | `mods`, `engine/jobs.rs` |
+| Mods (`.asi`, `.dll`, `winmm.dll` too) | same, and hooks of ours that some of them clash with are left out while one of those is loaded (`LARP_MODS_KEEP_JOB_HOOKS`, `LARP_MODS_DISABLE_JOB_HOOKS`). The script hook is native's only | `mods`, `engine/jobs.rs` |
 | Folders beside `tequila.exe` (`dlss`, `fsr`, `xess`, `streamline`, `mfg`, `dlss-int8`, `ultrawide`) | same, from the folder `native` too | `render/libraries.rs` |
 | Too large counts of indirect work | not needed (M): the classic version bounds counts its emulation may have written wrongly. More than 65,535 groups are cut into parts in both | `render/parts.rs` |
 | Alerts, achievements, photo mode, language, saves | see [native-patch-parity.md](native-patch-parity.md) | |
