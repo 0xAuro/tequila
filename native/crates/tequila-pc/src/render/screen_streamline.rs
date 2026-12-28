@@ -121,6 +121,7 @@ struct Flow {
     refusals: u32,
     status: u32,
     tally: Tally,
+    short: Short,
 }
 
 impl Flow {
@@ -179,6 +180,26 @@ impl Flow {
     fn counts(&mut self, makes: bool, shown: u32) -> u32 {
         let before = std::mem::replace(&mut self.on, makes);
         if makes && before { shown.saturating_sub(1).min(4 * (MOST + 1)) } else { 0 }
+    }
+}
+
+/// So many of the log's lines in a row had fewer pictures than asked for.
+#[derive(Default)]
+struct Short(u32);
+
+impl Short {
+    /// Of the presents one line is about, `on` with DLSS's pictures on had `shown` pictures where `count` are made to each. True, once: that is how it
+    /// stays. (A single line may be of a moment when the player chose another number, or the pictures had just begun.)
+    fn stays(&mut self, on: u32, shown: u32, count: u32) -> bool {
+        const LINES: u32 = 3;
+        const ENOUGH_FRAMES: u32 = 60;
+        if on < ENOUGH_FRAMES {
+            return false;
+        }
+        // (By half a picture: one of them may well be dropped now and then.)
+        let short = count > 1 && f64::from(shown) / f64::from(on) < f64::from(count) + 0.5;
+        self.0 = if short { self.0.saturating_add(1) } else { 0 };
+        self.0 == LINES
     }
 }
 
@@ -657,8 +678,12 @@ impl Through {
                 (self.flow.anew, self.flow.earlier) = (true, None);
             }
         }
+        let (on, shown) = (self.flow.tally.on, self.flow.tally.shown);
         if let Some(line) = self.flow.tally.said(now, turn.count, self.flow.status) {
             tracing::info!("{line}");
+            if self.flow.short.stays(on, shown, turn.count) && !streamline::only_generated() {
+                super::super::unlock::held_back(turn.count + 1);
+            }
         }
         generated
     }
@@ -987,6 +1012,21 @@ mod tests {
         assert!(said.contains("3.98 pictures to each of 100 frames (4 are asked for)") && said.contains("alone: 2 (a menu is open), 7 (nothing to be made of);") && said.contains("anew: 1; last status 0x0"), "{said}");
         assert_eq!((tally.on, tally.shown, tally.alone, tally.anew), (0, 0, [0; Why::ALL.len()], 0));
         assert!(tally.said(start + 2 * EVERY, 1, 2).expect("ten more").contains("alone: none; turned on anew: 0; last status 0x2"));
+    }
+
+    #[test]
+    fn fewer_pictures_than_asked_for_are_told_of_once_they_stay() {
+        let mut short = Short::default();
+        // An RTX 3060's lines: 3x was asked for, and 2.00 shown to each. A line of a few frames says nothing either way.
+        let lines = [(0, 0), (144, 288), (126, 252), (12, 24), (168, 336), (232, 464), (240, 480)];
+        assert_eq!(lines.map(|(on, shown)| short.stays(on, shown, 2)), [false, false, false, false, true, false, false]);
+        // As many as asked for, or nearly, and 2x: nothing.
+        let mut short = Short::default();
+        for (on, shown, count) in [(100, 300, 2), (100, 270, 2), (100, 390, 3), (100, 200, 1), (100, 150, 1)].repeat(3) {
+            assert!(!short.stays(on, shown, count), "{shown} of {on}, {count}");
+        }
+        // One good line between them, and it begins anew.
+        assert_eq!([200, 200, 300, 200, 200, 200].map(|shown| short.stays(100, shown, 2)), [false, false, false, false, false, true]);
     }
 
     #[test]

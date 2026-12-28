@@ -220,6 +220,87 @@ fn modules() -> Vec<(PathBuf, [bool; 2])> {
     all.into_iter().filter_map(one).collect()
 }
 
+/// The folder beside the program where the unlocker (since 1.8) has its settings and its log, and those settings: of its overlay, with what they say of
+/// an RTX 20 or 30, and of how many pictures it makes.
+const FOLDER: &str = "MFG-Unlocker";
+const UI: &str = "RTX40MFG-UI.ini";
+const CONTROL: &str = "RTXMFG-Universal.json";
+
+/// What `Rtx30FlipMetering` says in an `RTX40MFG-UI.ini`: the first one in the first `[Compatibility]`, as Windows reads it.
+fn metering(ini: &str) -> Option<&str> {
+    let of_section = ini.lines().map(str::trim).skip_while(|line| !line.eq_ignore_ascii_case("[Compatibility]")).skip(1).take_while(|line| !line.starts_with('['));
+    of_section.filter_map(|line| line.split_once('=')).find(|(key, _)| key.trim().eq_ignore_ascii_case("Rtx30FlipMetering")).map(|(_, value)| value.trim())
+}
+
+/// How many times the frames the unlocker makes whatever the game asks for, by its `RTXMFG-Universal.json`. `None`: it follows the game.
+fn held_at(json: &str) -> Option<u32> {
+    let after = |key: &str| Some(json[json.find(key)? + key.len()..].trim_start().strip_prefix(':')?.trim_start());
+    // (Without a word of following there was no such choice yet when the file was written.)
+    if after("\"followGame\"").is_some_and(|v| v.starts_with("true") || v.starts_with('1')) {
+        return None;
+    }
+    let digits: String = after("\"multiplier\"")?.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// What decides on an RTX 20 or 30 whether there is more than 2x, for the log: `program` is the folder of the program. What lies beside the program goes
+/// before what is in the unlocker's folder, for it takes that over at its start.
+fn settings_in(program: &Path) -> String {
+    let places = [program.to_owned(), program.join(FOLDER)];
+    let read = |name: &str| places.iter().filter_map(|folder| std::fs::read(folder.join(name)).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).collect::<Vec<_>>();
+    let inis = read(UI);
+    let metering = match inis.iter().find_map(|ini| metering(ini)) {
+        None => "Rtx30FlipMetering is not set: an RTX 20 or 30 uses the driver's flip metering and may stay at 2x".to_owned(),
+        Some(v) if ["0", "false", "off"].iter().any(|off| v.eq_ignore_ascii_case(off)) => format!("Rtx30FlipMetering={v}: an RTX 20 or 30 does without the driver's flip metering"),
+        Some(v) => format!("Rtx30FlipMetering={v}: an RTX 20 or 30 uses the driver's flip metering and may stay at 2x"),
+    };
+    match read(CONTROL).first().and_then(|json| held_at(json)) {
+        Some(times) => format!("{metering}; its own menu holds {times}x, whatever is chosen here ({CONTROL}, followGame)"),
+        None => metering,
+    }
+}
+
+/// What the unlocker's log says of an RTX 20 or 30 that gets fewer pictures than asked for: its last few such lines.
+fn reasons(log: &str) -> Vec<&str> {
+    const SAY: [&str; 6] = ["Ampere flip metering path", "reused one output", "Ampere FG Create", "Ampere MFG", "held at 2X", "without a clean one"];
+    const LINES: usize = 12;
+    let found: Vec<&str> = log.lines().map(str::trim).filter(|line| SAY.iter().any(|part| line.contains(part))).collect();
+    found[found.len().saturating_sub(LINES)..].to_vec()
+}
+
+/// The unlocker's newest log in `program`'s folder. (Not all of a long one: what matters is said when the pictures begin.)
+fn newest_log(program: &Path) -> Option<String> {
+    use std::io::Read;
+    const MOST_READ: u64 = 4 << 20;
+    let logs = std::fs::read_dir(program.join(FOLDER)).ok()?.flatten().filter(|file| {
+        let name = file.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with("rtxmfg-") && name.ends_with(".log")
+    });
+    let newest = logs.max_by_key(|file| file.metadata().and_then(|m| m.modified()).ok())?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(newest.path()).ok()?.take(MOST_READ).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Streamline has shown fewer pictures than asked for all the while: the log hears what the unlocker says to it, which is in no player's report otherwise.
+/// By a thread of its own, for files are read.
+pub(super) fn held_back(times: u32) {
+    if !loaded() {
+        return;
+    }
+    let tell = move || {
+        let Some(program) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())) else { return };
+        tracing::warn!(
+            "MFG Unlocker: fewer pictures than the {times}x asked for. {}. On an RTX 20 or 30 choose 3x or 4x and start the game again from the launcher: this is read once, at the start",
+            settings_in(&program)
+        );
+        for line in newest_log(&program).iter().flat_map(|log| reasons(log)) {
+            tracing::warn!("MFG Unlocker's log: {line}");
+        }
+    };
+    let _ = std::thread::Builder::new().name("pc-unlocker-log".into()).spawn(tell);
+}
+
 /// Loads what the player asks for. To be called before there is a device on a card of NVIDIA's, once.
 pub(super) fn before_the_device() {
     let int8 = var("LARP_DLSS_INT8").filter(|v| !v.eq_ignore_ascii_case("off"));
@@ -253,6 +334,9 @@ pub(super) fn before_the_device() {
                 Ok(path) => {
                     UNLOCKER.store(true, Relaxed);
                     tracing::info!("MFG Unlocker: loaded ({})", path.display());
+                    if let Some(program) = &program {
+                        tracing::info!("MFG Unlocker: {}", settings_in(program));
+                    }
                 }
                 Err(why) => tracing::warn!("MFG Unlocker: not loaded: {why}"),
             }
@@ -401,6 +485,37 @@ mod tests {
         assert_eq!(Theirs::look(Some(&folder)), expected);
         assert_eq!(Theirs::look(None), expected, "as one the mods loader brought");
         assert_eq!(Theirs::look(Some(&folder)), expected);
+    }
+
+    #[test]
+    fn the_log_hears_what_holds_an_rtx_3060_at_2x() {
+        assert_eq!(metering("[Overlay]\r\nX=1\r\n[compatibility]\r\n; a note\r\nrtx30flipmetering = 1\r\nRtx30FlipMetering=0\r\n"), Some("1"));
+        assert_eq!(metering("[Compatibility]\n[Overlay]\nRtx30FlipMetering=0\n[Compatibility]\nRtx30FlipMetering=0\n"), None);
+        assert_eq!(held_at(r#"{"followGame":true,"mode":"follow","multiplier":2}"#), None);
+        assert_eq!(held_at(r#"{ "followGame" : false, "multiplier" : 2 }"#), Some(2));
+        assert_eq!((held_at(r#"{"multiplier":4}"#), held_at(""), held_at("{}")), (Some(4), None, None));
+
+        let program = std::env::temp_dir().join(format!("tequila-unlocker-{}", std::process::id()));
+        let own = program.join(FOLDER);
+        std::fs::create_dir_all(&own).unwrap();
+        assert!(settings_in(&program).contains("is not set") && newest_log(&program).is_none());
+        std::fs::write(own.join(UI), "[Compatibility]\r\nRtx30FlipMetering=0\r\n").unwrap();
+        assert!(settings_in(&program).contains("=0: an RTX 20 or 30 does without"));
+        // What lies beside the program goes before it.
+        std::fs::write(program.join(UI), "[Compatibility]\r\nRtx30FlipMetering=1\r\n").unwrap();
+        std::fs::write(own.join(CONTROL), r#"{"followGame":false,"multiplier":2}"#).unwrap();
+        let said = settings_in(&program);
+        assert!(said.contains("=1: an RTX 20 or 30 uses") && said.contains("holds 2x"), "{said}");
+
+        let log = "\u{feff}[11:04:12.1] Ampere flip metering path: on ([Compatibility] Rtx30FlipMetering set to 1)\r\n[11:04:13.0] Display adapter: x\r\n\
+                   [11:04:13.1] Ampere wrapper reused one output for generated frames 1..2; this feature stays at 2x until it is recreated\r\n";
+        std::fs::write(own.join("RTXMFG-tequila-1.log"), log).unwrap();
+        std::fs::write(own.join("other.log"), "reused one output").unwrap();
+        let read = newest_log(&program).unwrap();
+        let said = reasons(&read);
+        assert!(said.len() == 2 && said[0].contains("metering path: on") && said[1].contains("stays at 2x"), "{said:?}");
+        assert_eq!(reasons(&log.repeat(20)).len(), 12);
+        std::fs::remove_dir_all(&program).unwrap();
     }
 
     #[test]
