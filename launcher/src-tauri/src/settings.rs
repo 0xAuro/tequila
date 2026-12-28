@@ -707,7 +707,6 @@ const LEGACY_DEAD: &[&str] = &[
     "fast_simulation",
     "fg_dilated",
     "fg_jittered",
-    "full_reflections",
     "graphics",
     "key_icons",
     "ds_triggers",

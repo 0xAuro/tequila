@@ -301,7 +301,8 @@ fn an_endless_sample_is_no_white_dot_on_any_way_out() {
         let exposure = all_of(&gpu, [1, 1], DXGI_FORMAT_R32_FLOAT, &bright.to_le_bytes());
         let output = all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes());
         let what = Energy {
-            reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM), (&exposure, DXGI_FORMAT_R32_FLOAT)],
+            reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
+            exposure: Some((&exposure, DXGI_FORMAT_R32_FLOAT)),
             writes: [(&output, WORDS); 2],
             scales: va(&scales),
             frame: va(&frame),
