@@ -11,7 +11,7 @@ import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setL
 import { initPicker } from './picker/picker'
 import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
-import { recommendedPresetFor } from './preset'
+import { allowsNative, recommendedPresetFor, upscalerModeChoices } from './preset'
 import { playSignatureSplash } from './splash'
 import {
   advancedEngineFields,
@@ -1381,21 +1381,11 @@ function renderAspectRatioRow(): string {
     </div>`
 }
 
-/** The game asserts at a native render size on Series S, so Native / DLAA is Series X only. */
-function isSeriesS(): boolean {
-  return config.launch.console === 'series-s'
-}
-
-/** A setting's choices as this console can take them. */
+/** A setting's choices as this console and card can take them. The saved one is never changed for that: the game falls back by itself. */
 function choicesFor(key: string, choices: string[]): string[] {
-  return key === 'upscaler_mode' && isSeriesS() ? choices.filter(c => c !== 'native') : choices
-}
-
-/** On Series S a saved Native / DLAA becomes Quality. */
-function dropNativeOnSeriesS(): void {
-  if (isSeriesS() && settingValue('upscaler_mode') === 'native') {
-    saveTitleSetting('upscaler_mode', 'quality', 'Upscaler Mode (Native is Series X only)')
-  }
+  if (key !== 'upscaler_mode') return choices
+  const { console: profile, resolution, ultrawide } = config.launch
+  return upscalerModeChoices(choices, settingValue(key), allowsNative(profile, resolution, settingValue('upscaler'), isNvidiaGpu(), ultrawide))
 }
 
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
@@ -4385,7 +4375,6 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
-  if (key === 'console') dropNativeOnSeriesS()
   // Each console has its preset: graphics quality back to the game's own for that
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
@@ -4796,7 +4785,6 @@ async function applySetupFix(id: string): Promise<boolean> {
           config.launch.console = preset.console
           await saveConfig('Console: Series S')
         }
-        dropNativeOnSeriesS()
         if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
           saveTitleSetting('texture_detail', preset.texture, 'Texture Detail')
           await flushSettingWrites('Recommended settings')
@@ -5424,7 +5412,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       // PS5 Pro runs as Series X (its texture pool), as in VK and LMB.
       if (config.launch.console !== 'series-x') {
         config.launch.console = 'series-x'
-        dropNativeOnSeriesS()
         void saveConfig('Console: Series X').catch(() => undefined)
         refreshSettingsViewPreservingFocus()
       }

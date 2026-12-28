@@ -786,7 +786,7 @@ export const friendlyDescriptions: Record<string, string> = {
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
-  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
+  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (needs the most VRAM; Series S draws it with DLSS up to 2560x1440).',
   neural_rendering: 'Experimental DLSS 5 lighting and detail. Requires native Windows, a current driver and an active upscaler. Install the signed RTX 50 or unsigned openNR RTX 20/30/40 package in Runtimes. Uses more VRAM and reduces FPS.',
   neural_rendering_scale: 'Lower settings reduce GPU work and fine detail while keeping the display resolution unchanged.',
   frame_warp: 'Experimental camera correction just before display. Requires an RTX GPU, an upscaler and nvngx_latewarp.dll from Runtimes. Works with frame generation off or set to DLSS.',

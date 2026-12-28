@@ -250,7 +250,6 @@ export default {
   "Turn on Upscaler Sharpening above to choose RCAS or CAS.": "開啟上方的 Upscaler Sharpening 以選擇 RCAS 或 CAS。",
   "Two steps: point TEQUILA at the game and at tequila.exe. Everything else is set up for you.": "兩步驟：為 TEQUILA 指定遊戲和 tequila.exe 的位置。其餘一切都會為你設定好。",
   "Unpacking {0}: {1}": "解壓縮 {0} 時發生錯誤：{1}",
-  "Upscaler Mode (Native is Series X only)": "超解析度模式（Native 僅限 Series X）",
   "Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.": "遊戲提交非同步工作時使用專用運算佇列。選擇 Auto 或 5 個錄製執行緒以允許它。",
   "Uses your manual Subrender Workers and Async Compute settings.": "使用你手動設定的 Subrender Workers 和 Async Compute。",
   "VK detected": "已偵測到 VK",

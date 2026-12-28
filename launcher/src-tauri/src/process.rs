@@ -3525,6 +3525,41 @@ mod tests {
         assert!(["DEVICE", "VOLUME", "MUTE_BACKGROUND", "SPEAKERS", "LATENCY", "CORES", "REALTIME"].iter().all(|name| !is_managed_larp_env(&format!("LARP_AUDIO_{name}"))));
     }
 
+    /// The same for the upscaler's mode: whatever is saved reaches the game as it is, on both consoles and in both versions.
+    #[test]
+    fn a_saved_upscaler_mode_reaches_the_game_as_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        shader_fixture(&root);
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_managed_larp_env("LARP_UPSCALER_SCALE"), "one left from outside would win over the file");
+        let modes = SETTINGS.iter().find(|def| def.key == "upscaler_mode").unwrap().choices;
+        for mode in modes.iter().map(|choice| choice.text) {
+            for (engine, console) in [(config::ENGINE_NATIVE, "series-s"), (config::ENGINE_NATIVE, "series-x"), (config::ENGINE_CLASSIC, "series-s")] {
+                config.launch.engine = engine.into();
+                config.launch.console = console.into();
+                crate::settings::save(&config.paths.data_dir, &Values::from([("upscaler_mode".into(), mode.into())])).unwrap();
+                let child = prepare_command(&config, &root, Kind::Play).unwrap();
+                let set = |name: &str| child.get_envs().find(|(key, _)| key.eq_ignore_ascii_case(name)).and_then(|(_, value)| value);
+                assert_eq!(set("LARP_UPSCALER_SCALE"), None);
+                let text = fs::read_to_string(PathBuf::from(set("LARP_DATA_DIR").unwrap()).join("7952987A").join("settings.ini")).unwrap();
+                assert!(text.lines().any(|line| line == format!("upscaler_mode = {mode}")), "{engine} {console}: {text}");
+            }
+        }
+    }
+
     #[test]
     fn rr_force_sets_env_only_when_enabled_and_manages_alias() {
         let temp = tempfile::tempdir().unwrap();

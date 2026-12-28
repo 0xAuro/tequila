@@ -100,6 +100,17 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     menu::change(state().as_mut().unwrap(), crowd, Some(0));
     let word = SETTINGS[crowd].choices[0].text;
     assert!(kept().contains(&format!("crowd_density = {word}")), "{}", kept());
+    // (Every mode of the upscaler, native too, is there again after a restart.)
+    let mode = option("upscaler_mode");
+    for pick in (0..SETTINGS[mode].choices.len()).rev().map(Some).chain([None, Some(0)]) {
+        menu::change(state().as_mut().unwrap(), mode, pick);
+        let word = pick.map_or("default", |i| SETTINGS[mode].choices[i].text);
+        assert!(kept().lines().any(|l| l == format!("upscaler_mode = {word}")), "{}", kept());
+        crate::settings::load(file.clone());
+        let is = crate::settings::shown().into_iter().find(|o| o.def.key == "upscaler_mode").unwrap();
+        assert_eq!(same_choice(is.def, is.pick, &SETTINGS[mode]), pick, "{word}");
+        assert_eq!(Some(is.usual.as_str()), SETTINGS[mode].target.layer_default());
+    }
     let row = extra::start("vignette").unwrap();
     let before = extra::current(state().as_ref().unwrap(), row);
     extra::set(state().as_mut().unwrap(), row, 1 - before);

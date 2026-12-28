@@ -702,6 +702,27 @@ pub(crate) fn panel_scale() -> f32 {
     wanted(Target::PanelScale).map_or(1.0, |v| v.clamp(0.75, 2.0) as f32)
 }
 
+/// How large the engine draws now, for the row of the upscaler's mode: a saved Native may be drawn smaller, and else nobody says so.
+pub(crate) fn drawn_status() -> String {
+    let known = state().as_ref().and_then(|s| {
+        let mode = s.opts.iter().find(|o| o.def.target == Target::UpscalerScale)?;
+        Some((s.output?, mode.value() == Some(1.0)))
+    });
+    let Some(((w, h), native)) = known else { return String::new() };
+    // (Not while the settings are held: the renderer asks for them, too.)
+    let now = crate::render::facts::now([w, h], None);
+    says_drawn([w, h], now.drawn_for.map(|[w, h, ..]| [w, h]), native, now.series_s)
+}
+
+fn says_drawn([w, h]: [u32; 2], drawn: Option<[u32; 2]>, native: bool, series_s: bool) -> String {
+    match drawn {
+        None => "No effect now: the game's own upscaler runs.".into(),
+        // (The limits are those of the renderer's `upscaler.rs`, `for_console`.)
+        Some([dw, dh]) if native && series_s && dw * 10 < w * 9 => format!("Draws {dw}x{dh} now. Series S has Native only with DLSS up to 2560x1440."),
+        Some([dw, dh]) => format!("Draws {dw}x{dh} for {w}x{h} now."),
+    }
+}
+
 /// An option as a menu shows it.
 pub(crate) struct Shown {
     pub(crate) def: &'static Setting,
@@ -713,6 +734,11 @@ pub(crate) struct Shown {
     pub(crate) fixed: Option<(String, &'static str)>,
 }
 
+/// [`Target::layer_default`], and of the upscaler's mode what the renderer takes (`render::upscaler`): the table, which is Tequila's, leaves that open.
+fn layer_default(target: Target) -> Option<&'static str> {
+    if target == Target::UpscalerScale { Some("quality") } else { target.layer_default() }
+}
+
 /// All options that do something here and can be chosen while the game runs.
 pub(crate) fn shown() -> Vec<Shown> {
     let guard = state();
@@ -720,7 +746,7 @@ pub(crate) fn shown() -> Vec<Shown> {
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: if sound::is(o.def) { sound::shown(o.def) } else { o.def },
-        usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
+        usual: layer_default(o.def.target).map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
         // The camera can change just for this session while an F7 save is pending.
         pick: if o.def.target == Target::FirstPerson { o.running } else { o.pick },
         running: o.running,
@@ -1411,6 +1437,43 @@ mod tests {
         for (key, invalid) in [("color_temperature", "-101%"), ("darkening_strength", "nan"), ("nr_passes", "0"), ("nr_color_tone", "120%")] {
             assert!(named(key, invalid).is_err());
         }
+    }
+
+    #[test]
+    fn every_upscaler_mode_is_kept_for_the_next_start() {
+        let _alone = alone();
+        let folder = std::env::temp_dir().join(format!("tequila-modes-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        // (As the launcher leaves it.)
+        std::fs::write(&path, "[picture]\r\nupscaler = dlss\r\nupscaler_mode = quality ; mine\r\nunchanged = 7\r\n").unwrap();
+        load(path.clone());
+        let def = setting("upscaler_mode");
+        for pick in (0..def.choices.len()).map(Some).chain([None, Some(0)]) {
+            choose("upscaler_mode", pick).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let word = pick.map_or("default", |i| def.choices[i].text);
+            assert_eq!(text.lines().filter(|l| l.starts_with("upscaler_mode")).collect::<Vec<_>>(), [format!("upscaler_mode = {word}")]);
+            assert!(text.contains("upscaler = dlss\r\n") && text.contains("unchanged = 7\r\n"));
+            // The next start.
+            *state() = None;
+            load(path.clone());
+            assert_eq!(wanted(Target::UpscalerScale), pick.map(|i| def.choices[i].value), "{word}");
+            let shown = shown().into_iter().find(|o| o.def.key == "upscaler_mode").unwrap();
+            assert_eq!((shown.pick, shown.running, shown.usual.as_str()), (pick, pick, "quality"));
+        }
+        *state() = None;
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_menu_says_when_native_is_drawn_smaller() {
+        assert_eq!(says_drawn([1920, 1080], Some([1920, 1080]), true, true), "Draws 1920x1080 for 1920x1080 now.");
+        assert_eq!(says_drawn([3840, 2160], Some([3840, 2160]), true, false), "Draws 3840x2160 for 3840x2160 now.");
+        assert_eq!(says_drawn([3840, 2160], Some([2560, 1440]), false, true), "Draws 2560x1440 for 3840x2160 now.");
+        let held = says_drawn([3840, 2160], Some([2560, 1440]), true, true);
+        assert!(held.contains("2560x1440 now") && held.contains("Series S") && held.len() <= 74, "{held}");
+        assert!(says_drawn([1920, 1080], None, true, false).contains("own upscaler"));
     }
 
     #[test]

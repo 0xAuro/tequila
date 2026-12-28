@@ -1306,6 +1306,29 @@ mod tests {
     }
 
     #[test]
+    fn every_upscaler_mode_is_saved_and_stays_through_other_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let def = SETTINGS.iter().find(|def| def.key == "upscaler_mode").unwrap();
+        assert!(def.choices.iter().any(|choice| choice.text == "native"));
+        for mode in def.choices.iter().map(|choice| choice.text) {
+            atomic_write(&path(dir), b"[picture]\r\nupscaler = dlss\r\nupscaler_mode = quality ; mine\r\n").unwrap();
+            save(dir, &Values::from([("upscaler_mode".into(), mode.into())])).unwrap();
+            assert_eq!(load(dir).unwrap()["upscaler_mode"], mode);
+            // As the game's menu writes it, and the launcher then changes something else.
+            atomic_write(&path(dir), format!("[picture]\nupscaler_mode = {mode}\n").as_bytes()).unwrap();
+            save(dir, &Values::from([("reflex".into(), "on".into())])).unwrap();
+            save(dir, &Values::new()).unwrap();
+            assert_eq!(load(dir).unwrap()["upscaler_mode"], mode);
+            // A console's preset has its own mode, and the backup brings the player's again.
+            for (console, own) in [("series-s", "balanced"), ("series-x", "quality")] {
+                assert_eq!(apply_console_preset(dir, console).unwrap()["upscaler_mode"], own);
+                assert_eq!(restore_settings_backup(dir).unwrap()["upscaler_mode"], mode);
+            }
+        }
+    }
+
+    #[test]
     fn round_trip_preserves_comments_sections_and_f10_edits() {
         let temp = tempfile::tempdir().unwrap();
         let original = concat!(

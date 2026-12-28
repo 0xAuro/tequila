@@ -250,7 +250,6 @@ export default {
   "Turn on Upscaler Sharpening above to choose RCAS or CAS.": "RCAS veya CAS seçmek için yukarıdan Upscaler Keskinleştirmeyi aç.",
   "Two steps: point TEQUILA at the game and at tequila.exe. Everything else is set up for you.": "İki adım: TEQUILA'ya oyunu ve tequila.exe'yi göster. Geri kalan her şey senin için ayarlanır.",
   "Unpacking {0}: {1}": "{0} çıkarılıyor: {1}",
-  "Upscaler Mode (Native is Series X only)": "Upscaler Modu (Native yalnızca Series X)",
   "Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.": "Oyun asenkron iş gönderdiğinde ayrı bir hesaplama kuyruğu kullan. İzin vermek için Auto veya 5 kayıt işçisi seç.",
   "Uses your manual Subrender Workers and Async Compute settings.": "Manuel Subrender Workers ve Async Compute ayarlarını kullanır.",
   "VK detected": "VK algılandı",

@@ -250,7 +250,6 @@ export default {
   "Turn on Upscaler Sharpening above to choose RCAS or CAS.": "RCAS または CAS を選ぶには、上の Upscaler Sharpening をオンにしてください。",
   "Two steps: point TEQUILA at the game and at tequila.exe. Everything else is set up for you.": "2つの手順：TEQUILAにゲームと tequila.exe の場所を指定します。残りはすべて自動で設定されます。",
   "Unpacking {0}: {1}": "{0} の展開中: {1}",
-  "Upscaler Mode (Native is Series X only)": "アップスケーラーモード（Native は Series X のみ）",
   "Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.": "ゲームが非同期処理を送るときに専用のコンピュートキューを使います。許可するには記録ワーカーを Auto または5にしてください。",
   "Uses your manual Subrender Workers and Async Compute settings.": "手動の Subrender Workers と Async Compute の設定を使います。",
   "VK detected": "VKを検出しました",
