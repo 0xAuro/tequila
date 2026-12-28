@@ -372,9 +372,13 @@ an object there, when it closes a lock it wrote through, when its film player ha
 
 ## A limit for the card's memory
 
-By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`SHORT`, `RESERVE`). `limit.rs` takes
+By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`limit::margin`, `RESERVE`). `limit.rs` takes
 less than that as the whole: `LARP_CARD_BUDGET_MB`, or the menu's "Video memory limit" while the game runs. Everything that asks how much there is goes
 by it: whether a card counts as a small one (at the start only), when textures of the files are taken away, the figures, the log.
+
+A card of 6 GB counts as one with 5,632 MiB, though Windows gives about 5,150, and its margins are 512 MiB (768 with generated pictures) instead of 768
+and 1,024: the game needs 5.0 to 5.6 GiB there. That ends for 30 seconds when Windows puts some of ours away (`strayed.rs`), and while it gives less than
+5 GiB. The player's own limit still holds. `LARP_PC_VRAM_6GB_OPT=0`: as other cards.
 
 `LARP_RRB=1` (the menu's "Reverse ReBAR") is for a card that is too small for the textures of the files: when there is no more room, further heaps for
 them are made in the PC's memory, where the card reads them over the bus, instead of taking textures away. Only these textures go there: the card

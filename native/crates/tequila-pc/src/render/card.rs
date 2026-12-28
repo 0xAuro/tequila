@@ -89,7 +89,7 @@ pub(super) fn get() -> Option<&'static Card> {
 }
 
 /// What this process has of the card's own memory, and how much it may have: what Windows gives it (beyond that, some of it is put
-/// away elsewhere), or less if the player says so ([`super::limit`]).
+/// away elsewhere), a little more on a card of 6 GB, or less if the player says so ([`super::limit`]).
 pub(super) fn memory_used() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(limited)
 }
@@ -98,8 +98,6 @@ fn limited([used, room]: [u64; 2]) -> [u64; 2] {
     [used, super::limit::of(room)]
 }
 
-/// So much of what Windows gives us is left free, or the card's memory is short.
-const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
 // Nerr / beef-71 ab44cbd (GPL-3.0-or-later). Reserve extra headroom for caches only.
@@ -120,7 +118,7 @@ pub(super) fn fg_reserve() -> bool {
 }
 
 pub(super) fn trim_short(was: bool, used: u64, room: u64, fg: bool, adaptive: bool) -> bool {
-    let margin = if fg { 1024 << 20 } else { SHORT };
+    let margin = super::limit::margin(room, fg);
     let hysteresis = if adaptive && was { 256 << 20 } else { 0 };
     room.saturating_sub(used) < margin + hysteresis
 }
@@ -172,7 +170,7 @@ pub(super) fn look() {
     // Apply changes to the player's limit and run the pressure and RR policies every frame, even on a cache hit.
     let memory = LOOK_CACHE.poll(Instant::now(), cache, || memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)).map(limited);
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
-    let short = refused || memory.is_some_and(|[used, room]| room.saturating_sub(used) < SHORT);
+    let short = refused || memory.is_some_and(|[used, room]| trim_short(false, used, room, false, false));
     static RAISE: OnceLock<bool> = OnceLock::new();
     let fg = *RAISE.get_or_init(|| super::dlss_inputs::says("LARP_PC_FG_VRAM_RESERVE"))
         && super::generate::wanted().is_ok_and(|count| count != 0);
@@ -243,7 +241,7 @@ pub(super) fn memory() -> Option<[u64; 3]> {
 }
 
 /// What Windows gives this process and what it has, of the card's own memory and of the PC's beside it. (Its own word: what the player says of
-/// it, [`super::limit`], is a wish of ours, and no lack of memory.)
+/// it, and what a card of 6 GB counts as, [`super::limit`], is a wish of ours, and no lack of memory.)
 pub(super) fn groups() -> Option<[[u64; 2]; 2]> {
     let of = |kind| memory_of(kind).map(|[used, room]| [room, used]);
     Some([of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?, of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?])
