@@ -82,6 +82,11 @@ const PLAY_PACE: Duration = Duration::from_millis(500);
 const JOB_PACE: Duration = Duration::from_millis(60);
 /// So many lines are kept for a page that is not shown: as many as it keeps itself (`MAX_LOG_LINES` in src/main.ts).
 const HELD_LINES: usize = 8000;
+/// While the native game's log says nothing new, how often its folder is looked through for the log of a game that began
+/// anew.
+const OTHER_LOG_PACE: Duration = Duration::from_secs(5);
+/// Without a preparation to show for so long the game is taken to be played.
+const EMBED_QUIET: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Clone)]
 pub struct Line {
@@ -123,7 +128,7 @@ struct Active {
     /// Folder used for embedded native preparation progress and Play-now/Cancel commands.
     embed_dir: Option<PathBuf>,
     cancelled: bool,
-    /// When Stop ended `tequila.exe`.
+    /// When Stop ended `tequila.exe`, or Cancel asked it to end.
     stopped: Option<Instant>,
 }
 
@@ -178,30 +183,36 @@ fn write_embed_action(dir: &Path, action: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long until the preparation is looked for again: `shown` now, or `seen` before, and gone for `quiet`.
+fn embed_pace(shown: bool, seen: bool, quiet: Duration) -> Duration {
+    match () {
+        _ if shown => Duration::from_millis(150),
+        // (A game that begins anew may prepare something once more.)
+        _ if quiet >= EMBED_QUIET => Duration::from_secs(5),
+        _ if seen => Duration::from_millis(1000),
+        _ => Duration::from_millis(200),
+    }
+}
+
+/// Goes on until `stop` is set; unparking the thread has it look at that at once.
 fn watch_native_embed(app: AppHandle, dir: PathBuf, stop: Arc<AtomicBool>) {
     let state_path = dir.join("state.json");
     let mut last: Option<NativeProgress> = None;
     let mut seen_any = false;
+    let mut shown_at = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let current = fs::read_to_string(&state_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<NativeProgress>(&raw).ok());
         if current.is_some() {
             seen_any = true;
+            shown_at = Instant::now();
         }
         if current != last {
             let _ = app.emit("native-progress", current.clone());
             last = current;
         }
-        // Once preparation has finished and the game window cleared state.json, poll infrequently so background load is negligible.
-        let pace = if last.is_some() {
-            Duration::from_millis(150)
-        } else if seen_any {
-            Duration::from_millis(1000)
-        } else {
-            Duration::from_millis(200)
-        };
-        thread::sleep(pace);
+        thread::park_timeout(embed_pace(last.is_some(), seen_any, shown_at.elapsed()));
     }
 }
 
@@ -1143,18 +1154,32 @@ impl Findings {
 struct Tail {
     first: PathBuf,
     path: PathBuf,
+    /// Kept open: a virus scanner looks at a file that has changed each time it is opened.
+    file: Option<File>,
     at: u64,
     rest: Vec<u8>,
+    /// When the folder was last looked through for another log.
+    looked: Option<Instant>,
 }
 
 impl Tail {
     fn of(first: &Path) -> Self {
-        Self { first: first.to_owned(), path: first.to_owned(), at: 0, rest: Vec::new() }
+        Self { first: first.to_owned(), path: first.to_owned(), file: None, at: 0, rest: Vec::new(), looked: None }
     }
 
+    /// All there is, also in the log of a game that began anew.
     fn lines(&mut self) -> Vec<Line> {
+        self.looked = None;
+        self.lines_in_play()
+    }
+
+    /// The same, but another log is looked for only every [`OTHER_LOG_PACE`].
+    fn lines_in_play(&mut self) -> Vec<Line> {
         let mut lines = self.more();
-        if lines.is_empty() {
+        if lines.is_empty() && self.looked.is_none_or(|at| at.elapsed() >= OTHER_LOG_PACE) {
+            self.looked = Some(Instant::now());
+            // (Opened anew the next time: the file may be another one under the same name.)
+            self.file = None;
             let now = native::current_log(&self.first);
             if now != self.path {
                 (self.path, self.at, self.rest) = (now, 0, Vec::new());
@@ -1166,11 +1191,15 @@ impl Tail {
 
     fn more(&mut self) -> Vec<Line> {
         use std::io::{Seek, SeekFrom};
+        if self.file.is_none() {
+            self.file = File::open(&self.path).ok();
+        }
+        let Some(mut file) = self.file.as_ref() else { return Vec::new() };
         let mut new = Vec::new();
-        let read = File::open(&self.path).and_then(|mut file| {
-            file.seek(SeekFrom::Start(self.at))?;
-            file.take(1 << 20).read_to_end(&mut new)
-        });
+        let read = file.seek(SeekFrom::Start(self.at)).and_then(|_| file.take(1 << 20).read_to_end(&mut new));
+        if read.is_err() {
+            self.file = None;
+        }
         self.at += read.unwrap_or(0) as u64;
         self.rest.extend(new);
         let Some(end) = self.rest.iter().rposition(|&b| b == b'\n') else { return Vec::new() };
@@ -1230,12 +1259,22 @@ impl Follow {
 
     /// New lines of the native game's log.
     fn read(&mut self) -> Vec<Line> {
-        let lines = self.tail.lines();
+        // (Of a game that has ended nothing may be missed.)
+        let lines = if self.ended.is_some() { self.tail.lines() } else { self.tail.lines_in_play() };
         for line in &lines {
             self.findings.read_native(&line.text);
         }
         lines
     }
+}
+
+/// `lines` as `launcher.log` has them.
+fn log_text(lines: &[Line]) -> String {
+    let mut text = String::with_capacity(lines.iter().map(|line| line.source.len() + line.text.len() + 4).sum());
+    for line in lines {
+        text.extend(["[", line.source, "] ", &line.text, "\n"]);
+    }
+    text
 }
 
 struct Output {
@@ -1259,8 +1298,9 @@ impl Output {
     }
 
     fn lines(&mut self, lines: Vec<Line>) {
-        for line in &lines {
-            let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
+        if !lines.is_empty() {
+            // (One write for all of them: the file has no buffer.)
+            let _ = self.log.write_all(log_text(&lines).as_bytes());
         }
         self.held.add(lines);
         self.show();
@@ -1301,14 +1341,27 @@ impl Runner {
                 && child.try_wait()?.is_none()
             {
                 let helpers = native::helpers_of(child.id());
-                child.kill().context("Stopping tequila.exe")?;
+                let killed = child.kill();
                 for helper in helpers {
                     let _ = helper.stop();
                 }
+                killed.context("Stopping tequila.exe")?;
             }
             // (The native game sees that `tequila.exe` is gone, saves and ends: `Runner::follow` waits for that.)
         }
         Ok(())
+    }
+
+    /// Stops a `tequila.exe` that was asked to end and is still there after [`native::ENDS_WITHIN`]. Whether it was.
+    fn stop_overdue(&self) -> Result<bool> {
+        let mut active = self.active.lock().unwrap();
+        if active.child.is_none() || active.stopped.is_none_or(|at| at.elapsed() <= native::ENDS_WITHIN) {
+            return Ok(false);
+        }
+        // (The native game has its time to save from here on.)
+        active.stopped = None;
+        drop(active);
+        self.stop().map(|()| true)
     }
 
     /// Sends "play" (Play now) or "quit" (Cancel) to an active embedded native preparation stage.
@@ -1323,6 +1376,7 @@ impl Runner {
         write_embed_action(&dir, action)?;
         if action == "quit" {
             active.cancelled = true;
+            active.stopped.get_or_insert_with(Instant::now);
         }
         Ok(())
     }
@@ -1421,7 +1475,7 @@ impl Runner {
         };
         drop(active);
         let embed_stop = Arc::new(AtomicBool::new(false));
-        let embed_watcher = embed_dir.clone().map(|dir| {
+        let embed_watcher = embed_dir.clone().and_then(|dir| {
             let stop = Arc::clone(&embed_stop);
             let app = output.app.clone();
             thread::Builder::new()
@@ -1448,7 +1502,8 @@ impl Runner {
             }
             let result = runner.run(first, &config, &root, &mut output);
             embed_stop.store(true, Ordering::Relaxed);
-            if let Some(Some(handle)) = embed_watcher {
+            if let Some(handle) = embed_watcher {
+                handle.thread().unpark();
                 let _ = handle.join();
             }
             if let Some(dir) = &embed_dir {
@@ -1765,6 +1820,12 @@ impl Runner {
                     .try_wait()?;
                 if exit.is_some() {
                     exited_at = Some(Instant::now());
+                } else {
+                    match self.stop_overdue() {
+                        Ok(false) => {}
+                        Ok(true) => output.note("TEQUILA did not end by itself and was stopped."),
+                        Err(error) => output.note(format!("{error:#}")),
+                    }
                 }
             }
             if exited_at.is_some_and(|time| time.elapsed() > Duration::from_secs(1)) {
@@ -2095,6 +2156,47 @@ mod tests {
         assert!(runner.active.lock().unwrap().cancelled);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_cancelled_program_that_hangs_is_stopped_after_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::default();
+        let child = command("cmd.exe").arg("/k").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        *runner.active.lock().unwrap() = Active {
+            kind: Some(Kind::Shaders),
+            child: Some(child),
+            embed_dir: Some(dir.path().into()),
+            ..Active::default()
+        };
+        assert!(!runner.stop_overdue().unwrap(), "nobody asked it to end");
+        runner.native_progress_action("quit").unwrap();
+        assert!(!runner.stop_overdue().unwrap(), "it has its time");
+        let long_ago = Instant::now().checked_sub(native::ENDS_WITHIN + Duration::from_secs(1)).unwrap();
+        runner.active.lock().unwrap().stopped = Some(long_ago);
+        assert!(runner.stop_overdue().unwrap());
+        let mut active = runner.active.lock().unwrap();
+        assert!(!active.child.as_mut().unwrap().wait().unwrap().success());
+        assert!(active.stopped.unwrap() > long_ago);
+    }
+
+    #[test]
+    fn the_preparation_is_looked_for_seldom_once_the_game_is_played() {
+        let (short, long) = (Duration::from_secs(1), EMBED_QUIET);
+        assert!(embed_pace(true, true, Duration::ZERO) < Duration::from_millis(200));
+        assert!(embed_pace(false, false, short) < Duration::from_secs(1));
+        assert!(embed_pace(false, true, short) <= Duration::from_secs(1));
+        for seen in [false, true] {
+            assert!(embed_pace(false, seen, long) >= Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn a_batch_of_lines_is_logged_as_each_was() {
+        let lines = [Line::new("stdout", "one"), Line::new("launcher", ""), Line::new("stderr", "two \u{2022}")];
+        assert_eq!(log_text(&lines), "[stdout] one\n[launcher] \n[stderr] two \u{2022}\n");
+        assert_eq!(log_text(&[]), "");
+    }
+
     #[test]
     fn native_preparation_and_play_select_the_engine_and_keep_classic_arguments() {
         let temp = tempfile::tempdir().unwrap();
@@ -2229,6 +2331,15 @@ mod tests {
         File::options().write(true).open(&again).unwrap().set_modified(later).unwrap();
         assert_eq!(text(tail.lines()), ["four"]);
         assert!(tail.lines().is_empty());
+        // In play a newer log waits for the next look through the folder; what the same one gets does not.
+        let third = temp.path().join("tequila-native-again3.log");
+        fs::write(&third, "six\n").unwrap();
+        File::options().write(true).open(&third).unwrap().set_modified(later + Duration::from_secs(5)).unwrap();
+        assert!(tail.lines_in_play().is_empty());
+        File::options().append(true).open(&again).unwrap().write_all(b"five\n").unwrap();
+        assert_eq!(text(tail.lines_in_play()), ["five"]);
+        File::options().write(true).open(&third).unwrap().set_modified(later + Duration::from_secs(9)).unwrap();
+        assert_eq!(text(tail.lines()), ["six"]);
     }
 
     #[test]

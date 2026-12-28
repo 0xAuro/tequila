@@ -74,9 +74,9 @@ fn prepare_in(child: &mut Command, dir: &Path, root: &Path, native: bool) -> Res
         .env(
             "VIRAGE_LABEL",
             if native {
-                "tequila-0.7-native"
+                concat!("tequila-", env!("CARGO_PKG_VERSION"), "-native")
             } else {
-                "tequila-0.7-classic"
+                concat!("tequila-", env!("CARGO_PKG_VERSION"), "-classic")
             },
         );
     Ok(())
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn a_benchmark_start_loads_the_plugin_in_both_engines() {
-        for (native, label) in [(true, "tequila-0.7-native"), (false, "tequila-0.7-classic")] {
+        for (native, engine) in [(true, "native"), (false, "classic")] {
             let dir = with_plugin();
             let mut child = Command::new("tequila.exe");
             child.env("LARP_NO_MODS", "1");
@@ -225,7 +225,8 @@ mod tests {
                 env(&child, "VIRAGE_OUTPUT"),
                 Some(Some(results_dir(dir.path()).as_os_str()))
             );
-            assert_eq!(env(&child, "VIRAGE_LABEL"), Some(Some(OsStr::new(label))));
+            let label = format!("tequila-{}-{engine}", env!("CARGO_PKG_VERSION"));
+            assert_eq!(env(&child, "VIRAGE_LABEL"), Some(Some(OsStr::new(&label))));
             assert!(results_dir(dir.path()).is_dir());
         }
     }
