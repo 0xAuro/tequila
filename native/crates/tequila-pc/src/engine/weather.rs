@@ -1738,9 +1738,14 @@ fn parse_enabled(value: Option<&str>) -> bool {
     }
 }
 
-/// Whether the player's variable asks for the fixes by name. (They are on without it, but not beside [`super::weathers`].)
-pub(super) fn asked() -> bool {
-    std::env::var("LARP_WEATHER_FIX").is_ok_and(|v| !v.trim().is_empty() && parse_enabled(Some(&v)))
+/// Why the fixes stay out, if they do. The launcher sets `LARP_WEATHER_FIX=1` at every start, so the variable does not go before the
+/// weather the player chose: with [`super::weathers`] there is no schedule to keep going.
+fn left_out(enabled: bool, in_turn: bool) -> Option<&'static str> {
+    match (enabled, in_turn) {
+        (false, _) => Some("disabled (LARP_WEATHER_FIX=0)"),
+        (true, true) => Some("left out, the weather goes through all types by the player's setting"),
+        (true, false) => None,
+    }
 }
 
 fn env_enabled() -> bool {
@@ -1811,12 +1816,8 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
 /// if this build has a weather hook table (`larp_game::hooks::Hooks::weather`).
 /// Call before the title runs.
 pub(super) fn install(base: usize) {
-    if !env_enabled() {
-        tracing::info!("weather: disabled (LARP_WEATHER_FIX=0)");
-        return;
-    }
-    if super::weathers::in_turn() && !asked() {
-        tracing::info!("weather: left out, the weather goes through all types by the player's setting");
+    if let Some(why) = left_out(env_enabled(), super::weathers::in_turn()) {
+        tracing::info!("weather: {why}");
         return;
     }
     let Some(w) = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.weather) else {
@@ -1946,10 +1947,22 @@ mod tests {
         AT, AtomicUsize, CLOCK_RUNNING_WINDOW, Duration, FREEROAM_TIMEOUT_SEC, HeldType, Hold, HoldWatch, IDLE_SCRIPT_SEC, Instant, KINDS,
         MAX_SUBSEASONS, MAX_WEATHER_TYPES, Note, Ordering, POST_MISSION_GRACE_SEC, POST_SAVE_GRACE_SEC,
         RuntimeSeasonMap, SET_AGAIN_WINDOW, STANDS_STILL_SEC, STORY_AFTER_MISSION_SEC, STORY_SEC, WatchdogState, WeatherLog, held_by,
-        hhmm, install_all_atomic, is_everyday, overtime_will_complete, parse_enabled, record_kind,
+        hhmm, install_all_atomic, is_everyday, left_out, overtime_will_complete, parse_enabled, record_kind,
         should_fallback_unmapped_handoff, should_preserve_overtime_as_persist, should_reset_overrides_run,
         should_sync_season, watchdog_policy,
     };
+
+    /// `weather = varied` goes before the fixes, also with the `LARP_WEATHER_FIX=1` the launcher sets at every start.
+    #[test]
+    fn the_weather_the_player_chose_goes_before_the_launchers_variable() {
+        for variable in [None, Some(""), Some("1")] {
+            assert!(left_out(parse_enabled(variable), true).unwrap().contains("player's setting"), "{variable:?}");
+            assert_eq!(left_out(parse_enabled(variable), false), None, "{variable:?}");
+        }
+        for in_turn in [true, false] {
+            assert!(left_out(parse_enabled(Some("0")), in_turn).unwrap().contains("LARP_WEATHER_FIX=0"));
+        }
+    }
 
     /// Weather fixes default ON when unset; explicit 0/off/false/no disables them.
     #[test]
