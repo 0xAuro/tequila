@@ -125,6 +125,10 @@ const AXES: [&str; 12] = [
     "AircraftPitchForward", "AircraftPitchBack",
 ];
 
+/// The two roll keys of an aircraft. A file only has them if the player set them.
+const ROLL: [&str; 2] = ["AircraftRollLeft", "AircraftRollRight"];
+const ROLL_ALIASES: [&[&str]; 2] = [&["aircraft_roll_left", "RollLeft"], &["aircraft_roll_right", "RollRight"]];
+
 /// The wheel as two pseudo virtual keys (0x0E and 0x0F are unassigned).
 const WHEEL_UP: u8 = 0x0E;
 const WHEEL_DOWN: u8 = 0x0F;
@@ -288,11 +292,14 @@ impl PromptMode {
 pub(crate) struct VehicleSettings {
     pub keyboard_driving: bool,
     pub auto_center: AutoCenterMode,
+    /// `GasRiseMs` and `GasFallMs`: how long the gas key takes to press the
+    /// trigger all the way and to let it go. 0: at once.
+    pub gas_ms: [f32; 2],
 }
 
 impl Default for VehicleSettings {
     fn default() -> Self {
-        Self { keyboard_driving: true, auto_center: AutoCenterMode::Auto }
+        Self { keyboard_driving: true, auto_center: AutoCenterMode::Auto, gas_ms: [0.0; 2] }
     }
 }
 
@@ -367,6 +374,8 @@ pub const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
     ControlMeta { key: "AircraftPitchForward", aliases: &[], label: "Aircraft Pitch Forward", about: "Lower the nose. Bind both pitch directions to use forward/back for throttle.", default_text: "Shift" },
     ControlMeta { key: "AircraftPitchBack", aliases: &[], label: "Aircraft Pitch Back", about: "Raise the nose. Clear either pitch direction to restore forward/back for pitch.", default_text: "Ctrl" },
+    ControlMeta { key: "AircraftRollLeft", aliases: ROLL_ALIASES[0], label: "Aircraft Roll Left", about: "Roll left in aircraft, besides Strafe / Steer Left. With both roll keys set, a steering key that is also a yaw key only yaws.", default_text: "none" },
+    ControlMeta { key: "AircraftRollRight", aliases: ROLL_ALIASES[1], label: "Aircraft Roll Right", about: "Roll right in aircraft, besides Strafe / Steer Right.", default_text: "none" },
     ControlMeta { key: "AircraftGear", aliases: &["aircraft_gear", "LandingGear"], label: "Aircraft Landing Gear (LS)", about: "Toggle landing gear while piloting. This key takes priority over Quick Throw.", default_text: "G" },
     ControlMeta { key: "Headlights", aliases: &["headlights"], label: "Vehicle Headlights (Native)", about: "Native PC headlights toggle in cars without ducking (requires NativeActions=1).", default_text: "H" },
     ControlMeta { key: "QuickThrow", aliases: &["quick_throw"], label: "Quick Throw / Detonate", about: "Native PC quick-throw while aiming and detonate explosives (requires NativeActions=1).", default_text: "G" },
@@ -515,6 +524,8 @@ struct Bindings {
     aircraft_yaw_left: u8,
     aircraft_yaw_right: u8,
     aircraft_gear: u8,
+    /// Roll left / right keys, besides the steering ones.
+    aircraft_roll: [Vec<u8>; 2],
     flight: FlightControls,
     /// Modifier held under `NativeAim = 1` to steer the analog Right Stick with the mouse
     /// (carjacking / lockpicking / fishing; default Alt).
@@ -529,6 +540,7 @@ struct Bindings {
 #[derive(Default)]
 struct FlightControls {
     pitch: [Vec<u8>; 2],
+    roll: [Vec<u8>; 2],
     gear: u8,
     consumed: Vec<u8>,
     fire_fallback: u8,
@@ -549,10 +561,18 @@ impl FlightControls {
                 .chain(b.focus.iter().copied())
                 .any(|other| overlaps(vk, other))
         };
+        // Buttons a flight key may take over while piloting: the D-pad, and
+        // B and X, which are the yaw that has keys of its own. Refusing these
+        // would drop the pitch pair, and with it the throttle on forward/back.
+        let spare = |bit| {
+            bit & (UP | DOWN | LEFT | RIGHT) != 0
+                || (bit == B && b.aircraft_yaw_right != 0)
+                || (bit == X && b.aircraft_yaw_left != 0)
+        };
         // Don't take a custom exit, camera or other button for landing gear.
         let mut flight = Self::default();
         if !occupied(b.aircraft_gear)
-            && !b.buttons.iter().any(|&(key, bit)| bit != LEFT_STICK && overlaps(key, b.aircraft_gear))
+            && !b.buttons.iter().any(|&(key, bit)| bit != LEFT_STICK && !spare(bit) && overlaps(key, b.aircraft_gear))
         {
             flight.gear = b.aircraft_gear;
         }
@@ -560,7 +580,7 @@ impl FlightControls {
             for &vk in &b.axes[10 + direction] {
                 // Stock Shift/A and Ctrl/LS yield only the side used for pitch.
                 let conflicts = b.buttons.iter().any(|&(key, bit)| {
-                    overlaps(vk, key) && !(bit == A && overlaps(vk, 0x10))
+                    overlaps(vk, key) && !spare(bit) && !(bit == A && overlaps(vk, 0x10))
                         && !(bit == LEFT_STICK && overlaps(vk, 0x11) && flight.gear != 0)
                 });
                 if !conflicts && !occupied(vk) && !overlaps(vk, flight.gear)
@@ -576,6 +596,18 @@ impl FlightControls {
         } else {
             for &vk in b.axes[4..6].iter().chain(&flight.pitch).flatten() {
                 flight.consumed.extend(key_sides(vk));
+            }
+        }
+        for (direction, keys) in b.aircraft_roll.iter().enumerate() {
+            for &vk in keys {
+                // (A steering key rolls as it is.)
+                let taken = b.buttons.iter().any(|&(key, bit)| !spare(bit) && overlaps(vk, key))
+                    || flight.pitch.iter().flatten().any(|&key| overlaps(vk, key))
+                    || b.aircraft_roll[1 - direction].iter().any(|&key| overlaps(vk, key));
+                if !taken && !occupied(vk) && !overlaps(vk, flight.gear) {
+                    flight.roll[direction].push(vk);
+                    flight.consumed.extend(key_sides(vk));
+                }
             }
         }
         if flight.gear != 0 {
@@ -964,6 +996,7 @@ fn decode_bindings(file: &str) -> Decoded {
         aircraft_yaw_left: b'Q',
         aircraft_yaw_right: b'E',
         aircraft_gear: b'G',
+        aircraft_roll: Default::default(),
         flight: FlightControls::default(),
         right_stick_mouse: 0x12,
         light_triggers: [0; 2],
@@ -1034,6 +1067,17 @@ fn decode_bindings(file: &str) -> Decoded {
             if out.eq_ignore_ascii_case("KeyboardDriving") || out.eq_ignore_ascii_case("keyboard_driving") {
                 b.vehicle.keyboard_driving = flag(input).ok_or_else(err)?;
                 return Ok(());
+            }
+            // Two driving options of VODKA's, which the launcher's import brings along.
+            if let Some(i) = ["GasRiseMs", "GasFallMs"].iter().position(|name| name.eq_ignore_ascii_case(out)) {
+                b.vehicle.gas_ms[i] = input.trim().parse::<f32>().ok().filter(|ms| (0.0..=10_000.0).contains(ms)).ok_or_else(err)?;
+                return Ok(());
+            }
+            // (Not counted as an action: a file with no other key still gets the usual ones.)
+            if let Some(i) = (0..2).find(|&i| std::iter::once(&ROLL[i]).chain(ROLL_ALIASES[i]).any(|name| name.eq_ignore_ascii_case(out))) {
+                let (keys, all) = keys_of(input);
+                b.aircraft_roll[i].extend(keys);
+                return if all { Ok(()) } else { Err(err()) };
             }
             if out.eq_ignore_ascii_case("VehicleAutoCenter") || out.eq_ignore_ascii_case("vehicle_auto_center") {
                 b.vehicle.auto_center = AutoCenterMode::parse(input).ok_or_else(err)?;
@@ -1867,6 +1911,9 @@ pub fn format_binding(control_key: &str) -> String {
     if control_key.eq_ignore_ascii_case("AircraftYawRight") {
         return fmt_one(b.aircraft_yaw_right);
     }
+    if let Some(i) = ROLL.iter().position(|name| name.eq_ignore_ascii_case(control_key)) {
+        return fmt_list(&b.aircraft_roll[i]);
+    }
     if control_key.eq_ignore_ascii_case("AircraftGear") {
         return fmt_one(b.aircraft_gear);
     }
@@ -1933,7 +1980,7 @@ pub fn set_binding_text(control_key: &str, keys: &str) -> Result<PathBuf, String
 pub(crate) fn with_lines<'a>(text: &str, lines: impl IntoIterator<Item = (&'a str, String)>) -> String {
     lines.into_iter().fold(text.to_owned(), |text, (name, value)| {
         // (Tequila's file has no line for it, and its launcher knows none: it is written only for a key.)
-        if name == "Walk" && value == "none" && !has_line(&text, name) {
+        if (name == "Walk" || ROLL.contains(&name)) && value == "none" && !has_line(&text, name) {
             return text;
         }
         let aliases = CONTROLS.iter().find(|m| m.key == name).map_or(&[][..], |m| m.aliases);
@@ -1954,7 +2001,10 @@ pub(crate) fn rewrite(edit: impl FnOnce(&str) -> String) -> Result<PathBuf, Stri
 
 /// Whether the keys in use are those of `text`, a whole `bindings.ini`.
 pub(crate) fn has_the_keys_of(text: &str) -> bool {
-    load_bindings().is_some_and(|b| b.same_keys(&decode_bindings(text).b))
+    load_bindings().is_some_and(|b| {
+        let other = decode_bindings(text).b;
+        b.same_keys(&other) && b.aircraft_roll == other.aircraft_roll
+    })
 }
 
 /// Everything as in the beginning. What the file said before stays beside it.
@@ -2162,10 +2212,31 @@ impl HeldLayout {
     }
 }
 
+/// The gas trigger as the keys have it, on its way to where they want it.
+#[derive(Default)]
+struct GasRamp {
+    level: f32,
+    last: Option<Instant>,
+}
+
+impl GasRamp {
+    fn step(&mut self, now: Instant, target: f32, [rise, fall]: [f32; 2]) -> f32 {
+        let since = self.last.replace(now).map_or(0.0, |last| now.duration_since(last).as_secs_f32() * 1000.0);
+        let way = |ms: f32| if ms > 0.0 { since / ms } else { 1.0 };
+        self.level = if target > self.level {
+            (self.level + way(rise)).min(target)
+        } else {
+            (self.level - way(fall)).max(target)
+        };
+        self.level
+    }
+}
+
 #[derive(Default)]
 struct Mouse {
     window: usize,
     routing: HeldLayout,
+    gas: GasRamp,
     triggers: AnalogTriggers,
     velocity: [f32; 2],
     stick: [f32; 2],
@@ -2444,8 +2515,11 @@ fn eval_pad(
     };
     let lt_base = trigger(0);
     let rt_base = trigger(1);
-    let move_left = axis_any(&b.axes[2], &[]);
-    let move_right = axis_any(&b.axes[3], &[]);
+    // With roll keys of its own, a plane may have its yaw on the steering keys.
+    let rolls = flying && b.flight.roll.iter().all(|keys| !keys.is_empty());
+    let steer_skip = if rolls { [b.aircraft_yaw_left, b.aircraft_yaw_right] } else { [0; 2] };
+    let mut move_left = axis_any(&b.axes[2], &steer_skip);
+    let mut move_right = axis_any(&b.axes[3], &steer_skip);
     let axis = |vks: &[u8]| f32::from(u8::from(vks.iter().copied().any(&held)));
     let move_down = axis(&b.axes[4]);
     let move_up = axis(&b.axes[5]);
@@ -2473,6 +2547,8 @@ fn eval_pad(
             left_trigger = left_trigger.max(move_down);
             left_y = axis(&b.flight.pitch[0]) - axis(&b.flight.pitch[1]);
         }
+        move_left = move_left.max(axis(&b.flight.roll[0]));
+        move_right = move_right.max(axis(&b.flight.roll[1]));
         if b.flight.gear != 0 && held(b.flight.gear) {
             buttons |= LEFT_STICK;
         }
@@ -2748,7 +2824,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         m.update_positional_stick(delta, of_wheels.unwrap_or(b.sensitivity));
     } else if unlocked || (crate::mouselook::installed() && !crate::mouselook::captured()) {
         // A menu or F6 unlock: the cursor is the title's and the player's, not the look's.
-        *m = Mouse { window: hwnd as usize, routing: std::mem::take(&mut m.routing), ..Default::default() };
+        *m = Mouse { window: hwnd as usize, routing: std::mem::take(&mut m.routing), gas: std::mem::take(&mut m.gas), ..Default::default() };
     } else if elapsed >= Duration::from_millis(8) {
         m.pos_stick = [0.0; 2];
         m.pos_mode = 0;
@@ -2771,7 +2847,11 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let (sprint_buttons, sprint_tap_release) =
         lock_sprint().sample(b, held, ui == UiMode::None && !driving && seat != Seat::AircraftPilot, now);
 
-    let quick_nav = b.buttons.iter().any(|&(vk, bit)| bit == DOWN && vk != 0 && held(vk));
+    let quick_nav = b.buttons.iter().any(|&(vk, bit)| {
+        // (A key that pitches or rolls does not open it for a pilot.)
+        let vk = if seat == Seat::AircraftPilot { b.flight.remaining(vk) } else { vk };
+        bit == DOWN && vk != 0 && held(vk)
+    });
     let gameplay = in_world && !radial_wheel && !quick_nav
         && (actual_seat == Seat::None || rs_mouse_held) && crate::vehicle::in_world();
     let foot_gameplay = gameplay && actual_seat == Seat::None;
@@ -2826,6 +2906,15 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         if drags_left { [0.0; 2] } else { m.stick },
         gameplay_controls,
     );
+    // In a cinematic camera a mouse button on RT answers a prompt, at once.
+    let prompted = cinematic && b.axes[1].iter().any(|&vk| is_mouse_button(vk) && held(vk));
+    if driving && !prompted {
+        // The gas is where the vehicle's layout put it.
+        let gas = if route_bits(gameplay_controls.layout, RT) == LT { &mut pad.left_trigger } else { &mut pad.right_trigger };
+        *gas = m.gas.step(now, *gas, b.vehicle.gas_ms);
+    } else {
+        m.gas = GasRamp::default();
+    }
     if drags_left {
         [pad.left_x, pad.left_y] = m.stick;
     }
@@ -5135,6 +5224,78 @@ mod tests {
         let b = parse("Y = G\nLS = Ctrl").unwrap();
         assert_eq!(flight_pad(&b, b"G", Seat::AircraftPilot, UiMode::None).buttons, Y);
         assert_eq!(flight_pad(&b, &[0xA2], Seat::AircraftPilot, UiMode::None).buttons, LEFT_STICK);
+    }
+
+    #[test]
+    fn roll_keys_and_gas_times_are_understood() {
+        let (b, wrong) = understood(
+            "MoveUp = W\nMoveLeft = A\nAircraftRollLeft = Num4\naircraft_roll_right = Num6\nGasRiseMs = 150\ngasfallms = 0\n", true,
+        ).unwrap();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(b.aircraft_roll, [vec![0x64], vec![0x66]]);
+        assert_eq!(b.vehicle.gas_ms, [150.0, 0.0]);
+        for bad in ["GasRiseMs = -1", "GasFallMs = soon", "GasRiseMs = NaN", "AircraftRollLeft = Nonsense"] {
+            assert!(parse(&format!("MoveUp = W\n{bad}")).is_err(), "{bad}");
+        }
+        let only = parse("AircraftRollLeft = Num4\nGasRiseMs = 100").unwrap();
+        assert_eq!((only.axes[5].as_slice(), only.aircraft_roll[0].as_slice()), (&b"W"[..], &[0x64][..]));
+        assert!(only.auto_pad_layout, "neither has to do with the layout on foot");
+    }
+
+    #[test]
+    fn roll_keys_roll_and_leave_yaw_to_the_steering_keys() {
+        let usual = "MoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\nA = Shift\nLS = Ctrl\nDpadLeft = Left\nDpadRight = Right\nDpadDown = Down\nY = F\n";
+        let b = parse(&format!("{usual}AircraftYawLeft = A\nAircraftYawRight = D\nAircraftRollLeft = Left, F\nAircraftRollRight = Right")).unwrap();
+        let fly = |vks: &[u8]| flight_pad(&b, vks, Seat::AircraftPilot, UiMode::None);
+        assert_eq!((fly(&[37]).left_x, fly(&[37]).buttons), (-1.0, 0));
+        assert_eq!((fly(&[39]).left_x, fly(&[39]).buttons), (1.0, 0));
+        assert_eq!((fly(b"A").left_x, fly(b"A").buttons), (0.0, X));
+        assert_eq!((fly(b"D").left_x, fly(b"D").buttons), (0.0, B));
+        assert_eq!((fly(b"F").left_x, fly(b"F").buttons), (0.0, Y), "the way out stays");
+        assert_eq!(fly(&[37, 39]), PadState::default());
+        for seat in [Seat::None, Seat::Driver, Seat::Passenger] {
+            let pad = flight_pad(&b, &[37], seat, UiMode::None);
+            assert_eq!((pad.left_x, pad.buttons), (0.0, LEFT));
+        }
+        // Without a whole pair A and D go on rolling.
+        let b = parse(&format!("{usual}AircraftYawLeft = A\nAircraftRollLeft = Num4")).unwrap();
+        assert_eq!(flight_pad(&b, b"A", Seat::AircraftPilot, UiMode::None).left_x, -1.0);
+        assert_eq!(flight_pad(&b, &[0x64], Seat::AircraftPilot, UiMode::None).left_x, -1.0);
+    }
+
+    #[test]
+    fn redundant_buttons_do_not_take_the_throttle_from_a_pilot() {
+        let usual = "MoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\nA = Shift, Enter\nDpadUp = Up\nDpadDown = Down\nY = F\n";
+        for (lines, back) in [
+            ("B = Ctrl, R\nLS = C", 0xA2),
+            ("X = Ctrl, Space\nLS = C", 0xA2),
+            ("LS = Ctrl\nDpadRight = G, Right", 0xA2),
+            ("LS = Ctrl\nAircraftPitchForward = Up\nAircraftPitchBack = Down", 40),
+        ] {
+            let b = parse(&format!("{usual}{lines}")).unwrap();
+            let pad = flight_pad(&b, &[b'W', back], Seat::AircraftPilot, UiMode::None);
+            assert_eq!((pad.right_trigger, pad.left_y, pad.buttons), (1.0, -1.0, 0), "{lines}");
+            assert_eq!(flight_pad(&b, b"S", Seat::AircraftPilot, UiMode::None).left_trigger, 1.0, "{lines}");
+        }
+        // Without a key for yaw, B is the only one there is.
+        let b = parse(&format!("{usual}B = Ctrl\nAircraftYawRight = none")).unwrap();
+        assert_eq!(flight_pad(&b, &[0xA2], Seat::AircraftPilot, UiMode::None).buttons, B);
+    }
+
+    #[test]
+    fn the_gas_rises_and_falls_in_its_times() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut gas = GasRamp::default();
+        assert_eq!([gas.step(at(0), 1.0, [0.0; 2]), gas.step(at(1), 0.0, [0.0; 2])], [1.0, 0.0], "at once without the lines");
+        let mut gas = GasRamp::default();
+        let times = [200.0, 100.0];
+        let close = |is: f32, to: f32| assert!((is - to).abs() < 0.001, "{is}, not {to}");
+        close(gas.step(at(0), 1.0, times), 0.0);
+        close(gas.step(at(100), 1.0, times), 0.5);
+        close(gas.step(at(5000), 1.0, times), 1.0);
+        close(gas.step(at(5050), 0.0, times), 0.5);
+        close(gas.step(at(5200), 0.0, times), 0.0);
     }
 
     #[test]
