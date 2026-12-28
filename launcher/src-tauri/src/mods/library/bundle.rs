@@ -235,7 +235,12 @@ pub(super) fn select(
             runtime.insert(base.to_owned());
         }
         has_ini |= file == "vise.ini";
-        mod_content |= !shared(file) && install::has_extension(file, &["asi", "luau", "lua"]);
+        // The loader's own release has script libraries beside its files, and
+        // nothing that starts a mod of its own. It installs as it is.
+        let library = key.split('/').rev().skip(1).any(|dir| dir == "lib");
+        mod_content |= !shared(file)
+            && (install::has_extension(file, &["asi"])
+                || !library && install::has_extension(file, &["luau", "lua"]));
     }
     if !mod_content {
         return Ok(false);
@@ -442,6 +447,28 @@ mod tests {
         action(root, "toggle", &id, "")?;
         action(root, "remove", &id, "")?;
         assert!(!root.join("native/Atlas/lib/audio.wav").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_of_the_loader_dropped_by_hand_installs_whole() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let release = root.join("drop");
+        for file in ["vise_core.dll", "plugins/vise-luau.asi"] {
+            put(&release, file, &pe::sample::dll(&[]))?;
+        }
+        put(&release, "vise.ini", b"new")?;
+        put(&release, "scripts/lib/ui_kit.luau", b"library")?;
+        put(&release, "scripts/examples/freecam.luau", b"example")?;
+        // Where there is none yet, and then over itself.
+        for overwrite in [false, true] {
+            add(root, std::slice::from_ref(&release), overwrite, None)?;
+            for file in ["vise_core.dll", "plugins/vise-luau.asi", "vise.ini", "scripts/lib/ui_kit.luau"] {
+                assert!(root.join(file).is_file(), "{file}");
+            }
+            assert_eq!(read(root)?.last, "vise");
+        }
         Ok(())
     }
 
