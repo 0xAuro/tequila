@@ -151,6 +151,14 @@ enum ReadyState {
     WithWindowsCache,
 }
 
+/// Below this pipeline cache size, Windows' cache file ratio is too noisy to judge.
+const MIN_CODE_FOR_CACHE_RATIO: u64 = 512 << 20;
+
+/// Whether Windows' D3DSCache file is large enough relative to `pipelines.bin` to trust it instead of keeping the driver's own cache active.
+fn windows_cache_healthy(place_bytes: u64, code_bytes: u64) -> bool {
+    code_bytes < MIN_CODE_FOR_CACHE_RATIO || place_bytes >= code_bytes / 4
+}
+
 impl Ready {
     /// (2 did not know which pipelines fade in a first start: [`super::ahead::in_order`]. 3 may have been said while Windows kept nothing:
     /// [`driver::without_its_own`].)
@@ -191,6 +199,10 @@ impl Ready {
         std::fs::metadata(list).map_or(0, |m| m.len())
     }
 
+    fn code_bytes(&self) -> u64 {
+        std::fs::metadata(self.folder.join(compiled::CODE)).map_or(0, |m| m.len())
+    }
+
     /// How long the list was then, and where Windows kept its half (without a name: nowhere).
     fn parse(have: &[u8]) -> Option<(u64, Place)> {
         let (numbers, name) = have.split_first_chunk::<24>()?;
@@ -213,11 +225,19 @@ impl Ready {
             return ReadyState::Missing;
         }
         if place.name.is_empty() {
-            ReadyState::WithoutWindowsCache
-        } else if place.is_there() {
-            ReadyState::WithWindowsCache
-        } else {
-            ReadyState::Missing
+            return ReadyState::WithoutWindowsCache;
+        }
+        match place.current_bytes() {
+            None => ReadyState::Missing,
+            Some(live_bytes) if !windows_cache_healthy(live_bytes, self.code_bytes()) => {
+                tracing::warn!(
+                    "PC renderer: Windows D3DSCache is only {} MiB for a {} MiB pipeline cache; keeping the driver's own shader cache active",
+                    live_bytes >> 20,
+                    self.code_bytes() >> 20
+                );
+                ReadyState::WithoutWindowsCache
+            }
+            Some(_) => ReadyState::WithWindowsCache,
         }
     }
 
@@ -563,7 +583,10 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     let is = Came::of(&came, waiting::wish(), &last);
-    let windows_cache = matches!(came, Ok((_, Some(_))));
+    let windows_cache = match &came {
+        Ok((_, Some(place))) => windows_cache_healthy(place.bytes, ready.code_bytes()),
+        _ => false,
+    };
     match came {
         Ok((true, place)) => {
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
