@@ -1,5 +1,9 @@
 # Changelog — Tequila
 
+## Unreleased
+
+- **Debug tab** in the launcher's settings: the game's `LARP_*` variables can be set there, one to a line, instead of in a command window. A list of about 1,660 of them can be searched.
+
 ## v0.8.2-rc4 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc3.** `render.pack` stays compatible.

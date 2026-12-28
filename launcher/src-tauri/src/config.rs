@@ -180,6 +180,8 @@ pub struct LaunchOptions {
     pub xemfg_standalone: bool,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
+    /// The Debug tab's text ([`crate::debug_vars`]), one variable to a line.
+    pub debug_vars: String,
     /// Updates may also be the dev and release-candidate builds of [`crate::updater::DEV_REPO`]. On by default,
     /// also for files from before the option. Off: that repository is not asked at all.
     pub allow_dev_updates: bool,
@@ -313,6 +315,7 @@ impl Default for LaunchOptions {
             mfg_unlocker: PathBuf::new(),
             xemfg_standalone: false,
             fg_camera: FG_CAMERA_REAL.into(),
+            debug_vars: String::new(),
             allow_dev_updates: true,
         }
     }

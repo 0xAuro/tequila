@@ -3,7 +3,7 @@ export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console'
 
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'sound' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'sound' | 'keybinds' | 'game' | 'advanced' | 'debug'
 /** An output of Windows': its name for it, and the one people see. */
 export interface AudioOutput {
   id: string
@@ -65,6 +65,8 @@ export interface LaunchOptions {
   asyncCompute: boolean
   weatherFix: boolean
   steadyLight: boolean
+  /** The Debug tab's text, one variable to a line. */
+  debugVars: string
   rtFarObjects: boolean
   sharpShadows: boolean
   dsTriggers: boolean

@@ -120,6 +120,8 @@ import './trophies/trophies.css'
 import './picker/picker.css'
 import { createTrophiesPage } from './trophies/trophies'
 import { createSettingsSearch, SETTING_ROWS } from './settings-search'
+import './debug-tab.css'
+import { createDebugTab } from './debug-tab'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
 type Bootstrap = Omit<BaseBootstrap, 'config' | 'defaultLaunch'> & { config: Config; defaultLaunch: LaunchOptions }
@@ -3035,7 +3037,7 @@ function drawSettingsTabContent(): void {
   // Update Reset Tab button label/visibility
   const resetBtn = el<HTMLButtonElement>('reset-tab-btn')
   if (resetBtn) {
-    resetBtn.hidden = settingsTab === 'game'
+    resetBtn.hidden = settingsTab === 'game' || settingsTab === 'debug'
   }
 
   if (settingsTab === 'keybinds' && !bindingsState && !bindingsLoading && !bindingsError) {
@@ -3046,6 +3048,7 @@ function drawSettingsTabContent(): void {
   host.innerHTML = settingsTabHtml(settingsTab, search)
   lightFoundSetting()
   if (settingsTab === 'game') updateChrome()
+  if (settingsTab === 'debug') debugTab.drawn()
 }
 
 /** The content of one settings tab; `filter` is what the Advanced tab's own field says. */
@@ -3074,6 +3077,8 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
   if (id === 'sound') return `<div class="flat-rows">${soundTabFields.map(renderFieldByKey).join('')}</div>`
 
   if (id === 'keybinds') return renderKeybindsTab()
+
+  if (id === 'debug') return debugTab.render()
 
   if (id === 'game') {
     return `
@@ -3212,6 +3217,11 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
     </div>
     ${sections || `<div class="empty-state">No advanced settings match “${esc(filter.trim())}”.</div>`}`
 }
+
+const debugTab = createDebugTab({
+  launch: () => config.launch,
+  save: label => void saveConfig(label).catch(() => undefined),
+})
 
 const settingsSearch = createSettingsSearch({
   html: id => settingsTabHtml(id),
@@ -5446,6 +5456,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       capturingBind = null
       await refreshBindings(true)
       break
+    case 'debug-add':
+      debugTab.add(triggerBtn?.dataset.debugName ?? '')
+      break
+    case 'debug-clear':
+      debugTab.clear()
+      break
     case 'reset-tab':
       await resetActiveSettingsTab()
       break
@@ -6098,7 +6114,7 @@ function wireEvents(): void {
   app.addEventListener('input', event => {
     const target = event.target as HTMLInputElement
 
-    if (marketPage.input(target)) return
+    if (marketPage.input(target) || debugTab.input(target)) return
     if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value

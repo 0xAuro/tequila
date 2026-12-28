@@ -623,6 +623,11 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+/// The Debug tab's text, without what the launcher sets itself.
+pub fn debug_vars(text: &str) -> crate::debug_vars::Read {
+    crate::debug_vars::read(text, is_managed_larp_env)
+}
+
 const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
 
 /// TrueKeys reads the mouse itself, and Windows sends its raw movements to one place of a
@@ -655,8 +660,8 @@ fn shader_args(config: &Config) -> &'static [&'static str] {
 }
 
 // This diagnostic override is inherited, never written by the launcher.
-fn software_preparation() -> bool {
-    std::env::var_os("LARP_WARP").is_some_and(|v| v == "1")
+fn software_preparation(debug: &[(String, String)]) -> bool {
+    crate::debug_vars::given(debug, "LARP_WARP").is_some_and(|v| v == "1")
 }
 
 /// Leaves out, for this start, a stream budget that a card of less than 10 GiB has no room for: the
@@ -719,6 +724,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             child.env_remove(key);
         }
     }
+    // The Debug tab's variables come as if they had been set before the start: as those, none is the launcher's own.
+    let debug = debug_vars(&config.launch.debug_vars).active;
+    child.envs(debug.iter().map(|(name, value)| (name, value)));
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
     if kind == Kind::Play {crate::mods::library::prepare(&mut child,root)?;}
     if kind == Kind::Profile {
@@ -761,7 +769,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     // Apply before the Shaders early return so Classic Play and Prepare Shaders (fast, balanced, full) match.
     configure_amd_foliage(&mut child, !native::chosen(config) && launch.amd_foliage_fix);
     if kind == Kind::Shaders {
-        if launch.prepare_mode != "balanced" || software_preparation() {
+        if launch.prepare_mode != "balanced" || software_preparation(&debug) {
             return Ok(child);
         }
     } else {
@@ -975,7 +983,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !launch.keyboard_mouse {
         child.env("LARP_MNK", "0");
     }
-    if apply_truekeys_compat(&mut child, kind, &paths.game_dir, std::env::var_os(RAW_MOUSE_THREAD).as_deref()) {
+    if apply_truekeys_compat(&mut child, kind, &paths.game_dir, crate::debug_vars::given(&debug, RAW_MOUSE_THREAD).as_deref()) {
         eprintln!("launcher: TrueKeys found in the game folder; Tequila's raw-mouse thread stays off");
     }
     if !launch.allow_tearing {
@@ -1475,7 +1483,10 @@ impl Runner {
         ensure!(!native::running(), native::RUNNING);
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let keep_budget = std::env::var("LARP_STREAM_BUDGET_FIT").is_ok_and(|v| v.trim() == "0");
+        let debug = debug_vars(&config.launch.debug_vars).active;
+        let given = |name| crate::debug_vars::given(&debug, name);
+        let off = |name| given(name).is_some_and(|v| v.to_string_lossy().trim() == "0");
+        let keep_budget = off("LARP_STREAM_BUDGET_FIT");
         let budget_note = if kind == Kind::Play && config.launch.stream_budget.is_some() {
             fit_stream_budget(&mut config.launch, settings::detected_vram(), keep_budget)
         } else {
@@ -1492,14 +1503,14 @@ impl Runner {
         let mut embed_dir: Option<PathBuf> = None;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
-            let off = std::env::var("LARP_GPU_CRASH_DETAILS").is_ok_and(|v| v.trim() == "0");
-            let chosen = std::env::var_os("LARP_D3D12_DRED").is_some()
+            let off = off("LARP_GPU_CRASH_DETAILS");
+            let chosen = given("LARP_D3D12_DRED").is_some()
                 || first.get_envs().any(|(key, _)| key == "LARP_D3D12_DRED");
             let lost = DEVICE_LOST.swap(false, Ordering::Relaxed);
             details = crash_details(&mut first, lost, off, chosen);
         }
         if matches!(kind, Kind::Play | Kind::Shaders) && native::chosen(&config) {
-            let inherited = std::env::var_os("LARP_LOG_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
+            let inherited = given("LARP_LOG_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
             first.envs(native::environment(&config, &logs, inherited));
             let dir = logs.join("native-embed");
             let _ = fs::create_dir_all(&dir);
@@ -3150,6 +3161,54 @@ mod tests {
                 assert_eq!(env_val(&cmd, "LARP_RDNA2_BENT_CONES"), None, "classic {kind:?} enabled={enabled}");
                 assert_eq!(env_val(&cmd, "LARP_RDNA2_NIGHT_SHADOWS"), None, "classic {kind:?} enabled={enabled}");
             }
+        }
+    }
+
+    #[test]
+    fn the_debug_tabs_variables_go_to_every_kind_but_never_over_a_setting() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.debug_vars = "# from a guide\nset LARP_RR_WATER=0\nLARP_RT=off\nLARP_LOG=trace\nnonsense".into();
+        let value = |cmd: &Command, name: &str| {
+            cmd.get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        for engine in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
+            config.launch.engine = engine.into();
+            for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+                let cmd = prepare_command(&config, &root, kind).unwrap();
+                assert_eq!(value(&cmd, "LARP_RR_WATER").as_deref(), Some("0"), "{engine} {kind:?}");
+                assert_eq!(value(&cmd, "LARP_LOG").as_deref(), Some("info"), "{engine} {kind:?}");
+                assert_ne!(value(&cmd, "LARP_RT").as_deref(), Some("off"), "{engine} {kind:?}");
+            }
+        }
+        let read = debug_vars(&config.launch.debug_vars);
+        assert_eq!(read.problems.iter().map(|p| p.line).collect::<Vec<_>>(), [3, 4, 5]);
+    }
+
+    #[test]
+    fn every_listed_debug_variable_can_be_set() {
+        let list: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../src/debug-variables.json")).unwrap();
+        assert!(list.len() > 1000);
+        for row in &list {
+            let name = row["name"].as_str().unwrap();
+            let read = debug_vars(&format!("{name}=1"));
+            assert!(read.problems.is_empty(), "{name}: the list is old, run scripts/debug-variables.py");
         }
     }
 
