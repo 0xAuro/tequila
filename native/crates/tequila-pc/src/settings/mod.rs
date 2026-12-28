@@ -198,7 +198,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Darkening if text.ends_with('%') || text.parse::<f64>().is_ok() => part(text, 0.0, 1.0),
         Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
         Target::Sharpening if word != "off" => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
-        Target::RayReconstruction if matches!(word.as_str(), "2" | "force") => Some(2.0),
+        Target::RayReconstruction | Target::NeuralRendering if matches!(word.as_str(), "2" | "force" | "force on") => Some(2.0),
         // (Only its own words: `raw` names another mode, which is not here.)
         Target::BeerRr => match word.as_str() {
             "0" | "off" => Some(0.0),
@@ -607,7 +607,10 @@ fn tell(o: &Opt) {
         Target::NrPasses => crate::render::neural::ask_passes(value.unwrap_or(1.0) as u32),
         Target::NrColorTone => crate::render::neural::ask_color(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
-        Target::NeuralRendering => crate::render::neural::ask(value == Some(1.0)),
+        Target::NeuralRendering => {
+            crate::render::neural::ask_force(value == Some(2.0));
+            crate::render::neural::ask(value.is_some_and(|v| v != 0.0));
+        }
         Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
         Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
@@ -997,7 +1000,7 @@ fn keep_later_value(path: PathBuf, def: &'static Setting, value: &'static str) -
 /// F3: neural rendering on or off, at once; the file keeps it, as the menu's row does.
 fn change_neural_rendering() {
     const KEY: &str = "neural_rendering";
-    let on = wanted(Target::NeuralRendering) != Some(1.0);
+    let on = wanted(Target::NeuralRendering).is_none_or(|v| v == 0.0);
     match named(KEY, if on { "on" } else { "off" }).and_then(|pick| take(KEY, pick)) {
         Ok((path, def)) => {
             crate::panels::brief(if on { "Neural Rendering on" } else { "Neural Rendering off" });
@@ -1852,6 +1855,12 @@ mod tests {
             ("ray_reconstruction", "1", Some(1.0)),
             ("ray_reconstruction", "Force on", Some(2.0)),
             ("ray_reconstruction", "force", Some(2.0)),
+            ("neural_rendering", "off", Some(0.0)),
+            ("neural_rendering", "on", Some(1.0)),
+            ("neural_rendering", "yes", Some(1.0)),
+            ("neural_rendering", "Force on", Some(2.0)),
+            ("neural_rendering", "force", Some(2.0)),
+            ("neural_rendering", "2", Some(2.0)),
             ("adapter", "#2", Some(2.0)),
             ("adapter", "0", None),
             ("pace", "auto", Some(-1.0)),
