@@ -78,9 +78,9 @@ const REST_START: u64 = 600;
 const REST_IDLE: u64 = 300;
 const REST_LOOK: u64 = 30;
 
-/// `LARP_PC_RENDER_IDLE_TARGETS=0`: large targets nobody uses keep their memory.
+/// `LARP_PC_RENDER_IDLE_TARGETS=1`: opt-in release of idle 4K targets (off by default because persistent-descriptor sampling is not tracked on the CPU).
 fn asked_to_rest(said: Option<&str>) -> bool {
-    said.is_none_or(|v| v.trim() != "0")
+    said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// The size the engine draws its interface in, and the map with it. (Others as large stay: it fills one of 4096x4096 once and reads it from then on.)
@@ -1108,7 +1108,7 @@ pub(crate) struct Textures {
     /// The frame in which it did not come to that. (Held by whoever makes room.)
     in_vain: Mutex<Option<u64>>,
     frame: AtomicU64,
-    /// Not turned off ([`asked_to_rest`]).
+    /// Opted in ([`asked_to_rest`]).
     pub(crate) rest_targets: bool,
     /// Those that may be given back when idle, by their objects.
     resting: Mutex<Vec<(usize, Weak<Tex>)>>,
@@ -3513,8 +3513,8 @@ mod tests {
         for other in [shape(3839, 2160, 1, TARGET), shape(3840, 2159, 1, TARGET), shape(4096, 4096, 1, TARGET), shape(3840, 2160, 2, TARGET), shape(3840, 2160, 1, 0)] {
             assert!(!may_rest(&other, false, REST_START), "{other:?}");
         }
-        assert!(asked_to_rest(None) && asked_to_rest(Some("1")) && asked_to_rest(Some("")));
-        assert!(!asked_to_rest(Some("0")) && !asked_to_rest(Some(" 0 ")));
+        assert!(asked_to_rest(Some("1")) && asked_to_rest(Some("on")) && asked_to_rest(Some(" true ")));
+        assert!(!asked_to_rest(None) && !asked_to_rest(Some("")) && !asked_to_rest(Some("0")) && !asked_to_rest(Some(" 0 ")));
     }
 
     fn cases_first() -> [u32; 14] {
