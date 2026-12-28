@@ -663,6 +663,10 @@ one order, and stay. **The list may only grow at its end.** A pipeline with a sa
 have been first, an overlay or a mod, one program is kept with the others (`places.bin`) that reads through all 27 and has to read what it should;
 if it does not, the kept pipelines are left alone in this run, and the log says why. That takes 5 ms.
 
+Five of the 27 are anisotropic, with 2 to 8 samples: 276 pixel programs read surfaces through them, the ground among them. They get 16 in the root
+signature, as the engine's own samplers do (`samplers.rs`). The four that makes have places behind the 27, whether they are used or not, so the places
+before them and `places.bin` stay good. Pipelines with them have other names, and one more preparation compiles those. `LARP_PC_STATIC_ANISO=0`: as the game has them.
+
 ## Structures for rays
 
 On the console the engine builds these with programs of its own, in the console's format. Ours are the card's: `rays.rs` (memory and what is in it),
@@ -1227,6 +1231,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PANEL_CORNER` | the corner of F9's panels: `top-left`, `top-right`, `bottom-left`, `bottom-right` |
 | `LARP_PANEL_SMALL_DETAIL=0` | the strip without the frame time, the 1% low and the RAM |
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=0` | Slanted surfaces use 16 samples by default, including trilinear samplers. Set `LARP_ANISO_ALL=0` to restrict this to anisotropic samplers or `LARP_ANISO_16=0` to use the engine's settings. |
+| `LARP_PC_STATIC_ANISO=0` | the anisotropic samplers in programs (ground and other surfaces) keep the engine's 2 to 8 samples instead of 16. They keep them too where `LARP_ANISO` is not 16 |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 60 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_OVERLAP=0` | Ray Reconstruction and what follows it in a frame run on the engine's queue, not beside the next frame; `says`: the log has all that stands in the way |
