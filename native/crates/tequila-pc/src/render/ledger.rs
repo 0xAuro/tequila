@@ -270,7 +270,11 @@ impl Changes {
         let previous = std::mem::replace(&mut self.previous, current);
         let now = current?;
         let last = self.last.get_or_insert(now);
-        if (now - *last).abs() >= JUMP && previous.is_some_and(|v| (now - v).abs() < JUMP / 4) {
+        let delta = now - *last;
+        if delta.abs() >= JUMP && previous.is_some_and(|v| {
+            let before = v - *last;
+            before.abs() >= JUMP && before.signum() == delta.signum() && (now - v).abs() < JUMP / 4
+        }) {
             Some((std::mem::replace(last, now), now))
         } else {
             None
@@ -357,6 +361,35 @@ mod tests {
         }
         assert_eq!(changes.jump(Some(0)), Some((JUMP * 2, 0)));
         assert_eq!(changes.jump(Some(0)), None);
+    }
+
+    #[test]
+    fn a_difference_needs_two_crossings_of_the_threshold() {
+        const MIB: i128 = 1 << 20;
+        for direction in [1, -1] {
+            let mut changes = Changes::default();
+            for sample in [0, 15, 16, 0, 0] {
+                assert_eq!(changes.jump(Some(sample * MIB * direction)), None, "sample: {sample}, direction: {direction}");
+            }
+            let boundary = JUMP * direction;
+            assert_eq!(changes.jump(Some(boundary)), None);
+            assert_eq!(changes.jump(Some(boundary)), Some((0, boundary)));
+        }
+    }
+
+    #[test]
+    fn a_difference_restarts_confirmation_after_reversal_or_missing_reading() {
+        let mut changes = Changes::default();
+        let stable = -JUMP - JUMP / 4;
+        for sample in [Some(0), Some(JUMP), Some(-JUMP), None, Some(-JUMP), Some(stable)] {
+            // Opposite readings, missing readings, and a change of exactly four
+            // MiB between readings do not confirm a stable jump.
+            assert_eq!(changes.jump(sample), None);
+        }
+        assert_eq!(changes.jump(Some(stable)), Some((0, stable)));
+        let next = stable + JUMP;
+        assert_eq!(changes.jump(Some(next)), None);
+        assert_eq!(changes.jump(Some(next)), Some((stable, next)));
     }
 
     #[test]
