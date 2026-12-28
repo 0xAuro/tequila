@@ -523,6 +523,62 @@ fn persistent(d: &Desk) {
     assert!(d.r.views.buffer(21, &bytes(HIGH + 0x500, 12)));
 }
 
+#[test]
+fn overlap_copy_walk_matches_search_across_skipped_entries() {
+    let mut copies: Vec<_> = (0..2048).step_by(3).map(|e| (e, e + 9)).collect();
+    copies.extend([(2047, 17), (2047, 18), (u32::MAX, NULL)]);
+    for entries in [&copies[..0], &copies[..1], &copies[..]] {
+        let mut next = 0;
+        for entry in (0..2050).filter(|e| e % 5 != 0).chain([u32::MAX, u32::MAX]) {
+            assert_eq!(copy_at(entries, &mut next, entry, true), copy_at(entries, &mut 0, entry, false));
+        }
+        assert_eq!(next, entries.partition_point(|c| c.0 < u32::MAX));
+    }
+}
+
+#[test]
+fn transient_words_match_the_general_walk_through_rebinds() {
+    let record = |optimized| {
+        let mut d = Desk::new("transient-words", &[], &[])?;
+        d.rec.record_opt = optimized;
+        persistent(&d);
+        let mut roots = Roots::default();
+        // A hole, an unbound record, two shifted views, a repeated entry (last wins),
+        // short constants, a forced descriptor and a line beyond the table.
+        roots.tables[0] = (d.layout(9, &[(2, 0), (3, 2), (4, 3), (2, 4), (3, 4), (5, 5), (3, 30)], &[], &[(1, 6), (2, 7), (4, 8)]), TABLE_A);
+        for (slot, place) in [(2, 7), (3, 8), (4, 20)] {
+            d.bind(0, slot, d.record(place));
+        }
+        d.constants(1, ARENA + 0x40, 16);
+        d.constants(2, ARENA + 0x100, 256);
+        d.constants(4, ARENA + 0x210, 16);
+        let plan = Plan { slot_entries: vec![(TABLE_A, 3), (TABLE_A, 7), (TABLE_A, 8)], stages: vec![], system: None, dwords: 0 };
+        let mut result = Vec::new();
+        for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
+            for place in [7, 8] {
+                d.bind(0, 2, d.record(place));
+                d.rec.tables[n][0].dirty = true;
+                // SAFETY: all layouts, slots and records belong to this desk. No GPU work reads the upload.
+                unsafe {
+                    d.rec.table(pipe, n, 0, &roots);
+                    assert_eq!(d.rec.transient_cell(n, 0, u32::MAX).slot, NULL);
+                    for packed in [false, true] {
+                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[(TABLE_A, 1)]);
+                        let words = get::<[u32; 9]>(d.r.views.tables.cpu + at as usize);
+                        assert_eq!([words[0], words[1], words[2], words[3], words[4], words[5]],
+                            [place, NULL, 8, 20, 8, NULL].map(|slot| d.r.views.slot_word(slot, packed)));
+                        result.push((at, words));
+                    }
+                }
+            }
+        }
+        d.quiet();
+        Some(result)
+    };
+    let Some(reference) = record(false) else { return };
+    assert_eq!(record(true), Some(reference));
+}
+
 /// Every way a program gets at something, in a dispatch between draws; then what a change costs. Both kinds of programs: those that find
 /// a raw view's shift in a list, and those that find it in the table's word.
 #[test]
