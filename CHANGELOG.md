@@ -1,5 +1,9 @@
 # Changelog — Tequila
 
+## Unreleased
+
+- **Steady Indirect Light** now says in its description that it can make trees flicker, and to turn it off then.
+
 ## v0.8.2-rc4 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc3.** `render.pack` stays compatible.
