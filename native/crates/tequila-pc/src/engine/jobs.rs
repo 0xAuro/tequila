@@ -15,8 +15,7 @@
 //! How many look on is only counted when something asks for it, a limit of workers or adaptive polling. All of them write that count, and without
 //! either nobody reads it. `LARP_PC_JOBS_OPT2=0` counts them always, as before.
 //!
-//! With the default look and futex, after 8 us with no queue progress two workers per pool keep looking, after 15 us one
-//! keeps looking for the full 30 us. `LARP_PC_SYNC_OPT=0` skips the 8 us check.
+//! With the default look and futex, after 15 us with no queue progress one worker per pool keeps looking for the full 30 us.
 //! Explicit polling settings take precedence. `LARP_PC_JOB_OPT=0` restores the original polls and wake scan.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -190,19 +189,8 @@ impl Pool {
 
     /// The frame pools are adjacent 0x40-byte objects. Select a separate
     /// cache line for each without changing the engine's pool layout.
-    fn poll_index(&self) -> usize {
-        (std::ptr::from_ref(self) as usize / size_of::<Pool>()) % 2
-    }
-
     fn tail<'a>(&self, state: &'a State) -> &'a AtomicU32 {
-        &state.tails[self.poll_index()].0
-    }
-
-    /// Hold one of two places until this look ends. A full count costs
-    /// the other workers just a load. No job data is protected by it.
-    fn keep_polling<'a>(&self, state: &'a State) -> Option<&'a AtomicU32> {
-        let active = &state.polling[self.poll_index()].0;
-        active.try_update(Relaxed, Relaxed, |n| (n < 2).then_some(n + 1)).ok().map(|_| active)
+        &state.tails[(std::ptr::from_ref(self) as usize / size_of::<Pool>()) % 2].0
     }
 
     /// (Only a look: the lines are everybody's until somebody puts something in.)
@@ -252,7 +240,6 @@ struct Look {
 
 const USUAL: Look = Look { micros: 30, at_once: ALL };
 const ALL: u32 = 64;
-const QUIET_US: u32 = 8;
 const SHORT_US: u32 = 15;
 
 /// The first workers to run out of work can pick up a new burst without a wake. On a smaller affinity mask leave more time for the threads
@@ -291,9 +278,8 @@ enum What {
     Waking,
     /// Looks cut short because enough others were still looking.
     Short,
-    Quiet,
 }
-const WHATS: usize = What::Quiet as usize + 1;
+const WHATS: usize = What::Short as usize + 1;
 
 /// Every thread has one of these, by turn: a count they shared would cost them more than what it counts.
 #[repr(align(128))]
@@ -370,10 +356,6 @@ struct State {
     looking: Alone,
     optimized: bool,
     share_tail: bool,
-    sync_opt: bool,
-    /// Per pool, workers that stayed after the first quiet check. Only
-    /// advisory: neither job publication nor a wake depends on this count.
-    polling: [Alone; 2],
     /// Only written after a quiet half-budget. The usual successful poll
     /// never has to update a shared count.
     tails: [Alone; 2],
@@ -430,8 +412,6 @@ impl State {
             looking: Alone(AtomicU32::new(0)),
             optimized: false,
             share_tail: false,
-            sync_opt: false,
-            polling: [const { Alone(AtomicU32::new(0)) }; 2],
             tails: [const { Alone(AtomicU32::new(0)) }; 2],
         }
     }
@@ -519,9 +499,6 @@ impl State {
             );
             if (self.full.is_some() || self.share_tail) && turn != LOADING {
                 line.push_str(&format!(", {:.0} looks cut short at {SHORT_US} us", each(of(What::Short))));
-                if self.sync_opt {
-                    line.push_str(&format!(", {:.0} at {QUIET_US} us", each(of(What::Quiet))));
-                }
             }
             line
         })
@@ -595,7 +572,6 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         };
         let begun = ticks();
         let mut quiet = None;
-        let mut polling = None;
         let mut held = None;
         // next just tried every local priority. Give a ready steal its
         // first probe now, then restore local-first order for every retry.
@@ -621,24 +597,12 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
                 }
                 if most == 0 {
                     quiet = quiet_position(pool, second);
-                    let first = if state.sync_opt { QUIET_US } else { SHORT_US };
-                    most = if quiet.is_some() { u64::from(first) * state.ticks } else { full };
+                    most = if quiet.is_some() { u64::from(SHORT_US) * state.ticks } else { full };
                     if quiet.is_none() {
                         continue; // A cursor moved. Check for a published job before pausing.
                     }
                 } else if let Some(before) = quiet {
-                    if quiet_position(pool, second) != Some(before) {
-                        most = full;
-                    } else if gone < u64::from(SHORT_US) * state.ticks {
-                        // Only the extra quiet check can land here. Keep two
-                        // pollers for a burst, even if one gets descheduled.
-                        polling = pool.keep_polling(state);
-                        if polling.is_none() {
-                            count(What::Quiet, 1);
-                            break gone;
-                        }
-                        most = u64::from(SHORT_US) * state.ticks;
-                    } else {
+                    if quiet_position(pool, second) == Some(before) {
                         // A loser returns to the engine's normal recheck before
                         // sleep. Never change the worker's awake word here.
                         let tail = pool.tail(state);
@@ -647,8 +611,8 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
                             break gone;
                         }
                         held = Some(tail);
-                        most = full;
                     }
+                    most = full;
                 } else {
                     // Check once more at the adaptive deadline. Others may have found work.
                     let others = state.looking.0.load(Relaxed).saturating_sub(1);
@@ -665,9 +629,6 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         };
         if let Some(tail) = held {
             tail.store(0, Relaxed);
-        }
-        if let Some(active) = polling {
-            active.fetch_sub(1, Relaxed);
         }
         count(if found != 0 { What::Found } else { What::Nothing }, 1);
         count(What::Looked, gone);
@@ -745,11 +706,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // (Or they sleep at a word of ours, and are woken there: then these two calls are not theirs any more.)
     let at_a_word = super::futex::install(crate::title::BUILD, base);
     state.share_tail = state.optimized && at_a_word && asked.is_none() && std::env::var_os("LARP_PC_JOB_ADAPTIVE").is_none();
-    state.sync_opt = state.share_tail && super::enabled("LARP_PC_SYNC_OPT");
-    tracing::info!(
-        optimized = state.optimized, share_tail = state.share_tail, sync_opt = state.sync_opt,
-        "the engine: job polling and wakes (LARP_PC_JOB_OPT, LARP_PC_SYNC_OPT)"
-    );
+    tracing::info!(optimized = state.optimized, share_tail = state.share_tail, "the engine: job polling and wakes (LARP_PC_JOB_OPT)");
     let _ = STATE.set(state);
     // (With a mod: it may change these places itself.)
     if asked.is_some_and(|v| v.trim() == "0") {
@@ -986,58 +943,10 @@ mod tests {
     }
 
     #[test]
-    fn two_quiet_pollers_per_pool_leave_the_other_pool_independent() {
-        let state = State::new(0, vec![USUAL]);
-        let pair = pools([8, 5]);
-        let first = pair[0].keep_polling(&state).unwrap();
-        let second = pair[0].keep_polling(&state).unwrap();
-        assert!(pair[0].keep_polling(&state).is_none());
-        let other = pair[1].keep_polling(&state).unwrap();
-        assert!(first.as_ptr().addr().abs_diff(other.as_ptr().addr()) >= 128);
-        assert_eq!(second.fetch_sub(1, Relaxed), 2);
-        assert!(pair[0].keep_polling(&state).is_some());
-        assert_eq!(other.load(Relaxed), 1);
-    }
-
-    #[test]
-    fn early_exit_needs_quiet_queues_two_peers_and_default_play() {
-        let mut state = State::new(0, vec![USUAL]);
-        state.optimized = true;
-        state.share_tail = true;
-        state.sync_opt = true;
-        // Widen the interval between checks so scheduling jitter is harmless.
-        state.ticks *= 100;
-        let pair = pools([8, 5]);
-        let pool = &pair[0];
-        let active = &state.polling[pool.poll_index()].0;
-        active.store(2, Relaxed);
-        let early = |state: &State| look_for(state, USUAL, pool).1[What::Quiet as usize];
-        assert_eq!(early(&state), 0, "loading");
-        state.now.store(0, Relaxed);
-        state.sync_opt = false;
-        assert_eq!(early(&state), 0, "rollback");
-        state.sync_opt = true;
-        state.share_tail = false;
-        assert_eq!(early(&state), 0, "explicit budget");
-        state.share_tail = true;
-        assert_eq!(early(&state), 1);
-        assert_eq!(active.load(Relaxed), 2);
-        let q = &pair[1].queues()[3];
-        q.put.store(1, Relaxed);
-        assert_eq!(early(&state), 0, "pending linked reservation");
-        q._places[0].store(1, Release);
-        assert_eq!(look_for(&state, USUAL, pool).0, 4000);
-        active.store(1, Relaxed);
-        assert_eq!(early(&state), 0, "second poller keeps looking");
-        assert_eq!(active.load(Relaxed), 1, "released on timeout");
-    }
-
-    #[test]
     fn a_tail_worker_can_take_late_work_and_releases_its_place() {
         let mut state = State::new(0, vec![USUAL]);
         state.optimized = true;
         state.share_tail = true;
-        state.sync_opt = true;
         state.now.store(0, Relaxed);
         for from in [0, 1] {
             let pair = pools([8, 5]);
@@ -1056,7 +965,6 @@ mod tests {
             });
             assert_eq!(job, 6000);
             assert_eq!(tail.load(Relaxed), 0);
-            assert_eq!(state.polling[pair[0].poll_index()].0.load(Relaxed), 0);
         }
     }
 
@@ -1135,19 +1043,12 @@ mod tests {
     #[ignore = "measurement: run in an optimized test build with --nocapture"]
     fn job_poll_cost() {
         use std::hint::black_box;
-        fn cycles() -> u64 {
-            use windows_sys::Win32::System::{Threading::GetCurrentThread, WindowsProgramming::QueryThreadCycleTime};
-            let mut n = 0;
-            assert_ne!(unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) }, 0);
-            n
-        }
         let pair = pools([8, 5]);
         let pool = &pair[0];
         let mut state = State::new(0, vec![USUAL]);
         state.now.store(0, Relaxed);
         state.optimized = job_opt_enabled();
         state.share_tail = state.optimized;
-        state.sync_opt = state.share_tail && super::super::enabled("LARP_PC_SYNC_OPT");
         let run = |workers: usize| {
             let start = std::sync::Barrier::new(workers);
             let at = std::ptr::from_ref(pool) as usize;
@@ -1157,38 +1058,26 @@ mod tests {
                 start.wait();
                 let mut times = Vec::with_capacity(3000);
                 let mut short = 0;
-                let mut quiet = 0;
-                let before = cycles();
                 for _ in 0..3000 {
                     let (job, counts) = look_for(&state, USUAL, pool);
                     assert_eq!(job, 0);
                     times.push(counts[What::Looked as usize]);
                     short += counts[What::Short as usize];
-                    quiet += counts[What::Quiet as usize];
                 }
-                (times, short, quiet, cycles() - before)
+                (times, short)
             };
             let mut all = Vec::new();
             let mut short = 0;
-            let mut quiet = 0;
-            let mut total = 0;
             std::thread::scope(|s| {
                 let threads: Vec<_> = (0..workers).map(|_| s.spawn(worker)).collect();
                 for t in threads {
-                    let (times, n, early, used) = t.join().unwrap();
+                    let (times, n) = t.join().unwrap();
                     all.extend(times);
                     short += n;
-                    quiet += early;
-                    total += used;
                 }
             });
             all.sort_unstable();
-            assert_eq!(state.polling[pool.poll_index()].0.load(Relaxed), 0);
-            assert_eq!(pool.tail(&state).load(Relaxed), 0);
-            println!(
-                "sync={} empty workers={workers} median={} ns, cycles/look={}, quiet={quiet}, short={short}/{}",
-                state.sync_opt, all[all.len() / 2] * 1000 / state.ticks, total / all.len() as u64, all.len()
-            );
+            println!("empty workers={workers} median={} ns, short={short}/{}", all[all.len() / 2] * 1000 / state.ticks, all.len());
         };
         run(1);
         run(6);
