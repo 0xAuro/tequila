@@ -4,6 +4,7 @@
 //! context ([`super::engine`]), compares it with what its list has, and sets what differs. The engine's bits say only which of its tables
 //! changed; everything else is read again each time, so nothing can be forgotten because a bit was missed.
 //! `LARP_PC_RECORDER_STATE_DEDUP=0` replays the list's setters for every draw and dispatch, including root arguments.
+//! `LARP_PC_RECORD_OPT=0` uses the general descriptor walk for transient tables and searches each entry's overlap copies separately.
 //!
 //! **Lists.** A list of ours is one of the things a list of the engine's has its queue do (its *token*: the engine goes on taking, closing and
 //! publishing those; [`super::submit`]). Before the engine puts a wait or a write into its list, ours is ended ([`Recorder::end`]): what is
@@ -768,6 +769,22 @@ fn names_entry(entries: &mut &[(u8, u32)], key: (u8, u32), scan: bool) -> bool {
     false
 }
 
+/// Copies follow Plan::slot_entries in order. Both consumers visit increasing entries,
+/// sometimes skipping a slot. Keep the first match even for duplicate entries.
+#[inline]
+fn copy_at(copies: &[(u32, u32)], next: &mut usize, entry: u32, scan: bool) -> Option<u32> {
+    if !scan {
+        return copies.iter().find(|c| c.0 == entry).map(|c| c.1);
+    }
+    while let Some(&(e, slot)) = copies.get(*next) {
+        if e >= entry {
+            return (e == entry).then_some(slot);
+        }
+        *next += 1;
+    }
+    None
+}
+
 /// Plans can be shared between programs and a title slot can move between tables.
 /// The run pointer fixes the stage, type of view, and any half-format overrides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1006,6 +1023,7 @@ pub(crate) struct Recorder {
     static_cbv: bool,
     dedup: bool,
     opt2: bool,
+    record_opt: bool,
     open: Option<Open>,
     /// The engine's list that has ours run.
     token: usize,
@@ -1215,6 +1233,7 @@ impl Recorder {
             static_cbv: super::rootsig::static_cbv(),
             dedup: super::dlss_inputs::says("LARP_PC_RECORDER_STATE_DEDUP"),
             opt2: opt2(),
+            record_opt: super::dlss_inputs::says("LARP_PC_RECORD_OPT"),
             open: None,
             token: 0,
             number: 0,
@@ -3112,7 +3131,13 @@ impl Recorder {
             let (va, size) = self.r.views.bytes(slot);
             return Cell { record, slot, va, size, ..EMPTY };
         }
-        let Some(&c) = t.cells.get(entry as usize) else { return EMPTY };
+        // SAFETY: the caller's transient table.
+        unsafe { self.transient_cell(n, i, entry) }
+    }
+
+    #[inline]
+    unsafe fn transient_cell(&mut self, n: usize, i: usize, entry: u32) -> Cell {
+        let Some(&c) = self.tables[n][i].cells.get(entry as usize) else { return EMPTY };
         if c.known {
             return c;
         }
@@ -3122,6 +3147,7 @@ impl Recorder {
         c
     }
 
+    #[inline]
     unsafe fn look_up(&mut self, record: u64) -> Cell {
         if record == 0 {
             return EMPTY;
@@ -3132,6 +3158,12 @@ impl Recorder {
             let (va, size) = r.views.bytes(slot);
             return Cell { record, slot, va, size, ..EMPTY };
         }
+        // SAFETY: the caller's record, outside the persistent heap.
+        unsafe { self.look_up_bytes(record) }
+    }
+
+    unsafe fn look_up_bytes(&mut self, record: u64) -> Cell {
+        let r = self.shared();
         // Darner d0f9160 (GPL-3.0-or-later). Use one snapshot of the 32-byte record for
         // both decisions. Native's raw decoder also handles translated buffer addresses.
         // SAFETY: the caller's record, as for constants_at and raw_bytes.
@@ -3188,6 +3220,11 @@ impl Recorder {
         if c.slot != NONE {
             return c.slot;
         }
+        // SAFETY: the caller's resolved cell has no slot yet.
+        unsafe { self.make_slot(n, i, entry, c) }
+    }
+
+    unsafe fn make_slot(&mut self, n: usize, i: usize, entry: u32, c: Cell) -> u32 {
         // SAFETY: the engine's record of this draw.
         let slot = unsafe {
             match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
@@ -3398,12 +3435,14 @@ impl Recorder {
         }
         let program = touch.program;
         let r = self.shared();
-        let notes = |touch: &mut Touch, entry: u32, slot: u32| {
+        let scan = self.record_opt;
+        let mut next = 0;
+        let mut notes = |touch: &mut Touch, entry: u32, slot: u32| {
             let [number, half] = numbers.map(|all| all.binary_search_by_key(&entry, |a| a.1).is_ok());
             let named = number || half;
             let by = if half { By::Half(program) } else { By::Word(program) };
             match r.views.texture_in(slot) {
-                _ if copies.iter().any(|c| c.0 == entry) => {}
+                _ if copy_at(copies, &mut next, entry, scan).is_some() => {}
                 0 => {
                     let (va, len, unordered) = r.views.bytes_in(slot);
                     touch.bytes(va, len, unordered && named);
@@ -3519,14 +3558,23 @@ impl Recorder {
             // Ordinary entries of a ready table need just the current
             // lender's word. Avoid building a Cell and resolving it twice.
             let direct = run != NONE && r.views.optimize2();
+            // A transient cell keeps its resolved slot until the table is rebuilt.
+            // Ready tables can change in place, so keep every original lookup there.
+            let transient = self.record_opt && run == NONE;
+            let mut next = 0;
             for e in 0..count {
-                let cell = if direct { None } else { Some(self.cell(n, i, e)) };
-                let word = if let Some(&(_, to)) = self.word_copies.iter().find(|c| c.0 == e) {
+                let cell = if transient { Some(self.transient_cell(n, i, e)) } else if direct { None } else { Some(self.cell(n, i, e)) };
+                let slot = |rec: &mut Self| match cell {
+                    Some(c) if transient && c.slot != NONE => c.slot,
+                    Some(c) if transient => rec.make_slot(n, i, e, c),
+                    _ => rec.slot_of(n, i, e),
+                };
+                let word = if let Some(to) = copy_at(&self.word_copies, &mut next, e, self.record_opt) {
                     r.views.slot_word(to, packed)
                 } else if names_entry(&mut halves, (title_slot, e), r.word_scan) {
                     let record = cell.map_or_else(|| self.slot_record(n, i, e), |c| c.record);
                     let twin = self.ring_slots(1);
-                    if record != 0 && r.views.twin(twin, record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of(n, i, e), packed) }
+                    if record != 0 && r.views.twin(twin, record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(slot(self), packed) }
                 } else if names_entry(&mut numbers, (title_slot, e), r.word_scan) {
                     let c = cell.unwrap_or_else(|| self.cell(n, i, e));
                     let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
@@ -3535,13 +3583,12 @@ impl Recorder {
                         r.views.copied(slot, va, size);
                         slot
                     } else {
-                        r.views.slot_word(self.slot_of(n, i, e), packed)
+                        r.views.slot_word(slot(self), packed)
                     }
                 } else if let Some(c) = cell && c.short != 0 {
                     c.short
                 } else {
-                    let slot = self.slot_of(n, i, e);
-                    r.views.word(slot, packed)
+                    r.views.word(slot(self), packed)
                 };
                 words.push(word);
             }
