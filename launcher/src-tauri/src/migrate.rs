@@ -540,6 +540,7 @@ pub fn import_from_vk(
         // (VK's file knows none of these: what Tequila had stays.)
         launch.engine = current_config.launch.engine.clone();
         launch.fg_camera = current_config.launch.fg_camera.clone();
+        launch.frame_cap = current_config.launch.frame_cap.clone();
         launch.allow_dev_updates = current_config.launch.allow_dev_updates;
         // (Nor this mark, without which the next start moves the imported Series S to Series X.)
         launch.console_reviewed = true;
@@ -1526,6 +1527,7 @@ mod tests {
             launch: LaunchOptions {
                 engine: crate::config::ENGINE_NATIVE.into(),
                 fg_camera: crate::config::FG_CAMERA_PROJECTION.into(),
+                frame_cap: "120".into(),
                 allow_dev_updates: false,
                 ..LaunchOptions::default()
             },
@@ -1589,6 +1591,7 @@ mod tests {
         assert_eq!(report.config.theme.preset, "sunset");
         assert_eq!(report.config.launch.engine, crate::config::ENGINE_NATIVE);
         assert_eq!(report.config.launch.fg_camera, crate::config::FG_CAMERA_PROJECTION);
+        assert_eq!(report.config.launch.frame_cap, "120");
         assert!(!report.config.launch.allow_dev_updates);
 
         // Verify VK paths & options were imported

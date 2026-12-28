@@ -1,5 +1,9 @@
 # Changelog — Tequila
 
+## Unreleased
+
+- **Total FPS Cap** in the launcher (Native and Classic): a cap on all frames shown, generated ones included (asked for by raduagc). Off by default.
+
 ## v0.8.2-rc4 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc3.** `render.pack` stays compatible.
