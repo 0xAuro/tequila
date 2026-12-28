@@ -4940,19 +4940,29 @@ impl PtSlots {
                 use super::pt::scene::*;
                 let kind = match desc {
                     Some(d) if texture && d[1] == 4 && !views.is_stale(slot) => PT_SLOT_KIND_TEX2D,
-                    None if texture && views.texture_shown(slot).is_some_and(|(_, d, _)| d[1] == 4) => PT_SLOT_KIND_TEX2D,
+                    None if texture && !views.is_stale(slot) && views.texture_shown(slot).is_some_and(|(_, d, _)| d[1] == 4) => PT_SLOT_KIND_TEX2D,
                     Some(d) if va != 0 && len != 0 && d[1] == decode::BUFFER &&
                         ((d[0] == 39 && d[8] & 1 != 0) || (d[0] == 0 && d[7] != 0)) => PT_SLOT_KIND_RAW_BUFFER,
                     Some(d) if va != 0 && len != 0 && d[1] == decode::BUFFER && d[0] == 42 && d[7] == 0 => PT_SLOT_KIND_TYPED_UINT,
                     None if va != 0 && len != 0 => PT_SLOT_KIND_RAW_BUFFER,
                     _ => continue,
                 };
-                let bias = views.shift(slot) * 4;
-                self.entries[at] = PtSlotMeta::new(kind, true, generations[i] as u16, bias, (len as u32).saturating_sub(bias));
+                self.entries[at] = pt_slot_meta_for(kind, generations[i] as u16, views.shift(slot) * 4, len);
             }
         }
         Some(&self.entries)
     }
+}
+
+fn pt_slot_meta_for(kind: u8, generation: u16, shift_bytes: u32, len: u64) -> super::pt::PtSlotMeta {
+    use super::pt::scene::*;
+    let (raw_bias, byte_length) = match kind {
+        // R32_UINT typed buffer views have shift=0; shaders expect element_bytes in raw_bias.
+        PT_SLOT_KIND_TYPED_UINT => (4, len as u32),
+        PT_SLOT_KIND_RAW_BUFFER => (shift_bytes, (len as u32).saturating_sub(shift_bytes)),
+        _ => (0, 0),
+    };
+    PtSlotMeta::new(kind, true, generation, raw_bias, byte_length)
 }
 
 #[cfg(test)]
@@ -4962,4 +4972,26 @@ fn pt_off_has_no_side_table_or_descriptor_work() {
     assert!(!PtSlots::needed());
     assert_eq!(slots.entries.capacity() + slots.turns.capacity(), 0);
     assert_eq!(std::mem::size_of::<super::pt::PtSlotMeta>(), 12);
+}
+
+#[cfg(test)]
+#[test]
+fn pt_slot_meta_sets_typed_uint_element_stride_and_raw_bias() {
+    use super::pt::scene::*;
+    let typed = pt_slot_meta_for(PT_SLOT_KIND_TYPED_UINT, 9, 0, 128);
+    assert_eq!(typed.kind(), PT_SLOT_KIND_TYPED_UINT);
+    assert!(typed.is_resident());
+    assert_eq!(typed.generation(), 9);
+    assert_eq!(typed.raw_bias, 4);
+    assert_eq!(typed.byte_length, 128);
+
+    let raw = pt_slot_meta_for(PT_SLOT_KIND_RAW_BUFFER, 5, 8, 128);
+    assert_eq!(raw.kind(), PT_SLOT_KIND_RAW_BUFFER);
+    assert_eq!(raw.raw_bias, 8);
+    assert_eq!(raw.byte_length, 120);
+
+    let tex = pt_slot_meta_for(PT_SLOT_KIND_TEX2D, 3, 0, 0);
+    assert_eq!(tex.kind(), PT_SLOT_KIND_TEX2D);
+    assert_eq!(tex.raw_bias, 0);
+    assert_eq!(tex.byte_length, 0);
 }
