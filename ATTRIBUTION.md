@@ -105,7 +105,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **Marc Mas**: disabling broken `2ee026ab4e20bbd5` mesh override by default, `LARP_RDNA2_BENT_CONES=0` / `LARP_RDNA2_NIGHT_SHADOWS=0`, launcher **AMD RDNA2 shadow fix** toggle & shader build integration, RT-off disabling Max RT and RR, `rr::on()` active-DLSS gating, eager startup GPU clock, borrowed view slot structure-flag clear, benchmark Results folder fix, Mod Manager manual-asset and VISE release handling, map POI snap integration, and allowing Settings Export while the game is running.
 - **Tequila v0.8.2-rc5** community and team contributions:
   - **Kole**: the drawings of the PlayStation button, stick and direction pad prompts.
-  - **Aero**: the drawing of the PlayStation triangle prompt.
+  - **aeroWeak**: the drawing of the PlayStation triangle prompt.
 - Opus 1.5.2 (`native/third-party/opus-1.5.2`, BSD-3-Clause).
 - **VK** v0.9.2 (GPL-3.0-or-later) also informed Native's handling of VRAM pressure, including the bilinear menu pass (**Rohan03x**, #4251), idle Super Resolution release (#4575), descriptor checks before allocation and Ray Reconstruction texture retirement (**HabibX34**, #5222 and #5238).
 - **VK** v0.9.2 (GPL-3.0-or-later): the heap-corruption crash report that does without the heap (`crates/larp-loader/src/crash.rs`), and what a game that stands still is told of before the driver is asked, with the exact DXGI removal code (after its #42, and #3966 by **hombagay**; `native/crates/tequila-pc/src/render/start.rs`, `card.rs`).

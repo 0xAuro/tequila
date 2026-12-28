@@ -2,7 +2,7 @@
 //! into the shapes each icon already has (the hook can redraw an icon's
 //! shapes, not add any).
 //!
-//! The pictures were drawn by Kole, the triangle by Aero; [`art`] holds their
+//! The pictures were drawn by Kole, the triangle by aeroWeak; [`art`] holds their
 //! outlines. A shape is one colour, so an icon is drawn in layers: a black
 //! silhouette at the back, then its white face with the symbol or lettering
 //! cut out of it, so that the black shows through. The direction pad's arrows
