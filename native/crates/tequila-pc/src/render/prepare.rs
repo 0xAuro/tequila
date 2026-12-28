@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
@@ -47,6 +47,7 @@ use super::pipelines::{Missing, Pipelines, Scan, pair_key};
 use super::start::{Places, broken as known_broken, folder, kept, known};
 use super::{card, created, driver, raw, raw_shadows, theirs, trial};
 use crate::panels::waiting::{self, Wish};
+use crate::system::ending::Bound;
 use crate::system::{gone, roomy};
 
 /// So many threads do it (1: all of the processor's but two), and then the process ends.
@@ -116,6 +117,12 @@ const LOOK: Duration = Duration::from_millis(50);
 const SAID: Duration = Duration::from_secs(10);
 /// How long the other process has to end what it has begun when nobody wants to wait any more. (A few pipelines take the driver seconds.)
 const PATIENCE: Duration = Duration::from_secs(12);
+/// How long a process that has said it is through, or was ended, has to be gone. One that hangs in the driver's part of the kernel never is, and nobody
+/// can end it: the game does not wait for that.
+const LEAVES: Duration = Duration::from_secs(5);
+/// With this the process that compiles ends itself when the driver does not come back (`STATUS_IO_TIMEOUT`). It is one of Windows' own for errors, so
+/// whoever started it takes it for one that crashed, and what was in hand is made alone ([`super::broken`]).
+const STOOD_STILL: u32 = 0xc000_00b5;
 /// How long the driver's own threads are waited for at the end.
 const BETTERED: Duration = Duration::from_secs(30);
 /// The same behind a pipeline that is made alone because it may be the one the driver crashes on.
@@ -478,6 +485,12 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     let id = card::luid(unsafe { device.GetAdapterLuid() });
     other.env(COMPILES, threads).env(card::ADAPTER_LUID, format!("{id:016x}"));
     other.env(SECONDS, seconds);
+    // (Each empties the file it writes to. With one for both, this process would write on in the middle of the other one's lines, and nobody who reads
+    // along would see what became of the start.)
+    if let Some(log) = std::env::var_os("LARP_LOG_FILE").and_then(|log| own_log(Path::new(&log))) {
+        tracing::info!("PC renderer: whether pipelines are missing is looked at by another process (its log: {})", log.display());
+        other.env("LARP_LOG_FILE", log);
+    }
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     let is = Came::of(&came, waiting::wish(), &last);
@@ -661,6 +674,11 @@ fn stands() -> Option<Duration> {
     seconds.map_or(Some(STANDS), |s| (s != 0).then_some(Duration::from_secs(s)))
 }
 
+/// The log of the process that compiles, beside the game's: `x-prepare.log`.
+fn own_log(log: &Path) -> Option<PathBuf> {
+    Some(log.with_file_name(format!("{}-prepare.log", log.file_stem()?.to_str()?)))
+}
+
 /// The processes that compile, one after another: when one crashes, the next goes on, and how far they are counts for all of them together.
 #[derive(Default)]
 struct Runs {
@@ -719,6 +737,21 @@ fn crashed(ended: ExitStatus) -> bool {
     ended.code().is_some_and(|code| code as u32 >> 30 == 3 && !FROM_OUTSIDE.contains(&(code as u32)))
 }
 
+/// A process that compiles, which ends when this one does.
+struct Other {
+    process: Child,
+    _bound: Option<Bound>,
+}
+
+impl Other {
+    fn start(of: &mut Command) -> Result<Other, String> {
+        let process = of.spawn().map_err(|e| format!("another process: {e}"))?;
+        // (Without that it still looks by itself whether this one is there: [`ByGame::goes_on`].)
+        let bound = Bound::new(&process).inspect_err(|e| tracing::warn!("PC renderer: the process that compiles may outlive this one: {e}")).ok();
+        Ok(Other { process, _bound: bound })
+    }
+}
+
 /// Has another process compile ([`compile_everything`]), and one more when that crashes ([`Runs`]). `look` gets how far it is, again and again, and says
 /// whether to go on. Then whether everything is finished that can be, and where Windows keeps its part, even if the player went on early.
 fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(bool, Option<Place>), String> {
@@ -727,28 +760,31 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
     let priority = if super::dlss_inputs::says(FAST) { NORMAL_PRIORITY_CLASS } else { BELOW_NORMAL_PRIORITY_CLASS };
     other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(priority.0);
-    let mut start = move || other.spawn().map_err(|e| format!("another process: {e}"));
+    let mut start = move || Other::start(&mut other);
     let mut other = start()?;
     let ((mut still, mut last), mut stopped, mut runs, mut hung, mut gave_up) = ((Duration::ZERO, Far::default()), None::<Instant>, Runs::default(), false, false);
+    // Since when it has nothing left to do but to end, and since when it was ended.
+    let (mut through, mut killed) = (None::<Instant>, None::<Instant>);
     let (mut looked, stands) = (Instant::now(), stands());
+    // (Nothing: it is still there, and is left to itself.)
     let ended = loop {
-        match other.try_wait() {
+        match other.process.try_wait() {
             Ok(None) => {}
-            Ok(Some(ended)) if stopped.is_none() && !hung && crashed(ended) => {
+            Ok(Some(ended)) if stopped.is_none() && !hung && crashed(ended) && sheet.whole.load(Acquire) == 0 => {
                 let far = sheet.far();
                 if !runs.again(far, sheet.listed.load(Acquire)) {
                     gave_up = true;
                     tracing::warn!("PC renderer: the process that compiles crashed {} times, now with {ended}; it is not started again", runs.crashes);
-                    break ended;
+                    break Some(ended);
                 }
                 tracing::warn!("PC renderer: the process that compiles crashed ({ended}) when it had made {} of {}; another one goes on", far.made, far.missing);
                 sheet.is(Far::default());
                 (still, last, looked) = (Duration::ZERO, Far::default(), Instant::now());
                 other = start()?;
             }
-            Ok(Some(ended)) => break ended,
+            Ok(Some(ended)) => break Some(ended),
             Err(e) => {
-                let _ = other.kill();
+                let _ = other.process.kill();
                 return Err(format!("the process that compiles: {e}"));
             }
         }
@@ -770,8 +806,19 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
             sheet.stop.store(1, Release);
             stopped = Some(now);
         }
-        if hung || stopped.is_some_and(|since| since.elapsed() > PATIENCE) {
-            let _ = other.kill();
+        if through.is_none() && sheet.whole.load(Acquire) != 0 {
+            through = Some(now);
+        }
+        if hung || [(stopped, PATIENCE), (through, LEAVES)].iter().any(|(since, most)| since.is_some_and(|since| since.elapsed() > *most)) {
+            let _ = other.process.kill();
+            if killed.get_or_insert(now).elapsed() > LEAVES {
+                tracing::warn!(
+                    "PC renderer: the process that compiles ({}) does not end, not even by force: it hangs in the driver. The game begins without waiting \
+                     for that",
+                    other.process.id()
+                );
+                break None;
+            }
         }
         std::thread::sleep(LOOK);
     };
@@ -785,9 +832,13 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
             tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
         }
     }
-    match (sheet.whole.load(Acquire) != 0, ended.success() || stopped.is_some()) {
-        (whole, true) => Ok((whole, place)),
-        (_, false) => Err(format!("the process that compiles ended with {ended}")),
+    // (What says that all is there is written behind everything else: however it ended after that, all is there.)
+    match (sheet.whole.load(Acquire) != 0, ended) {
+        (true, _) => Ok((true, place)),
+        (false, _) if stopped.is_some() => Ok((false, place)),
+        (false, Some(ended)) if ended.success() => Ok((false, place)),
+        (false, Some(ended)) => Err(format!("the process that compiles ended with {ended}")),
+        (false, None) => Err("the process that compiles hangs in the driver".into()),
     }
 }
 
@@ -940,6 +991,32 @@ fn work(mut pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wan
     let end = if whole { "every pipeline is compiled and there is nothing else to do" } else { "not every pipeline is compiled" };
     tracing::info!("PC renderer: {end}: {said}");
     Ok(())
+}
+
+/// How long no pipeline was finished.
+struct Still {
+    made: usize,
+    looked: Instant,
+    time: Duration,
+}
+
+impl Still {
+    fn new(now: Instant) -> Still {
+        Still { made: 0, looked: now, time: Duration::ZERO }
+    }
+
+    /// (One look counts for a second at the most, as in [`by_another`].)
+    fn look(&mut self, made: usize, now: Instant) -> Duration {
+        let passed = now.saturating_duration_since(std::mem::replace(&mut self.looked, now)).min(Duration::from_secs(1));
+        self.time = if std::mem::replace(&mut self.made, made) == made { self.time + passed } else { Duration::ZERO };
+        self.time
+    }
+}
+
+/// When the process that compiles ends itself because the driver does not come back. (The game that started it gives up before that and begins; Prepare
+/// Shaders in the launcher would wait for ever.)
+fn gives_up() -> Option<Duration> {
+    stands().map(|most| most + 2 * PATIENCE)
 }
 
 /// Windows accounts driver allocations to the process. Shared driver workers
@@ -1136,8 +1213,14 @@ fn all(
         tracing::info!("PC renderer: {} pipelines are left, {:.0} s of a thread: they are compiled beside the game on {threads} threads, behind all else", turn.len(), f64::from(work) / 1000.0);
     }
     let (mut last, mut at) = (Instant::now(), 0);
+    let (mut still, gives_up) = (Still::new(last), gives_up().filter(|_| when == When::Before && only_compiles().is_some()));
     let mut looks = |made: usize| {
         at = made;
+        let stood = still.look(made, Instant::now());
+        if made < turn.len() && gives_up.is_some_and(|most| stood > most) {
+            tracing::warn!("PC renderer: {called}: the driver has not finished a pipeline for {} s, and this process ends: {}", stood.as_secs(), said(made));
+            gone(STOOD_STILL);
+        }
         if last.elapsed() >= often_said {
             last = Instant::now();
             tracing::info!("PC renderer: {called}: {}", said(made));

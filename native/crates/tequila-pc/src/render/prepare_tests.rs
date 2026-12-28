@@ -1005,3 +1005,44 @@ fn a_new_beginning_takes_away_only_what_can_be_compiled_again() {
     assert_eq!(there(), ["created.bin", "drawn.bin", "places.bin", "ready-notes.txt"]);
     std::fs::remove_dir_all(&at).unwrap();
 }
+
+/// Everything is made, and the process that made it hangs at its end: the game begins all the same, and that everything is there is known. (It needs no
+/// card.)
+#[test]
+fn the_game_does_not_wait_for_a_process_that_is_through_and_stays() {
+    const HANGS: &str = "TEQUILA_TEST_HANGS";
+    if std::env::var_os(HANGS).is_some() {
+        let game = ByGame::handed().unwrap();
+        game.goes_on(Far { looked: 10, ..Far::default() });
+        game.sheet.whole.store(1, Release);
+        std::thread::sleep(Duration::from_secs(120));
+        gone(0);
+    }
+    let mut other = Command::new(std::env::current_exe().unwrap());
+    other.args(["--exact", "render::prepare::tests::the_game_does_not_wait_for_a_process_that_is_through_and_stays", "--test-threads=1"]);
+    other.env(HANGS, "1").stdout(std::process::Stdio::null());
+    let (began, mut last) = (Instant::now(), Far::default());
+    let came = by_another(other, &mut |far| (last = far, true).1).map(|(whole, _)| whole);
+    assert_eq!((came, last.looked), (Ok(true), 10));
+    let took = began.elapsed();
+    assert!(took >= LEAVES && took < LEAVES + Duration::from_secs(20), "{took:?}");
+}
+
+#[test]
+fn a_driver_that_does_not_come_back_is_noticed() {
+    use std::os::windows::process::ExitStatusExt;
+    let began = Instant::now();
+    let mut still = Still::new(began);
+    let mut at = |s: u64, made| still.look(made, began + Duration::from_secs(s)).as_secs();
+    assert_eq!([at(1, 0), at(2, 0), at(3, 1), at(4, 1), at(5, 1)], [1, 2, 0, 1, 2]);
+    // The PC slept for an hour: that says nothing of the driver.
+    assert_eq!((at(3605, 1), at(3606, 2)), (3, 0));
+    // Whoever started that process goes on as after a crash.
+    assert!(crashed(ExitStatus::from_raw(STOOD_STILL)));
+}
+
+#[test]
+fn the_other_process_has_a_log_of_its_own() {
+    assert_eq!(own_log(Path::new(r"C:\logs\tequila-native.log")), Some(PathBuf::from(r"C:\logs\tequila-native-prepare.log")));
+    assert_eq!(own_log(Path::new("")), None);
+}
