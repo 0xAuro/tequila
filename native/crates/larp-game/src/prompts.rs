@@ -441,28 +441,115 @@ fn right_stick_mouse_labels(controls: &[PadControl]) -> Option<Vec<&'static str>
     }
 }
 
-/// The key cap: a rounded square, clockwise.
-fn cap() -> Contour {
-    let (low, high) = (CAP_MARGIN_TWIPS, CELL_TWIPS - CAP_MARGIN_TWIPS);
-    let (near, far) = (low + CAP_RADIUS_TWIPS, high - CAP_RADIUS_TWIPS);
+/// A clockwise white cap. Ctrl and Alt are shorter when shown on their own.
+fn cap(keys: &[&str]) -> Contour {
+    let (left, top, radius) = match keys {
+        ["Ctrl" | "Alt"] => (37, 188, 196),
+        _ => (CAP_MARGIN_TWIPS, CAP_MARGIN_TWIPS, CAP_RADIUS_TWIPS),
+    };
+    let (right, bottom) = (CELL_TWIPS - left, CELL_TWIPS - top);
     let point = |x, y| Point { x, y };
     let corner = |cx, cy, x, y| Edge::Curve {
         control: point(cx, cy),
         to: point(x, y),
     };
     Contour {
-        start: point(near, low),
+        start: point(left + radius, top),
         edges: vec![
-            Edge::Line(point(far, low)),
-            corner(high, low, high, near),
-            Edge::Line(point(high, far)),
-            corner(high, high, far, high),
-            Edge::Line(point(near, high)),
-            corner(low, high, low, far),
-            Edge::Line(point(low, near)),
-            corner(low, low, near, low),
+            Edge::Line(point(right - radius, top)),
+            corner(right, top, right, top + radius),
+            Edge::Line(point(right, bottom - radius)),
+            corner(right, bottom, right - radius, bottom),
+            Edge::Line(point(left + radius, bottom)),
+            corner(left, bottom, left, bottom - radius),
+            Edge::Line(point(left, top + radius)),
+            corner(left, top, left + radius, top),
         ],
     }
+}
+
+/// Tab and backtab. Rotate the first arrow and its stop around (640, 425).
+fn tab_arrows() -> [Contour; 4] {
+    let line = |x, y| Edge::Line(Point { x, y });
+    let stop = Contour {
+        start: Point { x: 358, y: 196 },
+        edges: vec![line(418, 196), line(418, 416), line(358, 416), line(358, 196)],
+    };
+    let arrow = Contour {
+        start: Point { x: 468, y: 306 },
+        edges: vec![
+            line(578, 196),
+            line(619, 237),
+            line(579, 277),
+            line(922, 277),
+            line(922, 335),
+            line(579, 335),
+            line(619, 375),
+            line(578, 416),
+            line(468, 306),
+        ],
+    };
+    let rotate = |p: Point| Point {
+        x: CELL_TWIPS - p.x,
+        y: 850 - p.y,
+    };
+    [stop.map(rotate), arrow.map(rotate), stop, arrow]
+}
+
+/// Caps Lock. The shackle opening and keyhole wind opposite the silhouette.
+fn padlock() -> [Contour; 3] {
+    let line = |x, y| Edge::Line(Point { x, y });
+    let curve = |cx, cy, x, y| Edge::Curve {
+        control: Point { x: cx, y: cy },
+        to: Point { x, y },
+    };
+    let lock = Contour {
+        start: Point { x: 512, y: 375 },
+        edges: vec![
+            line(512, 331),
+            curve(512, 277, 549, 240),
+            curve(586, 202, 640, 202),
+            curve(694, 202, 731, 240),
+            curve(768, 277, 768, 331),
+            line(768, 375),
+            line(781, 375),
+            curve(820, 375, 820, 414),
+            line(820, 608),
+            curve(820, 648, 781, 648),
+            line(499, 648),
+            curve(460, 648, 460, 608),
+            line(460, 414),
+            curve(460, 375, 499, 375),
+            line(512, 375),
+        ],
+    };
+    let opening = Contour {
+        start: Point { x: 565, y: 375 },
+        edges: vec![
+            line(715, 375),
+            line(715, 331),
+            curve(715, 299, 694, 277),
+            curve(672, 255, 640, 255),
+            curve(608, 255, 586, 277),
+            curve(565, 299, 565, 331),
+            line(565, 375),
+        ],
+    };
+    let keyhole = Contour {
+        start: Point { x: 620, y: 517 },
+        edges: vec![
+            line(608, 582),
+            line(672, 582),
+            line(660, 517),
+            curve(682, 504, 682, 479),
+            curve(682, 462, 670, 449),
+            curve(658, 437, 640, 437),
+            curve(622, 437, 610, 449),
+            curve(598, 462, 598, 479),
+            curve(598, 504, 620, 517),
+        ],
+    };
+    [lock, opening, keyhole]
 }
 
 /// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
@@ -516,11 +603,22 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
         return None;
     }
     let room = f64::from(CELL_TWIPS - 2 * LABEL_MARGIN_TWIPS);
-    let scale = (room / widest)
-        .min(room / (bottom - top))
-        .min(TALLEST_ROW_TWIPS / tallest_row);
     let middle = f64::from(CELL_TWIPS) / 2.0;
-    let mut contours = Vec::new();
+    // Only standalone Tab and Caps get a symbol above their name.
+    let mut contours = match keys {
+        ["Tab"] => Vec::from(tab_arrows()),
+        ["Caps"] => Vec::from(padlock()),
+        _ => Vec::new(),
+    };
+    let (center_y, height) = if contours.is_empty() {
+        (middle, room)
+    } else {
+        // Keep the text between y = 700 and 1120 even with a tall fallback font.
+        (910.0, 420.0)
+    };
+    let scale = (room / widest)
+        .min(height / (bottom - top))
+        .min(TALLEST_ROW_TWIPS / tallest_row);
     for (row, (low, high)) in placed.iter().zip(&widths) {
         // Inside the cell by construction, so the conversion keeps the value.
         #[expect(
@@ -529,7 +627,7 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
         )]
         let twips = |[x, y]: EmPoint| Point {
             x: (middle + (x - (low + high) / 2.0) * scale).round() as i32,
-            y: (middle + (y - (top + bottom) / 2.0) * scale).round() as i32,
+            y: (center_y + (y - (top + bottom) / 2.0) * scale).round() as i32,
         };
         contours.extend(row.iter().map(|contour| contour.map(twips)));
     }
@@ -712,7 +810,7 @@ fn draw_key_caps(
         };
         // Fill style 0, as the title's own shapes have it: with the cap's
         // colour as style 1, the first screen stayed black in one run.
-        bodies.push(gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?);
+        bodies.push(gfx::shape(*back, WHITE, &[cap(&keys)]).ok_or(Refusal::Unreadable)?);
         bodies.push(label);
         for &shape in rest {
             bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
@@ -1676,6 +1774,44 @@ mod tests {
 
     fn line(x: i32, y: i32) -> Edge {
         Edge::Line(Point { x, y })
+    }
+
+    #[test]
+    fn tab_and_caps_have_a_symbol_above_the_name() {
+        for (key, parts) in [("Tab", 4), ("Caps", 3)] {
+            assert_eq!(super::cap(&[key]), super::cap(&["A"]));
+            let ink = label(&[key], &squares(key)).unwrap();
+            assert_eq!(ink.len(), parts + key.len());
+            let above = ink.iter().filter(|c| c.points().all(|p| p.y < 700));
+            let below = ink.iter().filter(|c| c.points().all(|p| p.y >= 700));
+            assert_eq!(above.count(), parts, "{key}");
+            assert_eq!(below.count(), key.len(), "{key}");
+            assert!(super::gfx::shape(1, super::BLACK, &ink).is_some());
+            assert!(label(&[key], &squares("a")).is_none());
+        }
+    }
+
+    #[test]
+    fn ctrl_and_alt_keep_their_centred_labels_on_shorter_caps() {
+        for key in ["Ctrl", "Alt"] {
+            let cap = super::cap(&[key]);
+            assert_eq!(cap.points().map(|p| p.y).min(), Some(188));
+            assert_eq!(cap.points().map(|p| p.y).max(), Some(1092));
+            let text = label(&[key], &squares(key)).unwrap();
+            assert_eq!(text.len(), key.len());
+            let ys = || text.iter().flat_map(Contour::points).map(|p| p.y);
+            assert_eq!(ys().min().unwrap() + ys().max().unwrap(), super::CELL_TWIPS);
+        }
+    }
+
+    #[test]
+    fn combinations_keep_a_plain_square_and_one_centred_row() {
+        for keys in [["Alt", "Tab"], ["Ctrl", "Caps"]] {
+            let text = keys.concat();
+            let glyphs = squares(&text);
+            assert_eq!(super::cap(&keys), super::cap(&["A"]));
+            assert_eq!(label(&keys, &glyphs), label(&[&text], &glyphs));
+        }
     }
 
     #[test]
