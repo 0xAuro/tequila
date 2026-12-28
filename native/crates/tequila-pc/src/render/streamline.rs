@@ -689,6 +689,8 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     match kind {
         2 => tracing::error!("Streamline: {text}"),
         1 => tracing::warn!("Streamline: {text}"),
+        // (Whether the driver spaces the pictures itself. That it does not is a warning already.)
+        _ if text.contains("flipMetering.cpp") => tracing::info!("Streamline: {text}"),
         _ => tracing::debug!("Streamline: {text}"),
     }
 }

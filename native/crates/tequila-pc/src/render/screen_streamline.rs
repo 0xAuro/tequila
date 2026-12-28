@@ -214,15 +214,35 @@ struct Tally {
     anew: u32,
     /// Gaps between enabled frames within this sample that restarted warmup.
     stalls: u32,
+    /// So many were asked for to each of them.
+    count: u32,
 }
 
 impl Tally {
+    /// Another number is asked for from this present on: the line for those before it, so that none tells of two numbers as of one.
+    fn turns(&mut self, now: Instant, count: u32, status: u32) -> Option<String> {
+        let before = std::mem::replace(&mut self.count, count);
+        if before == count || self.on == 0 {
+            return None;
+        }
+        let line = self.told(now, before, status);
+        self.count = count;
+        Some(line)
+    }
+
     /// The line for the log, if it is time for one.
     fn said(&mut self, now: Instant, count: u32, status: u32) -> Option<String> {
         if now.saturating_duration_since(*self.since.get_or_insert(now)) < EVERY {
             return None;
         }
-        let all = std::mem::replace(self, Tally { since: Some(now), ..Tally::default() });
+        Some(self.told(now, count, status))
+    }
+
+    fn told(&mut self, now: Instant, count: u32, status: u32) -> String {
+        let all = std::mem::replace(self, Tally { since: Some(now), count, ..Tally::default() });
+        if count > 0 && !streamline::only_generated() {
+            generate::showed(count, all.on, all.shown);
+        }
         let whys: Vec<_> = Why::ALL.into_iter().zip(all.alone).filter(|&(_, n)| n > 0).map(|(why, n)| format!("{n} ({})", why.words())).collect();
         let alone = if whys.is_empty() { "none".into() } else { whys.join(", ") };
         // The first enabled present drains the counter from the previous pause.
@@ -233,12 +253,12 @@ impl Tally {
             let each = f64::from(all.shown) / f64::from(all.on);
             format!("showed {each:.2} pictures to each of {} frames", all.on)
         };
-        Some(format!(
+        format!(
             "frame generation: Streamline {result} ({} are asked for); shown alone: {alone}; turned on anew: {}; last status {status:#x}; restarts after a stall: {}",
             count + 1,
             all.anew,
             all.stalls
-        ))
+        )
     }
 }
 
@@ -657,6 +677,12 @@ impl Through {
         // (What came before says nothing of this present.)
         let known = self.flow.on;
         let generated = self.flow.counts(makes, shown);
+        if self.flow.tally.count != turn.count {
+            self.flow.short = Short::default();
+        }
+        if let Some(line) = self.flow.tally.turns(now, turn.count, self.flow.status) {
+            tracing::info!("{line}");
+        }
         match turn.does {
             Does::Alone(why) => self.flow.tally.alone[why as usize] += 1,
             Does::Makes if makes && known => {
@@ -1049,6 +1075,22 @@ mod tests {
         assert_eq!(finish(&mut flow, turn, true, true, true), Does::Anew);
         flow.recovery.rearmed(start + EVERY);
         assert_eq!([(); 3].map(|_| valid(&mut flow)), [WAIT, WAIT, Does::Makes]);
+    }
+
+    #[test]
+    fn the_log_does_not_mix_what_was_shown_at_2x_and_at_3x() {
+        let (mut tally, start) = (Tally::default(), Instant::now());
+        assert!(tally.turns(start, 1, 0).is_none() && tally.said(start, 1, 0).is_none(), "the first there is");
+        (tally.on, tally.shown) = (100, 200);
+        assert_eq!(tally.turns(start + EVERY / 4, 1, 0), None);
+        let said = tally.turns(start + EVERY / 2, 2, 0).expect("another number");
+        assert!(said.contains("2.00 pictures to each of 100 frames (2 are asked for)"), "{said}");
+        (tally.on, tally.shown) = (50, 150);
+        assert_eq!((tally.turns(start + EVERY, 2, 0), tally.said(start + EVERY, 2, 0)), (None, None), "ten seconds from then on");
+        let said = tally.said(start + EVERY * 2, 2, 0).expect("they are over");
+        assert!(said.contains("3.00 pictures to each of 50 frames (3 are asked for)"), "{said}");
+        // Nothing was shown with any: no line for that.
+        assert_eq!(tally.turns(start + EVERY * 2, 3, 0), None);
     }
 
     #[test]

@@ -338,7 +338,11 @@ impl State {
             match &now.2 {
                 Ok(0) if g.told.is_some() => tracing::info!("frame generation: off"),
                 Ok(0) => {}
-                Ok(n) => tracing::info!("frame generation: on, {}x by {} ({}x was asked for)", n + 1, who.name(), count + 1),
+                Ok(n) => {
+                    // (No screen shows more than that, whatever is generated.)
+                    let screen = self.chain.as_ref().and_then(|c| refresh::mode_of(c.window)).map_or(String::new(), |(_, hertz)| format!("; the screen shows {hertz} pictures a second"));
+                    tracing::info!("frame generation: on, {}x by {} ({}x was asked for){screen}", n + 1, who.name(), count + 1);
+                }
                 Err(why) => tracing::warn!("frame generation: off, {}x was asked for: {why}", count + 1),
             }
             g.told = Some(now);

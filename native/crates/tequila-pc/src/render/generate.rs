@@ -180,6 +180,40 @@ pub(super) fn give_up(who: Generator, why: String) {
     }
 }
 
+/// What Streamline showed lately where that is not what it was asked for: the one times 16, and the other, both as many times the engine's frames
+/// (0: it shows what it is asked for, or nobody knows).
+static OTHERWISE: AtomicU32 = AtomicU32::new(0);
+
+/// Streamline showed `shown` pictures with `frames` of the engine's, for each of which `asked` were to be made.
+pub(super) fn showed(asked: u32, frames: u32, shown: u32) {
+    let Some(now) = otherwise(asked, frames, shown) else { return };
+    if OTHERWISE.swap(now, Relaxed) != now && now != 0 {
+        let unlocker = super::unlock::loaded();
+        // When the unlocker holds fewer frames than asked, `unlock::held_back()` logs the warning with its settings and log lines once sustained.
+        if unlocker && (now & 15) < (now >> 4) {
+            tracing::info!("frame generation: {}x is asked for, and DLSS shows {}x{}", now >> 4, now & 15, holds(unlocker, now));
+        } else {
+            tracing::warn!("frame generation: {}x is asked for, and DLSS shows {}x{}", now >> 4, now & 15, holds(unlocker, now));
+        }
+    }
+}
+
+fn otherwise(asked: u32, frames: u32, shown: u32) -> Option<u32> {
+    /// A few say nothing new: it begins, the number was another a moment ago, or a menu is open (which may be the one that shows this).
+    const ENOUGH: u32 = 30;
+    let (asked, shows) = (asked + 1, (shown + frames / 2) / frames.max(1));
+    (frames >= ENOUGH).then(|| if shows == asked { 0 } else { asked << 4 | shows.min(15) })
+}
+
+/// Who has the say then, and what a player can do. (From 1.8 on it also holds an RTX 20 or 30 at 2x until the next start, where that began with 2x.)
+fn holds(unlocker: bool, other: u32) -> &'static str {
+    match unlocker {
+        true if other & 15 < other >> 4 => ": the MFG Unlocker holds it there. Choose \"Follow game\" in its own menu, or start the game again",
+        true => ", as the MFG Unlocker's own menu has it",
+        false => "",
+    }
+}
+
 /// None are made while a cutscene plays, if the player wants that.
 static NOT_IN_CUTSCENES: AtomicBool = AtomicBool::new(false);
 
@@ -197,7 +231,11 @@ pub(crate) fn status() -> String {
         Some(why) if who == Generator::Fsr && WHO.load(Relaxed) == 3 => format!(" in the place of XeSS ({why})"),
         _ => String::new(),
     };
+    let other = OTHERWISE.load(Relaxed);
     match wanted {
+        Ok(made) if !own && who == Generator::Dlss && super::streamline::has_window() && other >> 4 == made + 1 => {
+            format!("Frame generation: {}x is asked for, {name} shows {}x{}", made + 1, other & 15, holds(super::unlock::loaded(), other))
+        }
         _ if asked == 0 => "Frame generation is off".into(),
         Ok(0) => "Frame generation rests while a cutscene plays".into(),
         Ok(_) if own => "No frame generation: it needs DLSS, FSR or XeSS as the upscaler".into(),
@@ -786,19 +824,32 @@ impl Pace {
         self.first = Some((n, now));
     }
 
-    /// The card has come to `done`: as soon as the first is made, or it is late, the others are put off by so long. False: it has to be asked again.
+    /// The card has come to `done`: as soon as the first is made, the others are put off by so long. False: it has to be asked again.
+    ///
+    /// The engine's own has to be out before its next frame, which leaves a step for that. A card that takes longer (at 4x a quarter of a frame is
+    /// enough) gets the others closer together, in what is left of the frame. Handed over at their old times they would all have waited behind the
+    /// first and come at once with it: 3x and 4x that look like 2x.
     pub(super) fn begins(&mut self, done: u64, now: Instant) -> bool {
         let Some((n, since)) = self.first else { return true };
         // (The engine's own stays ahead of its next frame.)
-        let step = self.every / (self.waiting.len() as u32 + 1);
-        let most = step.saturating_sub((step / 4).min(Duration::from_millis(1)));
+        let others = self.waiting.len() as u32;
+        let step = self.every / (others + 1);
+        let spare = (step / 4).min(Duration::from_millis(1));
+        let most = step.saturating_sub(spare);
         let took = now.saturating_duration_since(since);
-        if done < n && took < most {
+        // (All are handed over before that frame, however late the card is: with V-Sync the screen takes them one after the other.)
+        let last = self.every.saturating_sub(spare * (others + 1));
+        if done < n && took < last {
             return false;
         }
         super::frames::first_made(now);
-        self.waiting.iter_mut().for_each(|(at, _)| *at += took.min(most));
-        self.late = (self.late * 3 + took.min(most)) / 4;
+        if took <= most {
+            self.waiting.iter_mut().for_each(|(at, _)| *at += took);
+        } else {
+            let closer = self.every.saturating_sub(spare + took) / others.max(1);
+            self.waiting.iter_mut().zip(1..).for_each(|((at, _), k)| *at = now + closer * k);
+        }
+        self.late = (self.late * 3 + took.min(last)) / 4;
         self.first = None;
         true
     }

@@ -316,6 +316,32 @@ fn settle_metering(dir: &Path, off: bool) -> Result<()> {
     settled.collect::<Vec<_>>().into_iter().collect()
 }
 
+/// The unlocker's settings back at "Follow game", where its own menu fixed DLSS at no more than the launcher's Frame
+/// Generation asks for (`times`; none: 2x, the least there is). None: they follow already, or make more, or are dynamic.
+fn following(text: &str, times: Option<u32>) -> Result<Option<String>> {
+    let map = parsed(text)?;
+    let fixed = map.get("followGame").and_then(Value::as_bool) == Some(false) && map.get("mode").and_then(Value::as_str) == Some("fixed");
+    let most = u64::from(times.unwrap_or(2).max(2));
+    if !fixed || map.get("multiplier").and_then(Value::as_u64).is_none_or(|fixed| fixed > most) {
+        return Ok(None);
+    }
+    with(&with(text, "followGame", true)?, "mode", "follow").map(Some)
+}
+
+/// A count fixed in the unlocker's menu goes before what the game asks for, in every later start as well: with 2x there
+/// 3x and 4x do nothing, in the launcher and in F10, and nothing says why. One above the launcher's is a wish for more
+/// than the game has, and stays. `LARP_MFG_FOLLOW=0`: so does any other.
+fn settle_follow(dir: &Path, said: Option<OsString>, times: Option<u32>) -> Result<()> {
+    let path = control(dir, said);
+    if let Some(text) = read(&path)?
+        && let Some(new) = following(&text, times).with_context(|| format!("Changing {}", path.display()))?
+        && new.len() <= CONTROL_MOST
+    {
+        put(&path, new.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Before a start of the programs in `dirs` with `unlocker`: with the folder of Intel's files the option is on, without
 /// it off. Whether XeMFG is on then. A start never fails for it.
 pub fn settle(dirs: &[PathBuf], unlocker: &Path, xess: Option<&Path>, times: Option<u32>) -> bool {
@@ -335,9 +361,13 @@ pub fn settle(dirs: &[PathBuf], unlocker: &Path, xess: Option<&Path>, times: Opt
         return true;
     }
     let distinct = needs_distinct(times, std::env::var("LARP_MFG_RTX30_DISTINCT").ok().as_deref());
+    let follow = std::env::var("LARP_MFG_FOLLOW").map_or(true, |value| value.trim() != "0");
     for dir in dirs {
         done(switch_off(dir, said()));
         meter(dir, distinct);
+        if follow && let Err(error) = settle_follow(dir, said(), times) {
+            eprintln!("MFG Unlocker's {CONTROL}: {error:#}");
+        }
     }
     done(remove_pair(unlocker));
     false
@@ -569,6 +599,41 @@ mod tests {
         fs::write(&own, theirs).unwrap();
         assert!(place.settle(true, Some(4)));
         assert_eq!(fs::read_to_string(&own).unwrap(), theirs);
+    }
+
+    #[test]
+    fn two_times_left_in_the_unlockers_menu_do_not_hold_3x_and_4x() {
+        // As the unlocker writes them.
+        let of = |follow: bool, mode: &str, times: u32| {
+            format!(r#"{{"followGame":{follow},"mode":"{mode}","multiplier":{times},"dynamicTargetFrameRate":120,"dlssgPreset":0,"version":13}}"#)
+        };
+        for (fixed, asked) in [(2, Some(3)), (2, Some(4)), (3, Some(4)), (3, Some(3)), (2, Some(2)), (2, None)] {
+            assert_eq!(following(&of(false, "fixed", fixed), asked).unwrap(), Some(of(true, "follow", fixed)), "{fixed} {asked:?}");
+        }
+        // More than the game asks for, a frame rate to reach, and what follows already are left alone.
+        for (text, asked) in [
+            (of(false, "fixed", 6), Some(4)),
+            (of(false, "fixed", 3), Some(2)),
+            (of(false, "fixed", 4), None),
+            (of(false, "dynamic", 2), Some(4)),
+            (of(true, "follow", 2), Some(4)),
+            (r#"{"followGame":false,"mode":"fixed"}"#.to_owned(), Some(4)),
+        ] {
+            assert_eq!(following(&text, asked).unwrap(), None, "{text} {asked:?}");
+        }
+        assert!(following("not json", Some(3)).is_err());
+
+        let place = Place::new();
+        place.settle(false, Some(3));
+        assert!(!place.json().exists(), "nothing is made where there is nothing");
+        fs::create_dir_all(place.json().parent().unwrap()).unwrap();
+        fs::write(place.json(), of(false, "fixed", 2)).unwrap();
+        assert!(!place.settle(false, Some(3)));
+        assert_eq!(fs::read_to_string(place.json()).unwrap(), of(true, "follow", 2));
+        // With XeMFG the count is not DLSS's.
+        fs::write(place.json(), of(false, "fixed", 2)).unwrap();
+        assert!(place.settle(true, Some(3)));
+        assert_eq!(parsed(&fs::read_to_string(place.json()).unwrap()).unwrap()["mode"], "fixed");
     }
 
     #[test]
