@@ -689,6 +689,15 @@ fn a_window_has_two_to_four_buffers() {
     assert_eq!((buffers_for(Some("3"), true), buffers_for(Some("2"), true)), (3, 2));
 }
 
+#[test]
+fn streamlines_window_has_a_third_buffer_while_nothing_is_generated() {
+    assert_eq!(resting_buffers(2, false, None, true), 3);
+    // Who names a number of the window's; of Streamline's; and as before.
+    assert_eq!([Some("2"), Some("4")].map(|said| resting_buffers(2, false, said, true)), [2, 4]);
+    assert_eq!([2, 4].map(|its| resting_buffers(its, true, Some("3"), true)), [2, 4]);
+    assert_eq!(resting_buffers(2, false, Some("3"), false), 2);
+}
+
 /// A larger picture than the window is for: a pixel is the mean of what is under it, as light.
 #[test]
 fn a_larger_picture_is_brought_to_the_window_as_light() {
@@ -1426,7 +1435,16 @@ fn streamline_makes_pictures_between_those_of_a_window() {
         assert!(between > 3, "{what}: they were not seen");
     };
     let one = Round { what: "", capped: false, ten: false, frames: 30, empty: 0..0, away: 0..0, wide: false, turned: false };
+    let count = || lock(&screen.0).chain.as_ref().map(|c| (c.count, c.targets.len()));
+    let is = |dlss| Some((proxied_buffers(dlss), proxied_buffers(dlss) as usize));
     generate::ask_generator(Some(1));
+    // Made while nothing is asked for: with the third buffer, and with new buffers as the first pictures are.
+    generate::ask(0);
+    let none = shows(Round { what: "before any", ..one.clone() });
+    assert!(none.told.is_none_or(|[on, ..]| on == 0) && none.between == 0, "{none:?}");
+    if streamline::takes_window(false) {
+        assert_eq!(count(), is(false));
+    }
     generate::ask(each);
     assert_eq!(generate::wanted(), Ok(each));
     // The one-time startup settle is longer than the first round. Measure the per-resume delay separately.
@@ -1441,7 +1459,8 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let pause = if safe && !streamline::rides_stalls() { 3 } else { 0 };
     let asked_anew = if safe { 3 } else { 0 };
     let menu = if safe { 3 } else { 2 };
-    right(shows(Round { what: CAPPED, capped: true, frames: 50, empty: 20..30, ..one.clone() }), new + 10 + menu, 2);
+    let first = if is(true) == is(false) && streamline::takes_window(false) { asked_anew } else { new };
+    right(shows(Round { what: CAPPED, capped: true, frames: 50, empty: 20..30, ..one.clone() }), first + 10 + menu, 2);
     right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), new, 2);
     right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), new, 2);
     // Focus recovery counts the first good frame as Anew, separately from the two remaining waits.
@@ -1457,8 +1476,13 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     generate::ask(0);
     let off = shows(Round { what: "off", frames: 40, ..one.clone() });
     assert!(off.told.is_none_or(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
+    // (That alone makes no new ones.)
+    if streamline::takes_window(false) {
+        assert_eq!(count(), is(true));
+    }
     generate::ask(each);
     right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { asked_anew } else { new }, 2);
+    assert_eq!(count(), is(true));
     let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if named("LARP_FSR_PATH") {
         fsr::install(&gpu.device);

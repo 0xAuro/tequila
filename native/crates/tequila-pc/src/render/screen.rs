@@ -43,13 +43,38 @@ mod over;
 mod through;
 use through::{Record, Through, Turn};
 
-/// Buffers of the window: one is on the screen, one waits for it, one is drawn into (four with frame generation or MFG unlocker). (`LARP_SWAP_BUFFERS`: 2 to 4, as in Tequila.)
+/// Buffers of the window: one is on the screen, one waits for it, one is drawn into (four with frame generation or MFG unlocker). (`LARP_SWAP_BUFFERS`: 2 to 4, as in Tequila;
+/// `LARP_SWAPCHAIN_BUFFERS`, VK's name for it, says the same.)
 fn buffers() -> u32 {
     static COUNT: OnceLock<u32> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let fg_ready = super::generate::asked().0 > 0 || super::unlock::loaded();
-        buffers_for(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref(), fg_ready)
+        buffers_for(buffers_said().as_deref(), fg_ready)
     })
+}
+
+fn buffers_said() -> Option<String> {
+    ["LARP_SWAP_BUFFERS", "LARP_SWAPCHAIN_BUFFERS"].into_iter().find_map(|name| std::env::var(name).ok())
+}
+
+/// Buffers of a window that is Streamline's. While DLSS's pictures are asked for as many as Streamline is to have: two, by which an RTX 50's flip metering
+/// engages. Without them there is nothing to meter, and with two the engine's queue, on which this window presents, may stand until the screen lets go of
+/// the other one: then it is made with a third, as every other window is (VK v0.9.0's triple buffering, GPL-3.0-or-later, which leaves Streamline's at two).
+/// `LARP_PC_SL_TRIPLE=0`: two at all times. Who names a number with `LARP_SL_BUFFERS` always has that.
+fn proxied_buffers(dlss: bool) -> u32 {
+    static RESTING: OnceLock<u32> = OnceLock::new();
+    let making = streamline::buffers();
+    if dlss {
+        return making;
+    }
+    *RESTING.get_or_init(|| {
+        let named = std::env::var("LARP_SL_BUFFERS").is_ok_and(|v| v.trim().parse::<u32>().is_ok());
+        resting_buffers(making, named, buffers_said().as_deref(), super::dlss_inputs::says("LARP_PC_SL_TRIPLE"))
+    })
+}
+
+fn resting_buffers(making: u32, named: bool, said: Option<&str>, triple: bool) -> u32 {
+    if named || !triple { making } else { buffers_for(said, false) }
 }
 
 fn buffers_for(said: Option<&str>, fg_ready: bool) -> u32 {
@@ -431,7 +456,7 @@ impl State {
         // Streamline's VALID_UNTIL_PRESENT tags rely on this ordering on the engine direct queue:
         // generate::copied, the window list and Present, then the next frame's writes.
         let wanted = Whose::is_to_be((self.apart)() && hands == Hands::Windows, request.0 > 0 || super::neural::asked());
-        let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || intel && (c.size, c.format) != (size, shown);
+        let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || c.too_many(dlss) || intel && (c.size, c.format) != (size, shown);
         // The frame's end stays beside the next frame, unless the window changes.
         let resize = |c: &Chain| (c.size, c.format) != (size, shown) || c.targets.len() != c.count as usize;
         let as_ever = self.chain.as_ref().is_some_and(|c| wanted == self.whose && !another(c) && !resize(c));
@@ -465,7 +490,7 @@ impl State {
                 if let Err(why) = self.pass.prewarm(&self.device, shown, &mut self.sheets) {
                     tracing::warn!(why, "PC renderer: overlay prewarm failed; falling back to lazy init");
                 }
-                let make = |owner| Chain::new(&self.device, queue, window, size, shown, owner);
+                let make = |owner| Chain::new(&self.device, queue, window, size, shown, owner, dlss);
                 self.chain = Some(make_chain(hands, make, streamline::leave)?);
                 window
             }
@@ -537,7 +562,7 @@ impl State {
         let list = flight.list.clone();
         // SAFETY: a plain query.
         let turn = unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize;
-        let (buffer, view) = &chain.targets[turn];
+        let (buffer, view) = chain.targets.get(turn).ok_or("the window has a buffer nobody named")?;
         let mut told = match &mut chain.streamline {
             Some(through) if dlss => Some(through.begins(request, looked, chain.window)),
             _ => None,
@@ -1257,9 +1282,9 @@ impl Chain {
         }
     }
 
-    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, hands: Hands) -> Result<Chain, String> {
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, hands: Hands, dlss: bool) -> Result<Chain, String> {
         let hwnd = HWND(window as *mut _);
-        let count = if hands == Hands::Streamlines { streamline::buffers() } else { buffers() };
+        let count = if hands == Hands::Streamlines { proxied_buffers(dlss) } else { buffers() };
         // SAFETY: plain creations for a window of this process.
         let mut chain = unsafe {
             let factory: IDXGIFactory5 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err("a window's buffers"))?;
@@ -1352,6 +1377,12 @@ impl Chain {
         }
         self.bright = hdr::dress(&self.swap, self.format);
         Ok(())
+    }
+
+    /// Whether DLSS's pictures are asked for and Streamline has more buffers than it is to have for them: then the window gets new ones. (Resizing says it
+    /// went well with another number, but Streamline keeps the one it began with. Fewer stay when nobody asks any more: that is no reason for new ones.)
+    fn too_many(&self, dlss: bool) -> bool {
+        dlss && self.streamline.is_some() && self.count > proxied_buffers(true)
     }
 
     /// The engine's picture has another size or format. (The card is through with every present.)
