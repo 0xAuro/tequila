@@ -2204,18 +2204,12 @@ impl Views {
     /// for constants. Preserve Native's title-address translation for both buffer kinds.
     #[inline]
     pub(super) fn raw_bytes_of(&self, record: &Words) -> Option<(u64, u64)> {
-        if self.options.lighting {
-            // Only SRVs can supply raw bytes. An object without a description
-            // may still be a whole buffer, so leave it to the normal lookup.
-            if !matches!(record[1] & 7, SHADER | PLACED_SHADER)
-                || (record[1] & DESCRIBED != 0 && record[1] >> 4 & 15 != decode::BUFFER)
-            {
-                return None;
-            }
-            if placed_srv(record) {
-                let v = self.placed_buffer(record)?;
-                return raw_range(v);
-            }
+        if !records::may_be_raw_shader(record) {
+            return None;
+        }
+        if self.options.lighting && placed_srv(record) {
+            let v = self.placed_buffer(record)?;
+            return raw_range(v);
         }
         let (words, memory) = match records::read(&self.shapes, record)? {
             Says::Shader { resource, desc } => match resource.what()? {
@@ -3000,7 +2994,6 @@ fn placed_view<const N: usize>(desc: &[u32; N]) -> (&[u32; 10], u64) {
 }
 
 // Header bits of the engine's 32-byte records (records::head and records::describe).
-const SHADER: u32 = 2;
 const PLACED_SHADER: u32 = 4;
 const DESCRIBED: u32 = 1 << 3;
 
