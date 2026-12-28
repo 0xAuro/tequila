@@ -25,6 +25,11 @@ pub fn third_party_bindings() -> bool {
 /// never moves. Both engines read it while they run: no shader is made again for it.
 pub const FG_CAMERA_REAL: &str = "real";
 pub const FG_CAMERA_PROJECTION: &str = "projection";
+
+/// The cap on all pictures shown, the generated ones too, in the words `LARP_FRAME_CAP` takes: none, somewhat below the
+/// screen's refresh, or so many a second.
+pub const FRAME_CAP_OFF: &str = "off";
+pub const FRAME_CAPS: [&str; 10] = [FRAME_CAP_OFF, "auto", "30", "60", "90", "120", "144", "165", "180", "240"];
 /// The engines of the DLSS INT8 package's frame generation, in the words `LARP_DLSS_INT8_FG_ENGINE` takes.
 pub const FG_ENGINE_DLSS: &str = "dlss";
 pub const FG_ENGINE_XESS: &str = "xess";
@@ -181,6 +186,8 @@ pub struct LaunchOptions {
     pub xemfg_standalone: bool,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
+    /// One of [`FRAME_CAPS`]. Missing in files from before 0.8.2-rc5: off.
+    pub frame_cap: String,
     /// Updates may also be the dev and release-candidate builds of [`crate::updater::DEV_REPO`]. On by default,
     /// also for files from before the option. Off: that repository is not asked at all.
     pub allow_dev_updates: bool,
@@ -315,6 +322,7 @@ impl Default for LaunchOptions {
             mfg_unlocker: PathBuf::new(),
             xemfg_standalone: false,
             fg_camera: FG_CAMERA_REAL.into(),
+            frame_cap: FRAME_CAP_OFF.into(),
             allow_dev_updates: true,
         }
     }
@@ -616,6 +624,9 @@ impl Config {
         if !fg_camera_supported(&launch.fg_camera) {
             launch.fg_camera = defaults.fg_camera;
         }
+        if !FRAME_CAPS.contains(&launch.frame_cap.as_str()) {
+            launch.frame_cap = defaults.frame_cap;
+        }
         if !TROPHY_SIZES.contains(&launch.trophy_size.as_str()) {
             launch.trophy_size = defaults.trophy_size;
         }
@@ -669,6 +680,7 @@ impl Config {
             "Choose a supported CPU profile"
         );
         ensure!(fg_camera_supported(&options.fg_camera), "Choose a supported Frame Generation camera");
+        ensure!(FRAME_CAPS.contains(&options.frame_cap.as_str()), "Choose a supported total FPS cap");
         ensure!(
             TROPHY_SIZES.contains(&options.trophy_size.as_str())
                 && TROPHY_PLACES.contains(&options.trophy_place.as_str())
@@ -1350,6 +1362,21 @@ mod tests {
     }
 
     #[test]
+    fn there_is_no_cap_on_all_pictures_unless_chosen() {
+        // An older file has no frameCap.
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"useMfgUnlocker":true}}"#).unwrap();
+        assert_eq!(config.launch.frame_cap, FRAME_CAP_OFF);
+        for cap in FRAME_CAPS {
+            config.launch.frame_cap = cap.into();
+            config.validate().unwrap();
+            let saved = serde_json::to_string(&config).unwrap();
+            assert_eq!(serde_json::from_str::<Config>(&saved).unwrap().launch.frame_cap, cap, "{saved}");
+        }
+        config.launch.frame_cap = "5".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose a supported total FPS cap");
+    }
+
+    #[test]
     fn the_frame_generation_camera_is_the_games_own_unless_chosen() {
         // An older file has no fgCamera.
         let mut config: Config = serde_json::from_str(r#"{"launch":{"useMfgUnlocker":true}}"#).unwrap();
@@ -1490,7 +1517,7 @@ mod tests {
             &path,
             concat!(
                 "\u{feff}",
-                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
+                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","frameCap":"59.94","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
             ),
         )
         .unwrap();
@@ -1504,7 +1531,7 @@ mod tests {
         assert_eq!(launch.dlss_int8, "off");
         assert_eq!((launch.mip_bias, launch.mip_bias_mode.as_str()), (None, "stable"));
         assert_eq!(launch.cpu_profile, "custom");
-        assert_eq!(launch.fg_camera, FG_CAMERA_REAL);
+        assert_eq!((launch.fg_camera.as_str(), launch.frame_cap.as_str()), (FG_CAMERA_REAL, FRAME_CAP_OFF));
         assert_eq!([&launch.trophy_size, &launch.trophy_place, &launch.trophy_volume], ["normal", "top", "normal"]);
         assert_eq!((&launch.texture_policy, &launch.rain_barriers), (&None, &None));
         assert_eq!((launch.stream_budget, launch.card_budget, launch.dstorage_cache_gb), (None, None, None));

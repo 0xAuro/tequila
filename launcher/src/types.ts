@@ -86,6 +86,8 @@ export interface LaunchOptions {
   xemfgStandalone: boolean
   /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
   fgCamera: string
+  /** The cap on all frames shown, generated ones too: `off`, `auto` (just below the screen's refresh) or a rate. */
+  frameCap: string
   /** Updates may also be the pre-release builds of Ememas07/tequila. On by default. */
   allowDevUpdates: boolean
 }

@@ -562,6 +562,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MFG_UNLOCKER",
     "LARP_XEMFG",
     "LARP_FG_CAMERA",
+    "LARP_FRAME_CAP",
     "LARP_DLSS_PRESET",
     "LARP_DLSS_RR_PRESET",
     "LARP_RR_PRESET",
@@ -909,6 +910,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     // Unset, both engines take the game's own camera.
     if launch.fg_camera == config::FG_CAMERA_PROJECTION {
         child.env("LARP_FG_CAMERA", &launch.fg_camera);
+    }
+    // Unset, both engines cap the game's own frames alone.
+    if launch.frame_cap != config::FRAME_CAP_OFF {
+        child.env("LARP_FRAME_CAP", &launch.frame_cap);
     }
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
@@ -3303,6 +3308,23 @@ mod tests {
             }
         }
         assert!(is_managed_larp_env("LARP_FG_CAMERA"));
+
+        let cap = |cfg: &Config, kind| {
+            let cmd = prepare_command(cfg, root, kind).unwrap();
+            cmd.get_envs().find(|(k, _)| *k == "LARP_FRAME_CAP").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        for engine in [config::ENGINE_CLASSIC, config::ENGINE_NATIVE] {
+            cfg.launch.engine = engine.into();
+            cfg.launch.frame_cap = config::FRAME_CAP_OFF.into();
+            assert_eq!(cap(&cfg, Kind::Play), None);
+            for chosen in ["auto", "120"] {
+                cfg.launch.frame_cap = chosen.into();
+                assert_eq!(cap(&cfg, Kind::Play).as_deref(), Some(chosen));
+                for kind in [Kind::Shaders, Kind::Profile] {
+                    assert_eq!(cap(&cfg, kind), None);
+                }
+            }
+        }
     }
 
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
@@ -3394,6 +3416,7 @@ mod tests {
         launch.rain_barriers = Some("off".into());
         launch.dstorage_cache_gb = Some(4);
         launch.fg_camera = config::FG_CAMERA_PROJECTION.into();
+        launch.frame_cap = "120".into();
         launch.rr_force = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -3402,7 +3425,7 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_SHADOW_FIX", "LARP_ACHIEVEMENTS", "LARP_ACHIEVEMENT_SIZE", "LARP_ACHIEVEMENT_PLACE", "LARP_ACHIEVEMENT_VOLUME", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA", "LARP_RR_FORCE", "LARP_DLSS_INT8_FG_ENGINE", "LARP_IMPULSE_TRIGGERS"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_SHADOW_FIX", "LARP_ACHIEVEMENTS", "LARP_ACHIEVEMENT_SIZE", "LARP_ACHIEVEMENT_PLACE", "LARP_ACHIEVEMENT_VOLUME", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA", "LARP_FRAME_CAP", "LARP_RR_FORCE", "LARP_DLSS_INT8_FG_ENGINE", "LARP_IMPULSE_TRIGGERS"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {
