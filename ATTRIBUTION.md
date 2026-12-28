@@ -29,6 +29,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **Beer** (`readmet3xt-lab/Beer-by-Foxhound`), **Darner** (`tyr0nsur/Darner`) and **DarlingLucia** (GPL-3.0-or-later): smaller fixes adapted in earlier releases.
 
 ## Libraries & Community Contributions
+- **jorjanion** (GPL-3.0-or-later): the guard around the cloud shadow read in the sky, cloud and fog programs (`shaders/replace/gather_classified.hlsli`), against dark square blocks on RTX 50 cards (Ememas07/tequila #9).
 - **D3D12 Memory Allocator (D3D12MA)** by **AMD** (MIT): GPU memory allocation backend (see `licenses/D3D12MA-LICENSE.txt` and `licenses/D3D12MA-NOTICES.txt`).
 - **Unbounded** (The Unbounded Project Authors), SIL Open Font License 1.1: launcher and in-game overlay display type (see `launcher/src/fonts/` and `crates/larp-gpu/src/overlay/fonts/`).
 - **VI-Ultrawide** by **outcome**: ultrawide aspect-ratio support (see `licenses/VI-Ultrawide-CREDITS.txt`).
