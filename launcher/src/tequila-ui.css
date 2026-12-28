@@ -571,6 +571,15 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
   height: 13px;
 }
 
+.top-report-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+:root:is([data-theme="paper"], [data-theme="chalk"]) [data-action="report-problem"] svg {
+  filter: drop-shadow(0 0 0.5px rgb(124 85 0 / 0.55));
+}
+
 :is(.top-report-btn, .top-fluxer-btn, .top-bmc-btn, .top-ver-btn):active:not(:disabled) {
   transform: scale(0.97);
 }
