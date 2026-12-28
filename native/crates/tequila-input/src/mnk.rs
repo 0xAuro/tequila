@@ -1294,6 +1294,7 @@ pub(crate) fn refused() -> bool {
 }
 
 fn store() -> Option<&'static LiveStore> {
+    if crate::truekeys() { return None; }
     static STORE: OnceLock<Option<LiveStore>> = OnceLock::new();
     STORE
         .get_or_init(|| {
@@ -3139,6 +3140,7 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
         && wparam == 0x75 /* VK_F6 */
         && (lparam & (1 << 30)) == 0
         && !crate::held_out()
+        && !crate::mod_key(0x75)
         && should_handle_f6(enabled(), crate::external_input_mod(), crate::gameinput_shim::external_gameinput_hooked())
         && crate::mouselook::ui_mode() == UiMode::None
     {
@@ -3217,12 +3219,12 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
             let is_repeat = (lparam & (1 << 30)) != 0;
             if !is_repeat && !crate::held_out() {
                 match wparam {
-                    0x74 /* VK_F5 */ => {
+                    0x74 /* VK_F5 */ if !crate::mod_key(0x74) => {
                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
                         tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled (F5)");
                         crate::tell(if next { "Keyboard driving off: keys act as on foot" } else { "Keyboard driving on" });
                     }
-                    0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
+                    0x77 /* VK_F8 */ if !crate::mod_key(0x77) && !crate::fastermp_keys() && crate::vehicle::auto_center_hook_active() => {
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
                         crate::tell(&format!("Vehicle camera auto-center: {}", next.as_str()));

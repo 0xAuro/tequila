@@ -38,7 +38,8 @@ mod scheduling;
 mod xma;
 
 pub use choice::{Latency, Output, Speakers, set_latency, set_mute_in_background, set_output, set_realtime, set_speakers, set_volume};
-pub use imports::imports;
+pub use imports::{imports, enqueue_address};
+pub use opus::observe_opus;
 pub use level::loudness;
 pub use memory::stays;
 pub use outputs::outputs;

@@ -25,6 +25,8 @@ mod parts;
 mod prepare;
 #[cfg(feature = "native-pack")]
 mod programs;
+#[cfg(feature = "native-pack")]
+mod modpacks;
 mod rr;
 mod saves;
 mod window;
@@ -457,6 +459,44 @@ struct Native<'a> {
     options: card::Options,
 }
 
+// The standalone FasterMP host looks for the original game file in the
+// command line or LARP_GAME_EXE. Native's own exe is a different file.
+// Follow the loader's first-copy-wins order, including its working directory.
+fn configure_fastermp(
+    child: &mut Command,
+    game: &Path,
+    root: &Path,
+    native: &Path,
+    log: &Path,
+    named: Option<PathBuf>,
+    disabled: bool,
+) -> std::io::Result<()> {
+    child.env_remove("TEQUILA_FMP_PAIR");
+    if disabled {
+        return Ok(());
+    }
+    let extra = named.filter(|p| !p.as_os_str().is_empty()).map(|p| native.join(p));
+    let dirs: Vec<_> = extra.into_iter().chain([root.join("mods"), native.join("mods")]).collect();
+    if dirs.iter().any(|d| larp_modman::is_all_off(d)) {
+        return Ok(());
+    }
+    let first = |file: &str| dirs.iter().find(|dir| dir.join(file).is_file());
+    match (first("sixm_host.dll"), first("sixm.dll")) {
+        (None, None) => {}
+        (Some(host), Some(client)) if host == client => {
+            let folder = std::path::absolute(host)?;
+            child.env("LARP_GAME_EXE", std::path::absolute(game)?)
+                .env("LARP_MODS", &folder)
+                .env("TEQUILA_FMP_PAIR", &folder)
+                .env("SIXM_CLIENT_DLL", folder.join("sixm.dll"))
+                .env("SIXM_HOST_LOG", std::path::absolute(log)?.with_file_name("sixm-host.log"));
+            println!("native         FasterMP: passing original game path and mods folder to Native");
+        }
+        _ => println!("native         FasterMP: put sixm_host.dll and sixm.dll together in one active mods folder; check for older copies"),
+    }
+    Ok(())
+}
+
 impl Native<'_> {
     fn go(&self, standalone: bool) -> Result<Start> {
         let (game, folder, config) = (self.run.game, self.folder, self.config);
@@ -543,17 +583,25 @@ impl Native<'_> {
                 }
             }
         }
+        #[cfg(feature = "native-pack")]
+        let overlays=modpacks::prepare(self.beside,folder,preflight::kind(&job.card));
+        #[cfg(not(feature = "native-pack"))]
+        let overlays=String::new();
         if standalone {
             println!("native         shader preparation finished");
             return Ok(Start::Over(0));
         }
-        self.play(&program, &job, later, luid)
+        self.play(&program, &job, later, luid, &overlays)
     }
 
     /// The game's Windows program, from the player's copy of the game.
     fn make_program(&self, program: &Path) -> Result<()> {
         use std::os::windows::process::CommandExt;
         let mut maker = Command::new(self.folder.join(parts::MAKER));
+        configure_fastermp(
+            &mut maker, self.run.game, self.beside, self.folder, &self.logs.log,
+            std::env::var_os("LARP_MODS_DIR").map(PathBuf::from), larp_modman::env_off(),
+        )?;
         maker.arg("pc-program").args([self.run.game, program]).arg(env!("TEQUILA_BUILD_ID"));
         let made = maker.stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output().context("making the game's Windows program")?;
         if !made.status.success() {
@@ -596,9 +644,14 @@ impl Native<'_> {
         }
     }
 
-    fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>, luid: u64) -> Result<Start> {
+    fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>, luid: u64, overlays: &str) -> Result<Start> {
         let mut run = Command::new(program);
         self.around(&mut run, luid);
+        run.env("TEQUILA_MOD_OVERLAYS",overlays);
+        configure_fastermp(
+            &mut run, self.run.game, self.beside, self.folder, &self.logs.log,
+            std::env::var_os("LARP_MODS_DIR").map(PathBuf::from), larp_modman::env_off(),
+        )?;
         // (What it was started by is settled. Left there, its menu could not choose another one for the next start.)
         run.args(self.run.arguments).env_remove(ENGINE);
         if later.is_some() && std::env::var_os("LARP_PC_RENDER_PREPARE").is_none() {
@@ -974,6 +1027,68 @@ mod tests {
     fn one_worker_is_not_taken_for_all_of_them() {
         assert_eq!([None, Some(""), Some("0"), Some("1"), Some("8")].map(threads), [1, 1, 1, 2, 8]);
         assert_eq!([None, Some("default"), Some("off"), Some("On"), Some("1")].map(|v| card::options("", v, None).cvv), [false, false, false, true, true]);
+    }
+
+    #[test]
+    fn fastermp_uses_the_first_active_pair_only() {
+        let at = Scratch::new("fmp-order");
+        let native = at.0.join("native");
+        let root_mods = at.0.join("mods");
+        let inner = native.join("mods");
+        let custom = native.join("more mods");
+        let game = at.0.join("game files").join(GAME);
+        for dir in [&root_mods, &inner, &custom] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let pair = |named: Option<&str>, disabled| {
+            let mut child = Command::new("unused");
+            configure_fastermp(&mut child, &game, &at.0, &native, &at.0.join("native.log"), named.map(PathBuf::from), disabled).unwrap();
+            let env = |name| child.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name)).and_then(|(_, v)| v.map(PathBuf::from));
+            let mods = env("LARP_MODS");
+            assert_eq!(env("TEQUILA_FMP_PAIR"), mods);
+            assert_eq!(env("SIXM_CLIENT_DLL"), mods.as_ref().map(|d| d.join("sixm.dll")));
+            assert_eq!(env("SIXM_HOST_LOG"), mods.as_ref().map(|_| at.0.join("sixm-host.log")));
+            assert_eq!(env("LARP_GAME_EXE"), mods.as_ref().map(|_| game.clone()));
+            mods
+        };
+        assert_eq!(pair(None, false), None);
+        for file in ["sixm_host.dll", "sixm.dll"] { std::fs::write(inner.join(file), []).unwrap(); }
+        assert_eq!(pair(None, false), Some(inner.clone()));
+        std::fs::write(root_mods.join("sixm_host.dll"), []).unwrap();
+        assert_eq!(pair(None, false), None);
+        std::fs::write(root_mods.join("sixm.dll"), []).unwrap();
+        assert_eq!(pair(None, false), Some(root_mods));
+        for file in ["sixm_host.dll", "sixm.dll"] { std::fs::write(custom.join(file), []).unwrap(); }
+        assert_eq!(pair(Some("more mods"), false), Some(custom));
+        assert_eq!(pair(None, true), None);
+        std::fs::write(inner.join(larp_modman::OFF_MARKER), []).unwrap();
+        assert_eq!(pair(None, false), None);
+    }
+
+    #[test]
+    fn fastermp_child_receives_both_paths() {
+        const MARKER: &str = "TEQUILA_TEST_FMP_ROOT";
+        if let Some(at) = std::env::var_os(MARKER).map(PathBuf::from) {
+            assert_eq!(std::env::var_os("LARP_GAME_EXE").unwrap(), at.join("Joc cu spații").join(GAME).as_os_str());
+            assert_eq!(std::env::var_os("LARP_MODS").unwrap(), at.join("mods").as_os_str());
+            assert_eq!(std::env::var_os("SIXM_CLIENT_DLL").unwrap(), at.join("mods").join("sixm.dll").as_os_str());
+            assert_eq!(std::env::var_os("SIXM_HOST_LOG").unwrap(), at.join("logs").join("sixm-host.log").as_os_str());
+            assert_eq!(std::env::var_os("TEQUILA_FMP_PAIR").unwrap(), at.join("mods").as_os_str());
+            assert_eq!(std::env::current_dir().unwrap(), at.join("native"));
+            println!("FMP child paths OK");
+            return;
+        }
+        let at = Scratch::new("fmp child");
+        let native = at.0.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(at.0.join("mods")).unwrap();
+        for file in ["sixm_host.dll", "sixm.dll"] { std::fs::write(at.0.join("mods").join(file), []).unwrap(); }
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "native::tests::fastermp_child_receives_both_paths", "--nocapture"])
+            .env(MARKER, &at.0).current_dir(&native);
+        configure_fastermp(&mut child, &at.0.join("Joc cu spații").join(GAME), &at.0, &native, &at.0.join("logs").join("tequila-native.log"), None, false).unwrap();
+        let output = child.output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("FMP child paths OK"), "{output:?}");
     }
 
     #[test]

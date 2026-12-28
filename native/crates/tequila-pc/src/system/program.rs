@@ -42,7 +42,31 @@ struct Kept {
     sections: u32,
     /// Where the version's name stands.
     name: u32,
-    _even: u32,
+    /// Zero in programs made before in-image Story entries.
+    story_count: u32,
+}
+
+// Keep the entry points in the main image for clients that chain the host's
+// save services. Code is RX throughout; only the separate address table is RW.
+const STORY_COUNT: usize = super::services::STORY.len();
+const STRIDE: u32 = 16;
+
+#[derive(Clone, Copy)]
+pub(super) struct StoryEntries {
+    slots: u32,
+    code: u32,
+}
+
+impl StoryEntries {
+    /// # Safety
+    /// The program is mapped at base. Bind each entry once before publishing it.
+    pub(super) unsafe fn bind(self, base: usize, index: usize, target: usize) -> usize {
+        assert!(index < STORY_COUNT);
+        let slot = (base + self.slots as usize) as *mut usize;
+        // SAFETY: make reserves one aligned address per entry in .pcdata.
+        unsafe { slot.add(index).write(target) };
+        base + self.code as usize + index * STRIDE as usize
+    }
 }
 
 fn read_u16(data: &[u8], at: usize) -> Option<u16> {
@@ -147,6 +171,12 @@ pub struct Made {
 /// Windows has ([`windows_has`]). `name`: what this version is called (nothing: it has no name). What is new in a version is in our library, but
 /// launchers tell programs apart by their files, so the name is in this one.
 pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &ImportSymbol) -> bool) -> Result<Made, String> {
+    make_with_mod_tls(original, hash, name, has, false)
+}
+
+/// The standalone FasterMP host discovers TLS via the Larp loader's getter.
+/// Add it to the generated Native program only when the pair is enabled.
+pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &ImportSymbol) -> bool, mod_tls: bool) -> Result<Made, String> {
     let info = ImageInfo::parse(original).map_err(|e| e.to_string())?;
     if info.is_dll() || info.entry_rva == 0 || !info.delay_imports.is_empty() {
         return Err("not a program of the kind expected (a library, no beginning, or libraries asked for late)".to_owned());
@@ -171,6 +201,7 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
 
     let mut data = Block { rva: info.size_of_image.next_multiple_of(section_align), bytes: Vec::new() };
     let first = data.room(8, size_of::<Kept>());
+    let slots = data.room(8, STORY_COUNT * size_of::<usize>());
     let kept = Kept {
         magic: MAGIC,
         hash,
@@ -180,7 +211,7 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
         imports: directory(dir::IMPORT)?.1,
         sections: count as u32,
         name: data.text(name),
-        _even: 0,
+        story_count: STORY_COUNT as u32,
     };
     // SAFETY: plain words without gaps between them.
     data.set(first, unsafe { std::slice::from_raw_parts((&raw const kept).cast::<u8>(), size_of::<Kept>()) });
@@ -217,6 +248,10 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     {
         exports.push((name.to_owned(), at));
     }
+    const TLS_GETTER: &str = "TequilaNativeTlsSlot";
+    if mod_tls {
+        exports.push((TLS_GETTER.to_owned(), 0));
+    }
     exports.sort();
     // (Readers look for the directory's tables and names in its own range; what is exported stands before it, as an address inside that range
     // is read as the name of another library's export.)
@@ -240,6 +275,20 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     let mut code = Block { rva: data.at().next_multiple_of(section_align), bytes: Vec::new() };
     code.put(1, &[0xFF, 0x25]);
     code.put(1, &slot.wrapping_sub(code.rva + 6).to_le_bytes());
+    // After the process entry, one aligned tail jump per service. RIP-relative
+    // addressing works at any load address and preserves the entire Windows ABI.
+    for index in 0..STORY_COUNT as u32 {
+        let at = code.put(STRIDE as usize, &[0xFF, 0x25]);
+        let cell = slots + index * size_of::<usize>() as u32;
+        let delta = i32::try_from(i64::from(cell) - i64::from(at + 6)).map_err(|_| "Story service table out of range")?;
+        code.put(1, &delta.to_le_bytes());
+        code.put(1, &[0xCC; STRIDE as usize - 6]);
+    }
+    if mod_tls {
+        let getter = code.put(16, &larp_loader::native_tls_slot_getter());
+        let i = exports.iter().position(|(name, _)| name == TLS_GETTER).unwrap();
+        data.set(functions + 4 * i as u32, &getter.to_le_bytes());
+    }
 
     let mut out = original.to_vec();
     let set = |out: &mut Vec<u8>, at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
@@ -303,12 +352,29 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
 
 /// The process's program, when it is one of [`make`]'s.
 pub struct Own {
+    pub(super) story: Option<StoryEntries>,
     /// The original as it describes itself: its sections, what it asks for, where it begins.
     pub info: ImageInfo,
     /// BLAKE3 of the original file.
     pub hash: [u8; 32],
     /// What this version is called, if it has a name.
     pub name: String,
+}
+
+/// Check the Native program's own getter before starting a mod. The exported
+/// function returns a thread-specific slot address, never cache it across threads.
+#[cfg(windows)]
+pub(crate) fn mod_tls_ready() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // SAFETY: this is the current Tequila program, already verified by start.
+    unsafe {
+        let exe = GetModuleHandleW(std::ptr::null());
+        if exe.is_null() { return false; }
+        let Some(get) = GetProcAddress(exe, c"TequilaNativeTlsSlot".as_ptr().cast()) else { return false };
+        let slot: unsafe extern "system" fn() -> *const usize = std::mem::transmute(get);
+        let p = slot();
+        !p.is_null() && p.is_aligned() && p.read() != 0
+    }
 }
 
 /// The program this process was started as, if [`make`] wrote it.
@@ -358,6 +424,19 @@ unsafe fn read(base: usize) -> Option<Own> {
     if kept.magic != MAGIC || kept.sections as usize + 2 != sections.len() {
         return None;
     }
+    let story = match kept.story_count {
+        0 => None,
+        n if n as usize == STORY_COUNT => {
+            let code = sections.iter().find(|s| s.name.as_bytes() == &CODE[..7])?;
+            if data.virtual_size < (size_of::<Kept>() + STORY_COUNT * size_of::<usize>()) as u32
+                || code.virtual_size < (n + 1) * STRIDE
+            {
+                return None;
+            }
+            Some(StoryEntries { slots: data.rva + size_of::<Kept>() as u32, code: code.rva + STRIDE })
+        }
+        _ => return None,
+    };
     sections.truncate(kept.sections as usize);
     let info = ImageInfo {
         machine: half(file)?,
@@ -381,7 +460,7 @@ unsafe fn read(base: usize) -> Option<Own> {
         has_load_config: true,
         codeview: None,
     };
-    Some(Own { info, hash: kept.hash, name: image.text(kept.name)? })
+    Some(Own { story, info, hash: kept.hash, name: image.text(kept.name)? })
 }
 
 /// An image in memory, read by the places it names itself.
@@ -441,6 +520,10 @@ mod tests {
         let made = make(original, [7; 32], "Seven (d7)", &windows_has).unwrap();
         println!("from Windows {}, from us {}", made.from_windows, made.from_us);
         assert!(made.from_windows > 0);
+        mapped_as_made(&made, look);
+    }
+
+    fn mapped_as_made(made: &Made, look: impl FnOnce(windows_sys::Win32::Foundation::HMODULE)) {
         let path = std::env::temp_dir().join(format!("tequila-program-{}-{:?}.exe", std::process::id(), std::thread::current().id()));
         std::fs::write(&path, &made.bytes).unwrap();
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -530,6 +613,30 @@ mod tests {
     }
 
     #[test]
+    fn only_with_fastermp_the_program_shows_where_its_thread_slot_is() {
+        const GETTER: &std::ffi::CStr = c"TequilaNativeTlsSlot";
+        let original = small_program();
+        let [without, with] = [false, true].map(|tls| make_with_mod_tls(&original, [7; 32], "", &windows_has, tls).unwrap());
+        assert!(without.bytes == make(&original, [7; 32], "", &windows_has).unwrap().bytes);
+        mapped_as_made(&without, |module| {
+            // SAFETY: a name that ends in a zero.
+            assert!(unsafe { GetProcAddress(module, GETTER.as_ptr().cast()) }.is_none());
+        });
+        mapped_as_made(&with, |module| {
+            // SAFETY: mapped by Windows as one of ours; the getter reads this thread's own block and nothing else.
+            unsafe {
+                assert_eq!(read(module as usize).expect("one of ours").hash, [7; 32]);
+                let getter = GetProcAddress(module, GETTER.as_ptr().cast()).expect("exported");
+                let getter: unsafe extern "system" fn() -> usize = std::mem::transmute(getter);
+                let slots: usize;
+                std::arch::asm!("mov {}, gs:[0x58]", out(reg) slots, options(nostack, readonly, preserves_flags));
+                assert_ne!(slots, 0);
+                assert_eq!(getter(), slots);
+            }
+        });
+    }
+
+    #[test]
     fn read_succeeds_after_size_of_image_shrunk_below_pcdata() {
         let original = small_program();
         let info = ImageInfo::parse(&original).unwrap();
@@ -566,6 +673,35 @@ mod tests {
         assert!(!windows_has("api-ms-win-core-synch-l1-1-0.dll", &name("NoSuchFunction")));
         assert!(windows_has("WS2_32.dll", &ImportSymbol::Ordinal(115)));
         assert!(!windows_has("no-such-library.dll", &name("SetEvent")));
+    }
+
+    #[test]
+    fn story_entries_belong_to_the_program_and_forward_stack_arguments() {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        };
+        extern "system" fn sample(a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
+            a + 2 * b + 3 * c + 4 * d + 5 * e
+        }
+        mapped(&small_program(), |module| {
+            let base = module as usize;
+            // SAFETY: our mapped program, with no other users. Each entry is
+            // called only after binding it to a function of exactly this type.
+            unsafe {
+                let story = read(base).unwrap().story.unwrap();
+                assert_eq!(STORY_COUNT, 9);
+                for i in 0..STORY_COUNT {
+                    let at = story.bind(base, i, sample as *const () as usize);
+                    let mut owner = std::ptr::null_mut();
+                    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+                    assert_ne!(GetModuleHandleExW(flags, at as *const u16, &mut owner), 0);
+                    assert_eq!(owner, module);
+                    assert_ne!((at as *const [u8; 6]).read(), [0xFF, 0x25, 0, 0, 0, 0]);
+                    let call: extern "system" fn(usize, usize, usize, usize, usize) -> usize = std::mem::transmute(at);
+                    assert_eq!(call(1, 2, 3, 4, i), sample(1, 2, 3, 4, i));
+                }
+            }
+        });
     }
 
     /// The game's own: `TEQUILA_TEST_PROGRAM=<its exe>`.

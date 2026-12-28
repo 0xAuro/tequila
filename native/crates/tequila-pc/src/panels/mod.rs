@@ -208,6 +208,15 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
+    // Let both key edges reach the mod, including system key messages.
+    if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
+        && ours && !open()
+        && ((matches!(wparam, 0x77 | F9) && tequila_input::fastermp_keys())
+            || tequila_input::mod_key(wparam)
+            || (wparam == F4 && crate::mods::kerosene_menu()))
+    {
+        return false;
+    }
     // (F1 to F4 are only the imported menu's.)
     let theirs = ours && tequila::others();
     match message {
