@@ -36,7 +36,7 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
-## Programs new or changed since `207a096c` (159)
+## Programs new or changed since `207a096c` (160)
 
 | DXIL | HLSL source | Profile | Entry | Defines | After dxc | Command |
 |---|---|---|---|---|---|---|
