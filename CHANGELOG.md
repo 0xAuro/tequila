@@ -1,5 +1,46 @@
 # Changelog — Tequila
 
+## v0.8.2-rc1 (2026-12-28)
+
+- **A test build on top of v0.8.1.** Please report what you see. We would most like to hear from players with an **RTX 20 or 30** card (3x and 4x frame generation) and with an **Xbox controller** (trigger feel).
+
+### Launcher
+- **Mod Manager V2:** mods are installed, updated, switched off and removed as packages, several ZIPs at once if you like. Collections keep sets of mods, updates and removals can be undone, and an interrupted change is rolled back (by Marc Mas).
+- **VIrage v1.0.0 (headless)**, an optional download for the benchmark, on the Runtimes page (by Marc Mas).
+- **XeSS frame generation as a choice, off by default:** XeMFG with MFG-Unlocker, and XeSS as the frame generation engine of the DLSS INT8 package. With thanks to dashdogy, sdli1995 and Intel (by Marc Mas).
+- **Allow dev updates**, in Settings → Game and on by default: release candidates from Ememas07/tequila are offered as well. An official release always comes first, and with the switch off that repository is never asked (by Marc Mas).
+- **3x and 4x frame generation again on RTX 20 and 30 cards** with MFG-Unlocker 1.8 and with the DLSS INT8 package. `LARP_MFG_RTX30_DISTINCT=0` keeps the unlocker's own default (by thefrizzynero, reported by Addctd).
+- **Less work behind a running game:** fewer writes to the log and fewer looks at files and modules while you play (by thefrizzynero).
+- **Benchmark:** every value is measured at noon after the place has settled, and `benchmark.txt` has the 1% and 0.1% lows. VIrage runs carry the right version (by thefrizzynero).
+- **Cancel during Prepare Shaders** gives the compiler 20 seconds to finish before it is stopped.
+- Marc Mas is credited by that name everywhere.
+
+### Native version: mods
+- **ViceHook V2:** mods that need ViceHook start after it, in the right order (by Marc Mas).
+- **FasterMP:** the stock host and client of build 198 start through Tequila's own V7 adapter once the world is on screen (by Marc Mas).
+- **VISE 1.2.0:** its Story save functions work (by Marc Mas).
+- **TrueKeys V2** works from the `mods` folder, and the keyboard stays usable on the start screens (by Marc Mas).
+- **Opus audio bridge** for mods, and **Enhanced Gore's** shader overlay is supported (by Marc Mas).
+- **Pictures of the interface** that change while the game runs are looked at again, so reused memory no longer shows an old one (by Marc Mas).
+
+### Native version: picture
+- **Reflections of parked cars and people no longer pop** in and out at the edge of the ray-traced reflections. `LARP_RT_STEADY_OBJECTS=0` goes back (by Marc Mas).
+- **Full-detail reflections**, a new option in Settings → Graphics and in F10, off by default, in Classic too: reflections in water, on glass and on solid surfaces on the full grid at every quality level. It costs some FPS and counts from the next start. The switches were found by Beer and came by way of VK, larp-more-better and freyandere (by thefrizzynero).
+- **Fog and clouds:** square blocks in the sky from a depth that was read too early (by thefrizzynero).
+- **Max Ray Tracing with Ray Reconstruction** no longer gives up in the middle of a session: only failures in a row count (by thefrizzynero).
+- **Steady Indirect Light** (still off by default): less dark or bright trail under moving vehicles and around feet (by thefrizzynero).
+- **Weather: "varied"** works again. The launcher's weather fix always switched it off (by thefrizzynero).
+
+### Native version: stability
+- **A shader compiler that hangs in the driver** no longer holds up the start or stays behind, and Prepare Shaders ends by itself when nothing moves any more. It writes a log of its own, `*-prepare.log`. A blank `adapter =` is the default and no warning (by thefrizzynero).
+- **When the game stands still:** after about 15 seconds the log gets what every thread is doing, and jobs and locks nobody works on any more are given out again, before the engine's own 30 second limit ends the game (by thefrizzynero).
+
+### Native version: controls and settings
+- **Xbox controllers:** the triggers rest when "Vibration strength" is 0%, and their vibration is softer and calmer. `LARP_IMPULSE_COMFORT=0` brings the earlier trigger feel back. `A` in the menus no longer waits a frame (by thefrizzynero).
+- **Aircraft on the keyboard:** `AircraftRollLeft` and `AircraftRollRight` in `bindings.ini` work, and W / S keep the throttle in flight (by thefrizzynero).
+- **`GasRiseMs` and `GasFallMs`** in `bindings.ini` say how many milliseconds the gas key takes to press and to let go. A profile brought from VODKA that has them now accelerates more gently; 0, or no such line, is at once as before (by thefrizzynero).
+- **`settings.ini` from other programs:** `color_filter`, `overlay_opacity` and `dlss_rr` count as our own options until you choose one here, and other unknown keys no longer fill the log with warnings (by thefrizzynero).
+
 ## v0.8.1 (2026-12-28) — Stability, lower VRAM fragmentation, less GI ghosting and safer shader preparation
 
 - **No shader pack rebuild required:** v0.8.0 shader packs (`render.pack`) remain compatible on NVIDIA and Intel cards.
