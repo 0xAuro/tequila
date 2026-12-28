@@ -15,6 +15,7 @@
 - **Ray Tracing** can be turned off in the launcher (Settings › Graphics, Native): the same switch as in the game's F10 menu.
 - **Crash with "Frame gen paused in cutscenes" fixed** in Native: with frame generation on, the game could crash at the start or while a save loaded.
 - **New keyboard and mouse pictures** in Native and Classic, for every key that can be bound, the mouse buttons and the wheel (icon set by Kole and AeroWeak).
+- **VISE one-click switch (off by default).** The VISE runner 1.2.0 (by letilav0) now appears as an off-by-default switch under **Mods → Installed** in the launcher; turning it on downloads the SHA-256-verified archive and installs it automatically into the right Classic and Native folders. While it is off, nothing of it is downloaded, installed, or loaded.
 
 ## v0.8.2-rc4 (2026-12-28)
 
