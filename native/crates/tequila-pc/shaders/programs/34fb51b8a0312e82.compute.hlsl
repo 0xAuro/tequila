@@ -22,6 +22,12 @@
 // The group is the title's, 8x4: the native version dispatches it as the title does.
 //
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82.dxil
+// Short-history variant for LARP_PC_RENDER_SWAP, without the steady floor, search or hold:
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D SHORT_HISTORY=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82.compute.dxil
+
+#ifndef SHORT_HISTORY
+#define SHORT_HISTORY 0
+#endif
 
 cbuffer UserData : register(b0, space0)
 {
@@ -539,9 +545,15 @@ uint hold_beside(Texture2D<float4> mvTex, Texture2D<float4> zTex, Texture2D<floa
     [loop]
     for (uint i = 0u; (i < rings) & (beside < 2u); i++)
     {
+#if SHORT_HISTORY
+        // Eight taps total. The near four catch a foot, the far four a car already past the contact patch.
+        float reach = clamp(select(i < 4u, 0.1f, 0.65f) * HOLD_REACH * metre, 2.0f, 160.0f);
+        int2 p = clamp(pix + int2(round(AT[(2u * i) & 7u] * reach)), 0, last);
+#else
         float  radius = RING[i / 8u] * HOLD_REACH * metre;
         float  reach = clamp(select(inner, 0.5f * radius, radius), 2.0f + 2.0f * (float)(i / 8u), 160.0f);
         int2   p = clamp(pix + int2(round(AT[i & 7u] * reach)), 0, last);
+#endif
         float2 at = (float2(p) + 0.5f) * screenParams.zw;
         float2 motion = mvTex.SampleLevel(s, at, 0.0f).xy * mvScale;
         float2 own = motion * screenParams.xy - viewStep;
@@ -678,7 +690,7 @@ static const int2 HOLD_OFFS[8] = {
 void hold_moments(Texture2D<float4> diffTex, Texture2D<float4> histTex, Texture2D<float4> zTex, Texture2D<float4> matTex,
                   Texture2D<float4> histZTex, int2 at, int2 last, float3 centre, float3 centreHist, float z, float2 zParams,
                   uint cls, float scale, float histScale,
-                  int2 shift,
+                  int2 shift, float3 plane,
                   out float3 mean, out float3 spread, out float3 nowMean, out float3 histMean, out float n, out uint mask)
 {
     float3 c0 = steady_comp(centre);
@@ -697,7 +709,8 @@ void hold_moments(Texture2D<float4> diffTex, Texture2D<float4> histTex, Texture2
         float d = zTex.Load(p).x;
         float nz = zParams.x / ((zParams.y + 1.0f) - d);
         bool  ok = (d != 0.0f) & (abs(nz - z) * invZ < 0.0500000007f) &
-                   (steady_class(asuint(matTex.Load(p).y)) == cls);
+                   (steady_class(asuint(matTex.Load(p).y)) == cls) &
+                   same_plane(plane, p.xy - at, z, nz);
         int3  q = int3(clamp(p.xy + shift, int2(0, 0), last), 0);
         bool  was = ok & (abs(abs(histZTex.Load(q).x) - z) * invZ < 0.0500000007f);
         float3 c = steady_comp(finite_or(diffTex.Load(p).xyz * scale, 0.0f));
@@ -735,7 +748,7 @@ bool local_rise(float3 fresh, float3 mean, float3 spread, float n, float old, ou
 // Fidelity c1687b4: confirm a local rise just outside the 5x5 filter (8 taps, 2x HOLD_OFFS)
 // before releasing stale mature history behind a nearby moving caster.
 bool contact_light(Texture2D<float4> lightTex, Texture2D<float4> depthTex, Texture2D<float4> matTex,
-                   int2 at, int2 last, float z, float2 zParams, uint cls, float scale, float2 limits)
+                   int2 at, int2 last, float z, float2 zParams, uint cls, float scale, float2 limits, float3 plane)
 {
     uint votes = 0u;
     [loop]
@@ -748,7 +761,7 @@ bool contact_light(Texture2D<float4> lightTex, Texture2D<float4> depthTex, Textu
         float nz = zParams.x / ((zParams.y + 1.0f) - d);
         bool like = (d != 0.0f) & (abs(nz - z) < 0.05f * z) & (steady_class(asuint(matTex.Load(p).y)) == cls);
         float luma = hold_level(finite_or(lightTex.Load(p).xyz * scale, 0.0f));
-        votes += uint(like & (luma > limits.x) & (luma >= limits.y));
+        votes += uint(like & same_plane(plane, q - at, z, nz) & (luma > limits.x) & (luma >= limits.y));
         if (votes >= 2u) return true;
     }
     return false;
@@ -976,7 +989,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float2 viewStep = (float2(mad(0.5f, clipNdc.x, 0.5f), mad(clipNdc.y, -0.5f, 0.5f)) - uv) * screenParams.xy;
         float2 ownStep = float2(du, dv) * screenParams.xy;
         holdRests = dot(viewStep, viewStep) < HOLD_VIEW * HOLD_VIEW;
-        held = (dot(ownStep, ownStep) < HOLD_OWN * HOLD_OWN);
+        bool receiver = dot(ownStep, ownStep) < HOLD_OWN * HOLD_OWN;
+        held = !SHORT_HISTORY & receiver;
         holdShift = select(holdRests, int2(0, 0), int2(round(prevPixF - pixF)));
         float covers = 2.0f * screenParams.w * length(float3(cam8.w, cam24.z, cam40.y)) * linearZ;
         float metre = 1.0f / max(covers, 1.0e-5f);
@@ -1057,7 +1071,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         {
             covered = dot(select(and(tapValid, gPrevDepth < linearZ), bilinW * disocc, 0.0f), 1.0f);
         }
-        if (held & solid & (covered > 1.0f - covered))
+        if (receiver & solid & (covered > 1.0f - covered))
         {
             wSum = 0.0f;
         }
@@ -1101,7 +1115,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
         [branch]
-        if (!(held & holdRests) & !beside & !uncovered & (wSum <= 0.0f) & (normalRejParam > 0.0f) & (STEADY_MOTION < STEADY_STILL))
+        if (!SHORT_HISTORY & !(held & holdRests) & !beside & !uncovered & (wSum <= 0.0f) & (normalRejParam > 0.0f) & (STEADY_MOTION < STEADY_STILL))
         {
             int2  foundAt;
             float foundRelDz;
@@ -1128,11 +1142,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float invWSum = 1.0f / wSum;
             reprojW *= invWSum;
 
+            // Only the steady program encodes the hold's state in the count.
+#if SHORT_HISTORY
+            int histCount = (int)(dot(reprojW, tapHist) + 0.5f) + 1;
+#else
             // A count cannot be averaged over the four pixels: the one with the most weight gives it.
             float  topW = max(max(reprojW.x, reprojW.y), max(reprojW.z, reprojW.w));
             int    holdTop = (int)select(reprojW.w == topW, tapHist.w,
                                   select(reprojW.z == topW, tapHist.z, select(reprojW.x == topW, tapHist.x, tapHist.y)));
             int    histCount = select(holdTop + 1 >= HOLD_WHOLE, HOLD_COUNT, holdTop + 1);
+#endif
 
             float4 depthPenalty = mad(-0.5f * saturate(64.0f * relDz), motionFactor, 1.0f);
             float reprojConf = dot(reprojW, depthPenalty) * accNormalConf;
@@ -1189,6 +1208,39 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
             specHistFactor = specHistScale * roughMod4;
             effHistCount = min((int)max(1.0f, 16.0f * conf * specHistFactor), histCount);
+            float3 curUse = curDiff;
+            float3 prevUse = prevDiff;
+            bool holdLong = false;
+            steadyBlended = true;
+#if SHORT_HISTORY
+            // The pack's ordinary history can still blend a dark footprint into bright road. Only
+            // look for close motion when the pixel has history and has actually brightened.
+            float old = hold_level(prevDiff);
+            [branch]
+            if (receiver & solid & (effHistCount > 1) & (hold_level(curDiff) > 1.1f * old + 0.0001f))
+            {
+                hold_beside(mvTex, depthTex, gbufMatTex, s0, int2(pix), int2(maxCoord), screenParams, mvScale,
+                            viewStep, linearZ, metre, holdRests, view, ownStep, true, nearbyMotion);
+                [branch]
+                if (nearbyMotion)
+                {
+                    plane = float3(dot(float3(cam8.z, cam24.y, cam40.x), N) * (2.0f * screenParams.z),
+                                   dot(float3(cam8.w, cam24.z, cam40.y), N) * (-2.0f * screenParams.w), dot(rayDir, N));
+                    float3 mean, spread;
+                    float n;
+                    float2 limits;
+                    steady_moments(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), curDiff, linearZ, cam8.xy,
+                                   surfaceClass, expCur.x, mean, spread, n, plane);
+                    if (local_rise(curDiff, mean, spread, n, old, limits) &&
+                        contact_light(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), linearZ, cam8.xy,
+                                      surfaceClass, expCur.x, limits, plane))
+                    {
+                        effHistCount = 1;
+                    }
+                }
+            }
+            holdStored = effHistCount;
+#else
             // Steadier indirect light: where the last frame reprojects onto this surface, at least
             // STEADY_FRAMES frames of it are kept (scaled by how well it reprojects, and never more
             // than the frames there are). The title's own rule leaves a frame or two beside vehicles
@@ -1207,9 +1259,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // around this one (their mean, give or take STEADY_CLIP of its standard errors), the title's own length
             // is used, with the history drawn into that range. A grainy gather has a wide spread, so
             // the grain the floor is for is not taken for a change.
-            steadyBlended = true;
-            float3 curUse = curDiff;
-            float3 prevUse = prevDiff;
             bool floorUp = effHistCount > titleHist;
             [branch]
             if (!held & (floorUp | (effHistCount <= STEADY_FILL)))
@@ -1232,7 +1281,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     curUse = steady_expand(mean);
                 }
             }
-            bool holdLong = false;
             [branch]
             if (held)
             {
@@ -1244,7 +1292,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float  n;
                 hold_moments(curDiffTex, prevDiffTex, depthTex, gbufMatTex, prevDepthTex, int2(pix), int2(maxCoord), curDiff, prevDiff,
                              linearZ, cam8.xy, surfaceClass, expCur.x, prevExp,
-                             holdShift,
+                             holdShift, plane,
                              mean, spread, nowMean, histMean, n, holdMask);
                 float2 level = float2(dot(nowMean, LUMA_WEIGHTS), dot(histMean, LUMA_WEIGHTS));
                 int    way = (n >= 2.0f) ? hold_way(level, HOLD_RATIO) : 0;
@@ -1263,7 +1311,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 if (contact)
                 {
                     contact = contact_light(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), linearZ,
-                                            cam8.xy, surfaceClass, expCur.x, contactLimits);
+                                            cam8.xy, surfaceClass, expCur.x, contactLimits, plane);
                 }
                 if (contact)
                 {
@@ -1343,6 +1391,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             {
                 holdStored = min(effHistCount, HOLD_WHOLE);
             }
+#endif
             int clampedHist = min(select(isMat1Or2, maxHistB, maxHistA), effHistCount);
             blendFactor = 1.0f - (1.0f / (float)clampedHist);
             // The half-size picture of section 8 keeps this length; the three lights of a whole history at rest are
@@ -1369,7 +1418,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // No history at all (off screen last frame, or just uncovered): the same average.
     [branch]
-    if (!steadyBlended)
+    if (!SHORT_HISTORY & !steadyBlended)
     {
         diffOut = steady_fill(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), curDiff, linearZ, cam8.xy, surfaceClass, expCur.x, plane);
     }
@@ -1534,15 +1583,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
             saturate((float)((cur16 >> 11u) & 31u) * 0.0322580636f));
 
         uint2 prevHalfPix = uint2(round(prevPixF * 0.5f));
-        bool  halfKept = (saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y);
+        // A half texel comes from one even full-size pixel, not the bilinear footprint. It can be
+        // on the other side of a silhouette even when the caster has already left the motion rings.
+        uint2 writer = prevHalfPix * 2u;
+        bool halfKept = (holdBlend > 0.0f) & all(writer <= uint2(maxCoord));
         [branch]
-        if (beside & halfKept)
+        if (halfKept & (nearbyMotion | holdSpread | any(float2(writer) != prevPixF)))
         {
-            // The pixel that wrote it: shade on the road, or the car itself.
-            int3  writer = int3(prevHalfPix * 2u, 0);
-            float was = abs(prevDepthTex.Load(writer).x);
+            float was = abs(prevDepthTex.Load(int3(writer, 0)).x);
             halfKept = (was != 0.0f) & (abs(was - linearZ) < 0.0500000007f * linearZ) &
-                       ((asuint(prevMetaTex.Load(writer).x) >> 6u) == surfaceClass);
+                       ((asuint(prevMetaTex.Load(int3(writer, 0)).x) >> 6u) == surfaceClass);
         }
         if (halfKept)
         {
