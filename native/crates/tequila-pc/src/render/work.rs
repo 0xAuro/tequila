@@ -257,12 +257,25 @@ pub(super) fn frame() {
     }
 }
 
+/// The clock is made as the renderer starts, before there is a picture: making a queue and asking it for its clock holds up the card's driver, and
+/// the first question comes from whoever draws a panel in the middle of a present. Lists are timed only from that question on.
+pub(super) fn start(device: &ID3D12Device) {
+    start_in(&WORK, device);
+}
+
+fn start_in(once: &OnceLock<Option<Work>>, device: &ID3D12Device) {
+    once.get_or_init(|| Work::new(device).inspect_err(|why| tracing::warn!("PC renderer: the card's work is not timed: {why}")).ok());
+}
+
 /// How much of a frame the card works, in percent. Nothing in the first second somebody asks.
 pub(super) fn share() -> Option<f32> {
-    let device = &super::card::get()?.device;
     UNTIL.store(time() + ASKED.as_millis() as u64, Relaxed);
-    let work = WORK.get_or_init(|| Work::new(device).inspect_err(|why| tracing::warn!("PC renderer: the card's work is not timed: {why}")).ok()).as_ref()?;
-    work.sums().share(super::frames::usual())
+    share_in(&WORK)
+}
+
+/// (Makes nothing: see [`start`].)
+fn share_in(once: &OnceLock<Option<Work>>) -> Option<f32> {
+    once.get()?.as_ref()?.sums().share(super::frames::usual())
 }
 
 /// Whether NVIDIA's driver is asked as well, all the time.
@@ -388,6 +401,19 @@ mod tests {
         assert_eq!(work.lists[number].load(Relaxed), NONE);
         drop(list);
         drop(allocator);
+    }
+
+    #[test]
+    fn the_clock_is_made_at_the_start_and_never_by_a_question() {
+        let once = OnceLock::new();
+        assert_eq!(share_in(&once), None);
+        assert!(once.get().is_none(), "a question makes nothing");
+        let Some(gpu) = Gpu::get() else { return };
+        start_in(&once, &gpu.device);
+        let made: *const Work = once.get().and_then(Option::as_ref).expect("a clock");
+        assert_eq!(share_in(&once), None, "nothing is known yet");
+        start_in(&once, &gpu.device);
+        assert!(std::ptr::eq(made, once.get().and_then(Option::as_ref).expect("a clock")));
     }
 
     #[test]

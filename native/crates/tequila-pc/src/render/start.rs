@@ -208,6 +208,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let seconds = if raw::armed() { raw::forms() } else { Vec::new() };
     let programs = programs.with_seconds(&[seconds, raw_shadows::wanted(), super::recorder::prove::asked(&pack)].concat());
     super::clock::start(&device);
+    super::work::start(&device);
     super::trail::start(&device);
     {
         let space = space.clone();
