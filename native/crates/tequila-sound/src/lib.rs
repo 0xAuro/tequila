@@ -78,6 +78,8 @@ struct Sound {
     rooms: reverb::Rooms,
     counts: counts::Counts,
     record: Option<record::Recorder>,
+    /// [`Host::ahead`].
+    ahead: u32,
 }
 
 impl Sound {
@@ -94,6 +96,7 @@ impl Sound {
             rooms: reverb::Rooms::new(),
             counts: counts::Counts::default(),
             record: record.map(record::Recorder::new),
+            ahead,
         }
     }
 }
@@ -130,7 +133,13 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
 
 /// What happened since it was asked last, for the log, every ten seconds or so.
 pub fn line() -> String {
-    SOUND.get().map_or_else(|| "sound: not installed".into(), |sound| sound.counts.line())
+    SOUND.get().map_or_else(
+        || "sound: not installed".into(),
+        |sound| {
+            sound.counts.warn(sound.ahead);
+            sound.counts.line()
+        },
+    )
 }
 
 /// Runs ours where the engine called: nothing may unwind into it.

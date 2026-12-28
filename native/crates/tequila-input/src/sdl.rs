@@ -2,7 +2,7 @@
 //! buttons no Xbox pad has. Looked for in `LARP_SDL_PATH`'s folder, beside the program and in the folder above. Without it the pads come from
 //! [`crate::xinput`], [`crate::generic`] and [`crate::stadia`]. (Darner's `gameinput/sdl.rs`, GPL-3.0-or-later.)
 //!
-//! One thread owns SDL: every [`TICK`] it updates the pads, opens those that came and closes those that went, writes what each reads into a
+//! One thread owns SDL: every [`TICK`] (more seldom while it has no pad: [`pads::period`]) it updates the pads, opens those that came and closes those that went, writes what each reads into a
 //! snapshot, and turns the motors. The game's thread only reads the snapshot. SDL's video part is not started, so it shows no window.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -66,7 +66,7 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The thread's period: a snapshot is at most this much older than SDL's state.
+/// The thread's period while it has a pad: a snapshot is at most this much older than SDL's state.
 const TICK: Duration = Duration::from_millis(1);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
 /// that holds until the next. A speed is sent for this long and sent again
@@ -584,7 +584,7 @@ pub(crate) fn run() -> String {
     SHARED.active.store(true, Release);
     tracing::info!("pads: read by {what}");
     loop {
-        std::thread::sleep(TICK);
+        std::thread::sleep(pads::period(TICK, thread.pads.iter().any(Option::is_some)));
         thread.tick();
     }
 }
