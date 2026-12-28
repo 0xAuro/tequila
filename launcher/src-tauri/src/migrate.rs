@@ -1518,7 +1518,7 @@ mod tests {
             launch: LaunchOptions {
                 engine: crate::config::ENGINE_NATIVE.into(),
                 fg_camera: crate::config::FG_CAMERA_PROJECTION.into(),
-                allow_dev_updates: true,
+                allow_dev_updates: false,
                 ..LaunchOptions::default()
             },
             theme: Theme::default(), // sunset (default theme)
@@ -1580,7 +1580,7 @@ mod tests {
         assert_eq!(report.config.theme.preset, "sunset");
         assert_eq!(report.config.launch.engine, crate::config::ENGINE_NATIVE);
         assert_eq!(report.config.launch.fg_camera, crate::config::FG_CAMERA_PROJECTION);
-        assert!(report.config.launch.allow_dev_updates);
+        assert!(!report.config.launch.allow_dev_updates);
 
         // Verify VK paths & options were imported
         assert_eq!(report.config.paths.game_dir, vk_game);
@@ -1783,6 +1783,7 @@ mod tests {
                 bindings: active_bindings.clone(),
                 shader_replace: new_teq.join("shader-replace"),
             },
+            launch: LaunchOptions { allow_dev_updates: false, ..LaunchOptions::default() },
             theme: Theme::default(),
             ..Config::default()
         };

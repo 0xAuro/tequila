@@ -310,10 +310,18 @@ mod tests {
         incoming.insert("nope".into(), Value::Bool(true));
         incoming.insert("vsync".into(), Value::String("yes".into()));
         incoming.insert("mfgUnlocker".into(), Value::String("C:\\evil.dll".into()));
-        incoming.insert("allowDevUpdates".into(), Value::Bool(true));
         let (merged, taken) = merge_launch(&mine, &incoming).unwrap();
         assert_eq!(taken, 0);
         assert_eq!(merged, mine);
+    }
+
+    #[test]
+    fn a_shared_file_never_changes_where_updates_come_from() {
+        for allow in [false, true] {
+            let mine = LaunchOptions { allow_dev_updates: allow, ..LaunchOptions::default() };
+            let incoming = Map::from_iter([("allowDevUpdates".to_owned(), Value::Bool(!allow))]);
+            assert_eq!(merge_launch(&mine, &incoming).unwrap(), (mine, 0));
+        }
     }
 
     #[test]
