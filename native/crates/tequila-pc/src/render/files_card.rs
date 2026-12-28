@@ -200,6 +200,13 @@ fn check_at(room: u64, used: u64, fg: bool, enabled: bool) -> i64 {
     limit::left([used, room]).saturating_sub(BURST.max(until as i64))
 }
 
+/// When free space in file heaps reaches this size and at least one third of total capacity, compact even during streaming.
+const SEVERE_HOLES: u64 = 256 << 20;
+
+fn severe_holes(all: u64, free: u64) -> bool {
+    free >= SEVERE_HOLES && free.saturating_mul(3) >= all
+}
+
 fn fragmented(all: u64, free: u64, heap: u64, short: bool, compact: bool) -> bool {
     let threshold = if compact { (heap + heap / 4).max(all / 32) } else { (2 * heap).max(all / if short { 16 } else { 8 }) };
     free >= threshold
@@ -957,7 +964,7 @@ impl Card {
                 queue.extend(h.of.values().map(|t| (t.clone(), Move::Turn)));
                 continue;
             }
-            if defer || closing >= if short && !calm[kind] { 3 } else { 1 } || !fragmented(all, free, HEAP[kind], short, compact && !calm[kind]) {
+            if (defer && !severe_holes(all, free)) || closing >= if short && !calm[kind] { 3 } else { 1 } || !fragmented(all, free, HEAP[kind], short, compact && !calm[kind]) {
                 continue;
             }
             // (Some is lost where the others have it in short stretches.)
@@ -3266,6 +3273,17 @@ mod tests {
         });
         assert!(after[0] == after[1], "{after:?}");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn severe_holes_allows_compaction_during_streaming() {
+        const MIB: u64 = 1 << 20;
+        assert!(!severe_holes(1000 * MIB, 100 * MIB));
+        assert!(!severe_holes(500 * MIB, 200 * MIB));
+        assert!(severe_holes(2640 * MIB, 949 * MIB));
+        assert!(severe_holes(768 * MIB, 256 * MIB));
+        assert!(!severe_holes(768 * MIB, 255 * MIB));
+        assert!(!severe_holes(769 * MIB, 256 * MIB));
     }
 
     /// Textures of the kinds there are in the files: filled by the copying queue in the layout they stay in, with levels of an older one, read back
