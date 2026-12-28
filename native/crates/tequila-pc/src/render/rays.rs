@@ -357,7 +357,7 @@ pub(super) fn enabled(value: &str) -> bool {
     ["1", "on", "true", "yes"].iter().any(|on| value.trim().eq_ignore_ascii_case(on))
 }
 
-fn pipeline(device: &ID3D12Device, signature: &ID3D12RootSignature, code: &[u8]) -> Result<ID3D12PipelineState, String> {
+pub(super) fn pipeline(device: &ID3D12Device, signature: &ID3D12RootSignature, code: &[u8]) -> Result<ID3D12PipelineState, String> {
     let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -580,7 +580,7 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
     emit(list, &[memory, structures]);
 }
 
-fn emit(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {
+pub(super) fn emit(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: all.len() as u32,

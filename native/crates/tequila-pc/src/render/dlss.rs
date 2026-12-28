@@ -2240,6 +2240,7 @@ mod tests {
         let (color, depth, vectors, out) = (tex(1, render, 10, 5), tex(2, render, 40, 2), tex(3, render, 34, 5), tex(4, output, 10, 5));
         let rgba = DXGI_FORMAT_R16G16B16A16_FLOAT;
         let guides = [rgba, rgba, rgba, DXGI_FORMAT_R16_FLOAT].map(|format| texture(device, render, format).unwrap());
+        let specular_motion = texture(device, render, DXGI_FORMAT_R16G16_FLOAT).unwrap();
         let map = Map(rr.params as *mut Params);
         for (name, t) in [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"].into_iter().zip(&guides) {
             map.resource(name, t.as_raw());
@@ -2261,6 +2262,8 @@ mod tests {
                         color: source, depth: &depth.resource, vectors: copies[1].as_ref().unwrap(), exposure: None,
                         mask: None, out: target, render, numbers: &numbers, reset,
                     };
+                    // A reset clears even a previously bound optional motion guide.
+                    map.resource(c"GBuffer.SpecularMvec", if reset { std::ptr::null_mut() } else { specular_motion.as_raw() });
                     tell(ngx, list, &rr, &picture).unwrap();
                 }
                 sharpen::finish(device, list, prepared.as_ref(), &out, true);

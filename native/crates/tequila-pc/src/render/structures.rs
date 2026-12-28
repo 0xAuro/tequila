@@ -722,7 +722,7 @@ impl Recorder {
     ///
     /// # Safety
     /// As [`Recorder::begin`].
-    pub(super) unsafe fn structure_named(&mut self, n: usize, i: usize, entry: u32) -> Option<u64> {
+    pub(in crate::render) unsafe fn structure_named(&mut self, n: usize, i: usize, entry: u32) -> Option<u64> {
         // SAFETY: the caller's; a record of ours has eight words.
         let at = unsafe {
             let record = self.cell(n, i, entry).record;
@@ -1393,6 +1393,12 @@ impl Recorder {
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
             rays::build_barrier(list, Edge::Built, compute);
+            for b in builds.iter().filter(|b| b.of.kind == TOP) {
+                if self.take_instances(list, b.to, b.instances, b.of.count) {
+                    self.state = 0;
+                    self.sets[1] = Set::default();
+                }
+            }
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
             for (at, object) in builds.iter().filter_map(|b| b.size) {

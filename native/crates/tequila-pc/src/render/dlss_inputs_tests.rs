@@ -100,10 +100,10 @@ fn rr_mirror_guides_bound_reflectance_and_ignore_nonfinite_mask_weights() {
     constants[..3].copy_from_slice(&[SIZE[0], SIZE[1], 1.0f32.to_bits()]);
     constants[15] = 2 | 16 | 32 | 128; // mask, light, transparency, packed roughness
     let nothing = committed(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
-    let mut pass = Pass::with_buffers(device, include_bytes!("../../shaders/guides.dxil"), 40, 14, 5, 1).unwrap();
+    let mut pass = Pass::with_buffers(device, include_bytes!("../../shaders/guides.dxil"), 40, 14, 5, 2).unwrap();
     gpu.run(|list| {
         turn_batch(list, &out.each_ref().map(|t| (t, Is::Home, Is::Written)));
-        pass.run_with(device, &Batch::new(list), &constants, &reads, &writes, &[unsafe { nothing.GetGPUVirtualAddress() }], SIZE.map(|s| s.div_ceil(8)));
+        pass.run_with(device, &Batch::new(list), &constants, &reads, &writes, &[unsafe { nothing.GetGPUVirtualAddress() }; 2], SIZE.map(|s| s.div_ceil(8)));
         turn_batch(list, &out.each_ref().map(|t| (t, Is::Written, Is::Home)));
     });
     let specular = read(&gpu, &out[1], rgba);

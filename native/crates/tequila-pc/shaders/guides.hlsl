@@ -11,6 +11,7 @@
 #define SCENE_RAYS (1u << 16)
 #define WATER_RAYS (1u << 17)
 #define MOTION (1u << 18)
+#define OBJECTS (1u << 19)
 #define MISS 65504.0
 #define LARP_SKY_HIT 64.0
 #define LARP_ROUGH_CUTOFF 0.48
@@ -180,7 +181,10 @@ Texture2D<float> water_depth_in : register(t10);
 Texture2D<float> water_hit_in : register(t11);
 Texture2D<float4> scene_grid : register(t12);
 Texture2D<float4> water_grid : register(t13);
+// t14 is the title's frame constants during capture and its three hit
+// words per pixel during object motion. t15 is the compact displacement table.
 ByteAddressBuffer frame_in : register(t14);
+ByteAddressBuffer instance_pairs : register(t15);
 // Auxiliary dispatches reuse u0 for the surface, ray grid or specular motion, and u3 for depth or signed metres.
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
@@ -351,6 +355,29 @@ void load_motion(uint2 group, uint index) {
     GroupMemoryBarrierWithGroupSync();
 }
 
+// Opaque near-TLAS hits only. Water has a separate trace, and a neighbour's
+// repaired distance cannot supply a missing hit index. Adapted from Darner's
+// rr_motion.hlsl (PengVIn, GPL-3.0-or-later).
+float3 object_motion(uint2 p, float3 ray, float z, float d, float3 normal) {
+    uint2 hit = frame_in.Load2(12 * (p.y * width + p.x) + 4);
+    uint instance = hit.x >> 17;
+    if ((hit.y & 0xa0000000) != 0x80000000 || instance >= instance_pairs.Load(0)) return 0;
+    uint offset = 16 + 48 * instance;
+    float4 x = asfloat(instance_pairs.Load4(offset));
+    float4 y = asfloat(instance_pairs.Load4(offset + 16));
+    float4 w = asfloat(instance_pairs.Load4(offset + 32));
+    [branch] if (!any(x) && !any(y) && !any(w)) return 0;
+    normal = normalize(normal);
+    float3x3 to_view = float3x3(right, up, back);
+    float3 direction = mul(ray, to_view);
+    if (dot(direction, normal) >= 0.0) return 0;
+    float4 position = float4(direction * z + reflect(normalize(direction), normal) * d, 1);
+    float3 shift = float3(dot(x, position), dot(y, position), dot(w, position));
+    float reach = length(shift);
+    if (!(reach > 1e-4 * (1.0 + length(position.xyz)) && reach <= 4.0)) return 0;
+    return mul(to_view, reflect(shift, normal));
+}
+
 float2 reflected(uint2 p, uint2 at) {
     float2 surface = albedo_in[p].xy;
     if (!all(isfinite(surface)) || any(abs(surface) > MISS)) return 0.0;
@@ -388,7 +415,11 @@ float2 reflected(uint2 p, uint2 at) {
         }
     }
     float2 pixels;
-    if (!project(ray, sum / count, ndc, pixels)) return surface;
+    float k = sum / count;
+    [branch] if (!wet && (flags & OBJECTS) != 0u && d < MISS) {
+        ray += k * object_motion(p, ray, z, d, nr.xyz);
+    }
+    if (!project(ray, k, ndc, pixels)) return surface;
     float2 mv = pixels / pixel_scale;
     return all(isfinite(mv)) && all(abs(mv) <= MISS) ? lerp(mv, surface, fallback) : surface;
 }

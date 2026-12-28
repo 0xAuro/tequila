@@ -1329,8 +1329,16 @@ went, and the camera; all of those are the engine's, found by the formats of its
 (`Ray Reconstruction: a picture without it`), and DLSS makes that picture alone. Where DLSS's own feature is not there the last clean picture stands for one or
 a few such pictures (`LARP_RR_HOLD_FRAMES`, 8 at the most; 0: none), and those of a menu are only made large evenly. On a card with 10 GiB or more that feature is made
 beside Ray Reconstruction's when there is room (`LARP_RR_PREWARM_SR=0`: not; `LARP_DLSS_KEEP_SR=1` or `0`: it always stays, or never). It can be switched while the game runs. The engine's own filters of mirrored light stay on with it, as in
-Tequila; `LARP_TITLE_DENOISERS=reflections` leaves them out from the start, `0` their histories too. How far mirrored light went is copied behind one of
-the engine's programs (`rr_hit.rs`); without it (`LARP_RR_HIT_DISTANCE=0`) every surface is told 64 m.
+Tequila; `LARP_TITLE_DENOISERS=reflections` leaves them out from the start, `0` their histories too. Native captures visible water and the signed reflection distances on the GPU
+(`rr_reflections.rs`). Set `LARP_RR_WATER=0` to omit water or `LARP_RR_GPU_DISTANCE=0` to use the older distance copy (`rr_hit.rs`).
+`LARP_RR_HIT_DISTANCE=0` disables both distance captures.
+
+Consecutive RR pictures with matching cameras can supply `GBuffer.SpecularMvec`. Set `LARP_RR_SPECULAR_MOTION=0` to disable this guide.
+`LARP_PC_RR_MOTION_OPT=0` keeps camera reprojection and skips object tracking and its GPU buffers. With tracking enabled, opaque reflection
+hits use the nearest instance of the same BLAS within four metres. The low 24 bits of InstanceID can break an exact distance tie only after
+two consecutive unambiguous matches, and only when one tied candidate has that nonzero ID. The visibility mask never counts.
+A missing hit buffer skips the search and pairing passes while the current instance list still becomes history. Each matched instance
+stores three rows of the relative transform minus identity, with the camera offset included (48 bytes).
 With Max Ray Tracing an endless sample of what is mirrored counts as none everywhere (`LARP_RR_RAW_FINITE=0`: not where no ray was traced, as before;
 packed, it was a white dot that nothing behind it could tell from light).
 
