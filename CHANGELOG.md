@@ -1,5 +1,9 @@
 # Changelog — Tequila
 
+## Unreleased
+
+- **Crash with "Frame gen paused in cutscenes" fixed** in Native: with frame generation on, the game could crash at the start or while a save loaded.
+
 ## v0.8.2-rc4 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc3.** `render.pack` stays compatible.
