@@ -1,5 +1,9 @@
 # Changelog — Tequila
 
+## Unreleased
+
+- **Ray Tracing** can be turned off in the launcher (Settings › Graphics, Native): the same switch as in the game's F10 menu.
+
 ## v0.8.2-rc4 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc3.** `render.pack` stays compatible.

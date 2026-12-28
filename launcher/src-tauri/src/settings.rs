@@ -56,6 +56,13 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
         key: s.key, page: s.page, label: s.label, about: s.about, choices: s.choices,
         default_detail: s.target.layer_default(), at_launch: s.at_launch(), free: None,
     }).chain([
+        // The native version's own row, by its key and choices (`ray_tracing` in its F10 menu).
+        FileSetting {
+            key: "ray_tracing", page: Page::Picture, label: "Ray Tracing",
+            about: "Off: faster and lighter on video memory, with darker rooms and simpler reflections. Requires Native. Applies at the next launch.",
+            choices: TitleChoices::Fixed(&[Choice { text: "hardware", value: 1.0 }, Choice { text: "software", value: 2.0 }, Choice { text: "off", value: 0.0 }]),
+            default_detail: Some("hardware"), at_launch: false, free: None,
+        },
         FileSetting {
             key: "path_tracing", page: Page::Picture, label: "Path Tracing",
             about: "Lite traces contact shadows and fills reflection guides. Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.",
