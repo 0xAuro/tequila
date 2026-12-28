@@ -1395,6 +1395,11 @@ pub fn map_zoom_hooked() -> bool {
     MAP_ZOOM_HOOKED.load(Ordering::Relaxed)
 }
 
+/// The map's own cursor helpers are hooked (so the title renders its own map cursor).
+pub fn map_cursor_hooked() -> bool {
+    MAP_HELPERS_OK.load(Ordering::Relaxed)
+}
+
 /// Everything the map can have from the mouse is there.
 #[cfg(test)]
 pub(crate) fn menus_complete() -> bool {
@@ -1698,19 +1703,18 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     }
     let drag = mm::take_drag();
     let wheel = mm::take_zoom_wheel();
-    let follow = mm::map_cursor_active();
-    if !follow && drag.is_none() && wheel == 0 {
+    let moved = mm::take_map_cursor_if_moved();
+    if moved.is_none() && drag.is_none() && wheel == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: handler and camera live on this, the map's, thread; every
         // function called had its prologue checked at install.
         unsafe {
-            if follow && MAP_HELPERS_OK.load(Ordering::Relaxed) {
+            if let Some(norm) = moved && MAP_HELPERS_OK.load(Ordering::Relaxed) {
                 ensure_map_cursor(base, handler);
-                // Not locked onto a blip or pulled toward one while the mouse points.
+                // Not locked onto a blip or pulled toward one while the mouse moves.
                 ((cam + 0x48b) as *mut u8).write(2);
-                let norm = mm::cursor_norm();
                 let set_norm: unsafe extern "C" fn(u64, *const [f32; 2]) =
                     std::mem::transmute(base + MAP_SET_CURSOR_NORM);
                 let set_active: unsafe extern "C" fn(u64, u8) = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
