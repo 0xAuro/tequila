@@ -240,9 +240,13 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
     // What it shows: the original's own exports, the Direct3D runtime to take, and the wish for the fast card of a notebook.
     let version = data.put(4, &D3D12_VERSION.to_le_bytes());
     let fast = data.put(4, &1u32.to_le_bytes());
+    // Native graphics plugins look up the host's NGX entry points in writable
+    // main-image data. Reserve a data export outside the export directory.
+    let ngx = data.room(8, 6 * size_of::<usize>());
     let folder = data.text(D3D12_FOLDER);
     let path = data.put(8, &(info.image_base + u64::from(folder)).to_le_bytes());
     let mut exports: Vec<(String, u32)> = info.exports.iter().filter_map(|e| Some((e.name.clone()?, e.rva?))).collect();
+    exports.push(("TequilaNativeNgxD3D12".to_owned(), ngx));
     for (name, at) in
         [("D3D12SDKVersion", version), ("D3D12SDKPath", path), ("NvOptimusEnablement", fast), ("AmdPowerXpressRequestHighPerformance", fast)]
     {
@@ -569,6 +573,11 @@ mod tests {
                 assert!((base..base + 0x1000_0000).contains(&folder), "not moved with the image: {folder:#x} of {base:#x}");
                 assert_eq!(std::ffi::CStr::from_ptr(folder as *const _).to_str().unwrap(), D3D12_FOLDER);
                 assert_eq!((export(c"NvOptimusEnablement") as *const u32).read(), 1);
+                let table = export(c"TequilaNativeNgxD3D12") as *mut [usize; 6];
+                assert!(table.is_aligned());
+                assert_eq!(table.read(), [0; 6]);
+                table.write([1, 2, 3, 4, 5, 6]);
+                assert_eq!(table.read()[4], 5);
             }
             for export in info.exports.iter().filter(|e| e.rva.is_some()) {
                 let name = std::ffi::CString::new(export.name.clone().unwrap()).unwrap();

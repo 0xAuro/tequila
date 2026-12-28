@@ -378,6 +378,42 @@ fn patch_pe_size_of_image(_base: usize, _size_of_image: u32) -> Result<(), Strin
     Ok(())
 }
 
+/// Classic clients can inspect the title for the first time on their first
+/// gameplay tick, after the startup compatibility window has already closed.
+/// Keep the existing size guard only while a frame client is registered.
+pub(crate) fn frame_client_changed(attached: bool) {
+    static GUARD: std::sync::Mutex<Option<PeSizeRestore>> = std::sync::Mutex::new(None);
+    let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    if !attached {
+        *guard = None;
+        return;
+    }
+    if guard.is_some() || !compat_enabled() || larp_modman::env_off()
+        || !should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), false)
+    {
+        return;
+    }
+    let base = process_base();
+    if base == 0 {
+        return;
+    }
+    // start::set_up checked the build. Only use the original size kept by
+    // this program's generator. The actual Windows mapping never changes.
+    let Some(own) = crate::system::program::own() else { return };
+    let original = own.info.size_of_image;
+    let Some(mapped_size) = mapped_image_size(base).map(|size| size as u32) else { return };
+    if original == 0 || mapped_size <= original {
+        return;
+    }
+    match patch_pe_size_of_image(base, original) {
+        Ok(()) => {
+            *guard = Some(PeSizeRestore { base, mapped_size });
+            tracing::info!(original, mapped_size, "mods: original title size available to frame clients");
+        }
+        Err(why) => tracing::warn!("mods: frame client title size unavailable: {why}"),
+    }
+}
+
 struct PeSizeRestore {
     base: usize,
     mapped_size: u32,

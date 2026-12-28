@@ -114,6 +114,84 @@ pub(super) struct Ngx {
 }
 
 pub(super) static NGX: OnceLock<Ngx> = OnceLock::new();
+
+// Only the frame evaluation slot is mutable by clients. Lifecycle, prewarm
+// and neural rendering keep their original driver calls.
+type FrameTable = [AtomicUsize; 6];
+const FRAME_EVAL: usize = 4;
+static FRAME_TABLE: OnceLock<Option<&'static FrameTable>> = OnceLock::new();
+
+fn publish_api(table: &FrameTable, addresses: [usize; 6]) -> bool {
+    if addresses.contains(&0) || table.iter().any(|entry| entry.load(Acquire) != 0) {
+        return false;
+    }
+    // A client may already be polling. Publish EvaluateFeature last.
+    for i in [0, 1, 2, 3, 5, FRAME_EVAL] {
+        table[i].store(addresses[i], Release);
+    }
+    true
+}
+
+fn publish_frame_api(ngx: &Ngx, able: GetParams) -> Option<&'static FrameTable> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    if larp_modman::env_off() || !crate::mods::compat_enabled() {
+        return None;
+    }
+    // SAFETY: this program is mapped for the process lifetime. Its data export
+    // is six aligned, initially zero words in .pcdata. Older programs lack it.
+    let table = unsafe {
+        let exe = GetModuleHandleW(std::ptr::null());
+        if exe.is_null() {
+            return None;
+        }
+        let at = GetProcAddress(exe, c"TequilaNativeNgxD3D12".as_ptr().cast())? as *const FrameTable;
+        if !at.is_aligned() {
+            return None;
+        }
+        &*at
+    };
+    let addresses = [
+        able as usize, ngx.allocate as usize, ngx.destroy as usize,
+        ngx.create as usize, ngx.evaluate as usize, ngx.release as usize,
+    ];
+    if !publish_api(table, addresses) {
+        return None;
+    }
+    tracing::info!("DLSS: Native host frame API ready (6 NGX entries)");
+    Some(table)
+}
+
+fn frame_evaluator(table: &FrameTable, original: Evaluate) -> Evaluate {
+    let addr = table[FRAME_EVAL].load(Acquire);
+    if addr == 0 || addr == original as usize {
+        return original;
+    }
+    // SAFETY: as for other in-process native plugin callbacks, a client must
+    // publish a live function with the NGX ABI and restore it before unloading.
+    unsafe { std::mem::transmute::<usize, Evaluate>(addr) }
+}
+
+fn frame_call(ngx: &Ngx) -> Evaluate {
+    let Some(Some(table)) = FRAME_TABLE.get() else { return ngx.evaluate };
+    frame_evaluator(table, ngx.evaluate)
+}
+
+// Loading screens present frames before the first upscaler evaluation.
+// Clients can inspect the title during that interval, once per process.
+// Check on the serialized presentation path even for non-upscaled frames.
+pub(super) fn sync_frame_client() {
+    let Some(ngx) = NGX.get() else { return };
+    let Some(Some(table)) = FRAME_TABLE.get() else { return };
+    let call = frame_evaluator(table, ngx.evaluate);
+    let attached = call as usize != ngx.evaluate as usize;
+    static ATTACHED: AtomicBool = AtomicBool::new(false);
+    if ATTACHED.load(Acquire) != attached {
+        crate::mods::frame_client_changed(attached);
+        ATTACHED.store(attached, Release);
+        tracing::info!(attached, "DLSS: Native frame client changed");
+    }
+}
+
 /// The library is for one thread at a time.
 pub(super) static ONE: Mutex<()> = Mutex::new(());
 
@@ -206,6 +284,7 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     }
     rr::offered(rays[0] == Some(1), &format!("another driver wanted: {:?}, the library's answer: {:x?}", rays[1], rays[2]));
     let _ = NGX.set(ngx);
+    FRAME_TABLE.get_or_init(|| publish_frame_api(&ngx, able));
     super::generate::offered(generates);
     log_state("init");
     Ok(path)
@@ -1044,7 +1123,7 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
     map.u32(c"DLSS.Render.Subrect.Dimensions.Width", told.render[0]);
     map.u32(c"DLSS.Render.Subrect.Dimensions.Height", told.render[1]);
     // SAFETY: an open list of ours; the feature and the textures stay for as long as the card needs them.
-    let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
+    let said = unsafe { frame_call(ngx)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
     evaluation_result(said, f.accepted, f.rays)
 }
 
@@ -1474,6 +1553,36 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_frame_api_publishes_once_and_follows_client_lifetime() {
+        unsafe extern "C" fn driver(_: *mut c_void, _: *const c_void, _: *const Params, _: *const c_void) -> u32 {
+            1
+        }
+        unsafe extern "C" fn client(list: *mut c_void, f: *const c_void, p: *const Params, cb: *const c_void) -> u32 {
+            // SAFETY: the test driver accepts these arguments.
+            unsafe { driver(list, f, p, cb) + 10 }
+        }
+        let table: FrameTable = std::array::from_fn(|_| AtomicUsize::new(0));
+        let original = driver as Evaluate as usize;
+        let callback = client as Evaluate as usize;
+        let entries = [1, 2, 3, 4, original, 6];
+        let run = || {
+            // SAFETY: only the two functions above can be selected here.
+            unsafe { frame_evaluator(&table, driver)(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null()) }
+        };
+        assert_eq!(run(), 1);
+        assert!(!publish_api(&table, [1, 2, 3, 4, original, 0]));
+        assert!(table.iter().all(|slot| slot.load(Acquire) == 0));
+        assert!(publish_api(&table, entries));
+        assert_eq!(table.each_ref().map(|slot| slot.load(Acquire)), entries);
+        assert_eq!(run(), 1);
+        assert_eq!(table[4].compare_exchange(original, callback, AcqRel, Acquire), Ok(original));
+        assert!(!publish_api(&table, entries));
+        assert_eq!(run(), 11);
+        assert_eq!(table[4].compare_exchange(callback, original, AcqRel, Acquire), Ok(callback));
+        assert_eq!(run(), 1);
+    }
 
     #[test]
     fn only_successful_evaluations_change_the_active_model_and_denoiser() {
