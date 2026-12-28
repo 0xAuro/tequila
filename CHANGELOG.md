@@ -1,5 +1,44 @@
 # Changelog — Tequila
 
+## v0.8.2-rc4 (2026-12-28)
+
+- **A test build on top of v0.8.2-rc3.** `render.pack` stays compatible.
+
+### Lights & Visuals
+- **Broken `2ee026ab4e20bbd5` mesh override disabled by default**, fixing mesh flicker regressions (by Marc Mas).
+- **Street-lamp ray-tracing structures** are exposed in the view heap, and borrowed view slots clear stale structure flags (#90, by recompdev and Marc Mas).
+- **Water Ray Reconstruction guides and motion:** guides RR with visible water surfaces, GPU ray distances, and reflection motion (#61, from VK v0.9.2).
+- **16× anisotropic filtering** applied to static samplers inside the game's programs (#93, from VK v0.9.2).
+- **Blackwell and sun-shadow fallbacks:** falls back to the title's own sun shadow where a driver crashes on ours and falls back flat sun-shadow shader `191ecaed66eea3b1` on Blackwell 616–620 drivers (#48, #107).
+- **Full Path Tracing stratification:** reduces shadow and penumbra boiling in Full Path Tracing (#86).
+- **AMD RDNA 2 RT daytime & nighttime shadow fixes:** preserves negative bent-cone tilt on RDNA 2 with RT (`LARP_RDNA2_BENT_CONES=0` reverts) and softens dark shadows during exposure changes (`LARP_RDNA2_NIGHT_SHADOWS=0` reverts), with an **AMD RDNA2 shadow fix** toggle in Launcher Settings → Advanced (on by default for Native) (by zadyma and Marc Mas).
+- **HDR gray shadow lift:** the gray shadow lift now works in HDR as well (pub #252, by mayathaim-hue).
+- **0.4 s VRR flicker fix:** keeps script-named transient places alive between intermittent references (pub #241, by mayathaim-hue).
+- **Ray Tracing off & active-DLSS RR gating:** turning Ray Tracing off truly disables Ray Reconstruction and Max Ray Tracing, and `rr::on()` stays inactive while another upscaler drives the picture (by Marc Mas).
+
+### Stability, Performance & VRAM
+- **F10 timestamps, Streamline backbuffer hazards, and eager startup clock:** panels and generated pictures no longer share memory across queues, and the GPU clock is created at renderer startup (#111, by recompdev and Marc Mas).
+- **Paced file-texture compaction:** paces file-texture moves per frame and stops compaction from chasing heaps that immediately return (#114).
+- **DLSS Frame Generation resilience:** a single long frame no longer drops DLSS generated frames for three presents (#115).
+- **RC3 pipeline preloads & 64-job upload split:** preloads RC3 first-draw pipeline pairs, avoids waiting on the upload queue at frame start, bounds small texture uploads per copy list, and publishes completed views between lists (#126).
+- **VRAM & Ray Reconstruction headroom:** lets 6 GB cards use 5.5 GiB before counting memory as short, resets unreachable launcher Card VRAM Budgets to Auto, keeps Ray Reconstruction beside generated frames where it fits, leaves a headroom gap on the 8 GB texture upgrade cap, defers RR memory estimates until requested, and retains empty buffer heaps on large cards during bursts (#105, #106, #110, #112, #117).
+- **CPU, audio & recording optimizations:** trims low-latency audio mixer decodes, reads fog/probe buffer rows once, reduces shared program lookups and per-list SRV cache conflicts, groups aligned probe volume reads, reuses lighting viewport loads, adds opt-in Intel hybrid P-core recording hints, trims redundant quiet `SysDependency` polls, and reduces CPU work for transient recorder tables, indirect arguments, and file-texture mip tracking (#113, #116, #119, #120, #123, #124, #127, #128, #131).
+- **Retirement-order-independent GPU queue timing** in `clock.rs` (pub #189, by otormund).
+- **Fast pre-filter for non-raw records** in `Views::raw_bytes_of`, filtering typed non-raw SRVs and foreign tags unconditionally alongside lighting optimizations (pub #207, by Sebastiannnnnnnnnnnnnnnn).
+- **Windows PE checksum & per-install stamp** on generated `native/tequila.exe`, eliminating identical deterministic hashes prone to Windows Defender false positives (pub #123, by SPIN0ZAi).
+- **Linux `VKD3D_CONFIG`:** adds `no_descriptor_heap` to the default configuration (pub #251, by Taylor Beeston).
+
+### Launcher, Mods, Input & UI
+- **VISE & Mod Manager improvements:** supports VISE private payloads, deploys VISE stream/texture assets beside the Native executable, streams VISE DGTX texture pools with base-mip residency across camera changes, respects VISE and ViceHook menu navigation in Native input, and handles hand-copied assets and VISE releases cleanly (by albiiced and Marc Mas).
+- **Map input polish:** preserves map POI snap on click and hides the Windows cursor arrow over the hooked map (by Nept3k and Marc Mas).
+- **16:10 & ultrawide phone photos:** preserves row layout when taking phone photos at 16:10 and ultrawide aspect ratios (#109).
+- **Benchmark Results folder fix:** the launcher's Results button opens VIrage's actual results folder (by Marc Mas).
+- **Export Settings while playing:** the launcher allows exporting settings while the game is running while keeping Import disabled (by Marc Mas).
+- **F9 1% lows:** counts frames in play accurately again in Native (pub #132, by Elinchi).
+- **F10 camera switch notice toggle:** lets players hide the brief "First person" / "Third person" notification for F7 and controller shortcuts (pub #133, by timorjay).
+- **VODKA Series S import:** keeps an imported Series S console selection on subsequent starts (pub #168, by nickolasdeluca).
+- **Vietnamese translation:** adds Vietnamese across the launcher, trophies, and Native, and translates page titles as a whole (pub #119, by ALei2310).
+
 ## v0.8.2-rc3 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc2.** `render.pack` stays compatible. We would most like to hear from players with an **RTX 20 or 30** card (3x and 4x frame generation), an **Intel processor with E-cores** and an **Xbox controller**.
