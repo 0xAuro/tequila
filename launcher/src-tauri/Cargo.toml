@@ -9,6 +9,8 @@ edition = "2024"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+ring = "0.17"
+hex = "0.4"
 ammonia = "4"
 anyhow = "1"
 larp-modman = { path = "../../crates/larp-modman" }

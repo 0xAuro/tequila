@@ -139,12 +139,20 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
+    crate::mods::late_plugins::refresh();
     let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
     if of_it >= WORLD {
         IN_THE_WORLD.store(true, Relaxed);
         WORLD_SINCE.get_or_init(|| {
             let now = Instant::now();
             loading("first world frame");
+            #[cfg(windows)]
+            if std::env::var("TEQUILA_FMP_V7_WORLD").as_deref() == Ok("loading") {
+                // SAFETY: Windows serializes environment access. Signal only
+                // our process. SixM resumes on its own script thread.
+                unsafe { std::env::set_var("TEQUILA_FMP_V7_WORLD", "drawn") };
+                tracing::info!("FasterMP V7: first world frame signalled to adapter");
+            }
             super::objects::report_loading();
             now
         });

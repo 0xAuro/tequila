@@ -335,7 +335,16 @@ pub struct Program {
     pub bindings: Arc<Bindings>,
 }
 
+#[path = "enhanced.rs"]
+pub(super) mod enhanced;
+
+#[path="overlays.rs"]
+mod overlays;
+
 pub struct Pack {
+    layers: Vec<Pack>,
+    overlays: std::collections::BTreeMap<(u64,Stage),usize>,
+    enhanced: Option<Box<Pack>>,
     map: Arc<Map>,
     /// The programs of the two forms, by rising key.
     programs: Vec<Entry>,
@@ -363,7 +372,7 @@ impl Pack {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         let builtins = Builtins::new(BUILTIN_NATIVE, std::env::var("LARP_PC_NATIVE_SHADERS").ok().as_deref(), super::is_nvidia());
-        Ok(Self { map: Arc::new(map), programs, others: None, builtins })
+        Ok(Self { map: Arc::new(map), programs, others: None, builtins, enhanced: None, layers: Vec::new(), overlays: Default::default() })
     }
 
     fn cells(len: usize) -> Box<[OnceLock<Code>]> {
@@ -407,6 +416,12 @@ impl Pack {
 
     /// [`Self::find`] with the reason.
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
+        if stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
+            return Ok(Program { code: p.code(e), bindings: p.bindings(e)? });
+        }
+        if let Some((p,e))=self.overlay(hash,stage) {
+            return Ok(Program{code:p.code(e),bindings:p.bindings(e)?});
+        }
         if theirs::wanted(hash) && let Some(own) = self.second(hash, stage, TITLES) {
             return own;
         }
@@ -420,6 +435,10 @@ impl Pack {
     /// Exactly the code program() would select, including title overrides and
     /// binding validation, without taking another reference to the map or bindings.
     pub(super) fn code_len(&self, hash: u64, stage: Stage) -> Option<usize> {
+        if stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
+            return Some(e.code);
+        }
+        if let Some((_,e))=self.overlay(hash,stage) {return Some(e.code)}
         if theirs::wanted(hash) && let Some(entry) = self.entry((hash, stage, TITLES)) {
             self.read(entry).as_ref().ok()?;
             return Some(entry.code);
@@ -501,13 +520,14 @@ impl Pack {
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
     /// What it reads stands with the usual form.
     pub fn joined(&self, key: u64, stage: Stage) -> Option<Code> {
+        if self.overlay(key,stage).is_some(){return None}
         self.entry((key, stage, JOINED)).map(|e| self.code(e))
     }
 
     /// The code of program `hash` with its 16-bit values packed, where the pack has it so; what it reads stands with the usual form. (Of a folder:
     /// `<hash>.<stage>-packed.dxil`.) None where the title's own runs in the place of one of ours: only ours is there packed.
     pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
-        if stage == Stage::Compute || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
+        if stage == Stage::Compute || self.overlay(hash,stage).is_some() || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
             return None;
         }
         let ready = || self.native(hash, stage, NATIVE_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));

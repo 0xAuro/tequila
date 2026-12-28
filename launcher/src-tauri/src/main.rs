@@ -1032,6 +1032,8 @@ fn main() {
             inspect_vk_profile,
             import_from_vk,
             mods::list_mods,
+            mods::set_mod_profile,
+            mods::manage_library,
             mods::set_mod_enabled,
             mods::install_mods,
             mods::remove_mod,

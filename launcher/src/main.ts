@@ -127,10 +127,10 @@ type TequilaImportReport = Omit<BaseTequilaImportReport, 'config'> & { config: C
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
+  { id: 'Mods', label: 'Mods', icon: icons.mods },
   { id: 'Setup', label: 'PC Setup', icon: icons.setup },
   { id: 'Settings', label: 'Settings', icon: icons.settings },
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
-  { id: 'Mods', label: 'Mods', icon: icons.mods },
   { id: 'Marketplace', label: 'Marketplace', icon: icons.market },
   { id: 'Trophies', label: 'Trophies', icon: icons.trophies },
   { id: 'Console', label: 'Console', icon: icons.console },
@@ -1026,7 +1026,7 @@ function getTopbarSubtitle(): string {
         : 'Standard and optional runtimes'
     }
     case 'Mods':
-      return 'Add, order and switch off the mods loaded with the game.'
+      return 'Manage packages, dependencies and launch collections.'
     case 'Marketplace':
       return 'Mods from the sources you add: install them and keep them up to date.'
     case 'Trophies':
@@ -1171,7 +1171,7 @@ function updateChrome(): void {
 
   const titleEl = el('topbar-title')
   const metaEl = el('topbar-meta')
-  if (titleEl) titleEl.innerHTML = getPageTitleHtml()
+  if (titleEl) titleEl.innerHTML = tab === 'Mods' ? 'Mod Manager' : getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
   updateTopbarLiveChip()
   updatePaletteTrigger()
@@ -1785,6 +1785,7 @@ function renderPlay(): string {
 
   return `
     <div class="play-stack">
+      <button type="button" class="v-play-strip" data-tab="Mods"><span>${icons.mods}<strong>Mod Manager</strong></span><span id="play-mod-state">${esc(modsPage.summary())}</span><span>Manage ${icons.chevron}</span></button>
       <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
         <div class="live-stat">
           <span class="live-stat-label">Frame rate</span>
@@ -3775,6 +3776,11 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
 const modsPage = createModsPage({
   config: () => config,
   visible: () => tab === 'Mods',
+  active: () => gameRuns() || isBusyProcess(),
+  changed: value => {
+    const detail = el('play-mod-state')
+    if(detail) detail.textContent = value
+  },
   redraw: () => renderPane(),
   notice: setNotice,
   esc,
@@ -5185,6 +5191,7 @@ function selectTab(next: Tab, focus = false): void {
       else void refreshSetup()
     }
     if (tab === 'Mods') modsPage.opened()
+    if (tab === 'Play' && config.paths.larpExe) void modsPage.refresh()
     if (tab === 'Marketplace') marketPage.opened()
     else marketPage.left()
     if (tab === 'Trophies') trophiesPage.opened()
@@ -5852,7 +5859,7 @@ function wireEvents(): void {
         await marketPage.click(button)
       } else if (button.dataset.trophyFilter) {
         trophiesPage.click(button)
-      } else if (button.dataset.modMove || button.dataset.modRemove) {
+      } else if (button.dataset.modMove || button.dataset.modRemove || button.dataset.work) {
         await modsPage.click(button)
       } else if (button.dataset.pick) {
         await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
@@ -5912,7 +5919,7 @@ function wireEvents(): void {
       void setLanguage(target.value)
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
-    } else if (target.dataset.modToggle) {
+    } else if (target.dataset.modToggle || target.dataset.modProfile || target.dataset.vtoggle) {
       modsPage.change(target)
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
@@ -6464,7 +6471,11 @@ async function main(): Promise<void> {
       const wasActive = !!process?.active
       const wasStarting = wasActive && process?.message === NATIVE_STARTING
       process = payload
-      if (process.kind === 'play') outsideGame = false
+      if (process.kind === 'play') {
+        outsideGame = false
+        if (!process.active && wasActive) void modsPage.refresh()
+        if (tab==='Mods' && process.active!==wasActive) renderPane()
+      }
       syncGameRunning()
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
       // (A first native start makes its files for a long time before there is a game.)
@@ -6581,6 +6592,7 @@ async function main(): Promise<void> {
   } catch {
     // No storage: skip the first-run jump.
   }
+  if (config.paths.larpExe) void modsPage.refresh()
   if (!setupSeen) selectTab('Setup')
   else whenIdle('setup', () => void refreshSetup())
 
