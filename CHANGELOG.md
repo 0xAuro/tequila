@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **New PlayStation button pictures** in Native and Classic: every button, stick direction and the direction pad (drawn by Kole, the triangle by Aero).
+- **New keyboard and mouse pictures** in Native and Classic, for every key that can be bound, the mouse buttons and the wheel (icon set by Kole and Aero).
 
 ## v0.8.2-rc4 (2026-12-28)
 

@@ -17,16 +17,16 @@ use super::{CELL_TWIPS, Icons, Refusal, controls, read_icons};
 
 mod art;
 
-const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
-const WHITE: [u8; 4] = [0xFF; 4];
+pub(super) const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
+pub(super) const WHITE: [u8; 4] = [0xFF; 4];
 /// The direction pad's arrows that are not pressed.
-const GREY: [u8; 4] = [0x68, 0x68, 0x68, 0xFF];
+pub(super) const GREY: [u8; 4] = [0x68, 0x68, 0x68, 0xFF];
 
 /// One colour of a picture and what it fills.
-type Layer = ([u8; 4], Vec<Contour>);
+pub(super) type Layer = ([u8; 4], Vec<Contour>);
 
 /// The outlines of a path in [`art`]'s notation; `None` when it is not one.
-fn outlines(path: &str) -> Option<Vec<Contour>> {
+pub(super) fn outlines(path: &str) -> Option<Vec<Contour>> {
     path.split_terminator('Z')
         .map(|outline| {
             let mut contour: Option<Contour> = None;
@@ -61,7 +61,7 @@ fn outlines(path: &str) -> Option<Vec<Contour>> {
 }
 
 /// A layer of `paths` in one colour.
-fn layer(rgba: [u8; 4], paths: &[&str]) -> Option<Layer> {
+pub(super) fn layer(rgba: [u8; 4], paths: &[&str]) -> Option<Layer> {
     let outlines = paths.iter().map(|path| outlines(path)).collect::<Option<Vec<_>>>()?;
     Some((rgba, outlines.concat()))
 }
@@ -160,7 +160,12 @@ fn picture(number: u32) -> Option<Vec<Layer>> {
 /// The new bodies of an icon's shapes, back to front, those past the
 /// picture's layers empty; `None` when the icon has too few for it.
 fn redrawn(number: u32, shapes: &[u16]) -> Option<Vec<ShapeBody>> {
-    let layers = picture(number)?;
+    drawn_as(&picture(number)?, shapes)
+}
+
+/// `layers` as the bodies of an icon's `shapes`, both back to front; the shapes
+/// past the layers are empty. `None` when there are too few.
+pub(super) fn drawn_as(layers: &[Layer], shapes: &[u16]) -> Option<Vec<ShapeBody>> {
     let empty = (BLACK, Vec::new());
     (layers.len() <= shapes.len()).then_some(())?;
     shapes
@@ -293,7 +298,7 @@ pub(crate) mod tests {
 
     /// How many times a layer's outlines go clockwise round a point: 1 is
     /// filled and 0 is not; any other is outlines on top of each other.
-    fn turns(layer: &[Contour], [x, y]: [f64; 2]) -> i32 {
+    pub(in super::super) fn turns(layer: &[Contour], [x, y]: [f64; 2]) -> i32 {
         layer
             .iter()
             .map(|outline| {
