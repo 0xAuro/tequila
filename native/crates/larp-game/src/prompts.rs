@@ -4,8 +4,8 @@
 //! The title draws a control's prompt as an icon of one UI movie, picked by
 //! an icon number, and has icons for gamepad controls only. [`key_caps`]
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
-//! gamepad binds to the icon's control. [`playstation`] redraws the letters
-//! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
+//! gamepad binds to the icon's control. [`playstation`] redraws each icon
+//! as a PlayStation pad's. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
 //! of it is kept here. Prompts do not follow rebinding; they follow a device
 //! change only from the next load of the icon movie (`hook::Pick`), and the
@@ -35,7 +35,7 @@ mod playstation;
 pub enum Style {
     /// Key caps of the keys the keyboard's stand-in gamepad binds.
     KeyCaps,
-    /// A PlayStation pad's symbols, in the title's own button frames.
+    /// A PlayStation pad's buttons and sticks.
     PlayStation,
 }
 
@@ -52,7 +52,7 @@ impl Style {
     ) -> Result<Vec<u8>, Refusal> {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
-            Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::PlayStation => playstation::playstation(movie),
         }
     }
 }
