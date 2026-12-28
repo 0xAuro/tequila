@@ -18,7 +18,8 @@
 //!   anywhere (`all`).
 //! - `LARP_BG_ECORES`: `0` leaves the work nobody waits for anywhere, `1` moves it even with `LARP_CORES=free`.
 //! - `LARP_JOB_CORES=all`: the engine's workers may use the slower ones too.
-//! - `LARP_PC_PLACEMENT_OPT=0`: skip Intel SMT ideal processor hints and the main and queue threads' extra P-core preference in auto mode.
+//! - `LARP_PC_PLACEMENT_OPT` (Intel hybrid with SMT, auto mode): prefer the recording pool for main and queue threads where the game is unbound.
+//!   `0` restores the old placement. `1` also experiments with distinct ideal processors for draw and recording threads.
 //! - `LARP_DISABLE_ECOQOS=0`: the threads do not each ask for full speed (the program as a whole does, `system::threads`).
 //! - `LARP_TITLE_PRIORITY_MAX`: how high a thread may stand (`off`: as high as it likes); 1 where there are twelve processors or fewer.
 //!
@@ -101,6 +102,8 @@ struct Placement {
     ours: Option<usize>,
     /// Where nothing is bound: what all of them had better use.
     better: Option<usize>,
+    /// Extra preference for the main thread and the threads retiring fences and resetting lists.
+    front: Option<usize>,
     /// One logical processor per fast physical core for Windows' ideal processor hints. Zero disables the hints.
     ideals: usize,
 }
@@ -152,19 +155,25 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
     // Slow ones beside the large cache, and slower ones away from it.
     let near = shared & allowed;
     let away = matches!(mode, Mode::Auto | Mode::NoLpe) && bound.is_none() && slow != 0 && near != allowed && enough(near);
-    Placement { bound, recording, behind, slower, ours: None, better: away.then_some(near as usize), ideals: 0 }
+    Placement { bound, recording, behind, slower, better: away.then_some(near as usize), ..Default::default() }
 }
 
-/// Draw and recording threads can share an SMT core even at highest priority. Give each a different starting point
-/// within the existing fast pool, leaving both siblings available to Windows. Use the actual core masks, including
-/// where Windows interleaves the two kinds or the process is restricted.
-fn frame_ideals(at: Placement, cores: &[(u8, u64)], mode: Mode, maker: &[u8], opt: Option<&str>) -> usize {
+/// On six P-core hybrids the whole game cannot fit. Prefer the recording pool for the main and queue threads,
+/// leaving general workers free to use E-cores. Individual ideal processors spread recording bursts across more
+/// physical cores but can increase adjacent timing deltas, so keep them opt-in even on larger hybrids.
+fn frame_placement(mut at: Placement, cores: &[(u8, u64)], mode: Mode, maker: &[u8], opt: Option<&str>) -> Placement {
     if mode != Mode::Auto || maker != b"GenuineIntel" || !at.slower || off(opt) {
-        return 0;
+        return at;
     }
     let fast = at.bound.or(at.recording).unwrap_or(0);
     let ones = cores.iter().map(|c| c.1 as usize & fast).fold(0, |all, c| all | c & c.wrapping_neg());
-    if ones != fast { ones } else { 0 }
+    if ones != fast {
+        at.front = at.recording;
+        if opt.map(str::trim) == Some("1") {
+            at.ideals = ones;
+        }
+    }
+    at
 }
 
 /// The first core for drawing, then one per recording worker. Surplus workers have no individual hint.
@@ -287,8 +296,8 @@ fn placement() -> Placement {
             return Placement::default();
         }
         let (cores, caches) = topology();
-        let mut chosen = wanted(select(&cores, &caches, allowed as u64, mode), mode, std::env::var("LARP_BG_ECORES").ok().as_deref());
-        chosen.ideals = frame_ideals(chosen, &cores, mode, &maker(), std::env::var("LARP_PC_PLACEMENT_OPT").ok().as_deref());
+        let at = wanted(select(&cores, &caches, allowed as u64, mode), mode, std::env::var("LARP_BG_ECORES").ok().as_deref());
+        let chosen = frame_placement(at, &cores, mode, &maker(), std::env::var("LARP_PC_PLACEMENT_OPT").ok().as_deref());
         tracing::info!(
             ?mode,
             game = listed(chosen.bound.or(chosen.better)),
@@ -296,7 +305,7 @@ fn placement() -> Placement {
             "threads that draw" = listed(chosen.recording),
             "work ahead" = listed(chosen.behind),
             "draw and record ideals" = listed((chosen.ideals != 0).then_some(chosen.ideals)),
-            "main and queue preference" = listed(chosen.frame_preference()),
+            "main and queue preference" = listed(chosen.front),
             of = allowed.count_ones(),
             "threads: the processors each kind is held on (-: any); ideals and preferences are hints"
         );
@@ -366,14 +375,6 @@ fn full_speed(thread: HANDLE) {
     unsafe { SetThreadInformation(thread, ThreadPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32) };
 }
 
-impl Placement {
-    /// On six P-core hybrids the whole game cannot fit. Prefer the recording pool for the main thread and
-    /// the threads that retire fences and reset lists, leaving the engine's general workers free to use E-cores.
-    fn frame_preference(self) -> Option<usize> {
-        self.recording.filter(|_| self.ideals != 0)
-    }
-}
-
 fn start(thread: HANDLE, bound: Option<usize>, preferred: Option<usize>) {
     if let Some(mask) = bound {
         hold(thread, mask);
@@ -385,7 +386,10 @@ fn start(thread: HANDLE, bound: Option<usize>, preferred: Option<usize>) {
 
 /// A thread of the game's, before it runs. `what`: where the engine's own threads begin, as an offset in the program.
 pub(crate) fn begins(thread: HANDLE, what: Option<usize>) {
-    let at = placement();
+    begin_at(thread, what, placement());
+}
+
+fn begin_at(thread: HANDLE, what: Option<usize>, at: Placement) {
     start(thread, at.bound, at.recording.filter(|_| draws(what)).or(at.better));
     if at.ideals != 0 && draws(what) {
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -406,7 +410,7 @@ pub(crate) fn begins(thread: HANDLE, what: Option<usize>) {
 pub(crate) fn in_front() {
     let at = placement();
     // SAFETY: the calling thread.
-    start(unsafe { GetCurrentThread() }, at.ours.or(at.bound), at.frame_preference().or(at.better));
+    start(unsafe { GetCurrentThread() }, at.ours.or(at.bound), at.front.or(at.better));
 }
 
 /// The calling thread does little, but a frame may wait for it: it goes before the engine's workers. They spin while they wait, and where there are
@@ -446,7 +450,7 @@ pub(crate) fn sounds() {
 pub(crate) fn first() {
     let at = placement();
     // SAFETY: the calling thread.
-    start(unsafe { GetCurrentThread() }, at.bound, at.frame_preference().or(at.better));
+    start(unsafe { GetCurrentThread() }, at.bound, at.front.or(at.better));
 }
 
 // What a thread had before it went [`behind`], while it is there.
@@ -753,15 +757,16 @@ mod tests {
     }
 
     #[test]
-    fn intel_auto_spreads_recorders_without_narrowing_their_affinity() {
+    fn intel_auto_prefers_fast_queues_but_spreads_recorders_only_on_request() {
         for (p, e) in [(8, 8), (8, 16), (6, 8)] {
             let cores = [cores(1, 0, p, 2), cores(0, 2 * p, e, 1)].concat();
             let all = (1u64 << (2 * p + e)) - 1;
             let at = select(&cores, &[(24, all)], all, Mode::Auto);
-            let ideals = frame_ideals(at, &cores, Mode::Auto, b"GenuineIntel", None);
-            let with = Placement { ideals, ..at };
-            assert_eq!(with.frame_preference(), (p == 6).then_some(0xFFF));
-            assert_eq!(with.bound, (p == 8).then_some(0xFFFF));
+            let auto = frame_placement(at, &cores, Mode::Auto, b"GenuineIntel", None);
+            assert_eq!(auto, Placement { front: (p == 6).then_some(0xFFF), ..at });
+            let with = frame_placement(at, &cores, Mode::Auto, b"GenuineIntel", Some(" 1 "));
+            let ideals = with.ideals;
+            assert_eq!(with, Placement { ideals, ..auto });
             assert_eq!(ideals & at.behind.unwrap(), 0);
             for i in 0..p {
                 assert_eq!(ideal(ideals, i), Some(i * 2));
@@ -777,10 +782,10 @@ mod tests {
         let mut parts: Vec<_> = (0..8).map(|i| (1, 0x101 << i)).collect();
         parts.extend(cores(0, 16, 8, 1));
         let at = select(&parts, &[(30, 0xFF_FFFF)], 0xFF_FFFE, Mode::Auto);
-        assert_eq!(frame_ideals(at, &parts, Mode::Auto, b"GenuineIntel", Some("1")), 0x1FE);
+        assert_eq!(frame_placement(at, &parts, Mode::Auto, b"GenuineIntel", Some("1")).ideals, 0x1FE);
         let ultra = [cores(1, 0, 8, 1), cores(0, 8, 16, 1)].concat();
         let at = select(&ultra, &[(30, 0xFF_FFFF)], 0xFF_FFFF, Mode::Auto);
-        assert_eq!(frame_ideals(at, &ultra, Mode::Auto, b"GenuineIntel", None), 0);
+        assert_eq!(frame_placement(at, &ultra, Mode::Auto, b"GenuineIntel", Some("1")), at);
     }
 
     #[test]
@@ -788,15 +793,13 @@ mod tests {
         let parts = [cores(1, 0, 6, 2), cores(0, 12, 8, 1)].concat();
         let at = select(&parts, &[(24, 0xF_FFFF)], 0xF_FFFF, Mode::Auto);
         for opt in ["0", " Off ", "false", "no"] {
-            let ideals = frame_ideals(at, &parts, Mode::Auto, b"GenuineIntel", Some(opt));
-            assert_eq!(ideals, 0);
-            assert_eq!(Placement { ideals, ..at }.frame_preference(), None);
+            assert_eq!(frame_placement(at, &parts, Mode::Auto, b"GenuineIntel", Some(opt)), at);
         }
         for mode in [Mode::Free, Mode::Title, Mode::Primary, Mode::Fast, Mode::NoLpe, Mode::Split] {
-            assert_eq!(frame_ideals(at, &parts, mode, b"GenuineIntel", None), 0);
+            assert_eq!(frame_placement(at, &parts, mode, b"GenuineIntel", Some("1")), at);
         }
-        assert_eq!(frame_ideals(at, &parts, Mode::Auto, b"AuthenticAMD", None), 0);
-        assert_eq!(frame_ideals(Placement::default(), &[], Mode::Auto, b"GenuineIntel", None), 0);
+        assert_eq!(frame_placement(at, &parts, Mode::Auto, b"AuthenticAMD", Some("1")), at);
+        assert_eq!(frame_placement(Placement::default(), &[], Mode::Auto, b"GenuineIntel", Some("1")), Placement::default());
     }
 
     #[test]
@@ -820,30 +823,86 @@ mod tests {
         .unwrap();
     }
 
-    /// CPU-only scheduling probe for an eight-P-core Intel hybrid. Run in fresh processes with
-    /// LARP_PC_PLACEMENT_OPT=0 and 1. Timing is diagnostic only, never a CI threshold.
+    #[test]
+    fn queue_preference_selects_cpu_sets_without_narrowing_affinity() {
+        std::thread::spawn(|| {
+            // SAFETY: all calls refer to the current thread, with local output buffers. Older Windows lacks the setter.
+            unsafe {
+                if GetProcAddress(GetModuleHandleW(windows_sys::w!("kernel32.dll")), windows_sys::s!("SetThreadSelectedCpuSetMasks")).is_none() {
+                    return;
+                }
+                let me = GetCurrentThread();
+                let mut before = GROUP_AFFINITY::default();
+                assert_ne!(GetThreadGroupAffinity(me, &mut before), 0);
+                if before.Group != 0 || before.Mask.count_ones() < 2 {
+                    return;
+                }
+                let preferred = before.Mask & (before.Mask - 1);
+                start(me, None, Some(preferred));
+                let mut ids = [0; 64];
+                let mut count = 0;
+                assert_ne!(GetThreadSelectedCpuSets(me, ids.as_mut_ptr(), ids.len() as u32, &mut count), 0);
+                assert_eq!(count, preferred.count_ones());
+                let mut after = GROUP_AFFINITY::default();
+                assert_ne!(GetThreadGroupAffinity(me, &mut after), 0);
+                assert_eq!(after.Mask, before.Mask);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// CPU-only scheduling probes. Run each in a fresh process with LARP_PC_PLACEMENT_OPT=0 and 1.
+    /// Timing is diagnostic only, never a CI threshold.
     #[test]
     #[ignore]
     fn placement_wave_probe() {
-        use std::sync::{Arc, Barrier};
-        use std::time::Instant;
-        const WAVES: usize = 128;
-        const WORKERS: usize = 7;
         let at = placement();
-        let Some(mask) = at.bound else { return };
-        let cores: Vec<_> = topology().0.iter().map(|c| c.1 as usize & mask).filter(|&m| m != 0).collect();
-        if cores.len() != 8 || !at.slower || maker() != *b"GenuineIntel" {
+        if let Some(mask) = at.bound.filter(|_| at.slower && maker() == *b"GenuineIntel") {
+            recording_waves::<7>(at, mask);
+        }
+    }
+
+    /// Eight synchronous recording workers on six SMT P-cores plus eight E-cores. On a larger hybrid,
+    /// restrict just the test workers to that subset. This simulates the topology, not GPU or driver work.
+    #[test]
+    #[ignore]
+    fn six_core_wave_probe() {
+        let (mut allowed, mut system) = (0, 0);
+        // SAFETY: current process and valid output buffers.
+        assert_ne!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) }, 0);
+        let (cores, caches) = topology();
+        let Some(fastest) = cores.iter().map(|c| c.0).max() else { return };
+        let available = cores.iter().copied().filter(|c| c.1 & allowed as u64 == c.1);
+        let fast = available.clone().filter(|c| c.0 == fastest && c.1.count_ones() == 2).take(6);
+        let slow = available.filter(|c| c.0 < fastest && c.1.count_ones() == 1).take(8);
+        let subset: Vec<_> = fast.chain(slow).collect();
+        let mask = subset.iter().fold(0, |m, c| m | c.1);
+        if mask.count_ones() != 20 || maker() != *b"GenuineIntel" {
             return;
         }
+        let at = select(&subset, &caches, mask, Mode::Auto);
+        assert_eq!(at.recording.map(usize::count_ones), Some(12));
+        let at = frame_placement(at, &subset, Mode::Auto, &maker(), std::env::var("LARP_PC_PLACEMENT_OPT").ok().as_deref());
+        recording_waves::<8>(at, mask as usize);
+    }
+
+    fn recording_waves<const WORKERS: usize>(at: Placement, allowed: usize) {
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+        const WAVES: usize = 2048;
+        let mask = at.bound.or(at.recording).unwrap();
+        let cores: Vec<_> = topology().0.iter().map(|c| c.1 as usize & mask).filter(|&m| m != 0).collect();
         let wave = Arc::new(Barrier::new(WORKERS + 1));
         let handles: Vec<_> = (0..WORKERS).map(|_| {
             let wave = wave.clone();
             std::thread::spawn(move || {
                 // SAFETY: only this short-lived worker, at the game's recording priority.
-                let priority_set = unsafe {
+                let configured = unsafe {
                     let me = GetCurrentThread();
-                    begins(me, Some(RECORDS));
-                    SetThreadPriority(me, rank(Some(RECORDS), 0)) != 0
+                    let restricted = at.bound.is_some() || hold(me, allowed) != 0;
+                    begin_at(me, Some(RECORDS), at);
+                    SetThreadPriority(me, rank(Some(RECORDS), 0)) != 0 && restricted
                 };
                 let mut used = [0; WAVES];
                 for cpu in &mut used {
@@ -857,7 +916,7 @@ mod tests {
                     wave.wait();
                 }
                 // Check after the last barrier so a failed call cannot strand the other workers.
-                assert!(priority_set);
+                assert!(configured);
                 used
             })
         }).collect();
@@ -871,8 +930,15 @@ mod tests {
         }
         let used = handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>();
         let width: usize = (0..WAVES).map(|i| cores.iter().filter(|&&m| used.iter().any(|u| m & (1 << u[i]) != 0)).count()).sum();
+        let slow = used.iter().flatten().filter(|&&cpu| mask & (1 << cpu) == 0).count();
+        // Preserve chronological order for adjacent deltas before sorting for the two F9 tail means.
+        let mut deltas: Vec<_> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+        deltas.sort_unstable();
         times.sort_unstable();
-        eprintln!("ideals={:#x} physical cores={:.2} median={} p95={} us", at.ideals, width as f64 / WAVES as f64, times[WAVES / 2], times[WAVES * 95 / 100]);
+        let tail = |n: usize| times[WAVES - n..].iter().sum::<u128>() / n as u128;
+        eprintln!("workers={WORKERS} ideals={:#x} mean P-cores={:.2} off-pool starts={slow} median={} p95={} delta_p95={} slowest 1%={} 0.1%={} us",
+            at.ideals, width as f64 / WAVES as f64, times[WAVES / 2], times[WAVES * 95 / 100], deltas[deltas.len() * 95 / 100],
+            tail(WAVES.div_ceil(100)), tail(WAVES.div_ceil(1000)));
     }
 
     #[test]
