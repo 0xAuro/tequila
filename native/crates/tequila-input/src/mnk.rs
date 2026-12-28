@@ -2385,6 +2385,19 @@ impl Mouse {
         }
     }
 
+    /// The right stick in a scene whose camera a script turns with it: as the mouse moves, and let go when it stops.
+    /// `take` reads the counts since it was last asked.
+    fn update_scene(&mut self, take: impl FnOnce() -> [i32; 2], now: Instant, sensitivity: f32) {
+        self.pos_stick = [0.0; 2];
+        self.pos_mode = 0;
+        self.centered = false;
+        let elapsed = self.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
+        if elapsed >= Duration::from_millis(8) {
+            self.update_look(take(), now, elapsed, sensitivity);
+            self.last = Some(now);
+        }
+    }
+
     /// Positional 360-degree virtual thumbstick: integrates mouse counts inside the
     /// unit circle and holds exact angle & deflection steady when the mouse stops.
     fn update_positional_stick(&mut self, delta: [i32; 2], sensitivity: f32) {
@@ -2727,6 +2740,12 @@ fn positional_mode(wheel: bool, manual: bool, locked: bool, radio: bool) -> u8 {
     }
 }
 
+/// Whether the mouse is the right stick of a scripted scene that left the gameplay camera's look on. That look then turns a camera nobody sees.
+/// `eligible`: it would be the look's. `positional`: something steadier has it already.
+fn scene_has_mouse(eligible: bool, positional: bool, seat: Seat, reads_stick: bool, scripted_camera: impl FnOnce() -> bool) -> bool {
+    eligible && !positional && seat == Seat::None && reads_stick && scripted_camera()
+}
+
 fn manual_stick_held(b: &Bindings, unlocked: bool, held: impl Fn(u8) -> bool) -> bool {
     !unlocked && b.right_stick_mouse != 0 && held(b.right_stick_mouse) && !held(0x0D) && !held(0x09)
 }
@@ -2843,8 +2862,14 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         context == StickContext::Radio,
     );
     let positional_stick = !external_look && pos_mode != 0;
-    crate::mouselook::set_stick_routed(native_eligible && positional_stick);
-    let native = native_eligible && !positional_stick;
+    // A scripted scene may turn its own camera with the right stick (hooking the safe in a heist) and leave the gameplay camera's look on:
+    // nothing above tells it from normal play, and the mouse would only turn the camera behind it.
+    let scene = scene_has_mouse(
+        native_eligible, positional_stick, actual_seat, crate::native_actions::scene_reads_right_stick(),
+        crate::vehicle::is_scripted_camera_active,
+    );
+    crate::mouselook::set_stick_routed(native_eligible && (positional_stick || scene));
+    let native = native_eligible && !positional_stick && !scene;
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
     // No fallback recentering or simulated stick while a mod controls the look.
     if native || external_look {
@@ -2854,6 +2879,8 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         m.pos_mode = 0;
         m.centered = false;
         m.last = Some(now);
+    } else if scene {
+        m.update_scene(crate::mouselook::take_stick_delta, now, b.sensitivity);
     } else if positional_stick {
         if m.pos_mode != pos_mode {
             m.pos_stick = [0.0; 2];
@@ -3835,6 +3862,50 @@ mod tests {
         }
         assert_eq!(positional_mode(true, false, false, false), 1);
         assert_eq!(positional_mode(false, false, true, false), 3);
+    }
+
+    #[test]
+    fn the_mouse_is_a_scripted_scenes_stick_only_while_its_camera_shows() {
+        let has = |eligible, positional, seat, reads, camera| scene_has_mouse(eligible, positional, seat, reads, || camera);
+        assert!(has(true, false, Seat::None, true, true));
+        assert!(!has(true, false, Seat::None, true, false), "the gameplay camera shows: its look keeps the mouse");
+        assert!(!has(true, false, Seat::None, false, true), "a cutscene");
+        assert!(!has(true, true, Seat::None, true, true), "the wheel, Alt or a lock have it");
+        assert!(!has(false, false, Seat::None, true, true), "a menu, F6 or a mod");
+        for seat in [Seat::Driver, Seat::BoatDriver, Seat::AircraftPilot, Seat::Passenger] {
+            assert!(!has(true, false, seat, true, true), "{seat:?}");
+        }
+        assert!(!scene_has_mouse(true, false, Seat::None, false, || unreachable!()));
+    }
+
+    #[test]
+    fn a_scene_takes_mouse_and_keys_together_and_its_stick_rests_with_the_mouse() {
+        let b = stock_bindings();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // What a lock before it left behind does not carry over.
+        let mut m = Mouse { pos_stick: [0.0, 1.0], stick: [0.0, 1.0], pos_mode: 3, ..Default::default() };
+        m.update_scene(|| [0, 0], at(0), b.sensitivity);
+        assert_eq!((m.stick, m.pos_stick, m.pos_mode), ([0.0; 2], [0.0; 2], 0));
+        for n in 1..=4 {
+            m.update_scene(|| [12, -6], at(n * 16), b.sensitivity);
+        }
+        let [x, y] = m.stick;
+        assert!(x > 0.24 && y > 0.0 && x > y && x.hypot(y) <= 1.0 + 1e-5, "right and up: {x} {y}");
+        // Counts between two samples wait, and the stick stays.
+        m.update_scene(|| unreachable!(), at(67), b.sensitivity);
+        assert_eq!(m.stick, [x, y]);
+
+        // Aiming with the mouse, moving with W, hooking (LMB, RT) and leaving (R, B) go together, as the prompts say.
+        let pad = eval_pad(
+            &b, |vk| [1, b'W', b'R'].contains(&vk), Keys::default(), Seat::None, false, false, UiMode::None,
+            PadState::default(), 0, m.stick, GameplayControls::default(),
+        );
+        assert_eq!((pad.right_x, pad.right_y, pad.left_y), (x, y, 1.0));
+        assert_eq!((pad.right_trigger, pad.left_trigger, pad.buttons), (1.0, 0.0, B));
+
+        m.update_scene(|| [0, 0], at(120), b.sensitivity);
+        assert_eq!(m.stick, [0.0; 2], "let go once the mouse rests");
     }
 
     #[test]
