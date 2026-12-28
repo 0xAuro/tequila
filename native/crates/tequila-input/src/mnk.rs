@@ -1289,7 +1289,6 @@ fn controller_prompts(b: &Bindings) -> PromptMode {
 /// `LARP_MNK=0` disables our mouse and keyboard bindings and the fallback pad.
 /// The engine's keyboard and GameInput clients can still read the raw keys.
 pub(crate) fn refused() -> bool {
-    if crate::truekeys() { return true; }
     static REFUSED: OnceLock<bool> = OnceLock::new();
     *REFUSED.get_or_init(|| std::env::var("LARP_MNK").is_ok_and(|v| flag(&v) == Some(false)))
 }
