@@ -1258,7 +1258,7 @@ function updateChrome(): void {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.share-settings button, .ps5-pill, .ps5-undo')) {
-    btn.disabled = presetDisabled()
+    btn.disabled = btn.dataset.action === 'export-settings' ? exportSettingsDisabled() : presetDisabled()
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="replay-intro"]')) {
     btn.disabled = gameRuns()
@@ -2225,6 +2225,10 @@ function presetDisabled(): boolean {
   return !config.paths.dataDir || isBusyProcess() || presetBusy
 }
 
+function exportSettingsDisabled(): boolean {
+  return !config.paths.dataDir || presetBusy
+}
+
 function presetActive(presetValues: Values | null): boolean {
   if (!presetValues) return false
   const preset = Object.entries(presetValues)
@@ -2244,7 +2248,8 @@ function renderPs5ProPill(): string {
 }
 
 function renderShareSettings(): string {
-  const disabled = presetDisabled() ? ' disabled' : ''
+  const exportDisabled = exportSettingsDisabled() ? ' disabled' : ''
+  const importDisabled = presetDisabled() ? ' disabled' : ''
   return `
     <div class="callout share-settings" role="note">
       <div class="callout-body">
@@ -2255,8 +2260,8 @@ function renderShareSettings(): string {
         </p>
       </div>
       <div class="callout-actions">
-        <button type="button" class="btn sm" data-action="export-settings"${disabled}>${icons.upload}<span>Export</span></button>
-        <button type="button" class="btn sm primary" data-action="import-settings"${disabled}>${icons.download}<span>Import</span></button>
+        <button type="button" class="btn sm" data-action="export-settings"${exportDisabled}>${icons.upload}<span>Export</span></button>
+        <button type="button" class="btn sm primary" data-action="import-settings"${importDisabled}>${icons.download}<span>Import</span></button>
       </div>
     </div>`
 }
@@ -4465,7 +4470,7 @@ async function loadPs5PresetValues(): Promise<void> {
 }
 
 async function exportSettings(): Promise<void> {
-  if (presetDisabled()) return
+  if (exportSettingsDisabled()) return
   const date = new Date().toISOString().slice(0, 10)
   const path = await save({
     title: 'Export settings',
