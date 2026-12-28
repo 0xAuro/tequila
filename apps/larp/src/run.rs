@@ -448,6 +448,8 @@ pub fn run(
     unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, known_build) };
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::viewwatch::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::exit_game::install(&hash, image.base()) };
     // RT Ultra (larp-more-better v0.6.3): always-on Q3 ray-tracing guards plus the opt-in
     // `LARP_RT_ULTRA`/`LARP_RT_EXPERIMENTAL` tuning. It writes retail-build globals, so only the
     // known build gets it; there is no per-frame settings hook here, so a 250 ms thread re-applies it.

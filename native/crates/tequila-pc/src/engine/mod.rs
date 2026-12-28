@@ -20,6 +20,7 @@ mod csm_tuning;
 pub mod cutscene_bars;
 pub mod draw_distance;
 pub mod effects;
+mod exit_game;
 mod far_objects;
 pub(crate) mod finer;
 pub mod first_person;
@@ -172,6 +173,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         rain_range::install(base, hooks)?;
     }
     cutscene_bars::install(base);
+    // SAFETY: by contract.
+    unsafe { exit_game::install(base) };
     csm_tuning::install(crate::title::BUILD, base);
     ultra::install(base);
     // SAFETY: by contract.
