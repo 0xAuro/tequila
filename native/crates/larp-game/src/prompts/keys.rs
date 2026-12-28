@@ -1,4 +1,4 @@
-//! The pictures of keyboard keys and the mouse, drawn by Kole; Aero drew the
+//! The pictures of keyboard keys and the mouse, drawn by Kole; AeroWeak drew the
 //! keys and the wheel pictures that Kole's set has none of ([`art`]).
 //!
 //! They are drawn in layers as `super::playstation`'s are: a black edge, then

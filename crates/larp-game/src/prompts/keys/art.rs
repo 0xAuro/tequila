@@ -3,7 +3,7 @@
 //! clockwise, holes the other way. A key is a cap and its lettering, which is
 //! cut out of the cap's face.
 //!
-//! Drawn by Kole. Aero drew the keys and the wheel pictures that Kole's set has
+//! Drawn by Kole. AeroWeak drew the keys and the wheel pictures that Kole's set has
 //! none of, each marked so.
 
 /// A picture of its own: its black edge, its white face, and what is orange.
@@ -862,7 +862,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         2,
         "M640 823L896 474L384 474L640 823Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         ";",
         0,
@@ -870,13 +870,13 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         M584 621L698 621L698 509L584 509L584 621ZM698 894L698 808L584 808L584 920L635 920\
         Q635 948 621 981Q607 1014 582 1046L655 1046Q678 1015 688 978Q698 941 698 894Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "=",
         0,
         "M436 585L844 585L844 497L436 497L436 585ZM436 804L844 804L844 717L436 717L436 804Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         ",",
         0,
@@ -884,55 +884,55 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         M699 894L699 799L584 799L584 920L635 920Q635 950 620 984Q606 1018 582 1046L656 1046\
         Q678 1015 688 978Q699 941 699 894Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "-",
         0,
         "M536 757L743 757L743 660L536 660L536 757Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         ".",
         0,
         "M582 920L697 920L697 799L582 799L582 920Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "/",
         0,
         "M535 936L631 936L745 330L650 330L535 936Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "`",
         0,
         "M666 450L733 450L733 438L633 323L531 323L531 340L666 450Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "[",
         0,
         "M550 1089L766 1089L766 1013L656 1013L656 406L766 406L766 330L550 330L550 1089Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "\\",
         0,
         "M649 936L745 936L630 330L535 330L649 936Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "]",
         0,
         "M514 1089L730 1089L730 330L514 330L514 406L625 406L625 1013L514 1013L514 1089Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "'",
         0,
         "M684 563L695 360L587 360L597 563L684 563Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "PrtSc",
         1,
@@ -962,7 +962,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         L1114 594L1114 647Q1114 656 1115 666L1074 594L1052 594L1052 686L1069 686L1069 632\
         Q1069 625 1068 615L1108 686Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "ScrLk",
         1,
@@ -993,7 +993,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         Q1031 675 1036 662L1019 655Q1012 673 994 673ZM1115 688L1139 688L1095 633L1135 592L1112 592\
         L1069 636L1069 592L1049 592L1049 688L1069 688L1069 653L1081 644L1115 688Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "NumLk",
         1,
@@ -1014,7 +1014,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         M1107 704L1138 704L1079 630L1134 576L1103 576L1045 634L1045 576L1018 576L1018 704L1045 704\
         L1045 657L1061 645L1107 704Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "Pause",
         1,
@@ -1034,7 +1034,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         Q935 712 935 682ZM966 740L1129 740L1129 707L1008 707L1008 655L1114 655L1114 623L1008 623\
         L1008 572L1123 572L1123 540L966 540L966 740Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "Win",
         1,
@@ -1045,7 +1045,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         M1018 817L1105 817L1105 463L1040 463L1040 669Q1040 700 1044 738L888 463L803 463L803 817\
         L869 817L869 608Q869 584 864 544L1018 817Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "Menu",
         1,
@@ -1059,7 +1059,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         Q1042 722 1016 722Q990 722 977 707Q964 693 964 665L964 523L915 523L915 669Q915 713 941 737\
         Q966 760 1015 760Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "Num*",
         0,
@@ -1073,7 +1073,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         L982 544L984 581L952 567L942 594L976 602L951 631L976 648L996 614L1016 648L1041 631L1016 602\
         L1050 594L1040 567L1009 581Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "Num+",
         0,
@@ -1086,7 +1086,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         L729 730L762 630Q766 616 775 582Q774 610 774 614Q774 617 774 621L774 730ZM988 657L1039 657\
         L1039 629L988 629L988 577L959 577L959 629L908 629L908 657L959 657L959 709L988 709L988 657Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "Num-",
         0,
@@ -1099,7 +1099,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         L773 738L808 629Q813 614 823 577Q821 607 821 611Q821 615 821 619L821 738ZM967 681L1039 681\
         L1039 647L967 647L967 681Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "Num.",
         0,
@@ -1112,7 +1112,7 @@ pub(super) const KEYS: &[(&str, usize, &str)] = &[
         L783 740L819 629Q824 614 834 576Q833 607 833 611Q833 615 833 619L833 740ZM989 740L1030 740\
         L1030 697L989 697L989 740Z",
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "Num/",
         0,
@@ -1298,7 +1298,7 @@ pub(super) const DRAWINGS: &[(&str, Drawing)] = &[
             orange: "M1220 640L998 748L998 532L1220 640Z",
         },
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "Wheel\u{2191}",
         Drawing {
@@ -1319,7 +1319,7 @@ pub(super) const DRAWINGS: &[(&str, Drawing)] = &[
             Q602 503 619 503ZM800 526L876 648L724 648L800 526Z",
         },
     ),
-    // By Aero.
+    // By AeroWeak.
     (
         "Wheel\u{2193}",
         Drawing {
