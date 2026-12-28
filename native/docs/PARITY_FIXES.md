@@ -161,7 +161,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 178 | DLSS 5 beside FG and the MFG unlocker | there | `render/neural.rs` `beside_unlocked`, `render/generate.rs` `unlocked`, `render/unlock.rs` `at_work`. `LARP_NR_DIRECT_LEGACY=0` brings the pause back. |
 | 179 | DLSS 5 off every other launch | own way | Classic leaves the model out once after any run that did not end properly. Native: when the card was lost with it on, or the run crashed in its library (`render/neural.rs` `lost`, `crashed`), the option goes off, and a notice says so; F10 turns it on again. A run ended with the Task Manager does not count. |
 | 180 | Black squares: inputs cleaned | there | `render/dlss_inputs.rs` `clean`. `shaders/clean.hlsli` is classic's `CLEAN_HLSL` (diffed). Used for DLSS, RR, FSR and XeSS. |
-| 181 | ASI mods: job hooks off | now there | `mods.rs` `quiet_job_hooks`, now with the look at the job queues (`LARP_PC_JOB_LOOK`). |
+| 181 | ASI mods: job hooks off | now there | `mods.rs` `quiet_job_hooks`, now with the look at the job queues (`LARP_PC_JOB_LOOK`), and only for a mod that has to do with that code. |
 | 184, 213 | Support bundle | same code | `launcher/src-tauri/src/support.rs`, with a part for native. |
 | 185 | Launcher picks the matching engine | same code | `launcher/src-tauri/src/config.rs` `follow_matching_engine`. |
 | 186, 212 | CPU profile, Auto on large Intel | there | `cpu_profile.rs` (same code); native reads the workers (`engine/threads.rs`) and the queue for compute (`render/submit.rs` `dispatch_type`). |

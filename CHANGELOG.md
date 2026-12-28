@@ -20,6 +20,7 @@
 - **FasterMP:** the stock host and client of build 198 start through Tequila's own V7 adapter once the world is on screen (by Marc Mas).
 - **VISE 1.2.0:** its Story save functions work (by Marc Mas).
 - **TrueKeys V2** works from the `mods` folder, and the keyboard stays usable on the start screens (by Marc Mas).
+- **Harmless mods no longer slow the game down:** a mod that leaves the engine's job system alone, such as most mods for the controls, keeps Native's CPU job optimizations on. They still go off for mods that change that code or load others (ViceHook, VISE, proxy DLLs), and the log says why. `LARP_MODS_KEEP_JOB_HOOKS` and `LARP_MODS_DISABLE_JOB_HOOKS` work as before, and `LARP_MODS_KEEP_JOB_HOOKS=0` turns them off with any mod (by thefrizzynero).
 - **Opus audio bridge** for mods, and **Enhanced Gore's** shader overlay is supported (by Marc Mas).
 - **Pictures of the interface** that change while the game runs are looked at again, so reused memory no longer shows an old one (by Marc Mas).
 

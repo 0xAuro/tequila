@@ -46,6 +46,10 @@ pub(super) fn defer(path: &Path) -> bool {
 pub(super) fn pending() -> bool {
     PENDING.get().is_some()
 }
+/// The copy that [`start`] loads later.
+pub(super) fn deferred() -> Option<&'static Path> {
+    PENDING.get().map(PathBuf::as_path)
+}
 
 fn dependency(game: &Path, program: &Path) -> Result<(), String> {
     let dest = program.join(ALIAS);
@@ -238,6 +242,7 @@ pub(crate) fn start(image: &LoadedImage, game: &Path, program: &Path) {
         Ok(mode) => {
             tequila_input::yield_to_truekeys("TrueKeys 0.6.3 in mods after import binding");
             super::truekeys::hook_lookup_after(image.base());
+            super::truekeys::warn_without_pictures(game);
             tracing::info!(mode,path=%path.display(),"Mod profile truekeys active: 0.6.3 accepted the title after import binding");
         }
         Err(why) => tracing::warn!("TrueKeys: {why}; keeping Tequila input"),

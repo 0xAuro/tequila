@@ -493,6 +493,10 @@ fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 fn is_external_input_mod_name(name: &str) -> bool {
     tequila_input::EXTERNAL_INPUT_MODS.iter().any(|known| name.eq_ignore_ascii_case(known))
 }
@@ -1035,11 +1039,19 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
         report(event);
     });
     drop(_pe_size_guard);
-    let all: Vec<&String> = loaded.proxies.iter().chain(&loaded.mods).collect();
+    let later: Vec<PathBuf> = pending.deferred().map(Path::to_owned).collect();
+    // (TrueKeys 0.6.3 loads later too, but it is one known file, which can be looked through now.)
+    paths.extend(truekeys_mod::deferred().map(Path::to_owned));
+    // (Those beside this program Windows has loaded: see `load_root_proxies`.)
+    let beside = |name: &&&str| program.as_deref().is_some_and(|dir| dir.join(name).is_file()) && module_loaded(name);
+    let may_load_others: Vec<String> = loaded.proxies.iter().cloned().chain(ROOT_PROXIES.iter().filter(beside).map(|name| (*name).to_owned())).collect();
+    let waiting = later.iter().map(PathBuf::as_path).chain(truekeys_mod::deferred()).map(file_name);
+    let all: Vec<String> = loaded.proxies.iter().chain(&loaded.mods).cloned().chain(waiting).collect();
     if !all.is_empty() {
         let said = |name: &str| std::env::var(name).ok();
         let keep = said("LARP_MODS_KEEP_JOB_HOOKS");
-        let clashes = job_clashes(&loaded.proxies, vise_present, job_code.as_ref(), &paths);
+        let vise = vise_present || module_loaded("vise_core.dll");
+        let clashes = job_clashes(&may_load_others, vise, job_code.as_ref(), &paths, &later);
         let off = job_hooks_off(said, keep.as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref(), !clashes.is_empty());
         if !off.is_empty() {
             tracing::info!(mods = ?all, disabled = ?off, why = ?clashes,
@@ -1104,13 +1116,15 @@ fn asks_off(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
-/// Why [`JOB_HOOKS`] cannot stay with what was loaded; empty: they can. `paths`: the mods' files. `code`: the program as it was before them.
-fn job_clashes(proxies: &[String], vise: bool, code: Option<&job_code::Before>, paths: &[PathBuf]) -> Vec<String> {
+/// Why [`JOB_HOOKS`] cannot stay with what was loaded; empty: they can. `paths`: the mods' files. `code`: the program as it was before them. `later`:
+/// what waits for ViceHook and loads once ours are in.
+fn job_clashes(proxies: &[String], vise: bool, code: Option<&job_code::Before>, paths: &[PathBuf], later: &[PathBuf]) -> Vec<String> {
     // (What these load in their turn is not known here.)
-    let mut why: Vec<String> = proxies.iter().map(|name| format!("{name} beside tequila.exe may load others")).collect();
+    let mut why: Vec<String> = proxies.iter().map(|name| format!("{name} in Tequila's folder may load others")).collect();
     if vise {
         why.push("VISE loads plugins of its own".into());
     }
+    why.extend(later.iter().map(|path| format!("{} loads after them, with ViceHook", file_name(path))));
     let Some(code) = code else {
         why.push("the game's program could not be compared".into());
         return why;
@@ -1255,9 +1269,10 @@ mod tests {
 
     #[test]
     fn what_loads_others_or_cannot_be_compared_is_a_clash() {
-        let why = job_clashes(&["winmm.dll".into()], true, None, &[]);
-        assert_eq!(why.len(), 3, "{why:?}");
+        let why = job_clashes(&["winmm.dll".into()], true, None, &[], &["mods/Map.asi".into(), "mods/xinput1_4.dll".into()]);
+        assert_eq!(why.len(), 5, "{why:?}");
         assert!(why[0].contains("winmm.dll") && why[1].contains("VISE"));
+        assert!(why[2].starts_with("Map.asi loads after") && why[3].starts_with("xinput1_4.dll loads after"));
     }
 
     /// Every name in the list is one that something here reads.

@@ -85,7 +85,7 @@ fn wait_for_api(mut probe: impl FnMut() -> bool, timeout: Duration) -> bool {
 // The legacy LARP proxy scans the mods directory on its own. If it sees
 // the clients first, Windows will not run their process attach again.
 // Limit detection to the mods-side scanner, never the VISE bootstrap proxy.
-fn legacy_scanner(path: &Path) -> bool {
+pub(super) fn legacy_scanner(path: &Path) -> bool {
     if !path
         .file_name()
         .is_some_and(|s| s.eq_ignore_ascii_case("xinput1_4.dll"))
@@ -142,6 +142,10 @@ impl Pending {
             files: Vec::new(),
             scanners: Vec::new(),
         }
+    }
+    /// What loads only in [`Self::finish`], after our own hooks are in.
+    pub(super) fn deferred(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().chain(&self.scanners).map(PathBuf::as_path)
     }
     // Called after duplicate filtering and same-folder host selection.
     pub(super) fn plan_folder(&mut self, files: &mut Vec<PathBuf>) {
@@ -391,6 +395,7 @@ mod tests {
                 |_| {},
             );
             assert_eq!(actual, vec![plain.clone()]);
+            assert!(queue.deferred().eq([&a, &b, &proxy]));
             queue.flush(
                 || true,
                 Duration::ZERO,

@@ -4,8 +4,9 @@
 //! - it has changed the code while it loaded: [`Before`] compares the program with what it was;
 //! - it will look for it later, from a thread of its own: then its file holds an address of that code, or the bytes it knows it by ([`touches`]).
 //!
-//! Where neither can be told (a file that cannot be read or that unpacks itself, a host that loads further plugins) the answer is yes, as it was for
-//! every mod before. It is a heuristic: a mod that makes up an address as it runs is not seen. `LARP_MODS_KEEP_JOB_HOOKS=0` is for that one.
+//! Where neither can be told (a file that cannot be read or that unpacks itself, a host that loads further plugins, a client of ViceHook's that loads only
+//! once ours are in) the answer is yes, as it was for every mod before. It is a heuristic: a mod that makes up an address as it runs is not seen.
+//! `LARP_MODS_KEEP_JOB_HOOKS=0` is for that one.
 
 use std::path::Path;
 
@@ -25,7 +26,7 @@ const fn place(rva: usize, len: usize, known_by: bool) -> Place {
 }
 
 /// Those of `engine/{futex,jobs,joinwake,spins}.rs`.
-const PLACES: [Place; 15] = [
+const PLACES: [Place; 16] = [
     // The engine's lock. (It begins like many functions.)
     place(0x4B40, 12, false),
     // The wait for an event, and the wait for a descriptor.
@@ -34,6 +35,8 @@ const PLACES: [Place; 15] = [
     // A worker asks for a job, and sleeps.
     place(0x221_C25C, 5, false),
     place(0x221_C3B9, 9, false),
+    // The pools end: the watch over stranded jobs lets go of them there.
+    place(0x221_C3F0, 14, false),
     // The pools and their queues.
     place(0x4D9_D9F0, 33, true),
     place(0x4D9_DA50, 11, false),
@@ -84,6 +87,12 @@ impl Before {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if super::ASI_HOSTS.iter().any(|host| name.eq_ignore_ascii_case(host)) {
             return Some(format!("{name} loads plugins of its own"));
+        }
+        if super::vicehook::legacy_scanner(path) {
+            return Some(format!("{name} loads what is in the mods folder itself"));
+        }
+        if name.eq_ignore_ascii_case("sixm_host.dll") && path.with_file_name("sixm-mods").exists() {
+            return Some(format!("{name} loads what is in sixm-mods"));
         }
         let file = match std::fs::metadata(path) {
             Ok(data) if data.len() > TOO_LARGE => return Some(format!("{name} is too large to look through")),
@@ -257,13 +266,60 @@ mod tests {
     }
 
     #[test]
+    fn what_loads_others_is_a_clash_and_an_input_mod_is_none() {
+        let folder = std::env::temp_dir().join(format!("tequila-job-hosts-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let before = Before { base: 0, code: code() };
+        let clash = |name: &str, text: &[u8]| {
+            let path = folder.join(name);
+            std::fs::write(&path, dll(CODE, 0x200, text)).unwrap();
+            before.clash(&path)
+        };
+        let wide: Vec<u8> = "LARP_MODS_DISABLE".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let scanner = [&wide[..], b"\0FindFirstFileW\0LoadLibraryW\0"].concat();
+        let (scans, renamed) = (clash("xinput1_4.dll", &scanner), clash("other.dll", &scanner));
+        let (pad, controls) = (clash("XInput1_4.dll", b"XInputGetState"), clash("PC Controls.asi", b"GetRawInputData\0LoadLibraryW\0"));
+        let alone = clash("sixm_host.dll", b"host");
+        std::fs::create_dir(folder.join("sixm-mods")).unwrap();
+        let with_mods = clash("sixm_host.dll", b"host");
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(scans.unwrap().contains("mods folder"));
+        assert_eq!([renamed, pad, controls, alone], [None, None, None, None]);
+        assert!(with_mods.unwrap().contains("sixm-mods"));
+    }
+
+    #[test]
     fn a_changed_place_is_found() {
         let (before, mut now) = (code(), code());
         assert_eq!(first_changed(&before, &now), None);
-        now[9][3] ^= 1;
+        let at = PLACES.iter().position(|place| place.rva == 0x4DA_4240).unwrap();
+        now[at][3] ^= 1;
         assert_eq!(first_changed(&before, &now), Some(0x4DA_4240));
         // Too small for the game's program, as this one is, or none at all.
         assert!(Before::read(0).is_none());
+    }
+
+    /// Whoever adds a hook there names it below, and so has it watched.
+    #[test]
+    fn every_hook_in_the_jobs_code_is_one_of_the_places() {
+        let sources = [
+            include_str!("../engine/futex.rs"),
+            include_str!("../engine/joinwake.rs"),
+            include_str!("../engine/jobs.rs"),
+            include_str!("../engine/spins.rs"),
+        ];
+        let mut hooked: Vec<&str> = Vec::new();
+        for source in sources {
+            for call in ["larp_loader::detour(", "larp_loader::replace(", "larp_loader::call_site(", "larp_loader::call_stub(", "callhook::hook_entry("] {
+                for (at, _) in source.match_indices(call) {
+                    let place = source[at + call.len()..].trim_start().strip_prefix("base + ").unwrap();
+                    hooked.push(&place[..place.find(',').unwrap()]);
+                }
+            }
+        }
+        hooked.sort_unstable();
+        let known = ["DESC_WAIT_CALL", "SHUTDOWN", "SYSDEP_WAIT", "SYSDEP_WAKE", "WAIT_END", "WAIT_RESET", "call.at", "fixes.critical_lock.rva", "fixes.mpmc_pop.rva"];
+        assert_eq!(hooked, known);
     }
 
     /// Every place ours change is watched.
@@ -273,7 +329,7 @@ mod tests {
             [include_str!("../engine/futex.rs"), include_str!("../engine/joinwake.rs"), include_str!("../engine/jobs.rs")].concat().replace('_', "").to_lowercase();
         let watched = |rva: usize| PLACES.iter().any(|place| (place.rva..place.rva + place.len).contains(&rva));
         for name in ["sysdepwake", "sysdepwait", "waitreset", "waitend", "createpool", "poolpop", "queueempty", "queuepop", "signalpending", "wakeworkers",
-            "descwaitfn", "descwaitcall", "waitthunk", "asks", "sleeps", "wakes"]
+            "descwaitfn", "descwaitcall", "waitthunk", "asks", "sleeps", "wakes", "shutdown"]
         {
             let constant = [format!("const {name}: usize = 0x"), format!("const {name}: call = call {{ at: 0x")];
             let digits = constant.iter().find_map(|c| sources.split_once(c.as_str())).unwrap_or_else(|| panic!("{name} is gone")).1;
