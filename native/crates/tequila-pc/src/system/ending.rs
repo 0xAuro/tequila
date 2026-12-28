@@ -44,8 +44,13 @@ pub(super) fn imports() -> Vec<Ours> {
     ]
 }
 
-/// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]).
-const STOOD_STILL: [usize; 2] = [0x221_5C35, 0x221_5DA9];
+/// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]). The last is
+/// the write itself, in a function the first calls: that is where such a crash says it is.
+const STOOD_STILL: [usize; 3] = [0x221_5C35, 0x221_5DA9, 0x23C_F683];
+
+fn stood_still(rva: usize) -> bool {
+    STOOD_STILL.contains(&rva)
+}
 
 /// Ours has its say when the game ends without being asked.
 pub(super) fn install() {
@@ -60,7 +65,7 @@ fn crashed(at: usize) {
         gone(CRASHED);
     });
     // (The thread that ends the game only looks at the clock. What the others wait for is what one wants to know.)
-    if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
+    if stood_still(at.wrapping_sub(super::base())) {
         tracing::error!("the game has stood still for half a minute and ends itself; this is where its threads are:");
         larp_loader::dump_stacks();
     }
@@ -429,6 +434,13 @@ pub fn after_the_one_before() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tequila.exe+0x23cf683 (write 0x0)`, as the reports of v0.8.0 and v0.8.1 have it, is no crash like any other: the log then gets the threads.
+    #[test]
+    fn a_game_that_stood_still_is_known_by_where_it_ends_itself() {
+        assert!(stood_still(0x23C_F683));
+        assert!(!stood_still(0x23C_F68E) && !stood_still(0));
+    }
 
     /// What crashed may never let go of a lock.
     #[test]

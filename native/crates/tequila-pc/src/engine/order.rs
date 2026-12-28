@@ -19,6 +19,10 @@
 //! Whoever records a long job goes before the engine's other threads as long as it does ([`raise`]): the engine's workers stand above its recording
 //! threads, and pushed the lighting's off its processor twelve times a frame.
 //!
+//! The title's own five, each with a second context of its own, keep the previous choice and 3 ms ([`usual`]): in the reports of v0.8.0 and v0.8.1 every
+//! game that stood still for good had that pool, on PCs where v0.7.2 played for hours. (No report has the threads' stacks: why is not proven.) Three jobs ahead leave two of five threads for the
+//! order, where every larger pool has three or more. `LARP_PC_ORDER_TUNE=1` has the new choice there too.
+//!
 //! LARP_PC_JOB_ORDER=0 disables promotion. When lending, a worker can still take the oldest drawing job if all compute contexts are busy.
 //!
 //! Async context lending and ordered completion adapted from larp-nerr 7.1 (7c50a66), GPL-3.0-or-later.
@@ -40,8 +44,18 @@ const MOST: usize = 128;
 /// The least a job has to take to go ahead of its turn (microseconds): a shorter one cannot hold the frame up by much, wherever it stands.
 const LONG: u32 = 1_500;
 
-fn long_us(value: Option<&str>) -> u32 {
-    value.and_then(|v| v.trim().parse().ok()).filter(|&us| us > 0).unwrap_or(LONG)
+/// The same as v0.7.2 had it.
+const LONG_BEFORE: u32 = 3_000;
+
+fn long_us(value: Option<&str>, otherwise: u32) -> u32 {
+    value.and_then(|v| v.trim().parse().ok()).filter(|&us| us > 0).unwrap_or(otherwise)
+}
+
+/// Whether the choice is the new one, and the least a job has to take, as the player asked or as is usual for the pool. `five`: the title's own five
+/// threads with second contexts of their own.
+fn usual(five: bool, tune: Option<&str>, long: Option<&str>) -> (bool, u32) {
+    let tune = if five { tune.is_some_and(|v| !v.trim().is_empty()) && tune_enabled(tune) } else { tune_enabled(tune) };
+    (tune, long_us(long, if five && !tune { LONG_BEFORE } else { LONG }))
 }
 
 /// What is known of a kind of job, in microseconds; moments are counted from when the frame's first job was queued.
@@ -699,10 +713,12 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let phases = super::known(hooks.render_phases.as_ref(), WHAT)?;
     let ring = &phases.ring;
     let on = std::env::var("LARP_PC_JOB_ORDER").map_or(true, |v| v.trim() != "0");
-    let tune = on && tune_enabled(std::env::var("LARP_PC_ORDER_TUNE").ok().as_deref());
-    let long = long_us(std::env::var("LARP_PC_ORDER_LONG_US").ok().as_deref());
     let mut take = ring.take;
     let beside = beside::get();
+    let five = beside.is_none() && !super::threads::expanded();
+    let asked = ["LARP_PC_ORDER_TUNE", "LARP_PC_ORDER_LONG_US"].map(|name| std::env::var(name).ok());
+    let (tune, long) = usual(five, asked[0].as_deref(), asked[1].as_deref());
+    let tune = on && tune;
     let lock = beside::goes_to(base, &take);
     let mut state = State::new(ring, phases.names, [lock, base + ring.threads], on, tune, long, beside);
     if let Some(b) = beside {
@@ -732,7 +748,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         larp_loader::call_site(base + take.rva, &take.bytes, lock_to_take as *const () as usize)
             .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", ring.take.rva))?;
     }
-    tracing::info!(tune, long_us = long, "the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
+    tracing::info!(tune, long_us = long, five, "the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
     Ok(())
 }
 
@@ -1063,12 +1079,12 @@ mod tests {
     #[test]
     fn tail_jobs_use_the_same_threshold_with_and_without_lending() {
         for invalid in [None, Some("0"), Some("-1"), Some("invalid"), Some("4294967296")] {
-            assert_eq!(long_us(invalid), 1_500);
+            assert_eq!(long_us(invalid, LONG), 1_500);
         }
-        assert_eq!(long_us(Some(" 1750 ")), 1_750);
+        assert_eq!(long_us(Some(" 1750 "), LONG), 1_750);
         for tune in [false, true] {
             for (setting, first) in [(None, 14), (Some("3000"), 1)] {
-                let long = long_us(setting);
+                let long = long_us(setting, LONG);
                 for us in [1_500, 2_000, 2_999] {
                     let mut ring = Ring::with_workers(127, true, tune, 5);
                     ring.state.long = long;
@@ -1082,6 +1098,28 @@ mod tests {
         }
         for workers in 5..=8 {
             assert!(workers - ahead_limit(workers, true) >= 2);
+        }
+    }
+
+    #[test]
+    fn the_titles_own_five_keep_three_threads_in_order_unless_asked() {
+        assert_eq!(usual(false, None, None), (true, 1_500));
+        assert_eq!(usual(false, Some("0"), None), (false, 1_500));
+        for unset in [None, Some(""), Some("0"), Some("off")] {
+            assert_eq!(usual(true, unset, None), (false, 3_000));
+        }
+        assert_eq!(usual(true, Some("1"), None), (true, 1_500));
+        assert_eq!(usual(true, None, Some("2000")), (false, 2_000));
+        // However many long jobs wait, three of the five take the oldest.
+        let (tune, long) = usual(true, None, None);
+        let mut ring = Ring::with_workers(124, true, tune, 5);
+        ring.state.long = long;
+        ring.queue(&[Some(62), Some(65), Some(66), Some(25), Some(11), Some(78), Some(1), None]);
+        ring.takes(&[(1, 11_800), (78, 11_700), (11, 11_600), (25, 11_500), (65, 100), (66, 100), (62, 100)]);
+        let first: Vec<_> = (0..5).map(|_| ring.take().1.unwrap()).collect();
+        assert_eq!(first.iter().map(|t| (t.kind, t.ahead)).collect::<Vec<_>>(), [(1, true), (78, true), (62, false), (65, false), (66, false)]);
+        for workers in 6..=8 {
+            assert!(workers - ahead_limit(workers, true) >= 3, "as many with the larger pools");
         }
     }
 
