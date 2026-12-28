@@ -7,7 +7,7 @@
 //! better stay off slow cores that are away from the large cache (Intel's Core Ultra).
 //!
 //! - `LARP_CORES`, on what Tequila's names stand for here:
-//!   - `auto` or `ccd`: the above. `fast`: the same without the second half of an AMD, which stays idle.
+//!   - `auto` or `ccd`: the above. Smaller cache groups (e.g. four cores on Zen 2) stay together. `fast`: the same without the second half of an AMD, which stays idle.
 //!   - `split` (AMD with two halves): the engine's threads on one half, even one of twelve processors, and the renderer's own, with the work that can wait,
 //!     on the other.
 //!   - `no-lpe` (Intel): as `fast`, and off the slow cores that are away from the large cache.
@@ -115,9 +115,10 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
     // One large enough by itself, of several alike; else all of them.
     let enough = |mask: u64| mask.count_ones() >= CONSOLE_PROCESSORS;
     let one = over.iter().map(|c| c.1 & fast).find(|&mask| enough(mask & allowed));
-    let halved = mode == Mode::Split || mode == Mode::Auto && one.is_none();
+    // A 3700X reports two four-core L3 groups. Splitting those leaves just eight logical processors for the engine's fourteen.
+    // Keep automatic splits for the twelve-processor groups of a 7900X and 7900X3D. LARP_CORES=split still forces the old choice.
+    let halved = mode == Mode::Split || mode == Mode::Auto && one.is_none() && over.first().is_some_and(|c| (c.1 & fast & allowed).count_ones() >= 12);
     let whole = match over.first() {
-        // (Two of twelve, of which the engine gets one, if the other is there and no other kind.)
         Some(first) if halved && one.is_none() && (fast & allowed & !first.1).count_ones() >= 8 && known & !fast == 0 => first.1 & fast,
         _ => one.unwrap_or_else(|| over.iter().fold(0, |all, c| all | c.1 & fast)),
     };
@@ -530,6 +531,17 @@ mod tests {
         // Six fast, eight slower beside them, two far off.
         let at = placed(&[cores(2, 0, 6, 2), cores(1, 12, 8, 1), cores(0, 20, 2, 1)], &[(24, 0xF_FFFF)]);
         assert_eq!(at.behind, Some(0xF_F000));
+    }
+
+    #[test]
+    fn small_cache_groups_share_the_engine_unless_split_was_requested() {
+        let cores = cores(0, 0, 8, 2);
+        for caches in [[(16, 0xFF), (16, 0xFF00)], [(16, 0x3333), (16, 0xCCCC)]] {
+            assert_eq!(select(&cores, &caches, 0xFFFF, Mode::Auto), Placement::default());
+            assert_eq!(select(&cores, &caches, 0xFF3F, Mode::Auto), Placement::default());
+            let (game, renderer) = (Some(caches[0].1 as usize), Some(caches[1].1 as usize));
+            assert_eq!(select(&cores, &caches, 0xFFFF, Mode::Split), Placement { bound: game, ours: renderer, behind: renderer, ..Default::default() });
+        }
     }
 
     #[test]
