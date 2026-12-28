@@ -669,4 +669,6 @@ export default {
   "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "默认开启。还会提供来自 Ememas07/tequila 的预发布版和候选发布测试版，稳定性可能较低。recompdev/tequila 的官方版本始终优先。",
   "Full-detail reflections": "全细节反射",
   "Reflections in water and glass look sharper. Costs some FPS.": "水面和玻璃上的反射更清晰。会略微降低 FPS。",
+  "Xbox impulse triggers": "Xbox 扳机震动",
+  "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "将车辆加速和刹车的反馈发送到 Xbox One/Series 手柄的扳机马达。关闭后扳机不再震动，手柄的常规震动保持不变。",
 } satisfies Record<string, string>

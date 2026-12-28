@@ -277,6 +277,12 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'xboxTriggers',
+    label: 'Xbox impulse triggers',
+    description: 'Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.',
+    control: 'toggle',
+  },
+  {
     key: 'dsHaptics',
     label: 'DualSense Haptics',
     description: 'Plays the game\'s PS5 haptic effects on the controller\'s actuators over USB audio or Bluetooth (0x32).',
@@ -686,6 +692,7 @@ export const dualsenseFields: string[] = [
   'dsTriggerStrength',
   'dsLightbar',
   'xboxLed',
+  'xboxTriggers',
   'dsHaptics',
   'dsHapticsGainDb',
   'dsSpeaker',

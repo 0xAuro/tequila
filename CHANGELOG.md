@@ -4,6 +4,9 @@
 
 - **A test build on top of v0.8.2-rc1.** Updated `often.bin` runs one Prepare Shaders pass on first launch while `render.pack` stays compatible.
 
+### Launcher
+- **Xbox impulse triggers**, a new Controller setting, on by default: turning it off stops the trigger motors (`LARP_IMPULSE_TRIGGERS=0`) and keeps the regular controller vibration.
+
 ### Native version: stutter and CPU
 - **Game thread enumeration without Toolhelp stalls:** `driver::look` and `driver::aside` ask Windows for only the game's own threads (`NtGetNextThread`), avoiding 140–340 ms stutters every ~5 seconds on systems with thousands of threads. Toolhelp remains as a fallback (#209, by mayathaim-hue).
 - **Unpinned D3D background compile threads:** lets Windows schedule NVIDIA D3D background compile threads by default instead of pinning them to one core. `LARP_DRIVER_THREADS=1` restores pinning (#49, by thefrizzynero).

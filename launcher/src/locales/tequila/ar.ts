@@ -669,4 +669,6 @@ export default {
   "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "مفعّل افتراضيًا. يعرض أيضًا الإصدارات التجريبية وإصدارات الاختبار المرشحة للإصدار من Ememas07/tequila، وقد تكون أقل استقرارًا. الإصدارات الرسمية من recompdev/tequila لها الأولوية دائمًا.",
   "Full-detail reflections": "انعكاسات بكامل التفاصيل",
   "Reflections in water and glass look sharper. Costs some FPS.": "تبدو الانعكاسات في الماء والزجاج أكثر حدة. تخفض معدل الإطارات قليلًا.",
+  "Xbox impulse triggers": "مشغلات النبض في Xbox",
+  "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "يرسل استجابة تسارع المركبة وفرملتها إلى محركات الزنادين في يدي تحكم Xbox One وSeries. أوقفه لإيقاف اهتزاز الزنادين مع إبقاء اهتزاز يد التحكم المعتاد.",
 } satisfies Record<string, string>
