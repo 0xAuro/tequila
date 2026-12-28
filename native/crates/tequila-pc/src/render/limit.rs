@@ -116,6 +116,11 @@ impl Pressure {
         (pressure, short)
     }
 
+    /// What it would be if nothing were scarce.
+    pub(super) fn at_ease(room: u64) -> Self {
+        if room <= SMALL { Self::Small } else { Self::Normal }
+    }
+
     pub(super) fn publish(self) {
         PRESSURE.store(self as u8, Relaxed);
     }

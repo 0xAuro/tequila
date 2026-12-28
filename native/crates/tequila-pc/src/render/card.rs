@@ -4,7 +4,7 @@
 //! before anything is made: a card that is not enough is named together with all it lacks.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -99,6 +99,13 @@ fn limited([used, room]: [u64; 2]) -> [u64; 2] {
 }
 
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+/// What was in use and to be had when a frame ended last (0 to be had: nobody knows, or memory was refused a short time ago).
+static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The same, without a question to the driver.
+pub(super) fn seen() -> [u64; 2] {
+    SEEN.each_ref().map(|n| n.load(Relaxed))
+}
 
 // Nerr / beef-71 ab44cbd (GPL-3.0-or-later). Reserve extra headroom for caches only.
 // IS_SHORT also governs live effects (including RR), whose quality policy must not change.
@@ -178,6 +185,9 @@ pub(super) fn look() {
     let early = memory.is_some_and(|[used, room]| trim_short(TRIM_EARLY.load(Relaxed), used, room, fg, adaptive_trim()));
     TRIM_EARLY.store(early, Relaxed);
     IS_SHORT.store(short, Relaxed);
+    let [used, room] = memory.filter(|_| !refused).unwrap_or_default();
+    SEEN[0].store(used, Relaxed);
+    SEEN[1].store(room, Relaxed);
     super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
 }
 

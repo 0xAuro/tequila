@@ -102,11 +102,12 @@ impl Reserve {
         }
     }
 
-    fn current() -> Self {
+    /// `pressure`: [`Space::stock_pressure`].
+    fn current(pressure: Pressure) -> Self {
         use super::dlss_inputs::{says, vram_trim};
         static TRIM: OnceLock<(bool, bool)> = OnceLock::new();
         let (trim_empty, tune) = *TRIM.get_or_init(|| (says("LARP_PC_SPACE_TRIM_EMPTY"), says("LARP_PC_SPACE_SPARE_TUNE")));
-        Self::for_budget(limit::pressure(), limit::trims().space, trim_empty, vram_trim(), tune)
+        Self::for_budget(pressure, limit::trims().space, trim_empty, vram_trim(), tune)
     }
 }
 
@@ -233,6 +234,19 @@ impl LocalRoom {
     fn pressure(&self, caches: Pressure, local: u64) -> Pressure {
         if caches == Pressure::Tight && self.fits(local) { Pressure::Small } else { caches }
     }
+}
+
+/// With less than this left, no empty heap is worth keeping.
+const STOCK_FLOOR: u64 = 256 << 20;
+
+/// The pressure by which empty heaps are kept and made ahead. A card of more than 8 GB has all its buffers on it, however short it is
+/// ([`Placement::beside`]): what a street or a room that is being loaded needs is made there in any case, and the pressure only said by whom. But that
+/// burst itself brings [`Pressure::Tight`], by the textures that come with it. Then the empty heaps went back at once and no more were made ahead, and
+/// the frames that needed them made them one by one, each under the backing's lock: 4 ms a heap, 11 in a frame (RTX 5070, a drive at night). So such a
+/// card keeps its stock, 32 MiB more than under pressure, until it is all but full. `LARP_PC_SPACE_BURST_STOCK=0`: by the pressure alone, as before.
+fn stock_pressure(on: bool, caches: Pressure, capacity: u64, [used, room]: [u64; 2], strayed: u64) -> Pressure {
+    let left = room.saturating_sub(used) >= STOCK_FLOOR && strayed < super::strayed::WORTH_A_WORD;
+    if on && caches == Pressure::Tight && capacity > SPILLS && left { Pressure::at_ease(room) } else { caches }
 }
 
 /// The most blocks of the title's memory that the card is shown.
@@ -784,6 +798,8 @@ pub(crate) struct Space {
     copy: CopyOptions,
     placement: Placement,
     local_room: LocalRoom,
+    /// `LARP_PC_SPACE_BURST_STOCK`: see [`stock_pressure`].
+    burst_stock: bool,
     // All CPU writers and descriptor builders share the same shadow index.
     pub(super) shadows: Option<Shadows>,
     /// One for every [`STEP`] of the span.
@@ -1020,6 +1036,7 @@ impl Space {
             benches: Mutex::default(),
             placement: Placement::new(),
             local_room: LocalRoom::new(super::dlss_inputs::says("LARP_PC_LOW_VRAM_OPT")),
+            burst_stock: super::dlss_inputs::says("LARP_PC_SPACE_BURST_STOCK"),
             shadows: Shadows::configured(),
             copy: CopyOptions {
                 runs: super::dlss_inputs::says("LARP_PC_SPACE_WRITE_RUNS"),
@@ -1783,14 +1800,19 @@ impl Space {
         self.frame.load(Relaxed)
     }
 
+    /// The pressure as far as it says what is kept ready ([`stock_pressure`]).
+    fn stock_pressure(&self) -> Pressure {
+        stock_pressure(self.burst_stock, limit::pressure(), capacity(), card::seen(), super::strayed::bytes())
+    }
+
     /// The pressure as far as it says where new buffers go.
     fn pressure(&self) -> Pressure {
-        self.local_room.pressure(limit::pressure(), self.bytes_on_card())
+        self.local_room.pressure(self.stock_pressure(), self.bytes_on_card())
     }
 
     /// A heap was made on the card: counts it if the pressure alone would have had it elsewhere.
     fn stayed(&self) {
-        if limit::pressure() == Pressure::Tight && self.pressure() != Pressure::Tight {
+        if self.stock_pressure() == Pressure::Tight && self.pressure() != Pressure::Tight {
             self.counts.stayed.fetch_add(1, Relaxed);
         }
     }
@@ -1829,7 +1851,7 @@ impl Space {
                 self.counts.given_back.fetch_add(GRANULE, Relaxed);
             }
         }
-        let mut reserve = Reserve::current();
+        let mut reserve = Reserve::current(self.stock_pressure());
         // Do not dismantle the worker's startup stock while it is still preparing the first world.
         if reserve.immediate && now < 150 && self.worker.load(Acquire) && !super::frames::world_drawn() && limit::pressure() != Pressure::Tight {
             reserve.immediate = false;
@@ -1932,7 +1954,7 @@ impl Space {
             let mut b = self.lock();
             let mut room = None;
             loop {
-                let refill = self.refill(&b, Reserve::current());
+                let refill = self.refill(&b, Reserve::current(self.stock_pressure()));
                 if refill == Some(true) && room.is_none() {
                     // Keep DXGI queries off the backing lock. Recheck demand once we have it again.
                     drop(b);
@@ -2155,7 +2177,7 @@ impl Space {
             }
         }
         self.map(b, runs.0).map_err(|why| undo(b, &fresh, why))?;
-        if self.worker.load(Acquire) && self.refill(b, Reserve::current()).is_some() {
+        if self.worker.load(Acquire) && self.refill(b, Reserve::current(self.stock_pressure())).is_some() {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
@@ -3346,7 +3368,7 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let space = Space::new(&gpu.device).expect("the space");
         // So many stay in any case: they are used by something, and let go at the end only.
-        let reserve = Reserve::current();
+        let reserve = Reserve::current(space.stock_pressure());
         let keep = reserve.spare;
         let spare = 60u64 << 30;
         space.hold(spare, keep as u64 * HEAP).expect("held");
@@ -3822,6 +3844,71 @@ mod tests {
     }
 
     #[test]
+    fn large_cards_keep_their_stock_until_they_are_all_but_full() {
+        use Pressure::*;
+        let of = |card, used, room| stock_pressure(true, Tight, card, [used, room], 0);
+        // An RTX 5070 on the drive of a player's log, before, in and at the worst of the burst: used as it said, of 10393 MiB.
+        let (card, room) = (11_943 * MIB, 10_393 * MIB);
+        for used in [9_588 * MIB, 9_858 * MIB, 10_018 * MIB] {
+            assert_eq!(Pressure::sample(room, used, false, true).0, Tight);
+            assert_eq!(of(card, used, room), Normal);
+            assert_eq!(stock_pressure(false, Tight, card, [used, room], 0), Tight, "switched off");
+        }
+        // One of 10 GB keeps what such a card keeps else.
+        assert_eq!(of(10_051 * MIB, 8_700 * MIB, 9_300 * MIB), Small);
+        // All but full, over, nobody knows, or Windows moves some of ours out.
+        for used in [room - STOCK_FLOOR + 1, room, room + GRANULE] {
+            assert_eq!(of(card, used, room), Tight);
+        }
+        assert_eq!(of(card, 0, 0), Tight);
+        assert_eq!(stock_pressure(true, Tight, card, [9_588 * MIB, room], 159 * MIB), Tight);
+        // Small cards have rules of their own, and no other pressure changes.
+        for (card, room) in SMALL_CARDS {
+            assert_eq!(of(card, room / 2, room), Tight);
+        }
+        for caches in [Normal, Small] {
+            assert_eq!(stock_pressure(true, caches, card, [9_588 * MIB, room], 0), caches);
+        }
+    }
+
+    /// The burst of that log: some 46 heaps are empty when the pressure comes, and buffers for 75 more in 13 frames.
+    #[test]
+    fn a_burst_that_brings_the_pressure_finds_its_heaps_made() {
+        let Some(gpu) = Gpu::get() else { return };
+        let play = |on: bool| {
+            let space = Space::new(&gpu.device).unwrap();
+            space.worker.store(true, Release);
+            let pressure = stock_pressure(on, Pressure::Tight, 11_943 * MIB, [9_588 * MIB, 10_393 * MIB], 0);
+            let reserve = Reserve::for_budget(pressure, true, true, true, true);
+            for _ in 0..46 {
+                assert!(space.stock(space.heap(HEAP).unwrap()));
+            }
+            let (mut worst, mut at) = (Duration::ZERO, 3u64 << 30);
+            for frame in 1..=13 {
+                // The worker's part between two frames: no more than it gets done in one.
+                space.heaps_go(&mut space.lock(), frame, reserve);
+                for _ in 0..8 {
+                    let more = space.refill(&space.lock(), reserve).and_then(|spill| space.placement.ahead(pressure, spill, false));
+                    if let Some(properties) = more {
+                        assert!(space.stock(space.heap_to_deal(properties).unwrap()));
+                    }
+                }
+                let began = Instant::now();
+                for _ in 0..6 {
+                    space.hold(at, HEAP).unwrap();
+                    at += HEAP;
+                }
+                worst = worst.max(began.elapsed());
+            }
+            let at_once = space.counts.at_once.load(Relaxed);
+            println!("stock kept: {on}; {at_once} heaps made by the frames, the worst frame {:.2} ms in it", worst.as_secs_f64() * 1e3);
+            at_once
+        };
+        assert_eq!((play(false), play(true)), (78 - 16, 0));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
     fn the_first_heaps_have_a_budget_and_stop_before_play() {
         assert!(first_heaps(FIRST_HEAPS - 1, 90, false, false));
         assert!(!first_heaps(FIRST_HEAPS, 90, false, false));
@@ -3840,7 +3927,7 @@ mod tests {
         // (The rounds of that thread, one by one.)
         let work = || while space.round(false).expect("a round") {};
         work();
-        let reserve = Reserve::current();
+        let reserve = Reserve::current(space.stock_pressure());
         let low = (reserve.low as u64 * GRANULE).div_ceil(HEAP);
         assert_eq!(now(), [low, 0, 0]);
         // Whoever takes no more than is there makes nothing; what was taken is made up for. Who takes more makes the rest themselves.
