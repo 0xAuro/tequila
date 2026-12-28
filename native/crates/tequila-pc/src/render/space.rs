@@ -705,6 +705,8 @@ pub(crate) struct Counts {
     pub(crate) instead: AtomicU64,
     /// Buffers of the card's alone that lie in the title's own memory, because something needs that in the same 64 KiB.
     pub(crate) with_others: AtomicU64,
+    /// Those of them that begin in the card's memory and end in the title's.
+    in_two: AtomicU64,
     /// Blocks that came from somewhere else than the title's heaps.
     pub(crate) by_address: AtomicU64,
     /// Granules with a second address now, and constants that got none.
@@ -1507,6 +1509,12 @@ impl Space {
             }
         }
         self.back_locked(&mut b, address, len, shown && !needed)?;
+        if needed && !self.backed(address, len) {
+            const TOLD: u64 = 16;
+            if self.counts.in_two.fetch_add(1, Relaxed) < TOLD {
+                tracing::warn!("space: {len} bytes at {address:#x} begin in the card's memory and end in the title's: no address of the card's has them all");
+            }
+        }
         for (g, _) in Self::touched(address, len) {
             if shown && !needed {
                 b.meant.remove(&g);
@@ -1514,6 +1522,21 @@ impl Space {
             b.held.entry(g).or_default().users += 1;
         }
         Ok(shown && !needed)
+    }
+
+    /// The card gets a copy of bytes of streamed memory that no buffer is announced for (any more), for the lists of the frames until nobody reads them.
+    ///
+    /// Shown in place, the page would be opened by its address for good, so a buffer starting in the 64 KiB before it would have its end nowhere.
+    pub(crate) fn copy_for_now(&self, address: u64, len: u64) -> Result<(), String> {
+        let mut there = vec![0; len as usize];
+        if !files::copied(address, &mut there) {
+            return Err(format!("no memory of the title's to copy at {address:#x}, {len} bytes"));
+        }
+        self.hold(address, len)?;
+        // SAFETY: our own bytes.
+        let done = unsafe { self.write(address, there.as_ptr(), len) };
+        self.let_go(address, len);
+        done
     }
 
     /// The buffer that lay there is gone.
@@ -4019,5 +4042,38 @@ mod tests {
             left() < BYTES >> 21
         });
         assert!(gone, "{} MiB of {} stayed behind", left(), BYTES >> 20);
+    }
+
+    #[test]
+    fn a_copy_for_now_leaves_streamed_memory_alone() {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        // SAFETY: a plain allocation.
+        let at = unsafe { VirtualAlloc(None, 4 * GRANULE as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        let bytes = bytes_of(3, 4 * GRANULE as u32);
+        // SAFETY: all of the allocation.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        let card_reads = |address: u64, len: u64| {
+            let (buffer, place) = space.place(address).expect("a place");
+            gpu.read_buffer(buffer, place, len)
+        };
+        let input = at + 2 * GRANULE + 0xa2f0;
+        space.copy_for_now(input, 7220).expect("copied");
+        assert!(space.backed(input, 7220) && !space.is_shown(input));
+        assert!(card_reads(input, 7220) == bytes[(input - at) as usize..][..7220]);
+        let (first, second, len) = (at + GRANULE + 64, at + GRANULE + 0xdc00, 19376);
+        assert_eq!((space.hold(first, 256), space.hold(second, len)), (Ok(false), Ok(false)));
+        // SAFETY: inside the allocation.
+        unsafe { space.write(second, second as *const u8, len) }.expect("written");
+        assert!(space.backed(second, len) && card_reads(second, len) == bytes[(second - at) as usize..][..len as usize]);
+        assert_eq!([&space.counts.by_address, &space.counts.with_others, &space.counts.in_two].map(|n| n.load(Relaxed)), [0; 3]);
+        // SAFETY: a page of our own allocation that nobody uses any more.
+        unsafe { VirtualFree((at + 2 * GRANULE) as *mut _, GRANULE as usize, MEM_DECOMMIT) }.expect("the page goes back");
+        assert!(space.copy_for_now(input, 7220).is_err());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        // SAFETY: our own allocation, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.expect("freed");
     }
 }

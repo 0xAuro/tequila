@@ -916,6 +916,19 @@ impl Rays {
         self.inspect(|taken| taken.get(&(address - self.structures.va)).map(|t| (t.len, t.built)))
     }
 
+    /// For diagnostics: what lies at an address where no structure's memory begins.
+    pub(super) fn whereabouts(&self, address: u64) -> String {
+        if !self.holds(address) {
+            return format!("{address:#x}, not among the structures");
+        }
+        let at = address - self.structures.va;
+        if let Some((from, len)) = self.inspect(|taken| taken.iter().map(|(from, t)| (*from, t.len)).find(|&(from, len)| (from..from + len).contains(&at))) {
+            return format!("{address:#x}, {} bytes into one of {len}", at - from);
+        }
+        let dealt = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, len)| (from..from + len).contains(&at));
+        format!("{address:#x}, {}", if dealt { "in a stretch of the engine's, dealt out to nobody" } else { "given back or never dealt out" })
+    }
+
     /// Get both ends under one guard. A compaction must see the built source and the destination together.
     pub(super) fn compaction(&self, from: u64, to: u64) -> Option<(Built, u64)> {
         let base = self.structures.va;
