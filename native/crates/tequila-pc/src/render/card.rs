@@ -508,6 +508,16 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_above_what_windows_gives_changes_nothing() {
+        // The launcher's 8000 MB on a card of 8 GB, of which Windows gave 7073 MiB. (Any limit another test sets meanwhile is above that as well.)
+        let given = [5857 << 20, 7073 << 20];
+        super::super::limit::set_most(Some(8000));
+        let had = limited(given);
+        super::super::limit::set_most(None);
+        assert_eq!([had, limited(given)], [given; 2]);
+    }
+
+    #[test]
     fn frame_generation_and_hysteresis_only_raise_the_cache_margin() {
         let short = |free, fg, was, adaptive| trim_short(was, 7 << 30, (7u64 << 30) + (free << 20), fg, adaptive);
         assert!(!short(768u64, false, false, true));

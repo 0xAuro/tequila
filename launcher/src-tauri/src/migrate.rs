@@ -180,6 +180,9 @@ fn summarize_launch_options(cfg: &Config) -> String {
     if let Some(km) = l.kept_mips_mb {
         parts.push(format!("Mip Cache {km} MB"));
     }
+    if let Some(mb) = l.card_budget {
+        parts.push(format!("Card VRAM Budget {mb} MB"));
+    }
     parts.push(format!("{} workers", l.subrender_workers));
     parts.join(" · ")
 }
@@ -542,6 +545,7 @@ pub fn import_from_vk(
         if launch.rt != "hardware" {
             launch.rt = "hardware".into();
         }
+        launch.drop_idle_card_budget(crate::settings::detected_vram);
         current_config.launch = launch;
         // Note: current_config.paths.larp_exe, current_config.paths.shader_replace,
         // current_config.paths.data_dir, current_config.paths.cache_dir and
@@ -1387,6 +1391,7 @@ pub fn import_from_tequila(
         if launch.rt != "hardware" {
             launch.rt = "hardware".into();
         }
+        launch.drop_idle_card_budget(crate::settings::detected_vram);
         current_config.launch = launch;
         current_config.repair_values();
         imported_sections.push("Game paths & launch options".to_owned());
@@ -1486,6 +1491,7 @@ mod tests {
                 ultrawide: true,
                 mip_bias: Some(-0.6),
                 kept_mips_mb: Some(2048),
+                card_budget: Some(64),
                 subrender_workers: 8,
                 ..LaunchOptions::default()
             },
@@ -1536,6 +1542,7 @@ mod tests {
         assert!(preview.has_bindings_ini);
         assert!(preview.has_launcher_config);
         assert!(preview.detected_options_summary.contains("Series X"));
+        assert!(preview.detected_options_summary.contains("Card VRAM Budget 64 MB"), "a limit is not taken over unseen");
 
         // 2. Import all 4 sections
         let report = import_from_vk(
@@ -1588,6 +1595,7 @@ mod tests {
         assert_eq!(report.config.launch.console, "series-x");
         assert!(report.config.launch.ultrawide);
         assert_eq!(report.config.launch.mip_bias, Some(-0.6));
+        assert_eq!(report.config.launch.card_budget, Some(64), "a real limit is kept");
         assert_eq!(report.config.paths.bindings, teq_base.join("bindings.ini"));
 
         // Verify copied data
