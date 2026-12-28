@@ -1,5 +1,33 @@
 # Changelog — Tequila
 
+## v0.8.2-rc2 (2026-12-28)
+
+- **A test build on top of v0.8.2-rc1.** Updated `often.bin` runs one Prepare Shaders pass on first launch while `render.pack` stays compatible.
+
+### Native version: stutter and CPU
+- **Game thread enumeration without Toolhelp stalls:** `driver::look` and `driver::aside` ask Windows for only the game's own threads (`NtGetNextThread`), avoiding 140–340 ms stutters every ~5 seconds on systems with thousands of threads. Toolhelp remains as a fallback (#209, by mayathaim-hue).
+- **Unpinned D3D background compile threads:** lets Windows schedule NVIDIA D3D background compile threads by default instead of pinning them to one core. `LARP_DRIVER_THREADS=1` restores pinning (#49, by thefrizzynero).
+- **Combined shader preload and bounded in-world warmup:** preloads driving-stall, `met.bin`, compute, and updated `often.bin` pipelines ahead of play (behind "Play now" when shaders were prepared, up to 75 s, `LARP_PC_PRELOAD_WAIT=0` skips waiting), fixes the `NOW` claim race, bounds startup submissions, stops automatic worker boosts at the first world frame while honouring explicit `hurry()` calls, enforces a unified 12 GiB RAM threshold and Windows commit headroom checks, caps `roomier()` at 8,192 below 20 GiB (6,144 preloaded), keeps 16 GB startup at 2 workers, and skips driver-cache trims in-world or when `ram_trim=off`. `LARP_PC_PRELOAD_PACE=0` restores the old limits and selection order (by WaterFB (linx) and thefrizzynero).
+- **Zen 2 thread placement and frame pacing:** keeps small L3 groups together for automatic CPU placement, defers end-fence checks for words and compute batches, and resets tick predictions and V-Sync timing across rate changes. `LARP_PC_SUBMIT_DEFER_FENCES=0`, `LARP_PC_TICKHOLD_TRANSITIONS=0`, and `LARP_PC_PACE_OPT2=0` restore previous behavior (#44, by thefrizzynero).
+- **Transient descriptor slot caching:** resolves transient descriptor slots once per table word and walks sorted overlap copies with one cursor per pass. `LARP_PC_RECORD_OPT=0` restores the previous path (#46, by thefrizzynero).
+
+### Native version: memory and stability
+- **Short-address coalescing allocator:** merges free short-address spans so long sessions fragment less (#200, by Sebastiannnnnnnnnnnnnnnn).
+- **Granule-by-granule `MEM_DECOMMIT` fallback:** reclaims unpinned neighbor pages when a larger decommit cannot proceed (#177, by Sebastiannnnnnnnnnnnnnnn).
+- **Failed texture upload protection:** prevents failed texture uploads from leaving broken state behind (#193).
+- **Abandoned present list recovery:** handles abandoned present lists cleanly (#194).
+- **DLSS sharpening prep:** preparation work for DLSS sharpening (#196, by otormund).
+- **Atomic `bindings.ini` save retry:** retries held `bindings.ini` saves for up to 50 ms without overwriting concurrent edits or leaving `bindings.ini.new` behind, and prevents empty window messages from clearing the game window handle (`LARP_BINDINGS_SAVE_RETRY=0` restores a single try) (#51, by thefrizzynero).
+- **Alt+Enter display mode persistence and benchmark resettle:** persists Alt+Enter window mode changes to `display_mode` in `settings.ini` asynchronously without rapid-toggle races (`LARP_ALT_ENTER_KEEP=0` restores old behavior), and restarts scene measurement after player input (`LARP_SCENE_RESETTLE=0` restores old behavior) (#52, by thefrizzynero).
+- **Linear-clamp sampler fallback:** sets unused sampler slots 128–2047 to linear-clamp instead of linear-wrap (`LARP_PC_SAMPLER_CLAMP=0` restores wrapped samplers) (#50, by thefrizzynero).
+
+### Native version: visuals and mods
+- **DLSS / Ray Reconstruction history and overbloom:** fixes history reset and overbloom issues and adds rate-limited `DLSS history reset:` diagnostic logs (#35, by thefrizzynero).
+- **Path Tracing stability:** fixes headlight, contact shadow, and rain stability in Path Tracing (#30, by thefrizzynero).
+- **Smooth weather fade:** completes smooth weather fade transitions (#32, by thefrizzynero).
+- **Dynamic night lens-flare resolution floor:** adds a resolution floor for night lens flares (#201, by Sebastiannnnnnnnnnnnnnnn). Note: this changes the default look above 1080p and with upscalers.
+- **`DynamicWeatherSeasons.asi` compatibility:** defers native weather cycle, schedule, and standalone rain hooks when `DynamicWeatherSeasons.asi` is loaded (Ememas07/tequila#2, by albiiced).
+
 ## v0.8.2-rc1 (2026-12-28)
 
 - **A test build on top of v0.8.1.** Please report what you see. We would most like to hear from players with an **RTX 20 or 30** card (3x and 4x frame generation) and with an **Xbox controller** (trigger feel).
