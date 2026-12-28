@@ -87,7 +87,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 84b | Cold trimming when Windows lowers the budget | there | Own way: `render/files.rs` `trim`, `system/pool_size.rs` `next`, both with the fresh DXGI budget. |
 | 91a | Parallel heap pass, repeated copies skipped | not needed | Both serve classic's comparison of emulated memory; the card reads the game's memory in place natively. |
 | 91b | Streaming work spread evenly | there | `system/reads.rs` `Lanes`, `system/shield.rs` (`LARP_DSTORAGE_SHIELD`), `system/ahead.rs` (`LARP_DSTORAGE_PREFETCH`). |
-| 92 | Black phone photos | there | `player/photos.rs` `begin_reader`, `as_they_lie`, `distances`; `LARP_PHOTO_LAYOUT=0` turns it off. |
+| 92 | Black phone photos | there | `player/photos.rs` `begin_reader`, `as_they_lie`, `distances`; `LARP_PHOTO_LAYOUT=0` turns it off. The rows begin on 512 bytes in memory that begins on 16 (`render/read_back.rs` `rows_in`). |
 | 93 | PS5 Pro preset turned HDR off | same code | `launcher/src-tauri/src/settings.rs` `apply_ps5_pro_preset_for`: resets only graphics quality keys. |
 | 94 | "Unsupported shader pack entry" on update | same code | `launcher/src-tauri/src/updater.rs`. The raw programs lie in the pack: `larp-pack/src/ours.rs` `raw`. |
 | 95 | Console presets rebalanced | same code | `settings.rs` `console_values`. What only native has among the options a preset leaves alone. |
