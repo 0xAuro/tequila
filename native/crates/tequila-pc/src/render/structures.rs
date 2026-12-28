@@ -324,6 +324,13 @@ pub(super) struct Build {
     size: Option<(u64, usize)>,
 }
 
+#[cfg(test)]
+impl Build {
+    pub(super) fn updates(&self) -> bool {
+        self.again
+    }
+}
+
 /// CPU descriptors are copied into the command list by BuildRaytracingAccelerationStructure.
 /// Only recycle them after that call, including on the deferred queue. Bound the retained
 /// storage per recorder so an unusually large streaming job does not set a permanent peak.
