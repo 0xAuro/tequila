@@ -71,6 +71,13 @@ pub(super) fn often_split<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pi
     frequent_split(names, all, drawn, super::preload::paced())
 }
 
+#[cfg(test)]
+fn frequent<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted], pace: bool) -> Vec<Wanted> {
+    let (mut priority, others) = frequent_split(names, all, drawn, pace);
+    priority.extend(others);
+    priority
+}
+
 fn frequent_split<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted], pace: bool) -> (Vec<Wanted>, Vec<Wanted>) {
     let names = names.as_chunks::<16>().0;
     let mut place = Map::with_capacity_and_hasher(names.len(), Default::default());
