@@ -63,6 +63,9 @@ const CHUNKS_KEPT: usize = 2;
 const CHUNK_RESTS: Duration = Duration::from_secs(30);
 /// Bytes of rows the card gets in one go.
 const AT_ONCE: u64 = 64 << 20;
+/// Small textures can fit by the thousand under AT_ONCE. Give the first ones a fence
+/// after about 1.6 ms of creation work at RC3's mean of 25 us per texture.
+const UPLOADS_PER_LIST: usize = 64;
 /// Bytes of rows the card gets in one frame for textures that are shown already and become finer: what Classic lets go (`PACE_BUDGET_MB` in
 /// `larp_gpu::mips`). However many of them the engine asks for in a frame (`max_tex_upgrades_per_frame`), they do not all come in one.
 const FINER_A_FRAME: u64 = 48 << 20;
@@ -1357,7 +1360,8 @@ impl Card {
         }
         let mut room = AT_ONCE.saturating_sub(jobs.iter().map(Job::bytes).sum()).min(1 << 20);
         let was = jobs.len();
-        while room > 0 && jobs.len() - was < 8 {
+        let limit = if self.options.stutter_guard { UPLOADS_PER_LIST } else { usize::MAX };
+        while room > 0 && jobs.len() - was < 8 && jobs.len() < limit {
             let fits = |next: &mut Job| {
                 let bytes = next.bytes();
                 bytes <= room && (next.kept.is_none() || bytes == 0 || pace.spent + bytes <= FINER_A_FRAME)
@@ -1774,7 +1778,31 @@ impl Worker {
         self.trimmed.is_some_and(|at| Self::interval(card).is_some_and(|interval| at.elapsed() >= interval))
     }
 
-    fn upload(&mut self, card: &Card, mut jobs: Vec<Job>, done: &mut dyn FnMut(Done)) {
+    fn upload(&mut self, card: &Card, jobs: Vec<Job>, done: &mut dyn FnMut(Done)) {
+        let boundary = |jobs: &[Job]| jobs.iter().enumerate().filter(|(_, j)| !j.cache_hit()).nth(UPLOADS_PER_LIST).map(|(i, _)| i);
+        if !card.options.stutter_guard || jobs.len() <= UPLOADS_PER_LIST {
+            return self.upload_list(card, jobs, done, true);
+        }
+        let Some(mut take) = boundary(&jobs) else {
+            return self.upload_list(card, jobs, done, true);
+        };
+        // Split only after selection. Preserve the frame's byte charge and every dependency,
+        // including a cache hit on a producer in an earlier list. Don't top up ahead of the tail.
+        let mut remaining = jobs.into_iter();
+        loop {
+            self.upload_list(card, remaining.by_ref().take(take).collect(), done, false);
+            // SAFETY: query only. Publish completed copies without waiting for the GPU.
+            self.land(card, unsafe { card.fence.GetCompletedValue() }, done);
+            if let Some(next) = boundary(remaining.as_slice()) {
+                take = next;
+                continue;
+            }
+            self.upload_list(card, remaining.collect(), done, false);
+            return;
+        }
+    }
+
+    fn upload_list(&mut self, card: &Card, mut jobs: Vec<Job>, done: &mut dyn FnMut(Done), top_up: bool) {
         let mut held = Vec::new();
         let mut copied = false;
         let recorded = if card.options.skip_empty && jobs.iter().all(Job::cache_hit) {
@@ -1785,7 +1813,7 @@ impl Worker {
             self.record(card, |list, pace| {
                 copied = fill(card, list, &jobs, &mut held);
                 let first = jobs.len();
-                if card.options.batch && copied {
+                if top_up && card.options.batch && copied {
                     card.top_up(pace, &mut jobs);
                     fill(card, list, &jobs[first..], &mut held);
                 }
@@ -2453,6 +2481,54 @@ mod tests {
         assert_eq!(card.read(&good, &layout, 0).unwrap(), before);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
         println!("tested an unsent upload with after_copies={after_copies}");
+    }
+
+    #[test]
+    fn rc3_small_uploads_get_earlier_fences_without_changing_their_contents() {
+        let Some(gpu) = upload_test_gpu() else {
+            eprintln!("skipped: no D3D12 WARP device");
+            return;
+        };
+        let card = Card::new(&gpu.device).unwrap();
+        let mut worker = Worker::default();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let (tiled, expected) = painted(&layout, 91);
+        let read = Read { bytes: &tiled, offset: 0, image: &layout, shift: 0 };
+        // Filebin frame 29275 had 339 creations. Model that count with small uploads
+        // fitting into one byte budget, including a later hit on the first texture.
+        let count = 339usize;
+        let textures: Vec<_> = (0..count).map(|_| Tex::new(&card, &key, &layout, 0)).collect();
+        for (i, tex) in textures.iter().enumerate() {
+            let upload = card.lay(tex, &read, &[(0, 0)]).unwrap().0;
+            card.send(Job { handle: i as u64, into: tex.clone(), uploads: vec![upload], kept: None, since: Instant::now() });
+            if i == UPLOADS_PER_LIST {
+                card.send(Job { handle: count as u64, into: textures[0].clone(), uploads: vec![], kept: None, since: Instant::now() });
+            }
+        }
+        let began = Instant::now();
+        let mut first = None;
+        let mut order = Vec::new();
+        while !worker.idle(&card) {
+            worker.turn(&card, &mut |d| {
+                let Done::Filled(j) = d else { panic!("unexpected upload result") };
+                first.get_or_insert_with(|| (began.elapsed(), card.counts.made.load(Relaxed)));
+                order.push(j.handle);
+            });
+            if !worker.idle(&card) {
+                worker.wait(&card);
+            }
+        }
+        let lists = card.counts.lists.load(Relaxed) as usize;
+        println!("{count} uploads, {lists} lists, first completion (elapsed, created) {first:?}, all {:?}", began.elapsed());
+        assert_eq!(lists, if card.options.stutter_guard { count.div_ceil(UPLOADS_PER_LIST) } else { 1 });
+        let mut sent: Vec<_> = (0..count as u64).collect();
+        sent.insert(UPLOADS_PER_LIST + 1, count as u64);
+        assert_eq!(order, sent);
+        for i in [0, UPLOADS_PER_LIST - 1, UPLOADS_PER_LIST, count - 1] {
+            assert_eq!(card.read(&textures[i], &layout, 0).unwrap(), expected[&(0, 0)]);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
