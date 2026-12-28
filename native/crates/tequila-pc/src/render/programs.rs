@@ -215,10 +215,12 @@ impl Programs {
         there + asked
     }
 
-    /// Waits until most of what was asked for is made, so that its memory counts, and says whether enough is left. If not, what the driver has of its own
-    /// files in memory goes back first: it reads them whole, gigabytes, and looks into little of it. (Not on a thread of a frame's.)
+    /// Waits until most of what was asked for is made, so that its memory counts, and says whether enough RAM and commit are left. If physical RAM
+    /// is short before the world is drawn and trimming is enabled, what the driver has of its own files in memory goes back first: it reads them
+    /// whole, gigabytes, and looks into little of it. (Not on a thread of a frame's.)
     fn memory_for_more(&self) -> bool {
-        use super::pipelines::{ROOMY, memory_free};
+        use super::pipelines::ROOMY;
+        use super::prepare::Headroom;
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         let until = |waiting: u64| {
             let began = Instant::now();
@@ -227,15 +229,29 @@ impl Programs {
             }
         };
         until(32);
-        let free = memory_free();
+        let free = Headroom::now();
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if free < ROOMY && last.is_none_or(|at| at.elapsed() > Duration::from_secs(20)) {
+        if let Some(now) = free
+            && now.ram < ROOMY
+            && !super::frames::world_drawn()
+            && crate::system::trim::enabled()
+            && last.is_none_or(|at| at.elapsed() > Duration::from_secs(20))
+        {
             until(0);
             let mapped = crate::system::trim::the_drivers();
             *last = Some(Instant::now());
-            tracing::info!("PC renderer: {} MiB of memory were free: the driver's files ({} MiB of them open) went back to Windows, now {} MiB are", free >> 20, mapped >> 20, memory_free() >> 20);
+            let after = Headroom::now();
+            tracing::info!(
+                "PC renderer: {} MiB of memory ({} MiB commit) were free: the driver's files ({} MiB of them open) went back to Windows, now {} MiB ({} MiB commit) are",
+                now.ram >> 20,
+                now.commit >> 20,
+                mapped >> 20,
+                after.map_or(0, |h| h.ram) >> 20,
+                after.map_or(0, |h| h.commit) >> 20,
+            );
+            return has_headroom(after);
         }
-        memory_free() >= ROOMY
+        has_headroom(free)
     }
 
     /// Whether the forms that fade are made ahead as well: not on a PC of the smallest kind, though more may stay there now ([`super::pipelines::roomier`]).
@@ -464,6 +480,23 @@ impl Programs {
             super::meshtrim::line(),
         )
     }
+}
+
+/// Minimum free Windows commit required alongside [`super::pipelines::ROOMY`] RAM before preloading more pipelines.
+const ROOMY_COMMIT: u64 = 4 << 30;
+
+fn has_headroom(free: Option<super::prepare::Headroom>) -> bool {
+    free.is_some_and(|f| f.ram >= super::pipelines::ROOMY && f.commit >= ROOMY_COMMIT)
+}
+
+#[test]
+fn more_pipelines_need_both_ram_and_commit_headroom() {
+    use super::pipelines::ROOMY;
+    use super::prepare::Headroom;
+    assert!(!has_headroom(None));
+    assert!(!has_headroom(Some(Headroom { ram: ROOMY - 1, commit: ROOMY_COMMIT })));
+    assert!(!has_headroom(Some(Headroom { ram: ROOMY, commit: ROOMY_COMMIT - 1 })));
+    assert!(has_headroom(Some(Headroom { ram: ROOMY, commit: ROOMY_COMMIT })));
 }
 
 #[test]

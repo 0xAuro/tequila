@@ -295,11 +295,21 @@ pub(super) fn memory_here() -> u64 {
 pub(crate) fn kept_here() -> usize {
     kept_with(memory_here())
 }
-/// `most` may stay by [`kept_with`]; from 12 GB on three times [`KEPT`], so that all programs of compute (`start.rs`) and all that is often drawn
-/// with have room: 7,700. One that nobody has drawn with yet takes about 0.1 MB (`preload.rs`). How many of them come depends on what is free then
-/// ([`super::programs::Programs::ahead`]), and with little left they go again ([`Pipelines::turn`]).
+/// Minimum total physical RAM for expanding startup pipeline preload beyond `KEPT`.
+pub(super) const PRELOAD_MIN_RAM: u64 = 12 << 30;
+
+/// `most` may stay by [`kept_with`]; from [`PRELOAD_MIN_RAM`] to 20 GiB at most twice [`KEPT`] (8,192, so 6,144 preloaded),
+/// and from 20 GiB on three times [`KEPT`] so that compute programs and frequent draws fit. One that nobody has drawn with
+/// yet takes about 0.1 MB (`preload.rs`). How many come depends on what is free then ([`super::programs::Programs::ahead`]),
+/// and with little left they go again ([`Pipelines::turn`]).
 pub(super) fn roomier(most: usize, memory: u64) -> usize {
-    if most >= KEPT && memory >> 30 >= 12 { most.max(3 * KEPT) } else { most }
+    if most < KEPT || memory < PRELOAD_MIN_RAM {
+        most
+    } else if memory >> 30 < 20 {
+        most.max(2 * KEPT)
+    } else {
+        most.max(3 * KEPT)
+    }
 }
 
 /// Bytes of the PC's memory that are free now. (0: Windows does not say.)
@@ -651,8 +661,9 @@ struct Options {
 impl Options {
     fn ahead_limit(&self, pool: [usize; 2], pending: usize, hurry: bool, world: bool, screen: bool) -> (usize, bool) {
         // world_drawn latches at the first world frame. The title can still report a loading
-        // screen (frontend active or no local player). Never reopen the startup pool on that.
-        if self.pace && world {
+        // screen (frontend active or no local player). Never reopen the startup pool on that,
+        // while still honouring explicit hurry() calls in-world.
+        if self.pace && world && !hurry {
             return (pool[0], false);
         }
         let burst = self.burst && pending > pool[1];
@@ -1387,7 +1398,7 @@ impl Shared {
                     q.load.checking = true;
                     let paused = q.load.sampled.is_some() && q.load.slots == 0;
                     drop(q);
-                    let slots = free_slots(self.most_ahead[0]);
+                    let slots = free_slots(self.most_ahead[0].max(AHEAD_BESIDE));
                     if slots == Some(0) && !paused {
                         tracing::warn!("PC renderer: pausing pipeline warmup under critical memory pressure");
                     } else if slots.is_none() {
@@ -2509,7 +2520,8 @@ pub(crate) mod tests {
         assert_eq!(options.ahead_limit(pool, 6004, false, false, true), (8, true));
         assert_eq!(options.ahead_limit(pool, 6004, false, true, true), (1, false));
         options.burst = true;
-        assert_eq!(options.ahead_limit(pool, 6004, true, true, false), (1, false));
+        assert_eq!(options.ahead_limit(pool, 6004, false, true, true), (1, false));
+        assert_eq!(options.ahead_limit(pool, 6004, true, true, false), (11, true));
         assert_eq!(most_ahead(12, Some(3), true), [3, 11]);
         assert_eq!(most_ahead(2, None, true), [1, 1]);
         assert_eq!(most_ahead(1, None, true), [1, 1]);
@@ -2551,6 +2563,7 @@ pub(crate) mod tests {
         const G: u64 = 1 << 30;
         for ram in [8, 16] {
             assert_eq!(load_slots(ram * G, 32 * G, ram * G, AHEAD_BESIDE), AHEAD_BESIDE);
+            assert_eq!(load_slots(ram * G, 32 * G, ram * G, most_ahead(12, None, true)[0].max(AHEAD_BESIDE)), AHEAD_BESIDE);
             assert_eq!(load_slots(ram * G, 32 * G, ram * G, most_ahead(3, None, false)[0]), 1);
         }
         let slots = |commit, ram| load_slots(32 * G, commit, ram, AHEAD_BESIDE);
@@ -2916,7 +2929,9 @@ pub(crate) mod tests {
     fn a_pc_with_more_memory_keeps_more_of_them() {
         // Windows says a little less than there is.
         assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
-        assert_eq!([8, 16, 32, 64].map(|gb: u64| roomier(KEPT, (gb << 30) - (900 << 20))), [KEPT, 3 * KEPT, 3 * KEPT, 3 * KEPT]);
+        assert_eq!([8, 16, 32, 64].map(|gb: u64| roomier(KEPT, (gb << 30) - (900 << 20))), [KEPT, 2 * KEPT, 3 * KEPT, 3 * KEPT]);
+        assert_eq!((roomier(KEPT, PRELOAD_MIN_RAM - 1), roomier(KEPT, PRELOAD_MIN_RAM)), (KEPT, 2 * KEPT));
+        assert_eq!((roomier(KEPT, (20 << 30) - 1), roomier(KEPT, 20 << 30)), (2 * KEPT, 3 * KEPT));
         assert_eq!((roomier(500, 16 << 30), roomier(4 * KEPT, 64 << 30)), (500, 4 * KEPT));
         assert!(kept_here() >= KEPT);
         // A thread that sleeps is not at work.

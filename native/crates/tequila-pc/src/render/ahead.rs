@@ -60,10 +60,18 @@ fn driving(of: &Pipeline) -> bool {
 /// Behind this PC's own draws, put known stalls and late-created states before the general
 /// frequency list. Only use descriptions present in `all` (including prepare's pack-filtered met).
 pub(super) fn often<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted]) -> Vec<Wanted> {
-    frequent(names, all, drawn, super::preload::paced())
+    let (mut priority, others) = frequent_split(names, all, drawn, super::preload::paced());
+    priority.extend(others);
+    priority
 }
 
-fn frequent<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted], pace: bool) -> Vec<Wanted> {
+/// Like [`often`], keeping driving-stall and `met.bin` priority entries separate from the general `often.bin`
+/// list so startup queues them before speculative compute programs.
+pub(super) fn often_split<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted]) -> (Vec<Wanted>, Vec<Wanted>) {
+    frequent_split(names, all, drawn, super::preload::paced())
+}
+
+fn frequent_split<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted], pace: bool) -> (Vec<Wanted>, Vec<Wanted>) {
     let names = names.as_chunks::<16>().0;
     let mut place = Map::with_capacity_and_hasher(names.len(), Default::default());
     let met = if pace { created::met() } else { &[] };
@@ -95,14 +103,22 @@ fn frequent<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn
             let key = lookup(of, quad);
             let listed = place.remove(&key);
             if pace && !quad && driving(of) && drives.insert(key) {
-                found.push((0, (of.clone(), quad)));
+                found.push((0, true, (of.clone(), quad)));
             } else if let Some(i) = listed {
-                found.push((i + 1, (of.clone(), quad)));
+                found.push((i + 1, i < met.len(), (of.clone(), quad)));
             }
         }
     }
-    found.sort_by_key(|(i, _)| *i);
-    found.into_iter().map(|(_, of)| of).collect()
+    found.sort_by_key(|(i, _, _)| *i);
+    let (mut priority, mut others) = (Vec::new(), Vec::new());
+    for (_, is_priority, of) in found {
+        if is_priority {
+            priority.push(of);
+        } else {
+            others.push(of);
+        }
+    }
+    (priority, others)
 }
 
 /// The compute programs of `all` that are not in `drawn`, in the order of [`OFTEN`], those it does not have last.
@@ -1126,5 +1142,18 @@ mod tests {
         g.targets.RTFormats[..3].iter_mut().zip(WORLD[2]).for_each(|(to, f)| to.0 = *f);
         g.depth_format.0 = WORLD_DEPTH;
         assert_eq!(hashes(in_order(vec![of(&pair(1, 2)), world], Vec::new())), [(1, 2, false), (5, 6, false), (5, 6, true)]);
+    }
+
+    #[test]
+    fn driving_entries_precede_general_often_list() {
+        let stall = of(&compute(0x2208774ed8919ab6));
+        let general = of(&compute(0x1234));
+        let names = name_of(&general, false).to_le_bytes();
+        let (priority, others) = frequent_split(&names, [&general, &stall], &[], true);
+        assert_eq!(hashes(&priority), [(0x2208774ed8919ab6, 0, false)]);
+        assert_eq!(hashes(&others), [(0x1234, 0, false)]);
+        let (priority, others) = frequent_split(&names, [&general, &stall], &[], false);
+        assert!(priority.is_empty());
+        assert_eq!(hashes(&others), [(0x1234, 0, false)]);
     }
 }
