@@ -3,7 +3,7 @@
 //! control, then its end) and `Z` ends the outline. Filled outlines run
 //! clockwise, holes the other way.
 //!
-//! Drawn by Kole, the triangle by aeroWeak. Their pictures' strokes are the edges
+//! Drawn by Kole, the triangle by AeroWeak. Their pictures' strokes are the edges
 //! of filled outlines here, as a shape has one fill and no strokes.
 
 /// The black disc under a button or a stick.
@@ -34,7 +34,7 @@ pub(super) const SQUARE: &str = "\
     Q934 978 956 956Q978 934 978 902L978 378Q978 346 956 324Q934 302 902 302L378 302Z\
     M418 418L862 418L862 862L418 862L418 418Z";
 
-/// Triangle, by aeroWeak.
+/// Triangle, by AeroWeak.
 pub(super) const TRIANGLE: &str = "\
     M581 220L204 852Q195 867 204 883L236 938Q245 954 263 954L1017 954Q1035 954 1044 938\
     L1076 883Q1085 867 1076 852L699 220Q690 205 672 205L608 205Q590 205 581 220ZM635 380\
