@@ -267,6 +267,12 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 - `restore_mad` (`build_ada_lighting.py`): `-Gis` also marks explicit `mad`s precise. This lets them fuse again.
 - `surface_barycentrics` (`build_wave21.py`): restores the declared `SV_Barycentrics` mask.
 
+## Concrete road normals
+
+Both `d4f7cbbbf181e452` entries use `road_normals.hlsli` to compute fine gradients before the layer branches
+and compensate for up to two levels of negative sampler bias on the four normal maps. Set
+`LARP_PC_ROAD_NORMALS=0` before launch to use the pack's road shaders.
+
 ## Known gaps
 
 - `488b335d556ef168` and `b0e293b1b8fa5a77` (pixel and quad-mask-pixel): their sources include

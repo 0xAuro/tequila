@@ -10,6 +10,7 @@
 //!
 //! For the usual form, a swap folder wins over verified DXIL embedded in the executable, then the pack supplies form 83 or 0.
 //! `LARP_PC_NATIVE_SHADERS=0` disables only the embedded programs. Explicit requests for the title's own programs still apply.
+//! `LARP_PC_ROAD_NORMALS=0` returns just the concrete road pixel and quad programs to the pack.
 //!
 //! Of the forms two are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
 //! whose values between them would not fit a mesh program's output if the mesh program handed on all it can: there the usual mesh program
@@ -287,10 +288,13 @@ struct BuiltinNative {
     dxil: &'static [u8],
 }
 
+const ROAD: u64 = 0xd4f7_cbbb_f181_e452;
+
 struct Builtins {
     enabled: bool,
     shaders: &'static [BuiltinNative],
     nvidia: bool,
+    road_normals: bool,
     /// Tied to this shader configuration and its pack. Only the preparation
     /// process allocates cells, and never for live swap folders.
     usual: Option<OnceLock<Box<[OnceLock<Code>]>>>,
@@ -299,10 +303,14 @@ struct Builtins {
 impl Builtins {
     fn new(shaders: &'static [BuiltinNative], setting: Option<&str>, nvidia: bool) -> Self {
         let off = setting.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        Self { enabled: !off, shaders: if off { &[] } else { shaders }, nvidia, usual: super::prepare::fast().then(OnceLock::new) }
+        let road_normals = !std::env::var("LARP_PC_ROAD_NORMALS").is_ok_and(|v| v.trim() == "0");
+        Self { enabled: !off, shaders: if off { &[] } else { shaders }, nvidia, road_normals, usual: super::prepare::fast().then(OnceLock::new) }
     }
 
     fn builtin_native(&self, hash: u64, stage: Stage, bindings_bytes: &[u8]) -> Option<Code> {
+        if hash == ROAD && !self.road_normals {
+            return None;
+        }
         let shader = self.shaders.iter().find(|s| s.hash == hash && s.stage == stage && (!s.nvidia_only || self.nvidia))?;
         // A title may itself be form 0. Respect the per-hash exclusions and the separate mesh switch in that case too.
         if theirs::wanted(hash) || (stage == Stage::Mesh && !theirs::instead(hash)) {
@@ -318,12 +326,12 @@ impl Builtins {
 pub(super) fn ours() -> super::compiled::Name {
     let off = std::env::var("LARP_PC_NATIVE_SHADERS").ok();
     let builtins = Builtins::new(BUILTIN_NATIVE, off.as_deref(), super::is_nvidia());
-    named_by(builtins.shaders)
+    named_by(builtins.shaders, builtins.road_normals)
 }
 
-fn named_by(shaders: &[BuiltinNative]) -> super::compiled::Name {
+fn named_by(shaders: &[BuiltinNative], road_normals: bool) -> super::compiled::Name {
     use super::compiled::{NAMELESS, name};
-    shaders.iter().fold(name(NAMELESS, super::meshtrim::version()), |of, s| {
+    shaders.iter().filter(|s| road_normals || s.hash != ROAD).fold(name(NAMELESS, super::meshtrim::version()), |of, s| {
         let of = name(name(of, &s.hash.to_le_bytes()), &[s.stage as u8, u8::from(s.nvidia_only)]);
         name(name(of, s.expected_binds.as_bytes()), blake3::hash(s.dxil).as_bytes())
     })
@@ -844,13 +852,14 @@ pub(crate) mod tests {
     /// A preparation counts for the programs it was made with ([`super::super::prepare`]).
     #[test]
     fn other_programs_of_ours_have_another_name() {
-        let all = named_by(BUILTIN_NATIVE);
-        assert_eq!((all, ours()), (named_by(BUILTIN_NATIVE), all));
-        assert_ne!(all, named_by(&BUILTIN_NATIVE[1..]));
-        assert_ne!(all, named_by(&[]));
+        let all = named_by(BUILTIN_NATIVE, true);
+        assert_eq!(ours(), named_by(BUILTIN_NATIVE, Builtins::new(BUILTIN_NATIVE, None, false).road_normals));
+        assert_ne!(all, named_by(BUILTIN_NATIVE, false));
+        assert_ne!(all, named_by(&BUILTIN_NATIVE[1..], true));
+        assert_ne!(all, named_by(&[], true));
         let one = |dxil: &'static [u8], hash| [BuiltinNative { hash, stage: Stage::Compute, expected_binds: "0", nvidia_only: false, dxil }];
-        assert_ne!(named_by(&one(b"a", 1)), named_by(&one(b"b", 1)));
-        assert_ne!(named_by(&one(b"a", 1)), named_by(&one(b"a", 2)));
+        assert_ne!(named_by(&one(b"a", 1), true), named_by(&one(b"b", 1), true));
+        assert_ne!(named_by(&one(b"a", 1), true), named_by(&one(b"a", 2), true));
     }
 
     #[test]
@@ -1030,6 +1039,93 @@ pub(crate) mod tests {
         for h in [9u64, 2, 5, 7, 1] {
             assert_eq!(&pack.find(h, Stage::Vertex).unwrap().code[..], h.to_le_bytes());
         }
+    }
+
+    #[test]
+    #[ignore = "needs a Native pack with the concrete road material"]
+    fn road_overrides_match_the_pack_and_roll_back_together() {
+        let mut pack = Pack::open(&real()).unwrap();
+        for enabled in [true, false] {
+            pack.builtins = Builtins::new(BUILTIN_NATIVE, None, false);
+            pack.builtins.road_normals = enabled;
+            for stage in [Stage::Pixel, Stage::Quad] {
+                let entry = pack.entry((ROAD, stage, USUAL)).unwrap();
+                let shader = BUILTIN_NATIVE.iter().find(|s| s.hash == ROAD && s.stage == stage).unwrap();
+                let found = pack.program(ROAD, stage).unwrap();
+                assert_eq!(matches!(found.code.0, Source::Embedded(_)), enabled);
+                let packed = pack.code(entry);
+                assert!(&*found.code == if enabled { shader.dxil } else { &packed[..] });
+            }
+        }
+    }
+
+    #[test]
+    fn road_normal_gradients_on_gpu() {
+        use super::super::{passes, pipelines::tests::compiled, testgpu::{Gpu, committed}};
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM};
+
+        // One quad alternates UV sets. The sharp sampler should undo 1.5
+        // levels of bias, while neutral and soft filtering stay unchanged.
+        let source = concat!(include_str!("../../../../../shaders/native/road_normals.hlsli"), r#"
+            Texture2D<float4> tex : register(t0);
+            RWStructuredBuffer<float4> result : register(u0);
+            SamplerState sharp : register(s0), neutral : register(s1), soft : register(s2);
+            [RootSignature("DescriptorTable(SRV(t0)), UAV(u0), "
+                           "StaticSampler(s0, filter=FILTER_ANISOTROPIC, mipLODBias=-1.5), "
+                           "StaticSampler(s1, filter=FILTER_MIN_MAG_MIP_LINEAR), "
+                           "StaticSampler(s2, filter=FILTER_MIN_MAG_MIP_LINEAR, mipLODBias=0.5)")]
+            [numthreads(2,2,1)]
+            void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+                uint2 size;
+                tex.GetDimensions(size.x, size.y);
+                float scale = roadNormalScale(tex, sharp, size, id.xy);
+                float4 a = roadGradients(id.xy * float2(1,2), scale);
+                float4 b = roadGradients(id.yx * float2(3,4), scale);
+                result[lane] = id.x ? a : b;
+                result[4 + lane] = float4(scale, roadNormalScale(tex, neutral, size, id.xy),
+                                          roadNormalScale(tex, soft, size, id.xy), 0);
+            }
+        "#);
+        let (Some(gpu), Some(code)) = (Gpu::get(), compiled("cs_6_6", source)) else {
+            assert!(std::env::var("TEQUILA_D3D_DEBUG").as_deref() != Ok("1"), "road test requires D3D12 and DXC");
+            return;
+        };
+        let device = &gpu.device;
+        let tex = passes::texture(device, [64, 32], DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+        let output = committed(device, D3D12_HEAP_TYPE_DEFAULT, 128, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        // SAFETY: the shader carries its own signature. Both resources and the heap outlive the dispatch.
+        unsafe {
+            let signature: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
+            let pipeline: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).unwrap();
+            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
+            }).unwrap();
+            device.CreateShaderResourceView(&tex, None, heap.GetCPUDescriptorHandleForHeapStart());
+            gpu.run(|list| {
+                list.SetComputeRootSignature(&signature);
+                list.SetPipelineState(&pipeline);
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+                list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+            });
+        }
+        let bytes = gpu.read_buffer(&output, 0, 128);
+        let got: Vec<_> = bytes.chunks_exact(4).map(|w| f32::from_le_bytes(w.try_into().unwrap())).collect();
+        let scale = 1.5f32.exp2();
+        for (i, values) in got.chunks_exact(4).enumerate() {
+            let expected = match i {
+                0 | 2 => [0.0, 4.0 * scale, 3.0 * scale, 0.0],
+                1 | 3 => [scale, 0.0, 0.0, 2.0 * scale],
+                _ => [scale, 1.0, 1.0, 0.0],
+            };
+            assert!(values.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.01), "row {i}: {got:?}");
+        }
+        let complaints = gpu.complaints();
+        assert!(complaints.is_empty(), "{complaints:?}");
     }
 
     /// (a) Every program of the real pack reads, as a program of its stage, and its code is one whole container.
