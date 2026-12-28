@@ -911,22 +911,25 @@ impl Card {
             return;
         }
         let mut back = lock(&self.back);
-        let wanted = |stayed: u64| outside >= stayed + OUTSIDE && used + ROOM <= room;
+        let beside = limit::beside();
         let (now, stayed) = *back;
-        *back = match now {
-            Back::No if wanted(stayed) => (Back::Wanted(Instant::now()), stayed),
-            Back::No => (Back::No, stayed.min(outside)),
-            Back::Wanted(_) if !wanted(stayed) => (Back::No, stayed),
-            Back::Wanted(since) if since.elapsed() >= STEADY => {
-                tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
-                (Back::Moving(Instant::now(), outside), stayed)
+        if let Some(next) = fetch_back_step(now, stayed, outside, used, room, beside) {
+            match next.0 {
+                Back::Moving(_, _) if !matches!(now, Back::Moving(_, _)) => {
+                    tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
+                }
+                Back::No if matches!(now, Back::Over(_, _)) => {
+                    if let Back::Over(_, before) = now {
+                        tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20);
+                    }
+                }
+                Back::No if matches!(now, Back::Moving(_, _)) => {
+                    tracing::info!("PC renderer: stopping evicted texture recovery because VRAM headroom dropped ({} of {} MiB used)", used >> 20, room >> 20);
+                }
+                _ => {}
             }
-            Back::Over(at, before) if at.elapsed() >= STEADY => {
-                tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20);
-                (Back::No, outside)
-            }
-            _ => return,
-        };
+            *back = next;
+        }
     }
 
     /// Which card it is.
@@ -2841,4 +2844,34 @@ mod tests {
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
+
+    #[test]
+    fn fetch_back_respects_beside_reserve_and_aborts_when_room_drops() {
+        let room = 8 << 30;
+        let outside = OUTSIDE + (16 << 20);
+        // 512 MiB free passes ROOM (384 MiB) but fails limit::left >= HEAP[1] when beside is enabled.
+        let tight_used = room - (512 << 20);
+        assert!(fetch_back_step(Back::No, 0, outside, tight_used, room, false).is_some_and(|(s, _)| matches!(s, Back::Wanted(_))));
+        assert!(fetch_back_step(Back::No, 0, outside, tight_used, room, true).is_some_and(|(s, _)| matches!(s, Back::No)));
+        let moving = Back::Moving(Instant::now(), outside);
+        assert!(fetch_back_step(moving, 0, outside, tight_used, room, true).is_some_and(|(s, left)| matches!(s, Back::No) && left == outside));
+        assert!(fetch_back_step(moving, 0, outside, room - HEAP[1] + 1, room, false).is_some_and(|(s, left)| matches!(s, Back::No) && left == outside));
+        assert!(fetch_back_step(moving, 0, outside, room - (2 << 30), room, true).is_none());
+    }
+}
+
+fn fetch_back_step(now: Back, stayed: u64, outside: u64, used: u64, room: u64, beside: bool) -> Option<(Back, u64)> {
+    let has_left = !beside || limit::left([used, room]) >= HEAP[1] as i64;
+    let wanted = |stayed: u64| outside >= stayed + OUTSIDE && used + ROOM <= room && has_left;
+    let abort = used + HEAP[1] > room || !has_left;
+    let next = match now {
+        Back::No if wanted(stayed) => (Back::Wanted(Instant::now()), stayed),
+        Back::No => (Back::No, stayed.min(outside)),
+        Back::Wanted(_) if !wanted(stayed) => (Back::No, stayed),
+        Back::Wanted(since) if since.elapsed() >= STEADY => (Back::Moving(Instant::now(), outside), stayed),
+        Back::Moving(_, _) if abort => (Back::No, outside),
+        Back::Over(at, _) if at.elapsed() >= STEADY => (Back::No, outside),
+        _ => return None,
+    };
+    Some(next)
 }

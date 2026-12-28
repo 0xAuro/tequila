@@ -1316,6 +1316,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 {
                     secondaryReset = left;
                     holdStored = HOLD_WHOLE;
+                    effHistCount = HOLD_COUNT;
                 }
                 else
                 {

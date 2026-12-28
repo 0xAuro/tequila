@@ -326,6 +326,8 @@ struct Backing {
     meant: HashMap<u64, Meant>,
     /// Granules the last holder left, and in which frame.
     leaving: VecDeque<(u64, u64)>,
+    /// Granules populated by `copy_for_now` (not owned by a real buffer) that must be re-copied on reuse.
+    copied: BTreeSet<u64>,
 }
 
 /// A granule may be released, reused and released again within six frames. Only the last retirement may return its tile.
@@ -366,6 +368,7 @@ impl Backing {
                 // Clear the stale address without putting a nonexistent tile back in either pool.
                 tracing::error!(why, granule = g, "PC renderer: retiring a tile without backing");
                 self.places.remove(&g);
+                self.copied.remove(&g);
                 return true;
             }
         };
@@ -374,6 +377,7 @@ impl Backing {
             return false;
         }
         self.places.remove(&g);
+        self.copied.remove(&g);
         heap.used -= 1;
         if heap.used == 0 {
             self.empty.push_back((now, tile.0, Instant::now()));
@@ -661,6 +665,7 @@ pub(crate) struct Space {
     parts: Box<[OnceLock<Box<Part>>]>,
     shown: Box<[OnceLock<Shown>]>,
     backing: Mutex<Backing>,
+    copied_granules: AtomicUsize,
     mapper: Arc<Mapper>,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
@@ -865,6 +870,7 @@ impl Space {
             parts: (0..SPAN / STEP).map(|_| OnceLock::new()).collect(),
             shown: (0..SHOWS).map(|_| OnceLock::new()).collect(),
             backing: Mutex::new(Backing { second, ..Backing::default() }),
+            copied_granules: AtomicUsize::new(0),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
             called: Condvar::new(),
@@ -1520,24 +1526,81 @@ impl Space {
             if shown && !needed {
                 b.meant.remove(&g);
             }
+            b.copied.remove(&g);
             b.held.entry(g).or_default().users += 1;
         }
+        self.copied_granules.store(b.copied.len(), Release);
         Ok(shown && !needed)
+    }
+
+    /// Whether any granule in `[address, address + len)` is showing the title's own memory in place.
+    pub(crate) fn any_shown(&self, address: u64, len: u64) -> bool {
+        Self::holds(address, len) && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0)
+    }
+
+    /// Whether any granule in `[address, address + len)` was populated by [`Self::copy_for_now`].
+    pub(crate) fn any_copied(&self, address: u64, len: u64) -> bool {
+        if self.copied_granules.load(Acquire) == 0 || !Self::holds(address, len) {
+            return false;
+        }
+        let b = self.lock();
+        Self::touched(address, len).any(|(g, _)| b.copied.contains(&g))
+    }
+
+    fn hold_for_copy(&self, address: u64, len: u64) -> Result<Option<Vec<(u64, u64)>>, String> {
+        let mut b = self.lock();
+        if !Self::holds(address, len) || len > STEP {
+            return Ok(None);
+        }
+        if Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0) {
+            return Ok(None);
+        }
+        self.back_locked(&mut b, address, len, false)?;
+        let end = address + len.max(1);
+        let mut writes = Vec::new();
+        for (g, _) in Self::touched(address, len) {
+            let entry = b.held.entry(g).or_default();
+            let was_free = entry.users == 0;
+            entry.users += 1;
+            if was_free || b.copied.contains(&g) {
+                b.copied.insert(g);
+                let lo = address.max(g * GRANULE);
+                let hi = end.min((g + 1) * GRANULE);
+                if hi > lo {
+                    writes.push((lo, hi - lo));
+                }
+            }
+        }
+        self.copied_granules.store(b.copied.len(), Release);
+        Ok(Some(writes))
     }
 
     /// The card gets a copy of bytes of streamed memory that no buffer is announced for (any more), for the lists of the frames until nobody reads them.
     ///
     /// Shown in place, the page would be opened by its address for good, so a buffer starting in the 64 KiB before it would have its end nowhere.
-    pub(crate) fn copy_for_now(&self, address: u64, len: u64) -> Result<(), String> {
+    /// Returns `Ok(false)` when any touched granule is already shown in place so the caller can fall back to the in-place path.
+    pub(crate) fn copy_for_now(&self, address: u64, len: u64) -> Result<bool, String> {
+        if self.any_shown(address, len) {
+            return Ok(false);
+        }
         let mut there = vec![0; len as usize];
         if !files::copied(address, &mut there) {
             return Err(format!("no memory of the title's to copy at {address:#x}, {len} bytes"));
         }
-        self.hold(address, len)?;
-        // SAFETY: our own bytes.
-        let done = unsafe { self.write(address, there.as_ptr(), len) };
+        let Some(writes) = self.hold_for_copy(address, len)? else {
+            return Ok(false);
+        };
+        let mut done = Ok(());
+        for (at, bytes) in writes {
+            let offset = (at - address) as usize;
+            // SAFETY: our own buffer slice within `there`, and the held granule is owned by `copy_for_now`.
+            if let Err(why) = unsafe { self.write(at, there[offset..].as_ptr(), bytes) } {
+                done = Err(why);
+                break;
+            }
+        }
         self.let_go(address, len);
-        done
+        done.map(|()| true)
     }
 
     /// The buffer that lay there is gone.
@@ -1578,6 +1641,7 @@ impl Space {
             }
             b.held.remove(&g);
             if !b.meant.contains_key(&g) && b.return_tile(g, now) {
+                self.copied_granules.store(b.copied.len(), Release);
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
                 self.set_granule(g, Tile(0));
                 self.set_also_before(g, false);
@@ -1633,7 +1697,7 @@ impl Space {
             && !self.placement.guard(limit::pressure())
         {
             // Check the player's limit as well as the current budget every 64 MiB. Leave small or busy cards to the ordinary worker.
-            if ahead % 16 == 0 && !card::memory_used().is_some_and(|[used, room]| room.saturating_sub(used) >= 6 << 30) {
+            if ahead % ((64 << 20) / HEAP) == 0 && !card::memory_used().is_some_and(|[used, room]| room.saturating_sub(used) >= 6 << 30) {
                 break;
             }
             let heap = match self.heap_to_deal(UPLOAD) {
@@ -4064,20 +4128,49 @@ mod tests {
             gpu.read_buffer(buffer, place, len)
         };
         let input = at + 2 * GRANULE + 0xa2f0;
-        space.copy_for_now(input, 7220).expect("copied");
-        assert!(space.backed(input, 7220) && !space.is_shown(input));
+        assert_eq!(space.copy_for_now(input, 7220), Ok(true));
+        assert!(space.backed(input, 7220) && space.any_copied(input, 7220) && !space.is_shown(input));
         assert!(card_reads(input, 7220) == bytes[(input - at) as usize..][..7220]);
+        // Second unannounced range in the same 64 KiB granule must still be copied (not left as stale/uninitialized tile bytes).
+        let sibling = at + 2 * GRANULE + 0x5000;
+        assert!(space.backed(sibling, 512) && space.any_copied(sibling, 512));
+        assert_eq!(space.copy_for_now(sibling, 512), Ok(true));
+        assert_eq!(card_reads(sibling, 512), bytes[(sibling - at) as usize..][..512]);
+        // Modifying the source bytes before FRAMES elapses must be picked up when copy_for_now runs again.
+        let mut updated = vec![0x5au8; 512];
+        updated[0] = 0xa5;
+        // SAFETY: inside our own allocation.
+        unsafe { std::ptr::copy_nonoverlapping(updated.as_ptr(), sibling as *mut u8, updated.len()) };
+        assert_eq!(space.copy_for_now(sibling, 512), Ok(true));
+        assert_eq!(card_reads(sibling, 512), updated);
+        // After FRAMES frames retire the tile, copied tracking clears as well.
+        for _ in 0..FRAMES {
+            space.frame();
+        }
+        assert!(!space.any_copied(input, 7220) && !space.backed(input, 7220));
+        // A range whose granule is shown in place returns Ok(false) without overwriting the title's live memory.
+        let live = at + 3 * GRANULE;
+        space.show(live, 256, Wants::Buffer).expect("shown");
+        assert!(space.any_shown(live, 512));
+        assert_eq!(space.copy_for_now(live, 512), Ok(false));
+        space.no_longer(live, 256);
         let (first, second, len) = (at + GRANULE + 64, at + GRANULE + 0xdc00, 19376);
+        // A real buffer holding a copied granule clears its copied bit.
+        assert_eq!(space.copy_for_now(first, 256), Ok(true));
+        assert!(space.any_copied(first, 256));
         assert_eq!((space.hold(first, 256), space.hold(second, len)), (Ok(false), Ok(false)));
+        assert!(!space.any_copied(first, 256));
         // SAFETY: inside the allocation.
         unsafe { space.write(second, second as *const u8, len) }.expect("written");
         assert!(space.backed(second, len) && card_reads(second, len) == bytes[(second - at) as usize..][..len as usize]);
-        assert_eq!([&space.counts.by_address, &space.counts.with_others, &space.counts.in_two].map(|n| n.load(Relaxed)), [0; 3]);
+        // Only the explicit show(live, ...) check above incremented by_address.
+        assert_eq!([&space.counts.by_address, &space.counts.with_others, &space.counts.in_two].map(|n| n.load(Relaxed)), [1, 0, 0]);
         // SAFETY: a page of our own allocation that nobody uses any more.
         unsafe { VirtualFree((at + 2 * GRANULE) as *mut _, GRANULE as usize, MEM_DECOMMIT) }.expect("the page goes back");
         assert!(space.copy_for_now(input, 7220).is_err());
         assert_eq!(gpu.complaints(), Vec::<String>::new());
-        // SAFETY: our own allocation, no longer used.
+        drop(space);
+        // SAFETY: our own allocation, no longer held by any OpenExistingHeapFromAddress heap.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.expect("freed");
     }
 }

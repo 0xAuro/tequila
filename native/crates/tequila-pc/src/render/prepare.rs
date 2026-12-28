@@ -729,7 +729,7 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(priority.0);
     let mut start = move || other.spawn().map_err(|e| format!("another process: {e}"));
     let mut other = start()?;
-    let ((mut still, mut last), mut stopped, mut runs, mut hung) = ((Duration::ZERO, Far::default()), None::<Instant>, Runs::default(), false);
+    let ((mut still, mut last), mut stopped, mut runs, mut hung, mut gave_up) = ((Duration::ZERO, Far::default()), None::<Instant>, Runs::default(), false, false);
     let (mut looked, stands) = (Instant::now(), stands());
     let ended = loop {
         match other.try_wait() {
@@ -737,6 +737,7 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
             Ok(Some(ended)) if stopped.is_none() && !hung && crashed(ended) => {
                 let far = sheet.far();
                 if !runs.again(far, sheet.listed.load(Acquire)) {
+                    gave_up = true;
                     tracing::warn!("PC renderer: the process that compiles crashed {} times, now with {ended}; it is not started again", runs.crashes);
                     break ended;
                 }
@@ -774,7 +775,7 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
         }
         std::thread::sleep(LOOK);
     };
-    look(runs.far(sheet.far(), stopped.is_none()));
+    look(if gave_up { runs.shown } else { runs.far(sheet.far(), stopped.is_none()) });
     let names = sheet.names();
     // Use the same observation for cleanup, the ready marker and the game's cache policy.
     let place = Place::among(&names);
