@@ -1558,6 +1558,8 @@ impl Views {
             if let Some(anew) = self.places.borrow(place, lender, sum) {
                 if anew {
                     self.tell(place);
+                    // Its record is no longer of a structure: a later build must not write into the place's slot.
+                    self.scenes.forget(place);
                     // making -> lent is the normal lock order. Keep making across the common case of no borrowers.
                     // Never hold it while rebuilding another place, which can even belong to this same shard.
                     let borrowers = if self.options.borrow { Some(self.places.written(place, 0)) } else { None };
@@ -1929,6 +1931,9 @@ impl Views {
     pub(super) fn structure_changed(&self, change: Change) {
         for slot in self.scenes.after(change, self.frame.load(Relaxed)) {
             let _making = self.places.making(slot);
+            if self.of(slot) != slot {
+                continue;
+            }
             // (It may have another record by now.)
             match self.scenes.of(slot) {
                 Some((at, true)) => self.show_structure(slot, at),
@@ -1941,6 +1946,9 @@ impl Views {
     fn structures_over(&self, now: u64) {
         for slot in self.scenes.over(now) {
             let _making = self.places.making(slot);
+            if self.of(slot) != slot {
+                continue;
+            }
             if let Some((_, false)) = self.scenes.of(slot) {
                 self.nothing(slot, false, 10);
             }
@@ -4385,6 +4393,45 @@ mod tests {
         files.settle();
         assert_eq!(reads(slot), [255, 0, 0, 255].repeat(4), "the shader sees the replacement SRV");
         assert_eq!(crate::render::objects::tests::call!(texture, 0x10), 0);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A place whose record named a structure borrows another's view: builds and frees of that structure leave it alone.
+    #[test]
+    fn a_borrowing_place_is_no_longer_a_structures() {
+        let Some(gpu) = Gpu::get() else { return };
+        if !scenes::on() {
+            return;
+        }
+        let v = lighting_views(&gpu);
+        if !v.options.borrow || !v.options.tables {
+            return;
+        }
+        let (place, lender, at) = (100, 200, 0x1000_0000u64);
+        let desc = [0, 11, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, at as u32, (at >> 32) as u32, 0, 0, 0, 0];
+        let mut own = records::of_object(false, Name::of(0), Some(&desc), place).unwrap();
+        let lent = records::constants(0, 48, lender);
+        // SAFETY: both records are there for the calls.
+        unsafe {
+            v.record(place, own.as_ptr() as u64);
+            assert_eq!(v.scenes.of(place), Some((at, false)));
+            v.record(lender, lent.as_ptr() as u64);
+            own = lent;
+            v.entry(place, own.as_ptr() as u64);
+        }
+        assert_eq!((v.of(place), v.scenes.of(place)), (lender, None));
+        v.structure_changed(Change::Built(at));
+        assert_eq!(v.scenes.shown.load(Relaxed), 0);
+        // Even one that is still on the books is passed over while it borrows.
+        v.scenes.forget(place);
+        v.structure_changed(Change::Replaced(at));
+        assert!(!v.scenes.names(place, at));
+        v.structure_changed(Change::Built(at));
+        assert_eq!((v.scenes.shown.load(Relaxed), v.of(place)), (0, lender));
+        v.short_of[place as usize].store(7, Relaxed);
+        v.structure_changed(Change::Left(at));
+        v.structures_over(FRAMES);
+        assert_eq!(v.short_of[place as usize].load(Relaxed), 7, "nothing was written into the borrower's slot");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
