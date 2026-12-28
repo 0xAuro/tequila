@@ -417,7 +417,7 @@ pub(super) fn has_room(room: u64, short: bool) {
     }
     let generates = room != 0 && room < NEEDS_CARD && super::generate::wanted().is_ok_and(|n| n > 0);
     let mut pressure = held(&PRESSURE);
-    pressure.need = car_opt().then(|| NEED.load(Relaxed));
+    pressure.need = car_opt().then(|| NEED.load(Relaxed)).filter(|&n| n != 0);
     let is = pressure.update(room, generates, short, now_ms(), super::card::memory_used);
     let was = NO_ROOM.swap(is, Relaxed);
     drop(pressure);
