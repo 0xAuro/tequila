@@ -671,4 +671,8 @@ export default {
   "Reflections in water and glass look sharper. Costs some FPS.": "Su ve cam üzerindeki yansımalar daha keskin görünür. Biraz FPS düşürür.",
   "Xbox impulse triggers": "Xbox darbeli tetikleri",
   "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "Araçların hızlanma ve frenleme geri bildirimini Xbox One ve Series kumandalarının tetik motorlarına gönderir. Kapatırsanız tetik titreşimi durur, kumandanın normal titreşimi devam eder.",
+  "Controllers": "Kontrolcüler",
+  "Reduce stutters on NVIDIA graphics": "NVIDIA ekran kartlarında takılmaları azaltın",
+  "Windows Developer Mode is off. Turning it on lets TEQUILA stop NVIDIA's background shader compiler from running while you play, which can reduce stutters. Restart the game afterwards.": "Windows Geliştirici Modu kapalı. Açarsanız TEQUILA, NVIDIA'nın arka plan gölgelendirici derleyicisinin siz oynarken çalışmasını engelleyebilir; bu da takılmaları azaltabilir. Ardından oyunu yeniden başlatın.",
+  "Open Developer Settings": "Geliştirici ayarlarını aç",
 } satisfies Record<string, string>

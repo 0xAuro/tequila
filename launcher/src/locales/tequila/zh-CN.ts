@@ -1374,4 +1374,8 @@ export default {
   "Recommended for {0} GB at {1} without upscaling: Series S.": "{0} GB 显存（{1}、关闭超分辨率）推荐：Series S。",
   ", and game paths/options from another TEQUILA folder (copy-only, automatic backup, keeps core runtimes & theme).": "，再从另一个 TEQUILA 文件夹复制游戏路径与选项（只复制、自动备份，保留核心运行库与主题）。",
   "{0} · keeps tequila.exe & launcher theme": "{0} · 保留 tequila.exe 与启动器主题",
+  "Controllers": "控制器",
+  "Reduce stutters on NVIDIA graphics": "减少 NVIDIA 显卡上的卡顿",
+  "Windows Developer Mode is off. Turning it on lets TEQUILA stop NVIDIA's background shader compiler from running while you play, which can reduce stutters. Restart the game afterwards.": "Windows 开发人员模式已关闭。开启后，TEQUILA 可以阻止 NVIDIA 的后台着色器编译器在游戏过程中运行，从而可能减少卡顿。之后请重新启动游戏。",
+  "Open Developer Settings": "打开开发者设置",
 } satisfies Record<string, string>

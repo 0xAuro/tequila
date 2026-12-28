@@ -6,6 +6,7 @@ mod bindings;
 mod budget;
 mod config;
 mod cpu_profile;
+mod devmode;
 mod discord_rpc;
 mod foreground;
 mod game_state;
@@ -117,6 +118,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 #[tauri::command(async)]
 fn hardware_info(state: State<'_, Launcher>) -> hardware::Hardware {
     let mut hw = hardware::detect();
+    hw.developer_mode_tip = devmode::tip(hw.vendor_id);
     let _lock = state.settings_io.lock().unwrap();
     // Read a snapshot without running config migrations during hardware detection.
     let config = match fs::read(state.base.join("launcher-config.json")) {
@@ -1046,6 +1048,8 @@ fn main() {
             open_link,
             discord_rpc_status,
             open_discord_regions,
+            devmode::developer_mode,
+            devmode::open_developer_settings,
             pc_checks,
             check_game_folder,
             pc_fix,

@@ -701,6 +701,42 @@ function renderNotice(): void {
     <button type="button" class="notice-close" data-action="dismiss-notice" aria-label="Dismiss notice">${icons.close}</button>`
 }
 
+const DEV_MODE_TIP_KEY = 'tequila.devModeTipDismissed'
+/** Kept here too, for where nothing can be stored. */
+let devModeTipDismissed = false
+try {
+  devModeTipDismissed = localStorage.getItem(DEV_MODE_TIP_KEY) === '1'
+} catch {
+  // No storage: a dismissal lasts for this session only.
+}
+
+/** For NVIDIA cards with Windows' Developer Mode off, on the pages one starts from. */
+function renderDevModeTip(): void {
+  const host = el('devmode-tip')
+  if (!host) return
+  host.hidden = devModeTipDismissed || !hardware?.developerModeTip || (tab !== 'Play' && tab !== 'Setup')
+  if (host.hidden || host.firstChild) return
+  host.innerHTML = `<div class="notice-body"><strong>Reduce stutters on NVIDIA graphics</strong><span>Windows Developer Mode is off. Turning it on lets TEQUILA stop NVIDIA's background shader compiler from running while you play, which can reduce stutters. Restart the game afterwards.</span><div class="notice-actions"><button type="button" class="btn sm primary" data-action="open-developer-settings"><span>Open Developer Settings</span></button><button type="button" class="btn sm" data-action="dismiss-devmode-tip"><span>Dismiss</span></button></div></div>`
+}
+
+function dismissDevModeTip(): void {
+  devModeTipDismissed = true
+  try {
+    localStorage.setItem(DEV_MODE_TIP_KEY, '1')
+  } catch {
+    // No storage: see above.
+  }
+  renderDevModeTip()
+}
+
+/** The player may have switched it on while the launcher was not in front. */
+async function refreshDevModeTip(): Promise<void> {
+  if (devModeTipDismissed || !hardware?.developerModeTip) return
+  if ((await invoke<boolean | null>('developer_mode').catch(() => null)) !== true) return
+  hardware.developerModeTip = false
+  renderDevModeTip()
+}
+
 function flashSaved(label: string): void {
   saveFlashText = label
   window.clearTimeout(saveFlashTimer)
@@ -2685,7 +2721,7 @@ function renderKeybindsTab(): string {
     </div>
 
     <div class="adv-section">
-      <h3 class="adv-section-title">DualSense Controller</h3>
+      <h3 class="adv-section-title">Controllers</h3>
       <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
     </div>`
 
@@ -5181,6 +5217,7 @@ function selectTab(next: Tab, focus = false): void {
     tab = next
     if (notice && !notice.error) setNotice()
     renderPane()
+    renderDevModeTip()
     const canvas = el('canvas')
     if (canvas) canvas.scrollTop = 0
     if (tab === 'Settings' || tab === 'Play') void refreshSettings()
@@ -5212,6 +5249,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
   switch (name) {
     case 'dismiss-notice':
       setNotice()
+      break
+    case 'open-developer-settings':
+      try {
+        await invoke('open_developer_settings')
+      } catch (error) {
+        setNotice(error, true)
+      }
+      break
+    case 'dismiss-devmode-tip':
+      dismissDevModeTip()
       break
     case 'notice-open-setup':
       selectTab('Setup')
@@ -6181,6 +6228,7 @@ function wireEvents(): void {
   window.addEventListener('focus', () => {
     void refreshSettings()
     void refreshMfgStatus()
+    void refreshDevModeTip()
     void lookForGame()
     if (el('discord-rpc-status-line')) void refreshDiscordStatus()
   })
@@ -6407,6 +6455,7 @@ function mountShell(): void {
 
             <div class="update-banner" id="update-banner" role="region" aria-label="TEQUILA update" hidden></div>
             <div class="notice" id="notice" role="status" hidden></div>
+            <div class="notice" id="devmode-tip" role="status" hidden></div>
             <div id="pane" role="tabpanel"></div>
           </div>
         </main>
@@ -6443,6 +6492,7 @@ async function askHardware(): Promise<void> {
     setNotice(error, true)
     return
   }
+  renderDevModeTip()
   if (tab === 'Play') {
     updateFactsBar()
     updateQuickGraphics()

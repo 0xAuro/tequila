@@ -5,6 +5,8 @@
 - **A test build on top of v0.8.2-rc2.** `render.pack` stays compatible. We would most like to hear from players with an **RTX 20 or 30** card (3x and 4x frame generation), an **Intel processor with E-cores** and an **Xbox controller**.
 
 ### Launcher
+- **A Developer Mode tip for NVIDIA cards:** with Windows' Developer Mode off, the Play and PC Setup pages say that turning it on lets the game stop the driver's background shader compiler during play, with a button to Windows' Developer Settings. Dismiss it once and it stays away (by Marc Mas).
+- **The controller settings are headed "Controllers"**, as they hold Xbox options beside the DualSense ones (by Marc Mas).
 - **3x and 4x frame generation on RTX 20 and 30 cards:** a `Rtx30FlipMetering` line that was in the MFG Unlocker's settings already, such as `=1` from an older guide, no longer holds the card at 2x. It gives way while 3x or 4x is chosen and comes back at 2x. Choose 3x or 4x before you start the game: the unlocker reads it once. `LARP_MFG_RTX30_DISTINCT=0` keeps your own line (by Marc Mas, reported by DreQuan).
 - **DLSS INT8 (sm86) installed by hand** no longer clashes with the MFG Unlocker, which kept Native from starting. `LARP_FG_THEIRS=0` goes back (#67, by thefrizzynero, reported by Eggman and larks).
 - **Settings from VODKA** stay away after a reset, and a stream budget too large for a card with less than 10 GiB is left out of the start (`LARP_STREAM_BUDGET_FIT=0` keeps it) (#55, by thefrizzynero).
@@ -39,7 +41,7 @@
 - **Weather** fades where it goes back to the season's schedule, and `LARP_WEATHER=varied` works with the launcher's weather fix on. `LARP_WEATHER_SMOOTH=0` turns the fades off (#56, by thefrizzynero).
 - **Heap corruption** reaches the crash log (#62, by thefrizzynero, from VK).
 
-## v0.8.2-rc3 (2026-12-28)
+## v0.8.2-rc2 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc1.** Updated `often.bin` runs one Prepare Shaders pass on first launch while `render.pack` stays compatible.
 

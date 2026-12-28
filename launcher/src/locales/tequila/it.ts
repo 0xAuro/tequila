@@ -671,4 +671,8 @@ export default {
   "Reflections in water and glass look sharper. Costs some FPS.": "I riflessi nell’acqua e nel vetro sono più nitidi. Costa qualche FPS.",
   "Xbox impulse triggers": "Grilletti a impulsi Xbox",
   "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "Invia il feedback di accelerazione e frenata dei veicoli ai motori dei grilletti dei controller Xbox One e Series. Disattivalo per togliere la vibrazione dei grilletti e mantenere la normale vibrazione del controller.",
+  "Controllers": "Controller",
+  "Reduce stutters on NVIDIA graphics": "Riduci gli scatti sulle schede NVIDIA",
+  "Windows Developer Mode is off. Turning it on lets TEQUILA stop NVIDIA's background shader compiler from running while you play, which can reduce stutters. Restart the game afterwards.": "La modalità sviluppatore di Windows è disattivata. Attivandola, TEQUILA può impedire al compilatore di shader in background di NVIDIA di funzionare mentre giochi, riducendo gli scatti. Poi riavvia il gioco.",
+  "Open Developer Settings": "Apri impostazioni sviluppatore",
 } satisfies Record<string, string>

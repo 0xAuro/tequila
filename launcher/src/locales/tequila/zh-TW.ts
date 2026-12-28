@@ -671,4 +671,8 @@ export default {
   "Reflections in water and glass look sharper. Costs some FPS.": "水面和玻璃上的反射更清晰。會略微降低 FPS。",
   "Xbox impulse triggers": "Xbox 扳機震動",
   "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "將車輛加速和煞車的回饋傳送到 Xbox One/Series 控制器的扳機馬達。關閉後扳機不再震動，控制器的一般震動維持不變。",
+  "Controllers": "控制器",
+  "Reduce stutters on NVIDIA graphics": "減少 NVIDIA 顯示卡上的卡頓",
+  "Windows Developer Mode is off. Turning it on lets TEQUILA stop NVIDIA's background shader compiler from running while you play, which can reduce stutters. Restart the game afterwards.": "Windows 開發人員模式已關閉。開啟後，TEQUILA 可以阻止 NVIDIA 的背景著色器編譯器在遊戲進行時執行，進而可能減少卡頓。之後請重新啟動遊戲。",
+  "Open Developer Settings": "開啟開發人員設定",
 } satisfies Record<string, string>

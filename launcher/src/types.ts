@@ -186,6 +186,7 @@ export interface Hardware {
   ramBytes: number | null
   logicalCores: number
   os: string
+  developerModeTip: boolean
   cpu: { name: string | null; hybrid: boolean | null; x3d: boolean; logicalCores: number }
   cpuAuto: { profile: string | null; values: CpuProfileValues; reason: string }
   cpuProfiles: CpuProfile[]
