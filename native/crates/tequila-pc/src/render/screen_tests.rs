@@ -1137,8 +1137,9 @@ fn asks_us(library: Option<&str>) {
     panic!("{library:?} does not ask for it");
 }
 
-/// The pixels the display has of a window, whatever lies over it, as red, green, blue.
-fn on_display(window: usize, [width, height]: [u32; 2]) -> Vec<[u8; 3]> {
+/// Only copy the two sampled rows. Converting the whole DIB in debug builds
+/// can take longer than a generated picture stays on screen at 60 Hz.
+fn on_display(window: usize, [width, height]: [u32; 2], rows: [usize; 2]) -> [Vec<[u8; 3]>; 2] {
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
     #[link(name = "user32")]
@@ -1158,7 +1159,8 @@ fn on_display(window: usize, [width, height]: [u32; 2]) -> Vec<[u8; 3]> {
         let before = SelectObject(dc, picture);
         assert!(PrintWindow(window as *mut _, dc, PW_RENDERFULLCONTENT) != 0 && !bits.is_null());
         GdiFlush();
-        let texels = std::slice::from_raw_parts(bits.cast::<[u8; 4]>(), (width * height) as usize).iter().map(|&[b, g, r, _]| [r, g, b]).collect();
+        let pixels = std::slice::from_raw_parts(bits.cast::<[u8; 4]>(), (width * height) as usize);
+        let texels = rows.map(|y| pixels[y * width as usize..(y + 1) * width as usize].iter().map(|&[b, g, r, _]| [r, g, b]).collect());
         SelectObject(dc, before);
         DeleteObject(picture);
         DeleteDC(dc);
@@ -1224,6 +1226,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     #[derive(Clone)]
     struct Round {
         what: &'static str,
+        capped: bool,
         ten: bool,
         frames: usize,
         /// Those with nothing to be made of, and those while the window is behind another.
@@ -1238,7 +1241,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     struct Came {
         what: &'static str,
         /// [`Through::told`], while the window is Streamline's.
-        told: Option<[u32; 4]>,
+        told: Option<[u32; 5]>,
         /// Pictures made by us, and by Intel's library.
         ours: u64,
         intels: Option<u64>,
@@ -1248,6 +1251,8 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     }
     let left = |r: &Round| if r.wide { (WIDE[0] - SIZE[0]) / 2 } else { 0 };
     let (mut all, mut complaints) = (0u64, Vec::new());
+    let pace = super::super::pace::Pace::new(|| Some(30), |_| 0);
+    pace.set(33_333);
     let mut shows = |r: Round| {
         let hitch = streamline::safe_resume() && generate::asked() == (each, Generator::Dlss);
         let size = if r.wide { WIDE } else { SIZE };
@@ -1255,10 +1260,9 @@ fn streamline_makes_pictures_between_those_of_a_window() {
         lock(&screen.0).inside = Some(size);
         // Where the bar is in what the window has; where the patch begins, how many pixels are of its colour, and from the first to the last of them.
         let look = || {
-            let texels = on_display(window, size);
-            let row = |y: u32| &texels[(size[0] * y) as usize..(size[0] * (y + 1)) as usize];
-            let bar = row(360).iter().position(|c| c.iter().all(|&c| c > 128)).map_or(-1, |x| x as i32);
-            let green: Vec<u32> = (0..).zip(row(60)).filter(|(_, [r, g, b])| *g > 200 && *r < 60 && *b < 60).map(|(x, _)| x).collect();
+            let [scene, hud] = on_display(window, size, [360, 60]);
+            let bar = scene.iter().position(|c| c.iter().all(|&c| c > 128)).map_or(-1, |x| x as i32);
+            let green: Vec<u32> = (0..).zip(&hud).filter(|(_, [r, g, b])| *g > 200 && *r < 60 && *b < 60).map(|(x, _)| x).collect();
             (bar, green.first().zip(green.last()).map(|(first, last)| [*first, green.len() as u32, last + 1 - first]))
         };
         let seen = std::thread::scope(|threads| {
@@ -1274,6 +1278,19 @@ fn streamline_makes_pictures_between_those_of_a_window() {
                 }
                 IN_FRONT.store(if r.away.contains(&i) { 1 } else { window }, Relaxed);
                 let planes = [plane(if r.ten { &ten[n] } else { &eight[n] }, 0), plane(&over, 0)];
+                if r.capped && looks.is_some() {
+                    // PrintWindow can synchronously message the window thread.
+                    // Service it between real frames, including during the flip wait.
+                    let waiting = threads.spawn(|| pace.wait(2, u32::MAX, 0));
+                    while !waiting.is_finished() {
+                        pumped();
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    assert_eq!(waiting.join().unwrap(), (true, None));
+                } else if r.capped {
+                    pumped();
+                    assert_eq!(pace.wait(2, u32::MAX, 0), (true, None));
+                }
                 // SAFETY: pictures of the test's, there for the call.
                 unsafe { screen.show(2, planes.as_ptr()) };
                 // (From here to the end the bar goes to the right all the time, also in the picture before this one.)
@@ -1282,6 +1299,9 @@ fn streamline_makes_pictures_between_those_of_a_window() {
                         let until = Instant::now() + EVERY * FRAMES as u32;
                         std::iter::from_fn(|| (Instant::now() < until).then(look)).collect::<Vec<_>>()
                     }));
+                }
+                if r.capped {
+                    continue;
                 }
                 // The fourth frame first enables generation with safe resume.
                 // Exercise the cold-start hitch even when the driver is warm.
@@ -1292,7 +1312,9 @@ fn streamline_makes_pictures_between_those_of_a_window() {
                 }
             }
             let ends = Instant::now() + EVERY * 4;
-            while Instant::now() < ends {
+            // At 30 FPS the sampler may still be in PrintWindow after the
+            // last frame. Keep servicing its messages until it can join.
+            while Instant::now() < ends || looks.as_ref().is_some_and(|reader| !reader.is_finished()) {
                 pumped();
             }
             looks.map(|looks| looks.join().unwrap())
@@ -1331,36 +1353,37 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     // `alone`: so many frames were shown alone; `plain`: so many had no others although they were to have some.
     let right = |came: Came, alone: u32, plain: u32| {
         let Came { what, told, between, .. } = came;
-        let [on, shown, by_itself, status] = told.unwrap_or_else(|| panic!("{what}: not Streamline's"));
-        assert_eq!((status, by_itself), (0, alone), "{what}");
+        let [on, shown, by_itself, status, stalls] = told.unwrap_or_else(|| panic!("{what}: not Streamline's"));
+        // Cold DLSS-G creation can itself take >100 ms, and the round's own hitch falls on
+        // the same frame. Only a measured stall accounts for another three frames of warmup.
+        assert!(stalls <= 1, "{what}: repeated stalls");
+        assert_eq!((status, by_itself), (0, alone + 3 * stalls), "{what}");
         assert!(shown <= on * (each + 1) && shown >= (on - plain) * (each + 1) + plain, "{what}: {shown} to {on}");
         assert!(between > 3, "{what}: they were not seen");
     };
-    let one = Round { what: "", ten: false, frames: 30, empty: 0..0, away: 0..0, wide: false, turned: false };
+    let one = Round { what: "", capped: false, ten: false, frames: 30, empty: 0..0, away: 0..0, wide: false, turned: false };
     generate::ask_generator(Some(1));
     generate::ask(each);
     assert_eq!(generate::wanted(), Ok(each));
     // The one-time startup settle is longer than the first round. Measure the per-resume delay separately.
     while !streamline::settled(true) {
-        std::thread::sleep(EVERY);
+        pace.wait(2, u32::MAX, 0);
     }
+    assert!(super::super::pace::capped());
     let safe = streamline::safe_resume();
     // New buffers and the pause between rounds both restart the streak.
-    // Each round with DLSS-G also pauses after its fourth frame.
-    let hitch = if safe { 3 } else { 0 };
-    let new = if safe { 3 } else { 1 } + hitch;
-    let resumed = if safe { 3 } else { 0 } + hitch;
+    // The hitch after a round's fourth frame is a measured stall, which `right` counts by itself.
+    let new = if safe { 3 } else { 1 };
+    let pause = if safe { 3 } else { 0 };
     let menu = if safe { 3 } else { 2 };
-    // Safe resume shows 19 alone: three at startup, three after the hitch,
-    // ten in the menu and three on returning to the world.
-    right(shows(Round { what: "with a menu in between", frames: 50, empty: 20..30, ..one.clone() }), new + 10 + menu, 2);
+    right(shows(Round { what: "30 FPS with a menu in between", capped: true, frames: 50, empty: 20..30, ..one.clone() }), new + 10 + menu, 2);
     right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), new, 2);
     right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), new, 2);
     // Focus recovery counts the first good frame as Anew, separately from the two remaining waits.
     right(shows(Round { what: "behind another for a while", frames: 50, away: 10..20, ..one.clone() }), new + if safe { 12 } else { 0 }, 14);
     warp::ask(true);
     TO_THE_RIGHT.store(1, Relaxed);
-    right(shows(Round { what: "with Frame Warp", turned: true, ..one.clone() }), resumed, 2);
+    right(shows(Round { what: "with Frame Warp", turned: true, ..one.clone() }), pause, 2);
     // (There it stands aside.)
     right(shows(Round { what: "with both", wide: true, ..one.clone() }), new, 2);
     TO_THE_RIGHT.store(0, Relaxed);
@@ -1370,7 +1393,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let off = shows(Round { what: "off", frames: 40, ..one.clone() });
     assert!(off.told.is_none_or(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
     generate::ask(each);
-    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { resumed } else { new }, 2);
+    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { pause } else { new }, 2);
     let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if named("LARP_FSR_PATH") {
         fsr::install(&gpu.device);
@@ -1388,8 +1411,8 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let changed = named("LARP_XESS_PATH") || named("LARP_FSR_PATH");
     generate::ask_generator(Some(1));
     let last = shows(Round { what: "after the others", ..one.clone() });
-    let alone = last.told.map_or(0, |[_, _, alone, _]| alone);
-    assert!((resumed..=if changed { hitch + 1 + menu } else { resumed }).contains(&alone), "{last:?}");
+    let alone = last.told.map_or(0, |[_, _, alone, _, stalls]| alone.saturating_sub(3 * stalls));
+    assert!((pause..=if changed { 1 + menu } else { pause }).contains(&alone), "{last:?}");
     right(last, alone, 2);
     generate::ask(0);
     shows(Round { what: "the end", frames: FRAMES, ..one });

@@ -47,6 +47,8 @@ enum Why {
     Nothing,
     /// Reflex gave it no number.
     NoNumber,
+    Behind,
+    Settling,
     /// Everything is there again, but not for long enough, or the buffers are new.
     Waits,
     /// Streamline does not take it.
@@ -54,7 +56,7 @@ enum Why {
 }
 
 impl Why {
-    const ALL: [Why; 7] = [Why::Rests, Why::Looked, Why::Menu, Why::Nothing, Why::NoNumber, Why::Waits, Why::Refused];
+    const ALL: [Why; 9] = [Why::Rests, Why::Looked, Why::Menu, Why::Nothing, Why::NoNumber, Why::Behind, Why::Settling, Why::Waits, Why::Refused];
 
     fn words(self) -> &'static str {
         match self {
@@ -63,6 +65,8 @@ impl Why {
             Why::Menu => "a menu is open",
             Why::Nothing => "nothing to be made of",
             Why::NoNumber => "no number of Reflex's",
+            Why::Behind => "window out of focus",
+            Why::Settling => "waiting for steady world frames",
             Why::Waits => "too soon after one of those, or new buffers",
             Why::Refused => "Streamline refuses",
         }
@@ -88,6 +92,7 @@ struct Seen {
     /// Its depth, its movements and its camera are there.
     whole: bool,
     numbered: bool,
+    front: bool,
     /// The window is in front again, and nobody has turned them on anew.
     regained: bool,
 }
@@ -129,7 +134,7 @@ impl Flow {
         let previous = if restart { 0 } else { previous };
         let earlier = earlier.filter(|_| !restart && (!safe || previous == READY));
         if sizes.is_some() && !eligible {
-            does = Does::Alone(Why::Waits);
+            does = Does::Alone(if seen.front { Why::Settling } else { Why::Behind });
         }
         Turn { number: 0, count: seen.count, does, frame: None, earlier, previous: eligible.then_some(previous), tagged: false }
     }
@@ -186,6 +191,8 @@ struct Tally {
     shown: u32,
     alone: [u32; Why::ALL.len()],
     anew: u32,
+    /// Gaps between enabled frames within this sample that restarted warmup.
+    stalls: u32,
 }
 
 impl Tally {
@@ -197,12 +204,19 @@ impl Tally {
         let all = std::mem::replace(self, Tally { since: Some(now), ..Tally::default() });
         let whys: Vec<_> = Why::ALL.into_iter().zip(all.alone).filter(|&(_, n)| n > 0).map(|(why, n)| format!("{n} ({})", why.words())).collect();
         let alone = if whys.is_empty() { "none".into() } else { whys.join(", ") };
-        let each = f64::from(all.shown) / f64::from(all.on.max(1));
+        // The first enabled present drains the counter from the previous pause.
+        // No consecutive enabled presents means no measurement, even at status 0.
+        let result = if all.on == 0 {
+            "no consecutive enabled frames".to_owned()
+        } else {
+            let each = f64::from(all.shown) / f64::from(all.on);
+            format!("showed {each:.2} pictures to each of {} frames", all.on)
+        };
         Some(format!(
-            "frame generation: Streamline showed {each:.2} pictures to each of {} frames ({} are asked for); shown alone: {alone}; turned on anew: {}; status {status:#x}",
-            all.on,
+            "frame generation: Streamline {result} ({} are asked for); shown alone: {alone}; turned on anew: {}; last status {status:#x}; restarts after a stall: {}",
             count + 1,
-            all.anew
+            all.anew,
+            all.stalls
         ))
     }
 }
@@ -459,12 +473,15 @@ impl Through {
         // (Frame Warp takes what is left. If it is off, nobody is to find it behind a later frame.)
         let (kept, dropped) = if taken || !warp::wanted() { generate::take_for_streamline() } else { (None, false) };
         let frame = kept.filter(|k| taken && k.moves).and_then(|k| k.view.map(|view| (k, view)));
-        let seen = Seen { count, looked, menu, whole: frame.is_some(), numbered: number != 0, regained };
+        let seen = Seen { count, looked, menu, whole: frame.is_some(), numbered: number != 0, front, regained };
         let frame = frame.filter(|_| number != 0);
         let sizes = frame.as_ref().map(|(k, _)| [k.said.render, k.said.vectors_size]);
         let reset = stalled || safe && (dropped || frame.as_ref().is_some_and(|(k, _)| k.said.reset));
         // Darner 772a180 (GPL-3.0-or-later). Still draw and warp the real frame, but leave Streamline untagged until the world settles.
         let eligible = frame.is_some() && streamline::settled(front) && (!safe || front);
+        if safe && stalled && eligible && self.flow.on && !regained && self.flow.tally.since.is_some() {
+            self.flow.tally.stalls += 1;
+        }
         let turn = self.flow.start(seen, sizes, reset, eligible, safe);
         if turn.does == Does::Alone(Why::NoNumber) {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -671,10 +688,10 @@ impl Through {
 
 #[cfg(test)]
 impl Through {
-    /// For whoever tries the window: presents with DLSS's pictures since it was last asked, what they showed, those of frames alone, and the status.
-    pub(super) fn told(&mut self) -> [u32; 4] {
+    /// Enabled presents, pictures shown, frames alone, status and stalls within this round.
+    pub(super) fn told(&mut self) -> [u32; 5] {
         let all = std::mem::take(&mut self.flow.tally);
-        [all.on, all.shown, all.alone.iter().sum(), self.flow.status]
+        [all.on, all.shown, all.alone.iter().sum(), self.flow.status, all.stalls]
     }
 }
 
@@ -693,7 +710,7 @@ impl Drop for Through {
 mod tests {
     use super::*;
 
-    const WHOLE: Seen = Seen { count: 3, looked: false, menu: false, whole: true, numbered: true, regained: false };
+    const WHOLE: Seen = Seen { count: 3, looked: false, menu: false, whole: true, numbered: true, front: true, regained: false };
     const SIZES: [[u32; 2]; 2] = [[1280, 720], [1920, 1080]];
     const WAIT: Does = Does::Alone(Why::Waits);
 
@@ -794,7 +811,7 @@ mod tests {
         let mut flow = Flow::default();
         for _ in 0..20 {
             let turn = flow.start(WHOLE, Some(SIZES), false, false, true);
-            assert_eq!(finish(&mut flow, turn, true, true, true), WAIT);
+            assert_eq!(finish(&mut flow, turn, true, true, true), Does::Alone(Why::Settling));
             assert_eq!(flow.ready_frames, 0);
         }
         warm_up(&mut flow);
@@ -967,9 +984,31 @@ mod tests {
         tally.alone[Why::Nothing as usize] = 7;
         assert_eq!(tally.said(start + EVERY / 2, 3, 0), None);
         let said = tally.said(start + EVERY, 3, 0).expect("ten seconds");
-        assert!(said.contains("3.98 pictures to each of 100 frames (4 are asked for)") && said.contains("alone: 2 (a menu is open), 7 (nothing to be made of);") && said.contains("anew: 1; status 0x0"), "{said}");
-        assert_eq!((tally.on, tally.shown, tally.alone, tally.anew), (0, 0, [0; 7], 0));
-        assert!(tally.said(start + 2 * EVERY, 1, 2).expect("ten more").contains("alone: none; turned on anew: 0; status 0x2"));
+        assert!(said.contains("3.98 pictures to each of 100 frames (4 are asked for)") && said.contains("alone: 2 (a menu is open), 7 (nothing to be made of);") && said.contains("anew: 1; last status 0x0"), "{said}");
+        assert_eq!((tally.on, tally.shown, tally.alone, tally.anew), (0, 0, [0; Why::ALL.len()], 0));
+        assert!(tally.said(start + 2 * EVERY, 1, 2).expect("ten more").contains("alone: none; turned on anew: 0; last status 0x2"));
+    }
+
+    #[test]
+    fn a_background_interval_has_no_generation_sample_and_recovers_on_focus() {
+        let mut flow = Flow::default();
+        let start = Instant::now();
+        warm_up(&mut flow);
+        flow.tally.said(start, 1, 0);
+        for _ in 0..300 {
+            let seen = Seen { count: 1, front: false, regained: flow.recovery.focus(false), ..WHOLE };
+            let turn = flow.start(seen, Some(SIZES), false, false, true);
+            assert_eq!(finish(&mut flow, turn, true, true, true), Does::Alone(Why::Behind));
+            flow.tally.alone[Why::Behind as usize] += 1;
+        }
+        let said = flow.tally.said(start + EVERY, 1, 0).expect("ten seconds");
+        assert!(said.contains("no consecutive enabled frames") && said.contains("300 (window out of focus)"), "{said}");
+        assert!(!said.contains("0.00 pictures"));
+        let seen = Seen { count: 1, regained: flow.recovery.focus(true), ..WHOLE };
+        let turn = flow.start(seen, Some(SIZES), false, true, true);
+        assert_eq!(finish(&mut flow, turn, true, true, true), Does::Anew);
+        flow.recovery.rearmed(start + EVERY);
+        assert_eq!([(); 3].map(|_| valid(&mut flow)), [WAIT, WAIT, Does::Makes]);
     }
 
     #[test]
