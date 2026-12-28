@@ -78,6 +78,7 @@ import type {
   LogLine,
   MfgStatus,
   NativeProgress,
+  ClearedShaders,
   NativeState,
   Package,
   PathCheckState,
@@ -179,6 +180,7 @@ let process: ProcessStatus | undefined
 let starting = false
 let stopping = false
 let runtimeBusy = false
+let clearingShaders = false
 let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
 let updateInfo: UpdateInfo | undefined
@@ -359,7 +361,7 @@ function larpRootDir(): string {
 }
 
 function isBusyProcess(): boolean {
-  return starting || !!process?.active
+  return starting || clearingShaders || !!process?.active
 }
 
 function settingValue(key: string): string {
@@ -1036,6 +1038,7 @@ const NATIVE_STARTING = 'Starting the native version'
 const NATIVE_FELL_BACK = 'The native version did not start: playing the classic one'
 
 const PREPARE_SHADERS_HINT = 'Translate and cache the game\'s shaders ahead of play'
+const CLEAR_SHADERS_HINT = 'Delete the compiled shaders and pipelines of both engines. Saves, settings and mods are kept.'
 const PREPARE_NATIVE_SHADERS_HINT = 'Convert the game\'s shaders and build native pipelines ahead of play'
 
 function getPageTitleHtml(): string {
@@ -1192,6 +1195,9 @@ function updateChrome(): void {
     } else if (runtimeBusy) {
       statusDot.classList.add('live')
       statusText.textContent = 'Installing…'
+    } else if (clearingShaders) {
+      statusDot.classList.add('live')
+      statusText.textContent = 'Clearing…'
     } else if (outsideGame) {
       statusDot.classList.add('live')
       statusText.textContent = 'Game running'
@@ -1226,7 +1232,7 @@ function updateChrome(): void {
         : 'Play'
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${label}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    quickLaunch.disabled = stopping || starting || clearingShaders || runtimeBusy || updateInstalling || (!isRunning && !ready)
     quickLaunch.title = !isRunning && !ready ? 'Finish setup on the Play page first' : ''
   }
 
@@ -1241,6 +1247,9 @@ function updateChrome(): void {
     if (btn.dataset.process === 'shaders') {
       btn.title = config.launch.engine === 'native' ? PREPARE_NATIVE_SHADERS_HINT : PREPARE_SHADERS_HINT
     }
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="clear-shaders-ask"]')) {
+    btn.disabled = clearShadersDisabled()
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
@@ -4164,6 +4173,51 @@ async function launchProcess(kind: ProcessKind, benchmark = false): Promise<void
   }
 }
 
+function clearShadersDisabled(): boolean {
+  return isBusyProcess() || gameRuns() || runtimeBusy || updateInstalling || !config.paths.cacheDir
+}
+
+/** They take long to make, so one stray click deletes nothing. */
+function askClearShaders(): void {
+  if (clearShadersDisabled()) return
+  setNotice(
+    'Clear the shader cache? The next start or Prepare Shaders builds it again, which can take half an hour or more. Saves, settings and mods are kept.',
+    false,
+    [
+      { label: 'Clear Shader Cache', action: 'clear-shaders', primary: true },
+      { label: 'Cancel', action: 'dismiss-notice' },
+    ],
+  )
+}
+
+async function clearShaders(): Promise<void> {
+  if (clearShadersDisabled()) return
+  clearingShaders = true
+  setNotice('Clearing the shader cache…')
+  updateChrome()
+  try {
+    await configQueue
+    const { removedFiles, freedBytes, failedFiles } = await invoke<ClearedShaders>('clear_shader_cache', { config })
+    const files = removedFiles.toLocaleString()
+    if (failedFiles) {
+      setNotice(`Shader cache partly cleared. Files removed: ${files}. Space freed: ${formatBytes(freedBytes)}. Files still in use: ${failedFiles.toLocaleString()}.`, true)
+    } else if (removedFiles) {
+      setNotice(`Shader cache cleared. Files removed: ${files}. Space freed: ${formatBytes(freedBytes)}.`)
+    } else {
+      setNotice('The shader cache is already empty.')
+    }
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    clearingShaders = false
+    updateChrome()
+  }
+  // The state of the folders, and the sizes PC Setup shows. (Not all its checks: a failure there would replace the notice.)
+  void refreshReady()
+  nativeState = await invoke<NativeState>('native_state', { config }).catch(() => nativeState)
+  if (tab === 'Setup') renderPane()
+}
+
 async function stopProcess(): Promise<void> {
   if (stopping || !process?.active) return
   stopping = true
@@ -5259,6 +5313,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'dismiss-devmode-tip':
       dismissDevModeTip()
+      break
+    case 'clear-shaders-ask':
+      askClearShaders()
+      break
+    case 'clear-shaders':
+      await clearShaders()
       break
     case 'notice-open-setup':
       selectTab('Setup')
@@ -6448,6 +6508,9 @@ function mountShell(): void {
                   </button>
                   <button type="button" class="btn teq-shaders-btn" data-process="shaders" title="${PREPARE_SHADERS_HINT}">
                     ${icons.shaders}<span>Prepare Shaders</span>
+                  </button>
+                  <button type="button" class="btn teq-shaders-btn" data-action="clear-shaders-ask" title="${CLEAR_SHADERS_HINT}">
+                    ${icons.clearShaders}<span>Clear Shader Cache</span>
                   </button>
                 </div>
               </div>

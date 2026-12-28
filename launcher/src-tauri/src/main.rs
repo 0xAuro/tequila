@@ -36,6 +36,7 @@ mod runtimes;
 mod saves;
 mod sessions;
 mod settings;
+mod shader_cache;
 mod share;
 mod support;
 mod trophies;
@@ -512,6 +513,24 @@ async fn clean_native(state: State<'_, Launcher>, config: Config) -> Reply<u64> 
                 .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
             ensure!(!state.runner.busy(), "Stop TEQUILA before deleting its files");
             native::clean(&config)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Deletes the shaders and pipelines both versions of the game keep. Saves, settings and mods stay.
+#[tauri::command]
+async fn clear_shader_cache(state: State<'_, Launcher>, config: Config) -> Reply<shader_cache::Cleared> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
+            ensure!(!state.runner.busy(), "Stop TEQUILA before clearing the shader cache");
+            shader_cache::clear(&config)
         })())
     })
     .await
@@ -1055,6 +1074,7 @@ fn main() {
             pc_fix,
             native_state,
             clean_native,
+            clear_shader_cache,
             game_running,
             mfg_status,
             find_saves,

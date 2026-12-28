@@ -302,6 +302,15 @@ export interface NativeState {
   freeBytes: number | null
 }
 
+/** What "Clear Shader Cache" deleted. */
+export interface ClearedShaders {
+  removedFiles: number
+  freedBytes: number
+  locations: string[]
+  /** Files another program holds, which stay. */
+  failedFiles: number
+}
+
 /** Whether a start finds the file with which the native engine makes 3x and 4x on an RTX 40. */
 export interface MfgStatus {
   found: boolean
