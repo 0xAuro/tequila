@@ -63,16 +63,20 @@ type Known = (Arc<[u8]>, Option<Arc<Program>>);
 // programs takes the shared index lock on every switch. Split that index too,
 // so misses on unrelated objects need not contend on the same reader count.
 const SET_BITS: u32 = 3;
+// Keep the shared index at eight shards. A recorder can cycle through more
+// than 64 programs across lists. Split each local set four ways so these
+// switches don't repeatedly take the shard lock and clone both shared Arcs.
+const RECENT_BITS: u32 = SET_BITS + 2;
 
-fn object_sets<T: Default>(optimized: bool) -> Box<[T]> {
-    let count = if optimized { 1 << SET_BITS } else { 1 };
+fn object_sets<T: Default>(count: usize) -> Box<[T]> {
     std::iter::repeat_with(T::default).take(count).collect()
 }
 
 #[inline]
 fn object_set(object: usize, count: usize) -> usize {
     // High bits of a product spread even regularly spaced, aligned addresses.
-    (object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - SET_BITS)) & (count - 1)
+    let bits = if count == 1 << RECENT_BITS { RECENT_BITS } else { SET_BITS };
+    (object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - bits)) & (count - 1)
 }
 
 #[derive(Default)]
@@ -89,7 +93,9 @@ pub(super) struct Recent {
 
 impl Default for Recent {
     fn default() -> Self {
-        Self::new(super::pipelines::cache_opt())
+        static FAST: OnceLock<bool> = OnceLock::new();
+        let fast = *FAST.get_or_init(|| super::dlss_inputs::says("LARP_PC_PSO_FAST_OPT"));
+        Self::new(super::pipelines::cache_opt(), fast)
     }
 }
 
@@ -101,8 +107,13 @@ struct Seen {
 }
 
 impl Recent {
-    fn new(optimized: bool) -> Self {
-        Self { sets: object_sets(optimized) }
+    fn new(optimized: bool, fast: bool) -> Self {
+        let count = match (optimized, fast) {
+            (false, _) => 1,
+            (true, false) => 1 << SET_BITS,
+            (true, true) => 1 << RECENT_BITS,
+        };
+        Self { sets: object_sets(count) }
     }
 
     #[inline]
@@ -191,7 +202,7 @@ impl Programs {
     }
 
     fn with_cache(pipelines: Pipelines, describe: Describe, wait: Duration, optimized: bool) -> Programs {
-        let by_object = object_sets(optimized);
+        let by_object = object_sets(if optimized { 1 << SET_BITS } else { 1 });
         Programs { pipelines, describe, by_object, seconds: Map::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
     }
 
@@ -541,6 +552,28 @@ fn more_pipelines_need_both_ram_and_commit_headroom() {
 }
 
 #[test]
+fn recorder_sets_preserve_the_shard_mapping_and_rollback() {
+    let rc3 = Recent::new(true, false);
+    let fast = Recent::new(true, true);
+    assert_eq!(Recent::new(false, true).sets.len(), 1);
+    assert_eq!(rc3.sets.len(), 8);
+    assert_eq!(fast.sets.len(), 32);
+    for i in 0..4096 {
+        let address = i * 160usize;
+        let shard = address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - SET_BITS);
+        assert_eq!(object_set(address, 1), 0);
+        assert_eq!(object_set(address, rc3.sets.len()), shard);
+        assert_eq!(object_set(address, fast.sets.len()) >> 2, shard);
+    }
+    let expected = match (super::pipelines::cache_opt(), super::dlss_inputs::says("LARP_PC_PSO_FAST_OPT")) {
+        (false, _) => 1,
+        (true, false) => 8,
+        (true, true) => 32,
+    };
+    assert_eq!(Recent::default().sets.len(), expected);
+}
+
+#[test]
 fn recent_programs_promote_hits_and_revalidate_recycled_addresses() {
     use super::bindings::tests::{COMPUTE, Data};
     use super::pack::tests::pack;
@@ -562,7 +595,7 @@ fn recent_programs_promote_hits_and_revalidate_recycled_addresses() {
         }),
         Duration::from_secs(20),
     );
-    let mut recent = Recent::new(false);
+    let mut recent = Recent::new(false, true);
     let first = recent.get_at(&programs, 0, 5).unwrap().clone();
     for i in 1..8 {
         recent.get_at(&programs, i, 5).unwrap();
@@ -580,7 +613,7 @@ fn recent_programs_promote_hits_and_revalidate_recycled_addresses() {
     assert_eq!(asked.load(Relaxed), 10);
     // All nine fit across sets. Even after another object is freed, only
     // the first access to each address has to revalidate its description.
-    let mut wide = Recent::new(true);
+    let mut wide = Recent::new(true, false);
     for generation in [5, 6] {
         let before = asked.load(Relaxed);
         for _ in 0..3 {
@@ -612,6 +645,27 @@ fn recent_programs_promote_hits_and_revalidate_recycled_addresses() {
     assert_eq!(checked, None);
     let (_, rechecked) = programs.on_list(replaced, false, Arc::as_ptr(made) as usize).unwrap();
     assert_eq!(rechecked.is_some(), super::hooks::opt2());
+
+    // A long cycle used to miss every time. Each new generation must still
+    // revalidate every address, even if nothing was evicted locally.
+    let mut fast = Recent::new(true, true);
+    descriptions.write().unwrap().resize_with(128, words);
+    for generation in [10, 11] {
+        let before = asked.load(Relaxed);
+        for _ in 0..3 {
+            for i in 0..128 {
+                fast.get_at(&programs, i, generation).unwrap();
+            }
+        }
+        assert_eq!(asked.load(Relaxed) - before, 128);
+    }
+    let old = fast.get_at(&programs, 127, 11).unwrap().clone();
+    descriptions.write().unwrap()[127] = words();
+    let new = fast.get_at(&programs, 127, 12).unwrap();
+    assert!(!Arc::ptr_eq(&old, new));
+    assert!(Arc::ptr_eq(new, &programs.of(127).unwrap()));
+    descriptions.write().unwrap().pop();
+    assert!(fast.get_at(&programs, 127, 13).is_none());
     assert_eq!(gpu.complaints(), Vec::<String>::new());
 }
 
@@ -651,18 +705,24 @@ fn recording_lookup_benchmark() {
         programs
     });
 
-    let measure = |optimized: bool, objects: usize| {
+    let measure = |optimized: bool, fast: bool, objects: usize, churn: bool| {
         let start = Barrier::new(THREADS);
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..THREADS).map(|worker| {
                 let (programs, start) = (&caches[usize::from(optimized)], &start);
                 scope.spawn(move || {
-                    let mut recent = Recent::new(optimized);
+                    let mut recent = Recent::new(optimized, fast);
                     let mut held = None;
                     let mut previous = 0;
                     let mut lookup = |i: usize| {
-                        let object = (1 + (worker + i) % objects) * STRIDE;
-                        let hit = recent.get(programs, black_box(object)).unwrap();
+                        // Also exercise short runs of draws and unrelated object frees.
+                        let index = if churn { i / 4 } else { i };
+                        let object = black_box((1 + (worker + index) % objects) * STRIDE);
+                        let hit = if churn {
+                            recent.get_at(programs, object, (i / 256) as u64)
+                        } else {
+                            recent.get(programs, object)
+                        }.unwrap();
                         // As in Recorder::program_of, hold a new Arc only on a switch.
                         if held.as_ref().is_none_or(|p| !Arc::ptr_eq(p, hit)) {
                             held = Some(hit.clone());
@@ -672,7 +732,8 @@ fn recording_lookup_benchmark() {
                         let state = checked.unwrap_or_else(|| made.state().unwrap().as_raw() as usize);
                         black_box((state, made.signature.as_ref().unwrap().as_raw()));
                     };
-                    (0..objects).for_each(&mut lookup);
+                    let warmup = if churn { 4 * objects } else { objects };
+                    (0..warmup).for_each(&mut lookup);
                     start.wait();
                     let began = Instant::now();
                     (0..LOOKUPS).for_each(lookup);
@@ -682,17 +743,18 @@ fn recording_lookup_benchmark() {
             workers.into_iter().map(|worker| worker.join().unwrap()).max().unwrap()
         })
     };
-    for objects in [1, 8, 32, 128] {
-        let mut samples = [Vec::new(), Vec::new()];
+    for (objects, churn) in [(1, false), (8, false), (32, false), (64, false), (128, false), (128, true)] {
+        let mut samples = [Vec::new(), Vec::new(), Vec::new()];
         for round in 0..7 {
-            for mode in [round % 2, 1 - round % 2] {
-                samples[mode].push(measure(mode == 1, objects));
+            for offset in 0..3 {
+                let mode = (round + offset) % 3;
+                samples[mode].push(measure(mode != 0, mode == 2, objects, churn));
             }
         }
-        let [old, new] = samples.map(|mut times| {
+        let [single, rc3, fast] = samples.map(|mut times| {
             times.sort_unstable();
             times[times.len() / 2].as_secs_f64() * 1e9 / (THREADS * LOOKUPS) as f64
         });
-        println!("{THREADS} workers, working set {objects}: {old:.2} -> {new:.2} ns/lookup (aggregate), {:.2}x", old / new);
+        println!("{THREADS} workers, working set {objects}, churn={churn}: single {single:.2}, RC3 {rc3:.2}, fast {fast:.2} ns/lookup (aggregate), {:.2}x vs RC3", rc3 / fast);
     }
 }
