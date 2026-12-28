@@ -48,9 +48,8 @@
 
 ### Mods
 - **Marketplace**, a new page in the launcher: add the address of a mod source, then browse, install, update and remove its mods. It comes without any source. A source on the web cannot reach into your own network, and one that does not answer no longer stops the update check of the others.
-- **TrueKeys:** the native version starts it, and Tequila's own mouse and keyboard controls step aside for it. This is new: tell us how it plays for you.
 - **Homestead** loads first in the native version, and the other mods wait until it has found the game (by albiiced and Ememas07 in #146).
-- **GameInput mods** are supported in the native version, and the log names a mod that switches off work on the processor (#77, #87, #93).
+- **GameInput mods and TrueKeys** are supported in the native version, and the log names a mod that switches off work on the processor (#77, #87, #93).
 - **VISE and other mod loaders** no longer take the low addresses the native version needs (#115).
 - **MFG-Unlocker 1.8.2** (by Ememas07 in #148). The launcher says when another version is installed and has a button for the update. Its menu no longer opens over the native version on the first start.
 - **For mod makers:** a mod can hear which Story Mode save was loaded or written (by albiiced and Ememas07 in #147).

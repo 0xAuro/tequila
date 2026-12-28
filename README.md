@@ -25,7 +25,7 @@
 - **RenoDX HDR** next to HDR10, a **Yellow filter** for the game's warm tint, and four levels for DLSS 5 neural rendering.
 - **Steadier indirect light** and **ray-traced reflections that reach farther** in the native version.
 - **Ray Reconstruction: Off, On or Force on,** in the launcher and in the game.
-- **TrueKeys** and **GameInput mods** in the native version.
+- **More mods in the native version,** such as Homestead, TrueKeys and GameInput mods.
 - **Report a problem:** one click makes an anonymized .zip for a bug report. Nothing is sent on its own.
 - **A start that fails says why,** and a new folder plays without a visit to Runtimes.
 - **Coming from v0.7?** Your prepared shaders are used again.
