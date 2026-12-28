@@ -470,6 +470,32 @@ fn shown_by(apart: fn() -> bool) {
 }
 
 #[test]
+fn a_paused_compute_queue_releases_the_model_without_another_submission() {
+    let Some(gpu) = Gpu::get() else { return };
+    let mut air = Air::new(&gpu.device).unwrap();
+    let model = Arc::new(());
+    let index = air.opened(&gpu.device, true).unwrap();
+    let flight = &mut air.beside[index];
+    flight.keeps.push(Box::new(model.clone()));
+    flight.by = By::Beside;
+    flight.until = 2;
+    // SAFETY: a private test fence with no submitted work.
+    unsafe { air.fences[By::Beside as usize].Signal(1).unwrap() };
+    let completed = air.done(By::Beside);
+    air.beside[index].retire_completed(&[2, 2, completed, 2]);
+    air.beside[index].retire_completed(&[u64::MAX; 4]);
+    assert_eq!(Arc::strong_count(&model), 2);
+    // SAFETY: the same private fence.
+    unsafe { air.fences[By::Beside as usize].Signal(2).unwrap() };
+    let completed = air.done(By::Beside);
+    air.beside[index].retire_completed(&[0, 0, completed, 0]);
+    assert_eq!(Arc::strong_count(&model), 1);
+    // SAFETY: the list is still open and was never submitted.
+    unsafe { air.beside[index].list.Close().unwrap() };
+    assert!(gpu.complaints().is_empty());
+}
+
+#[test]
 fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     let Some(gpu) = Gpu::get() else { return };
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());

@@ -71,3 +71,4 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **otormund** (#196): DLSS sharpening prep.
   - **thefrizzynero** (#30, #32, #35, #44, #46, #47, #49, #50, #51, #52): Path Tracing headlight/contact-shadow/rain stability, smooth weather fade, DLSS/RR history & diagnostic logs, Zen 2 thread placement & frame pacing, transient descriptor caching, paced pipeline warmup & priority first draws, unpinned D3D background threads, linear-clamp sampler fallback, `bindings.ini` atomic retry, and Alt+Enter persistence & benchmark resettle.
 - Opus 1.5.2 (`native/third-party/opus-1.5.2`, BSD-3-Clause).
+- **VK** v0.9.2 (GPL-3.0-or-later) also informed Native's handling of VRAM pressure, including the bilinear menu pass (**Rohan03x**, #4251), idle Super Resolution release (#4575), descriptor checks before allocation and Ray Reconstruction texture retirement (**HabibX34**, #5222 and #5238).

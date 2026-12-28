@@ -7,6 +7,13 @@ const SIZE: [u32; 2] = [32, 16];
 const PITCH: u32 = 256;
 
 #[test]
+fn keeping_nr_on_with_low_headroom_requires_an_explicit_request() {
+    assert!(!nr_force(None));
+    assert!(["", "0", "auto", "no", "off", "false", "unknown"].into_iter().all(|s| !nr_force(Some(s))));
+    assert!(["1", " ON ", "true", "Yes"].into_iter().all(|s| nr_force(Some(s))));
+}
+
+#[test]
 fn numbers_that_are_none_become_harmless_ones() {
     let bad = Numbers { jitter: [f32::NAN, 0.25], vectors_scale: [0.0, f32::INFINITY], milliseconds: -1.0, before_exposure: f32::NAN };
     assert_eq!(bad.sound(), Numbers { jitter: [0.0, 0.25], vectors_scale: [1.0, 1.0], milliseconds: 16.667, before_exposure: 1.0 });

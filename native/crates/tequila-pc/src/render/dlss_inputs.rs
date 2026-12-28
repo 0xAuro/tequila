@@ -23,7 +23,15 @@ pub(super) fn unless_off(value: Option<&str>) -> bool {
 }
 
 pub(super) fn says(name: &str) -> bool {
-    unless_off(std::env::var(name).ok().as_deref())
+    let enabled = unless_off(std::env::var(name).ok().as_deref());
+    // Force keeps the selected model through low-headroom warnings. Use
+    // neural's over-budget policy, retaining device-loss, crash and direct
+    // mode safeguards. This never requests NR on behalf of the player.
+    enabled && !(name == "LARP_PC_NR_PRESSURE" && nr_force(std::env::var("LARP_NR_FORCE").ok().as_deref()))
+}
+
+fn nr_force(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
 }
 
 /// Common rollback for the renderer's idle VRAM and streaming changes.

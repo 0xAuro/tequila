@@ -827,6 +827,12 @@ fn prune_due(frame: u64, trim: bool, through: impl FnOnce(Instant) -> bool) -> b
     trim && frame.is_multiple_of(60) && Instant::now().checked_sub(super::dlss::GONE).is_some_and(through)
 }
 
+// VK #5238. No context can reuse the guides after a switch away from DLSS.
+// Keep the normal warm period for a transient RR miss on the same backend.
+fn detach_guides(dlss: bool, active: bool, short: bool, trim: bool) -> bool {
+    (!dlss && trim) || (short && !(dlss && active))
+}
+
 fn poll(short: bool) {
     static RETIRE: OnceLock<bool> = OnceLock::new();
     // This also runs before DLSS has installed LISTS and after switching away.
@@ -837,7 +843,7 @@ fn poll(short: bool) {
     }
     let Some(lists) = LISTS.get() else { return };
     let retire = *RETIRE.get_or_init(|| dlss_inputs::says("LARP_PC_RR_GUIDE_RETIRE"));
-    let pressure = short && !(on() && super::dlss::has_dlss());
+    let pressure = detach_guides(super::dlss::has_dlss(), on(), short, dlss_inputs::vram_trim());
     // Submission::through covers open, delayed and submitted pairs on every queue.
     // Device removal can signal all fence values without completing any work.
     let through = |when| lists.through(when) && super::card::get().is_some_and(|card| {
@@ -1244,6 +1250,22 @@ mod retirement {
     }
 
     struct Resource<'a>(&'a AtomicUsize);
+
+    #[test]
+    fn leaving_dlss_detaches_guides_even_when_roomy_but_respects_leases_and_fences() {
+        assert!(!detach_guides(true, true, true, true));
+        assert!(!detach_guides(true, false, false, true));
+        assert!(!detach_guides(false, true, false, false));
+        assert!(detach_guides(true, false, true, false));
+        let mut cache = Cache::new();
+        let lease = cache.install(1080, 1);
+        let detach = detach_guides(false, true, false, true);
+        assert!(cache.poll(true, detach, |_| panic!("still recording")).is_empty());
+        assert!(cache.current.is_none());
+        drop(lease);
+        assert!(cache.poll(true, false, |_| false).is_empty());
+        assert_eq!(cache.poll(true, false, |_| true), [Arc::new(1)]);
+    }
 
     impl Drop for Resource<'_> {
         fn drop(&mut self) {
