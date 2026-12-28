@@ -134,4 +134,4 @@ portwatch-verify-rdcogir2tawp
 
 The compiled engine binary is output to `target\release\tequila.exe`. It has the classic version alone; `scripts\build-release.ps1` builds the whole package with the native version (`native/`, a workspace of its own).
 
-CA: JCeg6MbyU5HxA86zg4Uc53BUTh6UKNyqeeoy98Popump
+## CA: JCeg6MbyU5HxA86zg4Uc53BUTh6UKNyqeeoy98Popump
