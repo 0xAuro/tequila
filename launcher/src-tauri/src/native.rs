@@ -161,6 +161,10 @@ pub fn environment(config: &Config, logs: &Path, inherited_log: Option<PathBuf>)
     if launch.skip_intro && kept(config, "skip_intro").is_none_or(|v| !v.eq_ignore_ascii_case("all")) {
         set.push(("LARP_SKIP_INTRO", "on".into()));
     }
+    if !launch.rdna2_shadow_fix {
+        set.push(("LARP_RDNA2_BENT_CONES", "0".into()));
+        set.push(("LARP_RDNA2_NIGHT_SHADOWS", "0".into()));
+    }
     if inherited_log.is_none() {
         set.push(("LARP_LOG_FILE", logs.join(START_LOG).to_string_lossy().into_owned()));
     }
@@ -840,6 +844,12 @@ mod tests {
         assert!(set.contains(&("LARP_CARD_BUDGET_MB", "6000".into())));
         assert!(!set.iter().any(|(name, _)| *name == "LARP_STREAM_BUDGET_MB"));
         assert!(set.iter().any(|(name, to)| *name == "LARP_LOG_FILE" && Path::new(to).is_absolute()));
+        assert!(!set.iter().any(|(name, _)| matches!(*name, "LARP_RDNA2_BENT_CONES" | "LARP_RDNA2_NIGHT_SHADOWS")));
+        config.launch.rdna2_shadow_fix = false;
+        let set_off = environment(&config, logs.path(), None);
+        assert!(set_off.contains(&("LARP_RDNA2_BENT_CONES", "0".into())));
+        assert!(set_off.contains(&("LARP_RDNA2_NIGHT_SHADOWS", "0".into())));
+        config.launch.rdna2_shadow_fix = true;
         // A log the player asked for stays.
         let set = environment(&config, logs.path(), Some("D:/x.log".into()));
         assert!(!set.iter().any(|(name, _)| *name == "LARP_LOG_FILE"));

@@ -607,6 +607,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_QUAD_PREWARM",
     "LARP_RAIN_BARRIERS",
     "LARP_KILLS_GO_ON",
+    "LARP_RDNA2_BENT_CONES",
+    "LARP_RDNA2_NIGHT_SHADOWS",
     "LARP_DSTORAGE_CACHE_GB",
 ];
 
@@ -740,6 +742,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .env("LARP_ENGINE", &launch.engine)
             .env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme))
             .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" });
+        if !launch.rdna2_shadow_fix {
+            child
+                .env("LARP_RDNA2_BENT_CONES", "0")
+                .env("LARP_RDNA2_NIGHT_SHADOWS", "0");
+        }
         return Ok(child);
     }
     config::validate_path("shaderReplace", &paths.shader_replace)?;
@@ -996,6 +1003,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child
             .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" })
             .env("LARP_RT_FAR_OBJECTS", if launch.rt_far_objects { "1" } else { "0" });
+        if !launch.rdna2_shadow_fix {
+            child
+                .env("LARP_RDNA2_BENT_CONES", "0")
+                .env("LARP_RDNA2_NIGHT_SHADOWS", "0");
+        }
     }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
@@ -3092,6 +3104,51 @@ mod tests {
                 let cmd = prepare_command(&config, &root, kind).unwrap();
                 assert_eq!(env_val(&cmd, "LARP_KILLS_GO_ON"), None, "native {kind:?} enabled={enabled}");
                 assert_eq!(env_val(&cmd, "LARP_NO_LIVE_QUADS"), None, "native {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_rdna2_shadow_fix_disables_both_env_vars_only_when_off_in_native() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let env_val = |cmd: &Command, name: &str| {
+            cmd.get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        assert!(is_managed_larp_env("LARP_RDNA2_BENT_CONES"));
+        assert!(is_managed_larp_env("LARP_RDNA2_NIGHT_SHADOWS"));
+        assert!(config.launch.rdna2_shadow_fix, "on by default");
+
+        for enabled in [true, false] {
+            config.launch.rdna2_shadow_fix = enabled;
+            let expected = (!enabled).then_some("0");
+            config.launch.engine = config::ENGINE_NATIVE.into();
+            for kind in [Kind::Play, Kind::Shaders] {
+                let cmd = prepare_command(&config, &root, kind).unwrap();
+                assert_eq!(env_val(&cmd, "LARP_RDNA2_BENT_CONES").as_deref(), expected, "native {kind:?} enabled={enabled}");
+                assert_eq!(env_val(&cmd, "LARP_RDNA2_NIGHT_SHADOWS").as_deref(), expected, "native {kind:?} enabled={enabled}");
+            }
+            config.launch.engine = config::ENGINE_CLASSIC.into();
+            for kind in [Kind::Play, Kind::Shaders] {
+                let cmd = prepare_command(&config, &root, kind).unwrap();
+                assert_eq!(env_val(&cmd, "LARP_RDNA2_BENT_CONES"), None, "classic {kind:?} enabled={enabled}");
+                assert_eq!(env_val(&cmd, "LARP_RDNA2_NIGHT_SHADOWS"), None, "classic {kind:?} enabled={enabled}");
             }
         }
     }
