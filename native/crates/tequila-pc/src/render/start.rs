@@ -413,6 +413,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if super::pt::switch_pending() {
         super::pt::on_frame_reset(super::rr::on() && super::upscaler::who() == super::upscaler::Who::Dlss);
     }
+    // (The picture is the same without it: nobody would know.)
+    if let Some((_, why)) = super::pt::suspended() {
+        crate::panels::notice("Path Tracing is not running", why);
+    }
     unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
     tracing::info!("PC renderer: it is in the engine's place");
     Ok(())

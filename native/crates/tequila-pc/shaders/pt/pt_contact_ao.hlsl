@@ -42,12 +42,12 @@ float Contact(uint2 px, float depth, out float4 surface) {
     float3 t, bt;
     Basis(Ns, t, bt);
     uint state = SeedPixel(px, frame_index ^ 0x9E3779B9u);
-    uint seed_x = NextUint(state);
-    uint2 seeds = uint2(seed_x, NextUint(state));
+    uint2 seeds;
+    uint first = SequenceStart(px, clamp(spp, 1u, 8u), state, seeds);
     uint samples = clamp(spp, 1u, 8u);
     uint hits = 0u;
     for (uint i = 0u; i < samples; ++i) {
-        float3 dir = CosineHemisphere(Ns, t, bt, OwenSobol2(i, seeds));
+        float3 dir = CosineHemisphere(Ns, t, bt, OwenSobol2(first + i, seeds));
         float reach = Reach((float(i) + ToUnit(NextUint(state))) / float(samples));
         if (dot(dir, Ng) > 0.0 && Occluded(origin, dir, reach)) ++hits;
     }

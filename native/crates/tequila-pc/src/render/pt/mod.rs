@@ -23,7 +23,7 @@ pub use reservoir::{pt_reservoirs_enabled, set_pt_reservoirs_enabled};
 
 use super::{hooks, recorder::Renderer, textures::Tex};
 use camera::{Frame, Lens, NearSphere};
-pub use config::{ProfileMode, boot_profile_mode, note_profile_var, profile_vars};
+pub use config::{ProfileMode, boot_override, boot_profile_mode, note_profile_var, profile_vars};
 pub use frontdoor::*;
 pub use scene::{
     LiveExposure, PinnedHitScene, PtSceneMetaCbv, PtSlotMeta, hit_probe_enabled, hit_probe_mode, pinned_hit_scene,
@@ -309,7 +309,7 @@ fn record(command: usize, request: LightFallback, input: Option<&Light>) -> Resu
                 size,
                 to_sun: sun,
                 sun_color: color,
-                bound: camera::FAR_BOUND,
+                bound: camera::FAR_BOUND | if is_sun || standalone.is_some() { 0 } else { config::steady_samples() },
                 index: index as u32,
                 seconds: seconds(),
                 params: &params,

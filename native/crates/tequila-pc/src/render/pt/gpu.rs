@@ -16,6 +16,8 @@ use std::{
     time::Instant,
 };
 use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+#[cfg(test)]
+mod steady_tests;
 const PASSES: usize = 4;
 pub(super) const SHADERS: [(&str, &[u8]); PASSES] = [
     ("sun shadow", include_bytes!("../../../shaders/pt/pt_sun_shadow.dxil")),
@@ -1548,7 +1550,10 @@ mod tests {
                 size,
                 to_sun: [0., 0., if sun { -1. } else { 1. }],
                 sun_color: [0.; 3],
-                bound: camera::FAR_BOUND | camera::STOCK_HITS | if probe.is_some() { camera::IC_BOUND } else { 0 },
+                bound: camera::FAR_BOUND
+                    | camera::STOCK_HITS
+                    | if probe.is_some() { camera::IC_BOUND } else { 0 }
+                    | if lane == Lane::Indirect && shader < 4 { camera::STEADY_SAMPLES } else { 0 },
                 index,
                 seconds: 0.,
                 params: &params,

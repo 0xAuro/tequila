@@ -287,7 +287,11 @@ fn environment(of: &Setting) -> Option<f64> {
     let name = variable(of.env?);
     let text = std::env::var(name).ok()?;
     if of.target == Target::PathTracing {
-        return Some(crate::render::pt::boot_profile_mode() as u8 as f64);
+        let mode = crate::render::pt::boot_override();
+        if mode.is_none() {
+            tracing::warn!("settings: {name}={text} is neither 1 nor 0; the file counts");
+        }
+        return mode.map(|mode| f64::from(mode as u8));
     }
     // (The launcher's switch, which it always says: only what the overlay starts with until the player has chosen something in the game.)
     if of.target == Target::OverlayMode && matches!(text.trim(), "" | "0" | "1") {
@@ -484,6 +488,7 @@ pub fn load(path: PathBuf) {
     tequila_input::pad_bindings::load(file.entries().map(|e| (e.key, e.value)));
     let mut opts = options(&path, &file);
     let turned_off = without_what_lost_the_card(&path, &mut opts);
+    path_tracing_brings_its_denoiser(&mut opts);
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
@@ -540,6 +545,50 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
         tracing::warn!("settings: {} = off is not kept: {e}", o.def.key);
     }
     Some((o.def.key, said))
+}
+
+/// Path Tracing works only with DLSS and Ray Reconstruction, whose default is off. Whoever chose the one and said nothing of the other gets both;
+/// what he did choose stays (`render::start` says that Path Tracing does not run then).
+fn path_tracing_brings_its_denoiser(opts: &mut [Opt]) {
+    if path_tracing_lacks(opts) != [("ray_reconstruction", "on")] {
+        return;
+    }
+    if let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::RayReconstruction && o.value().is_none()) {
+        o.pick = choice(o.def, "on").flatten();
+        o.running = o.pick;
+        tracing::info!("settings: ray_reconstruction = on, which path_tracing needs");
+    }
+}
+
+/// What has to be chosen beside Path Tracing for it to run, as far as it is on.
+fn path_tracing_lacks(opts: &[Opt]) -> Vec<(&'static str, &'static str)> {
+    let value = |target| opts.iter().find(|o| o.def.target == target).and_then(Opt::value);
+    if value(Target::PathTracing).is_none_or(|v| v == 0.0) {
+        return Vec::new();
+    }
+    let lacks = [
+        (value(Target::Upscaler).is_some_and(|v| v != 1.0), ("upscaler", "dlss")),
+        (value(Target::RayReconstruction).is_none_or(|v| v == 0.0), ("ray_reconstruction", "on")),
+    ];
+    lacks.into_iter().filter_map(|(lacks, what)| lacks.then_some(what)).collect()
+}
+
+/// The player turned Path Tracing on in a menu: what it needs goes on with it, as in the launcher, and he hears why it does not start yet.
+fn path_tracing_chosen(path: &Path) {
+    let lacks = state().as_ref().map_or_else(Vec::new, |s| path_tracing_lacks(&s.opts));
+    if crate::render::pt::rr_offered() {
+        for (key, value) in lacks {
+            let done = named(key, value).and_then(|pick| take(key, pick)).and_then(|(_, def)| keep_chosen(path, def));
+            if let Err(why) = done {
+                tracing::warn!("settings: path_tracing needs {key} = {value}: {why}");
+            }
+        }
+    }
+    if wanted(Target::PathTracing).is_some_and(|v| v != 0.0)
+        && let Some(why) = crate::render::pt::why_not_now()
+    {
+        crate::panels::notice("Path Tracing", why);
+    }
 }
 
 // ---- What is ours -------------------------------------------------------------------------------------------------------------------------
@@ -791,7 +840,11 @@ fn idle(of: &Setting) -> bool {
 /// does not, or that it only counts until the game ends.
 pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
     let (path, def) = take(key, pick)?;
-    keep_chosen(&path, def)
+    let kept = keep_chosen(&path, def);
+    if kept.is_ok() && def.target == Target::PathTracing {
+        path_tracing_chosen(&path);
+    }
+    kept
 }
 
 /// An option gets another of its choices until the game ends. (While the player goes through them.)
@@ -1451,6 +1504,32 @@ mod tests {
             }
         }
         assert!(named("path_tracing", "ultra").is_err());
+    }
+
+    #[test]
+    fn path_tracing_brings_ray_reconstruction_unless_the_player_said_no() {
+        let rr = |text: &str| {
+            let mut all = opts(text);
+            path_tracing_brings_its_denoiser(&mut all);
+            opt(&mut all, "ray_reconstruction").value()
+        };
+        let lacks = |text: &str| path_tracing_lacks(&opts(text));
+        for mode in ["lite", "full"] {
+            assert_eq!(rr(&format!("path_tracing = {mode}")), Some(1.0));
+            assert_eq!(rr(&format!("path_tracing = {mode}\nupscaler = dlss\nray_reconstruction = default")), Some(1.0));
+            assert_eq!(rr(&format!("path_tracing = {mode}\nray_reconstruction = force on")), Some(2.0));
+            // An own choice stays, and the menu knows what to change.
+            assert_eq!(rr(&format!("path_tracing = {mode}\nray_reconstruction = off")), Some(0.0));
+            assert_eq!(rr(&format!("path_tracing = {mode}\nupscaler = fsr")), None);
+            assert_eq!(lacks(&format!("path_tracing = {mode}\nupscaler = fsr")), [("upscaler", "dlss"), ("ray_reconstruction", "on")]);
+            assert_eq!(lacks(&format!("path_tracing = {mode}\nray_reconstruction = on")), []);
+        }
+        for off in ["", "path_tracing = off", "path_tracing = default"] {
+            assert_eq!((rr(off), lacks(off).len()), (None, 0));
+        }
+        for (key, value) in lacks("path_tracing = full\nupscaler = off") {
+            assert!(named(key, value).unwrap().is_some());
+        }
     }
 
     #[test]
