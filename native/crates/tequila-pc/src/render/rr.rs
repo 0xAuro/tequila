@@ -205,7 +205,13 @@ pub(super) fn is_offered() -> bool {
 
 /// Whether to prepare it at startup. A temporary budget pause is reversible.
 pub(super) fn enabled() -> bool {
-    asked() && is_offered() && !BACKOFF.permanent()
+    usable(asked(), is_offered(), BACKOFF.permanent(), super::light::rays)
+}
+
+/// Not without rays (`ray_tracing` off): there would be nothing to reconstruct but empty buffers. They are asked about last, when a card is chosen
+/// and the settings are read: the first answer holds for the run.
+pub(super) fn usable(asked: bool, offered: bool, given_up: bool, rays: impl FnOnce() -> bool) -> bool {
+    asked && offered && !given_up && rays()
 }
 
 #[inline]
