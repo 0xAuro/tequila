@@ -28,6 +28,7 @@ use super::dlss::{GetParams, Map, Ngx, ONE, held, slot, well};
 use super::generate::{self, Copies, Lie, Said, plain, texture, turn};
 use super::neural_direct::{self, Direct};
 use super::nvidia_files::{NEURAL as LIBRARY, folders};
+use super::passes::{Is, turn_batch};
 use super::textures::Tex;
 use crate::d3d::err;
 
@@ -312,12 +313,66 @@ const VIEWS: u32 = 4;
 /// Passes until a view is written again: two a present, and more presents than are ever on their way.
 const PASSES: u32 = 64;
 
+/// Each Made owns immutable proxy and output resources. Reserve the low bit for
+/// resolve and zero for the original recording path. COM addresses can be reused.
+fn view_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(2);
+    if super::dlss::pipe_opt() { NEXT.fetch_add(2, Relaxed) } else { 0 }
+}
+
+/// Between consecutive stages the previous output returns home at exactly
+/// the point the next one becomes writable. Finish even on an NGX error.
+struct Outputs<'a> {
+    list: &'a ID3D12GraphicsCommandList7,
+    last: Option<&'a ID3D12Resource>,
+    generation: u64,
+}
+
+impl<'a> Outputs<'a> {
+    fn new(list: &'a ID3D12GraphicsCommandList7, generation: u64) -> Self {
+        Self { list, last: None, generation }
+    }
+
+    fn write(&mut self, next: &'a ID3D12Resource) {
+        let last = self.last.replace(next);
+        if self.generation == 0 {
+            // SAFETY: the previous stage is done recording and next is a different output at home.
+            unsafe {
+                if let Some(last) = last {
+                    turn(self.list, &[last], Lie::Written, Lie::Home);
+                }
+                turn(self.list, &[next], Lie::Home, Lie::Written);
+            }
+        } else if let Some(last) = last {
+            turn_batch(self.list, &[(last, Is::Written, Is::Home), (next, Is::Home, Is::Written)]);
+        } else {
+            turn_batch(self.list, &[(next, Is::Home, Is::Written)]);
+        }
+    }
+}
+
+impl Drop for Outputs<'_> {
+    fn drop(&mut self) {
+        if let Some(last) = self.last {
+            if self.generation == 0 {
+                // SAFETY: write left this texture writable on the same open list.
+                unsafe { turn(self.list, &[last], Lie::Written, Lie::Home) };
+            } else {
+                turn_batch(self.list, &[(last, Is::Written, Is::Home)]);
+            }
+        }
+    }
+}
+
 struct Bridge {
     device: ID3D12Device,
     signature: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     next: AtomicU32,
+    tags: [AtomicU64; PASSES as usize],
+    #[cfg(test)]
+    view_writes: AtomicU32,
 }
 
 impl Bridge {
@@ -373,6 +428,9 @@ impl Bridge {
                 views: device.CreateDescriptorHeap(&heap).map_err(err("room for views"))?,
                 signature,
                 next: AtomicU32::new(0),
+                tags: [const { AtomicU64::new(0) }; PASSES as usize],
+                #[cfg(test)]
+                view_writes: AtomicU32::new(0),
             })
         }
     }
@@ -380,15 +438,24 @@ impl Bridge {
     /// Records one pass over `over` texels of `into`.
     ///
     /// # Safety
-    /// An open list; what is read is at home, `into` lies [`Lie::Written`], and all live until it has run.
-    unsafe fn pass(&self, list: &ID3D12GraphicsCommandList7, read: &[(&ID3D12Resource, DXGI_FORMAT)], into: (&ID3D12Resource, DXGI_FORMAT), over: [u32; 2], constants: Constants) {
-        let first = self.next.fetch_add(1, Relaxed) % PASSES * VIEWS;
+    /// An open list. Only the first input can change within a generation and mode.
+    /// All textures start at home (except the last output) and live until the list runs.
+    unsafe fn pass<'a>(&self, outputs: &mut Outputs<'a>, read: &[(&ID3D12Resource, DXGI_FORMAT)], into: (&'a ID3D12Resource, DXGI_FORMAT), over: [u32; 2], constants: Constants) {
+        outputs.write(into.0);
+        let list = outputs.list;
+        let slot = self.next.fetch_add(1, Relaxed) % PASSES;
+        let first = slot * VIEWS;
+        // SESSION serializes recording. Keep advancing the ring even on a hit:
+        // the input picture can rotate while earlier lists still use its view.
+        let tag = outputs.generation | u64::from(constants.resolve);
+        let cached = outputs.generation != 0 && self.tags[slot as usize].load(Relaxed) == tag;
         // SAFETY: the caller's; the views are this pass's alone until the ring comes round.
         unsafe {
             let start = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
             let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let place = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + step * (first + i) as usize };
-            for (i, &(texture, format)) in read.iter().enumerate() {
+            let count = if cached { 1 } else { read.len() };
+            for (i, &(texture, format)) in read.iter().take(count).enumerate() {
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -397,8 +464,13 @@ impl Bridge {
                 };
                 self.device.CreateShaderResourceView(texture, Some(&desc), place(i as u32));
             }
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: into.1, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
-            self.device.CreateUnorderedAccessView(into.0, None, Some(&desc), place(VIEWS - 1));
+            if !cached {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: into.1, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
+                self.device.CreateUnorderedAccessView(into.0, None, Some(&desc), place(VIEWS - 1));
+                self.tags[slot as usize].store(tag, Relaxed);
+            }
+            #[cfg(test)]
+            self.view_writes.fetch_add(count as u32 + u32::from(!cached), Relaxed);
             let constants = Constants { first, ..constants };
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetComputeRootSignature(&self.signature);
@@ -749,6 +821,7 @@ struct Key {
 
 struct Made {
     key: Key,
+    generation: u64,
     /// Each pass owns its own temporal history.
     features: Vec<Feature>,
     /// Built once when the available pass count is known.
@@ -928,7 +1001,7 @@ fn make(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, key: Key, seen
     } else {
         "it works on the picture as shown".into()
     };
-    Ok(Made { key, features, status, aside, between, out })
+    Ok(Made { key, generation: view_generation(), features, status, aside, between, out })
 }
 
 fn bridge(device: &ID3D12Device) -> Result<&'static Bridge, String> {
@@ -1097,16 +1170,17 @@ impl Made {
         reset: bool,
     ) -> Result<(), String> {
         let Key { size, work, .. } = self.key;
+        let mut outputs = Outputs::new(list, self.generation);
         let Some([shown, given]) = &self.between else {
             // SAFETY: the caller's.
-            return unsafe { passes(&self.features, list, picture, [&self.out, self.aside.as_ref().unwrap_or(&self.out)], size, inputs, reset) };
+            return unsafe { passes(&self.features, &mut outputs, picture, [&self.out, self.aside.as_ref().unwrap_or(&self.out)], size, inputs, reset) };
         };
         let bridge = bridge(device)?;
         // SAFETY: the caller's; each is turned before it is written and back before it is read.
         unsafe {
-            encode(bridge, list, (picture, seen), shown, self.key, white);
-            passes(&self.features, list, shown, [given, self.aside.as_ref().unwrap_or(given)], work, inputs, reset)?;
-            resolve(bridge, list, (picture, seen), [shown, given], &self.out, constants(self.key, white, true, color));
+            encode(bridge, &mut outputs, (picture, seen), shown, self.key, white);
+            passes(&self.features, &mut outputs, shown, [given, self.aside.as_ref().unwrap_or(given)], work, inputs, reset)?;
+            resolve(bridge, &mut outputs, (picture, seen), [shown, given], &self.out, constants(self.key, white, true, color));
         }
         Ok(())
     }
@@ -1121,18 +1195,14 @@ fn gives_last(n: usize, of: usize) -> bool {
 /// another texture where there are several.
 ///
 /// # Safety
-/// As for [`Feature::evaluate`]; `last` and `aside` are at home, and are again behind this.
-unsafe fn passes(features: &[Feature], list: &ID3D12GraphicsCommandList7, picture: &ID3D12Resource, [last, aside]: [&ID3D12Resource; 2], size: [u32; 2], inputs: &Inputs, reset: bool) -> Result<(), String> {
+/// As for [`Feature::evaluate`]. Outputs returns the last destination home on the next write or drop.
+unsafe fn passes<'a>(features: &[Feature], outputs: &mut Outputs<'a>, picture: &ID3D12Resource, [last, aside]: [&'a ID3D12Resource; 2], size: [u32; 2], inputs: &Inputs, reset: bool) -> Result<(), String> {
     let mut from = picture;
     for (n, feature) in features.iter().enumerate() {
         let into = if gives_last(n, features.len()) { last } else { aside };
-        // SAFETY: the caller's; each is turned before it is written and back before it is read.
-        unsafe {
-            turn(list, &[into], Lie::Home, Lie::Written);
-            let done = feature.evaluate(list, from, into, size, inputs, reset);
-            turn(list, &[into], Lie::Written, Lie::Home);
-            done?;
-        }
+        outputs.write(into);
+        // SAFETY: write returned the previous output home before it is read.
+        unsafe { feature.evaluate(outputs.list, from, into, size, inputs, reset) }?;
         from = into;
     }
     Ok(())
@@ -1162,12 +1232,10 @@ fn constants(key: Key, white: Option<f32>, resolve: bool, colour: f32) -> Consta
 ///
 /// # Safety
 /// An open list; both are at home and live until it has run.
-unsafe fn encode(bridge: &Bridge, list: &ID3D12GraphicsCommandList7, picture: (&ID3D12Resource, DXGI_FORMAT), shown: &ID3D12Resource, key: Key, white: Option<f32>) {
+unsafe fn encode<'a>(bridge: &Bridge, outputs: &mut Outputs<'a>, picture: (&ID3D12Resource, DXGI_FORMAT), shown: &'a ID3D12Resource, key: Key, white: Option<f32>) {
     // SAFETY: the caller's.
     unsafe {
-        turn(list, &[shown], Lie::Home, Lie::Written);
-        bridge.pass(list, &[picture], (shown, PROXY), key.work, constants(key, white, false, 1.0));
-        turn(list, &[shown], Lie::Written, Lie::Home);
+        bridge.pass(outputs, &[picture], (shown, PROXY), key.work, constants(key, white, false, 1.0));
     }
 }
 
@@ -1175,19 +1243,17 @@ unsafe fn encode(bridge: &Bridge, list: &ID3D12GraphicsCommandList7, picture: (&
 ///
 /// # Safety
 /// As for [`encode`].
-unsafe fn resolve(
+unsafe fn resolve<'a>(
     bridge: &Bridge,
-    list: &ID3D12GraphicsCommandList7,
+    outputs: &mut Outputs<'a>,
     picture: (&ID3D12Resource, DXGI_FORMAT),
     [shown, given]: [&ID3D12Resource; 2],
-    out: &ID3D12Resource,
+    out: &'a ID3D12Resource,
     params: Constants,
 ) {
     // SAFETY: the caller's.
     unsafe {
-        turn(list, &[out], Lie::Home, Lie::Written);
-        bridge.pass(list, &[picture, (shown, PROXY), (given, PROXY)], (out, picture.1), params.size, params);
-        turn(list, &[out], Lie::Written, Lie::Home);
+        bridge.pass(outputs, &[picture, (shown, PROXY), (given, PROXY)], (out, picture.1), params.size, params);
     }
 }
 

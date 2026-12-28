@@ -26,6 +26,7 @@
 #define FIREFLY_BIAS_FIX (1u << 8)
 #define TRACED_REACH (1u << 9)
 #define RAW_RAYS (1u << 11)
+#define UNTRACED (1u << 12)
 
 // How rough a surface may be to have its distance whole (x), and at all (y). Set at the start of `main`.
 static float2 larp_reach = float2(LARP_FADE_START, LARP_ROUGH_CUTOFF);
@@ -149,7 +150,7 @@ cbuffer Constants : register(b0) {
     float3 back;
     // bit 0: how far mirrored light went is bound; 1: the mask is made; 2: depth; 3: depth inverted; 4: the engine's mask; 5: its mask of what is
     // seen through; 6: raw rays supply the distance; 7: t1 and t2 are identical; 8: protect rough reflections; 9: distances reach as far as
-    // the engine traces; 10: half-size hit input; 11: the picture has raw rays
+    // the engine traces; 10: half-size hit input; 11: the picture has raw rays; 12: fill untraced raw hits here
     uint flags;
     uint hit_width;
     uint hit_height;
@@ -491,8 +492,13 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : S
         if (wet) rough = 2.0;
     }
     // Uniform across the dispatch, including every lane of partial groups.
-    [branch] if ((flags & (SKIP_HIT | SCENE_RAYS)) != 0u)
+    [branch] if ((flags & (SKIP_HIT | SCENE_RAYS)) != 0u) {
+        // raw_distance.hlsl with traced == 0 tests the stored normal's length.
+        // convert writes zero only for sky (rough == 2), a unit vector otherwise.
+        if ((flags & UNTRACED) != 0u && id.x < width && id.y < height)
+            hit_out[id.xy] = rough > 1.0 ? 65504.0 : 0.0;
         return;
+    }
     bool has_depth = (flags & 4u) != 0u;
     bool inverted = (flags & 8u) != 0u;
     float hit;

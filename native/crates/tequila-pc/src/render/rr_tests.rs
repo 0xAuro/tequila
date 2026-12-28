@@ -345,7 +345,7 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     let capture = |raw: bool, joint: bool| {
         let mut clean = None;
         let depth_view = (&depth.resource, DXGI_FORMAT(depth.view_format(0, false, 0).unwrap() as i32));
-        let distance = raw.then(|| crate::render::raw::Distance::untraced(&gpu.device, depth_view, SIZE));
+        let distance = raw.then(|| crate::render::raw::Distance::test_untraced(&gpu.device, depth_view, SIZE));
         let mut record = |list: &ID3D12GraphicsCommandList7| {
             let batch = Batch::new(list);
             if !joint {

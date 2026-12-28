@@ -421,6 +421,12 @@ pub(super) fn has_dlss() -> bool {
     there() && DLSS_CONTEXTS.load(Acquire) != 0
 }
 
+/// LARP_PC_DLSS_PIPE_OPT=0 restores separate raw distance, XeSS barriers and neural recording.
+pub(super) fn pipe_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_DLSS_PIPE_OPT"))
+}
+
 /// Features nobody records with any more, which lists on their way may still use.
 static LEFT: Mutex<Vec<(Instant, usize, usize)>> = Mutex::new(Vec::new());
 /// The same of others' contexts.
@@ -1247,6 +1253,15 @@ fn needs_snapshot(id: u32, late: bool, rays_only: impl FnOnce() -> bool, origina
     late || originals.contains(&Some(id)) || !rays_only()
 }
 
+/// XeSS takes no masks. Once sanitized, color and motion are read only from the private copies.
+fn xess_reads<T: Copy>([color, depth, vectors, exposure, light, through]: [Option<T>; 6], [a, b]: [Option<T>; 2], optimize: bool) -> [Option<T>; 8] {
+    if optimize {
+        [a.or(color), depth, b.or(vectors), exposure, None, None, None, None]
+    } else {
+        [color, depth, vectors, exposure, light, through, a, b]
+    }
+}
+
 /// # Safety
 /// The recorder's context is this thread's, and `desc` is the engine's description of a picture.
 unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(), String> {
@@ -1528,14 +1543,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let record = |list: &ID3D12GraphicsCommandList7| {
         let batch = Batch::new(list);
         if let Some(context) = &mut asked.other {
-            let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
+            let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()].map(|t| t.map(|t| &t.resource));
             let clean = if dlss_inputs::cleans_for_others() { dlss_inputs::clean(&renderer.device, &batch, [(&color, render), (&vectors, area)]) } else { [None, None] };
             // (AMD's library turns them itself.)
             let ours = matches!(context, Other::Xess(_));
             let mut changes = [(&out.resource, Is::Home, Is::Written); 9];
             let mut count = 1;
             if ours {
-                for t in textures.into_iter().flatten().map(|t| &t.resource).chain(clean.iter().flatten()) {
+                for t in xess_reads(textures, clean.each_ref().map(Option::as_ref), pipe_opt()).into_iter().flatten() {
                     if !changes[..count].iter().any(|&(seen, ..)| seen == t) {
                         changes[count] = (t, Is::Home, Is::Read);
                         count += 1;
@@ -1543,7 +1558,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
                 turn_batch(list, &changes[..count]);
             }
-            let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
+            let [a, b, c, d, e, f] = textures;
             let (a, c) = (clean[0].as_ref().or(a), clean[1].as_ref().or(c));
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
             let made = unsafe {
@@ -1721,6 +1736,18 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xess_transitions_only_the_selected_inputs_even_with_partial_sanitization() {
+        let textures = [1, 2, 3, 4, 5, 6].map(Some);
+        for a in [None, Some(7)] {
+            for b in [None, Some(8)] {
+                let reads = |opt| xess_reads(textures, [a, b], opt).into_iter().flatten().collect::<Vec<_>>();
+                assert_eq!(reads(true), [a.unwrap_or(1), 2, b.unwrap_or(3), 4]);
+                assert_eq!(reads(false), (1..=6).chain(a).chain(b).collect::<Vec<_>>());
+            }
+        }
+    }
 
     #[test]
     fn native_frame_api_publishes_once_and_follows_client_lifetime() {

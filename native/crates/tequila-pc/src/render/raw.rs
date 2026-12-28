@@ -573,12 +573,17 @@ fn distance_for<'a>(
 
 impl Distance<'_> {
     #[cfg(test)]
-    pub(super) fn untraced<'a>(device: &ID3D12Device, depth: Seen<'a>, size: [u32; 2]) -> Distance<'a> {
+    pub(super) fn test_untraced<'a>(device: &ID3D12Device, depth: Seen<'a>, size: [u32; 2]) -> Distance<'a> {
         make_passes(device).unwrap();
         let trace = TRACED.map(|format| texture(device, size, format).unwrap());
         let mut words = [0; 18];
         words[..4].copy_from_slice(&[size[0], size[1], size[0], size[1]]);
         Distance { depth, trace, words }
+    }
+
+    /// With another camera's jitter, raw_distance only distinguishes sky from surfaces.
+    pub(super) fn untraced(&self) -> bool {
+        self.words[17] == 0
     }
 
     /// The guide converter left both views in the UAV layout, but wrote only the normals.

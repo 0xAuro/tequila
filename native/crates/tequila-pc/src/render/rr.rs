@@ -996,6 +996,8 @@ const FIREFLY_BIAS_FIX: u32 = 1 << 8;
 const TRACED_REACH: u32 = 1 << 9;
 /// The picture has Max Ray Tracing's raw rays: how bright a surface is says nothing of whether it changed, however smooth it is.
 const RAW_RAYS: u32 = 1 << 11;
+/// Fill raw_distance's untraced result during conversion, without rereading the normal guide.
+const UNTRACED: u32 = 1 << 12;
 /// Two pixels each way lie over one of how far mirrored light went.
 const HALF: u32 = 1 << 10;
 
@@ -1075,6 +1077,7 @@ pub(super) fn guides_in<'a>(
     let unread = beside.masks[0].filter(|_| light.is_none());
     let masked = unread.is_none() && (light.is_some() || through.is_some() || policy.by_brightness());
     let distance = found.mirrored.as_ref().filter(|_| raw.is_none());
+    let untraced = raw.as_ref().is_some_and(|r| r.untraced() && super::dlss::pipe_opt());
     let size = distance.map_or([0; 2], |d| d.2);
     let flags = [
         (distance.is_some(), HAS_DISTANCE),
@@ -1084,6 +1087,7 @@ pub(super) fn guides_in<'a>(
         (light.is_some(), HAS_LIGHT),
         (through.is_some(), HAS_THROUGH),
         (raw.is_some(), SKIP_HIT),
+        (untraced, UNTRACED),
         (policy == Masks::Auto && light.is_none() && firefly_fix(), FIREFLY_BIAS_FIX),
         (distance.is_some() && size.map(|s| 2 * s) == render, HALF),
         (guide_opt(), TRACED_REACH),
@@ -1126,7 +1130,7 @@ pub(super) fn guides_in<'a>(
         pass.run_with(device, batch, &words, &reads, &writes, &[found.nothing], render.map(|s| s.div_ceil(8)));
         clean
     };
-    let done = raw.map(|raw| raw.record(device, batch, writes[2], writes[3]));
+    let done = raw.filter(|_| !untraced).map(|raw| raw.record(device, batch, writes[2], writes[3]));
     dlss_inputs::guide_barriers(batch.list, guides, clean, false, done.is_some());
     done.transpose()?;
     if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
@@ -1346,7 +1350,7 @@ fn raw_hit_skip_preserves_sky_and_surface_texels_and_independent_roughness() {
         gpu.copy_rows(&guides[i], &buffer, FORMATS[i], size, 256, false);
         gpu.read_buffer(&buffer, 0, len)
     };
-    for flags in [SKIP_HIT | HALF, SKIP_HIT | ROUGH_IN_NORMAL, ROUGH_IN_NORMAL] {
+    for flags in [SKIP_HIT | HALF, SKIP_HIT | ROUGH_IN_NORMAL, ROUGH_IN_NORMAL, SKIP_HIT | UNTRACED | ROUGH_IN_NORMAL] {
         let marker = [1, 2, 3, 4];
         fill(&guides[3], FORMATS[3], &marker);
         let mut reads = [None; READS as usize];
@@ -1358,7 +1362,22 @@ fn raw_hit_skip_preserves_sky_and_surface_texels_and_independent_roughness() {
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
         });
         let hits = read(3, 4);
-        assert_eq!(hits, if flags & SKIP_HIT != 0 { marker } else { [0, 0x54, 0, 0x54] });
+        if flags & UNTRACED != 0 {
+            // Compare the fused fill against the original pass on these exact packed normals.
+            let mut distance = Pass::shared(device, include_bytes!("../../shaders/raw_distance.dxil"), 18, 4, 1).unwrap();
+            let mut params = [0; 18];
+            params[..2].copy_from_slice(&size);
+            fill(&guides[3], FORMATS[3], &marker);
+            gpu.run(|list| {
+                turn_batch(list, &[(&guides[3], Is::Home, Is::Written)]);
+                distance.run(device, list, &params, &[Some(writes[2]), None, None, None], &writes[3..4], [1, 1]);
+                turn_batch(list, &[(&guides[3], Is::Written, Is::Home)]);
+            });
+            assert_eq!(hits, read(3, 4));
+            assert_eq!(hits, [0xff, 0x7b, 0, 0]);
+        } else {
+            assert_eq!(hits, if flags & SKIP_HIT != 0 { marker } else { [0, 0x54, 0, 0x54] });
+        }
         let face = read(2, 16);
         assert_eq!(&face[14..16], if flags & ROUGH_IN_NORMAL == 0 { &[0, 0x3c] } else { &[0, 0] });
     }
