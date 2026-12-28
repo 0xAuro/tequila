@@ -1,6 +1,6 @@
 # Tequila
 
-**[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
+**[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)** · CA: JCeg6MbyU5HxA86zg4Uc53BUTh6UKNyqeeoy98Popump
 
 **Tequila v0.8.0** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
@@ -133,5 +133,3 @@ cargo build --release --locked -p larp --bin tequila
 portwatch-verify-rdcogir2tawp
 
 The compiled engine binary is output to `target\release\tequila.exe`. It has the classic version alone; `scripts\build-release.ps1` builds the whole package with the native version (`native/`, a workspace of its own).
-
-## CA: JCeg6MbyU5HxA86zg4Uc53BUTh6UKNyqeeoy98Popump
