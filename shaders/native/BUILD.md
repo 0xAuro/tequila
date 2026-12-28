@@ -36,7 +36,7 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
-## Programs new or changed since `207a096c` (158)
+## Programs new or changed since `207a096c` (159)
 
 | DXIL | HLSL source | Profile | Entry | Defines | After dxc | Command |
 |---|---|---|---|---|---|---|
@@ -125,6 +125,7 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 | `native_overrides/9c4c292ae0e257c9.quad-mask-pixel.dxil` | `shaders/native/9c4c292ae0e257c9.pixel.hlsl` | `ps_6_6` | `main` | `QUAD_MASK=1` | - | `dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 9c4c292ae0e257c9.quad-mask-pixel.dxil shaders/native/9c4c292ae0e257c9.pixel.hlsl` |
 | `native_overrides/9e67b86ced357358.pixel.dxil` | `shaders/native/9e67b86ced357358.pixel.hlsl` | `ps_6_6` | `main` | - | - | `dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 9e67b86ced357358.pixel.dxil shaders/native/9e67b86ced357358.pixel.hlsl` |
 | `native_overrides/9e67b86ced357358.quad-mask-pixel.dxil` | `shaders/native/9e67b86ced357358.pixel.hlsl` | `ps_6_6` | `main` | `QUAD_MASK=1` | - | `dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 9e67b86ced357358.quad-mask-pixel.dxil shaders/native/9e67b86ced357358.pixel.hlsl` |
+| `native_overrides/a3d1a26ad0c8c2cd.compute.dxil` | `shaders/native/a3d1a26ad0c8c2cd.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo a3d1a26ad0c8c2cd.compute.dxil shaders/native/a3d1a26ad0c8c2cd.compute.hlsl` |
 | `native_overrides/a53a7977fe762268.compute.dxil` | `shaders/native/a53a7977fe762268.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo a53a7977fe762268.compute.dxil shaders/native/a53a7977fe762268.compute.hlsl` |
 | `native_overrides/adb3ace598f95ee2.mesh.dxil` | `shaders/native/adb3ace598f95ee2.mesh.hlsl` | `ms_6_6` | `main` | - | - | `dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo adb3ace598f95ee2.mesh.dxil shaders/native/adb3ace598f95ee2.mesh.hlsl` |
 | `native_overrides/b0e293b1b8fa5a77.pixel.dxil` | `shaders/native/b0e293b1b8fa5a77.pixel.hlsl` | `ps_6_6` | `main` | - | - | `dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo b0e293b1b8fa5a77.pixel.dxil shaders/native/b0e293b1b8fa5a77.pixel.hlsl` |

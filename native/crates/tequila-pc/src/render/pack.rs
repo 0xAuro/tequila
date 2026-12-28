@@ -193,6 +193,7 @@ const BUILTIN_NATIVE: &[BuiltinNative] = &[
     BuiltinNative { hash: 0x9c4c_292a_e0e2_57c9, stage: Stage::Pixel, expected_binds: "5d0047155bd35ac8", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/9c4c292ae0e257c9.pixel.dxil") },
     BuiltinNative { hash: 0x9c4c_292a_e0e2_57c9, stage: Stage::Quad, expected_binds: "06a36192e6f188fe", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/9c4c292ae0e257c9.quad-mask-pixel.dxil") },
     BuiltinNative { hash: 0x1171_43a2_78e9_a631, stage: Stage::Compute, expected_binds: "d71e40b2de2bb58e", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/117143a278e9a631.compute.dxil") },
+    BuiltinNative { hash: 0xa3d1_a26a_d0c8_c2cd, stage: Stage::Compute, expected_binds: "25f52bc05b2cda15", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/a3d1a26ad0c8c2cd.compute.dxil") },
     BuiltinNative { hash: 0x982f_3ccc_d5c0_4294, stage: Stage::Compute, expected_binds: "f7d06c11442b0b9f", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/982f3cccd5c04294.compute.dxil") },
     BuiltinNative { hash: 0xdf11_dcd0_12cd_7382, stage: Stage::Compute, expected_binds: "9772f888c069e84f", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/df11dcd012cd7382.compute.dxil") },
     BuiltinNative { hash: 0x8bbc_bda6_008e_aa37, stage: Stage::Compute, expected_binds: "830e17076b798c16", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/8bbcbda6008eaa37.compute.dxil") },
@@ -723,6 +724,80 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&found.bindings, &pack.find(7, Stage::Pixel).unwrap().bindings));
         drop(pack);
         assert_eq!(&found.code[..], b"the pixel one");
+    }
+
+    /// The packed froxel pass used four LDS stores and 32 reads without a barrier.
+    /// A near silhouette must never supply the depth for its sky neighbour, even at
+    /// the back of the volume. Exercise the production broadcast on an odd tile grid.
+    #[test]
+    fn fog_columns_keep_their_own_depth_at_every_slice() {
+        use super::super::passes::{Is, Pass, texture, turn_batch};
+        use super::super::testgpu::{Gpu, committed};
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT_R32_FLOAT};
+
+        let Some(gpu) = Gpu::get() else { return };
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: the supplied structure matches the queried feature.
+        unsafe { gpu.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.unwrap();
+        if waves.WaveLaneCountMin > 32 || waves.WaveLaneCountMax < 32 {
+            return;
+        }
+        let source = concat!(
+            include_str!("../../../../../shaders/native/fog_column.hlsli"),
+            r#"
+            Texture2D<float4> depths : register(t0);
+            RWTexture2D<float> seen : register(u0);
+            [WaveSize(32)]
+            [numthreads(32, 1, 1)]
+            void main(uint3 group : SV_GroupID) {
+                uint lane = WaveGetLaneIndex();
+                uint2 tile;
+                float depth = columnDepth(depths, group.xy, lane, tile);
+                seen[uint2(tile.x, 8 * tile.y + (lane >> 2))] = depth;
+            }"#
+        );
+        let Some(code) = super::super::pipelines::tests::compiled("cs_6_6", source) else { return };
+        let device = &gpu.device;
+        let format = DXGI_FORMAT_R32_FLOAT;
+        let mut pass = Pass::new(device, &code, 1, 1, 1).unwrap();
+        let input = texture(device, [41, 23], format).unwrap();
+        let output = texture(device, [42, 24 * 8], format).unwrap();
+        let bytes = 256 * 24 * 8;
+        let buffer = committed(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE);
+        let depth = |x: usize, y: usize| {
+            if x >= 41 || y >= 23 { 0.0f32 } else { (1 + 64 * y + x) as f32 * if (x ^ y) & 1 == 0 { 1024.0 } else { 0.01 } }
+        };
+        let rows: Vec<u8> = (0..64 * 23).flat_map(|i| depth(i % 64, i / 64).to_le_bytes()).collect();
+        gpu.write_buffer(&buffer, 0, &rows);
+        gpu.copy_rows(&input, &buffer, format, [41, 23], 256, true);
+        gpu.run(|list| {
+            use Is::{Home, Read, Written};
+            turn_batch(list, &[(&input, Home, Read), (&output, Home, Written)]);
+            pass.run(device, list, &[0], &[Some((&input, format))], &[(&output, format)], [21, 12]);
+            turn_batch(list, &[(&input, Read, Home), (&output, Written, Home)]);
+        });
+        gpu.copy_rows(&output, &buffer, format, [42, 24 * 8], 256, false);
+        let seen = gpu.read_buffer(&buffer, 0, bytes);
+        for (row, data) in seen.chunks_exact(256).enumerate() {
+            for x in 0..42 {
+                assert_eq!(data[4 * x..4 * x + 4], depth(x, row / 8).to_le_bytes(), "tile {x}, {}, slice {}", row / 8, row % 8);
+            }
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs the pack of the game's programs"]
+    fn fog_columns_use_the_matching_pack_layout_and_can_revert() {
+        let mut pack = Pack::open(&real()).unwrap();
+        let hash = 0xa3d1_a26a_d0c8_c2cd;
+        let code = include_bytes!("../../shaders/native_overrides/a3d1a26ad0c8c2cd.compute.dxil");
+        let fixed = pack.program(hash, Stage::Compute).unwrap();
+        assert_eq!(&*fixed.code, code);
+        pack.builtins = Builtins::new(BUILTIN_NATIVE, Some("0"), false);
+        let original = pack.program(hash, Stage::Compute).unwrap();
+        assert_ne!(&*original.code, code);
+        assert_eq!(fixed.bindings, original.bindings);
     }
 
     /// The sky's blocks (issue #91): a pack of 0.7.1 is still played with after the update, until the new one is made.
