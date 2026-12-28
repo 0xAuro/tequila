@@ -382,6 +382,8 @@ struct Asked {
     rebuilt: Option<Rebuilt>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
+    /// Only a successful, consecutive RR evaluation can supply reflection history.
+    reflection: Option<(u64, [u32; 2], rr::View)>,
     /// A film may present many frames without dispatching the upscaler at all.
     last_frame: Option<u64>,
     /// Memory for what a picture uses, and what of the engine's own it reads beside the next frame. Empty between pictures.
@@ -1191,6 +1193,7 @@ fn tell_guides(f: &Feature, found: &rr::Found, guides: &rr::Guides, evaluate: im
     let names = [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"];
     names.iter().zip(&guides.surfaces).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
     map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
+    map.resource(c"GBuffer.SpecularMvec", found.specular_motion().map_or(std::ptr::null_mut(), |t| t.as_raw()));
     // (It reads them during the call.)
     let camera = found.view.as_ref().map(|view| (view.of_world(), view.projection));
     map.pointer(c"WorldToViewMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.0.as_ptr().cast()));
@@ -1329,9 +1332,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let menu = asked.other.is_none() && rr::enabled() && menu_open();
     let trim_sr = asked.idle_sr() && super::card::short() && dlss_inputs::vram_trim() && smart_sr();
     let plain_menu = menu_fallback(menu, asked.feature.is_some(), trim_sr, keep_override());
+    let frame = renderer.space.frames();
+    let previous = asked.reflection.take();
     let looked = (rr::on() && asked.other.is_none()).then(|| rr::find(&renderer, &rr::Wanted { render, jitter, depth: &depth, vectors: &vectors, hdr, vectors_at_output }));
     let (found, menu_or_brief) = match looked {
-        Some(Ok(found)) => {
+        Some(Ok(mut found)) => {
+            if !reset && asked.last == Some(true) && asked.rays.is_some() && !raw::begins()
+                && asked.flags & (VECTORS_JITTERED | DEPTH_INVERTED) == DEPTH_INVERTED {
+                found.previous(previous, frame, render, numbers.vectors_scale);
+            }
             asked.missed = 0;
             (Some(found), false)
         }
@@ -1458,6 +1467,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         done_with(&mut asked.reads, reads);
         match made {
             Ok(()) => {
+                asked.reflection = found.history(frame, render);
                 rr::made();
                 raw::made(true);
                 raw_shadows::took(true, renderer.space.frames());
@@ -1573,6 +1583,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 })();
                 match made {
                     Ok(()) => {
+                        asked.reflection = found.history(frame, render);
                         rr::made();
                         raw::made(true);
                         raw_shadows::took(true, renderer.space.frames());

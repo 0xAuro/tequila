@@ -1,9 +1,17 @@
 // What DLSS wants to know of a picture to take the noise out of its rays, made of the engine's own targets (src/render/rr.rs).
 // From Tequila's crates/larp-gpu/src/rr/convert.rs and rrdecode.rs, parts of them after larp-more-better v0.6.3 and NEAT v0.2.0 (GPL-3.0-or-later).
 //
-//   dxc -T cs_6_0 -E main -Fo guides.dxil guides.hlsl
+// Build: dxc -T cs_6_0 -E main -Fo guides.dxil guides.hlsl
 //
 // EnvBRDFApprox2 is the one NVIDIA's guide for it gives (after Ray Tracing Gems, chapter 32).
+// Surface capture, signed distances and virtual-image motion adapted from VK v0.9.2 (GPL-3.0-or-later).
+#define KEEP_WATER (1u << 13)
+#define WATER (1u << 14)
+#define KEEP_RAYS (1u << 15)
+#define SCENE_RAYS (1u << 16)
+#define WATER_RAYS (1u << 17)
+#define MOTION (1u << 18)
+#define MISS 65504.0
 #define LARP_SKY_HIT 64.0
 #define LARP_ROUGH_CUTOFF 0.48
 #define LARP_FADE_START 0.36
@@ -147,6 +155,14 @@ cbuffer Constants : register(b0) {
     uint hit_height;
     float near_plane;
     float far_plane;
+    uint stamp;
+    uint turn;
+    float2 pixel_scale;
+    float2 old_lens;
+    float2 depth_ab;
+    float4 old_right;
+    float4 old_up;
+    float4 old_back;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -158,6 +174,13 @@ Texture2D<float4> color_in : register(t5);
 Texture2D<float> depth_in : register(t6);
 Texture2D<float> reactive_in : register(t7);
 Texture2D<float> transparency_in : register(t8);
+Texture2D<float4> water_in : register(t9);
+Texture2D<float> water_depth_in : register(t10);
+Texture2D<float> water_hit_in : register(t11);
+Texture2D<float4> scene_grid : register(t12);
+Texture2D<float4> water_grid : register(t13);
+ByteAddressBuffer frame_in : register(t14);
+// Auxiliary dispatches reuse u0 for the surface, ray grid or specular motion, and u3 for depth or signed metres.
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -232,8 +255,162 @@ void write_bias(uint2 pixel, float roughness) {
     reactive_out[pixel] = bias;
 }
 
+// Preserve only the active corner. The title writes its size on the GPU.
+void capture(uint2 p) {
+    if ((flags & KEEP_WATER) != 0u) {
+        float4 water = water_in[p];
+        uint bits = uint(round(saturate(water.a) * 255.0)) & 63u;
+        albedo_out[p] = float4(water.rgb, float(bits | (turn << 6)) / 255.0);
+        hit_out[p] = water_depth_in[p];
+        return;
+    }
+    float2 traced = asfloat(frame_in.Load2(0));
+    uint2 extent = uint2(width, height);
+    uint2 grid = uint2(round(clamp(traced, 0.0, 16384.0)));
+    bool valid = all(isfinite(traced)) && all(grid > 0u) && all(grid <= uint2(hit_width, hit_height))
+        && (all(grid == extent) || all(grid == extent / 2) || all(grid == (extent + 1) / 2));
+    if (all(p == 0u)) albedo_out[p] = float4(valid ? grid : uint2(0, 0), stamp, 0);
+    if (valid && all(p < grid)) {
+        float d = hit_in[p];
+        hit_out[p] = !isfinite(d) ? 0.0 : (d < 0.0 ? MISS : min(d, MISS));
+    }
+}
+
+// Repair untraced pixels in ray space. Negative rays were sky misses, never nearby hits.
+float resolved(Texture2D<float> rays, float4 info, uint2 p) {
+    if (info.z != float(stamp) || any(info.xy <= 0.0)) return 0.0;
+    int2 grid = int2(info.xy);
+    int2 center = int2(p * uint2(grid) / uint2(width, height));
+    float d = rays[center];
+    if (d != 0.0) return d;
+    static const int2 offsets[8] = {
+        int2(-1,0), int2(1,0), int2(0,-1), int2(0,1),
+        int2(-1,-1), int2(1,-1), int2(-1,1), int2(1,1)
+    };
+    [loop] for (uint i = 0; i < 8; ++i) {
+        int2 q = center + offsets[i];
+        if (any(q < 0) || any(q >= grid)) continue;
+        d = rays[q];
+        if (d != 0.0) return d;
+    }
+    return 0.0;
+}
+
+// Reversed depth. The upper two alpha bits identify the prepass that wrote this texel.
+bool water_at(uint2 p, float behind, out float4 texel, out float depth) {
+    texel = water_in[p];
+    depth = water_depth_in[p];
+    uint bits = uint(round(saturate(texel.a) * 255.0));
+    texel.a = float(bits & 63u) / 63.0;
+    return (bits >> 6) == turn && any(texel.rgb) && texel.a > 0.0
+        && depth > 0.0 && depth <= 1.0 && behind >= 0.0 && depth >= behind * 0.999;
+}
+
+float surface_z(uint2 p, out bool wet) {
+    float d = depth_in[p];
+    wet = false;
+    [branch] if ((flags & WATER) != 0u) {
+        float4 texel;
+        float w;
+        wet = water_at(p, d, texel, w);
+        if (wet) d = w;
+    }
+    return d > 0.0 && d <= 1.0 ? depth_ab.y / (d + depth_ab.x) : 0.0;
+}
+
+// MOTION reads the completed normal and hit guides through t1 and t4, and title vectors through t0.
+bool project(float3 ray, float k, float2 ndc, out float2 pixels) {
+    float4 v = float4(ray, k);
+    float3 prev = float3(dot(old_right, v), dot(old_up, v), dot(old_back, v));
+    pixels = 0.0;
+    if (!(prev.z < -0.0001)) return false;
+    pixels = (prev.xy * old_lens / -prev.z - ndc) * float2(0.5, -0.5) * float2(width, height);
+    return all(isfinite(pixels));
+}
+
+// One 12x12 tile supplies all 64 overlapping 5x5 footprints. Negative Z marks water.
+// Out-of-range Texture2D loads return zero, including the halo of a partial group.
+groupshared float4 motion_normals[144];
+groupshared float2 motion_depths[144];
+
+void load_motion(uint2 group, uint index) {
+    [loop] for (uint i = index; i < 144; i += 64) {
+        uint2 q = group * 8 + uint2(i % 12, i / 12) - 2;
+        float4 nr = normals_in[q];
+        float d = hit_in[q];
+        float z = 0.0;
+        [branch] if (d > 0.0 && isfinite(d) && nr.a < 0.65 && dot(nr.xyz, nr.xyz) >= 0.5) {
+            bool wet;
+            z = surface_z(q, wet);
+            z = z > 0.0 && isfinite(z) ? (wet ? -z : z) : 0.0;
+        }
+        motion_normals[i] = nr;
+        motion_depths[i] = float2(z, d);
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+float2 reflected(uint2 p, uint2 at) {
+    float2 surface = albedo_in[p].xy;
+    if (!all(isfinite(surface)) || any(abs(surface) > MISS)) return 0.0;
+    int center = (at.y + 2) * 12 + at.x + 2;
+    float4 nr = motion_normals[center];
+    float2 tap = motion_depths[center];
+    float z = abs(tap.x);
+    float d = tap.y;
+    bool wet = tap.x < 0.0;
+    if (z == 0.0 || (flags & (wet ? WATER_RAYS : SCENE_RAYS)) == 0u) return surface;
+    float2 ndc = (float2(p) + 0.5) / float2(width, height) * float2(2, -2) + float2(-1, 1);
+    float3 ray = float3(ndc / float2(scale_x, scale_y), -1.0);
+    float fallback = saturate((nr.a - 0.45) / 0.20);
+    // A moving reflector or glass needs the title vector. On water that vector describes the ground.
+    if (!wet) {
+        float2 rigid;
+        if (transparency_in[p] > 0.1 || !project(ray, rcp(z), ndc, rigid)) return surface;
+        fallback = max(fallback, smoothstep(0.75, 1.25, length(rigid - surface * pixel_scale)));
+        if (fallback >= 1.0) return surface;
+    }
+    // Average inverse virtual depth only over the same surface. Sky translates by zero.
+    float inv_length = rsqrt(dot(ray, ray));
+    float sum = d >= MISS ? 0.0 : rcp(z + d * inv_length);
+    float count = 1.0;
+    [loop] for (int y = -2; y <= 2; ++y) {
+        [loop] for (int x = -2; x <= 2; ++x) {
+            if (x == 0 && y == 0) continue;
+            int i = center + y * 12 + x;
+            float2 other = motion_depths[i];
+            if (abs(other.x - tap.x) <= 0.02 * z && dot(nr.xyz, motion_normals[i].xyz) >= 0.95) {
+                float other_d = other.y;
+                sum += other_d >= MISS ? 0.0 : rcp(z + other_d * inv_length);
+                count += 1.0;
+            }
+        }
+    }
+    float2 pixels;
+    if (!project(ray, sum / count, ndc, pixels)) return surface;
+    float2 mv = pixels / pixel_scale;
+    return all(isfinite(mv)) && all(abs(mv) <= MISS) ? lerp(mv, surface, fallback) : surface;
+}
+
 // Return linear roughness for the hit filter and bias mask. Sky returns 2.
-float convert(uint3 id) {
+float convert(uint3 id, out bool wet) {
+    wet = false;
+    [branch] if ((flags & WATER) != 0u) {
+        float4 water;
+        float depth;
+        if (water_at(id.xy, depth_in[id.xy], water, depth)) {
+            float3 n = normalize(oct24(water.rgb));
+            float angle = saturate(view_angle(id.xy, n));
+            albedo_out[id.xy] = float4(0, 0, 0, 1);
+            specular_out[id.xy] = float4(EnvBRDFApprox2(0.02, water.a * water.a, angle), 1);
+            normals_out[id.xy] = float4(n, water.a);
+            float hit = 0.0;
+            if ((flags & WATER_RAYS) != 0u) hit = resolved(water_hit_in, water_grid[uint2(0,0)], id.xy);
+            hit_out[id.xy] = hit;
+            wet = true;
+            return water.a;
+        }
+    }
     float4 normal_texel = normals_in[id.xy];
     float4 albedo_texel = albedo_in[id.xy];
     float3 albedo = albedo_texel.rgb;
@@ -248,7 +425,7 @@ float convert(uint3 id) {
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
         if ((flags & SKIP_HIT) == 0u)
-            hit_out[id.xy] = LARP_SKY_HIT;
+            hit_out[id.xy] = (flags & SCENE_RAYS) != 0u ? MISS : LARP_SKY_HIT;
         return 2.0;
     }
     albedo = larp_valid3(albedo);
@@ -284,6 +461,8 @@ float convert(uint3 id) {
     albedo_out[id.xy] = float4(saturate(albedo), 1.0);
     specular_out[id.xy] = float4(saturate(larp_valid3(specular)), 1.0);
     normals_out[id.xy] = float4(n, roughness);
+    [branch] if ((flags & SCENE_RAYS) != 0u)
+        hit_out[id.xy] = resolved(hit_in, scene_grid[uint2(0,0)], id.xy);
     return roughness;
 }
 
@@ -291,16 +470,28 @@ float convert(uint3 id) {
 // two texels each way lie over one of the snapshot.
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    [branch] if ((flags & MOTION) != 0u) {
+        load_motion(group.xy, index);
+        if (id.x < width && id.y < height)
+            albedo_out[id.xy] = float4(reflected(id.xy, at.xy), 0, 0);
+        return;
+    }
+    [branch] if ((flags & (KEEP_WATER | KEEP_RAYS)) != 0u) {
+        if (id.x < width && id.y < height) capture(id.xy);
+        return;
+    }
     if ((flags & TRACED_REACH) != 0u)
         larp_reach = float2(LARP_TRACED_START, LARP_TRACED_CUTOFF);
     float rough = 2.0;
     if (id.x < width && id.y < height) {
-        rough = convert(id);
+        bool wet;
+        rough = convert(id, wet);
         if ((flags & 2u) != 0u)
             write_bias(id.xy, rough);
+        if (wet) rough = 2.0;
     }
     // Uniform across the dispatch, including every lane of partial groups.
-    [branch] if ((flags & SKIP_HIT) != 0u)
+    [branch] if ((flags & (SKIP_HIT | SCENE_RAYS)) != 0u)
         return;
     bool has_depth = (flags & 4u) != 0u;
     bool inverted = (flags & 8u) != 0u;

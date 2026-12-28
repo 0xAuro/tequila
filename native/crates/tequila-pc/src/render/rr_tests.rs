@@ -250,9 +250,21 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     assert!(why(&told, &Wanted { hdr: false, ..wanted }, 100).contains("light"));
     // (Of a frame long ago it does not count.)
     assert!(look(&told, &wanted, 105).is_ok_and(|f| f.mirrored.is_none()));
-    let found = look(&told, &wanted, 100).unwrap();
+    let mut found = look(&told, &wanted, 100).unwrap();
+    let nothing = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+    found.nothing = unsafe { nothing.GetGPUVirtualAddress() };
     // The camera that moved the picture so, not the last one.
     assert!(found.view == Some(view) && found.textures().count() == 3 && found.mirrored.is_some());
+
+    // A jitter match from an older frame can guide shading but cannot drive motion.
+    assert!(found.current.is_none());
+    told.cameras.push_back(Camera { frame: 100, depth: depth.id, size: SIZE, drawn: false, view });
+    let mut next = look(&told, &wanted, 100).unwrap();
+    assert_eq!(next.current, Some(view));
+    for (at, render, scale) in [(98, SIZE, [1.; 2]), (99, half_size, [1.; 2]), (99, SIZE, [0., 1.])] {
+        next.previous(Some((at, render, view)), 100, SIZE, scale);
+        assert!(next.previous.is_none());
+    }
 
     // Along (1, 0, 0): the lower twelve bits are x. (Red: how smooth.) A sky in the first row; a surface of its own kind in the last.
     fill(&gpu, &colour, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| match y {
@@ -262,6 +274,7 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     });
     fill(&gpu, &facing, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |x, y| match (x, y) {
         (_, 0) => 0,
+        (24.., _) => (0x800 << 12 | 0xfff) << 8 | 0x40,
         (16.., _) => (0x800 << 12 | 0xfff) << 8 | 0x20,
         _ => (0x800 << 12 | 0xfff) << 8 | 0xc0,
     });
@@ -305,6 +318,19 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     let (m, grey) = (mirrors(5, 5), mirrors(5, 15));
     assert!(m[0] > m[1] && m[1] == m[2] && m[1] > 0.0 && m[0] < 1.0, "{m:?}");
     assert!(grey[0] == grey[1] && grey[1] == grey[2] && (grey[0] - m[0]).abs() < 0.1, "{grey:?} {m:?}");
+    // An ordinary material uses VK #4684 exactly once, with 1 - gloss for
+    // linear roughness. Compare the integrated RGB at NoV = 0.5 for two finishes.
+    let mut paint = look(&told, &wanted, 100).unwrap();
+    paint.nothing = found.nothing;
+    paint.view = None;
+    let mut finishes = None;
+    gpu.run(|l| finishes = Some(super::guides(&gpu.device, l, &paint, SIZE, &beside).unwrap()));
+    let finishes = finishes.unwrap();
+    let paint_spec = read(finishes.surfaces[1], FORMATS[1], 8);
+    let paint_normal = read(finishes.surfaces[2], FORMATS[2], 8);
+    assert!(near(&paint_spec(24, 5), &[0.29229, 0.08649, 0.08649, 1.0]));
+    assert!(near(&paint_normal(24, 5), &[1.0, 0.0, 0.0, 1.0 - 64.0 / 255.0]));
+    assert!(paint_spec(5, 5)[0] > paint_spec(24, 5)[0]);
     // What lies around it of the same surface, not what is behind the step, nor the one that is no number; nothing where it is rough.
     let all = [hits(5, 5)[0], hits(3, 9)[0], hits(11, 9)[0], hits(13, 9)[0], hits(20, 9)[0]];
     assert!(all.iter().zip([10.0, 10.0, 10.0, 30.0, 64.0]).all(|(a, b)| (a - b).abs() < 0.05), "{all:?}");

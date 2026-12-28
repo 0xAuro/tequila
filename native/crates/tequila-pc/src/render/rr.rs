@@ -28,6 +28,9 @@ use super::records::Says;
 use super::textures::Tex;
 use crate::title::get;
 
+#[path = "rr_reflections.rs"]
+mod reflections;
+
 static ASKED: AtomicBool = AtomicBool::new(false);
 static THERE: AtomicBool = AtomicBool::new(false);
 static BACKOFF: Backoff = Backoff::new(30);
@@ -611,7 +614,20 @@ impl Recorder {
         // Where the camera's constants are, and whether its picture is the one that is drawn for sure.
         let (camera, drawn) = match (compute, vertex, pixel) {
             // SAFETY: the caller's.
-            (Some(super::rr_hit::RESOLVE), ..) => return unsafe { self.keep_distance(pipe) },
+            (Some(c), ..) if reflections::water_pass(c) => {
+                unsafe { self.capture_reflections(pipe, c) };
+                return;
+            }
+            (Some(c @ super::rr_hit::RESOLVE), ..) => {
+                // The resolve's 480-byte block is the previous view. Use the current
+                // motion draw or trace for the camera, even when both are recorded now.
+                unsafe {
+                    if !self.capture_reflections(pipe, c) {
+                        self.keep_distance(pipe);
+                    }
+                }
+                return;
+            }
             (Some(c), ..) if TRACED.contains(&c) => ((1, 18), false),
             (Some(FILTERED_GROUPS), ..) => ((1, 11), false),
             (None, Some(v), Some(p)) if [v, p] == MOVED || [p, v] == MOVED => ((1, 1), true),
@@ -672,10 +688,34 @@ pub(super) struct Found {
     mirrored: Option<(Arc<ID3D12Resource>, DXGI_FORMAT, [u32; 2])>,
     /// Both the conversion and a possible second, overlapping list borrow these.
     guides: OnceLock<Arc<Made5>>,
+    snapshots: reflections::Snapshots,
+    nothing: u64,
+    vectors: Arc<Tex>,
+    current: Option<View>,
+    previous: Option<(View, [f32; 2])>,
+    motion: OnceLock<Arc<ID3D12Resource>>,
     pub(super) depth: Arc<Tex>,
 }
 
 impl Found {
+    pub(super) fn history(&self, frame: u64, render: [u32; 2]) -> Option<(u64, [u32; 2], View)> {
+        self.current.map(|view| (frame, render, view))
+    }
+
+    pub(super) fn previous(&mut self, last: Option<(u64, [u32; 2], View)>, frame: u64, render: [u32; 2], scale: [f32; 2]) {
+        if reflections::motion() && self.current.is_some()
+            && let Some((at, size, view)) = last
+            && at.checked_add(1) == Some(frame) && size == render
+            && scale.iter().all(|v| v.is_finite() && *v != 0.0)
+        {
+            self.previous = Some((view, scale));
+        }
+    }
+
+    pub(super) fn specular_motion(&self) -> Option<&ID3D12Resource> {
+        self.motion.get().map(Arc::as_ref)
+    }
+
     /// All that is read of the engine's.
     pub(super) fn textures(&self) -> impl Iterator<Item = &Arc<Tex>> {
         self.surfaces.iter()
@@ -736,7 +776,13 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, Missing> {
     if view.is_none() {
         without("the engine's camera is not found: it goes on with the surfaces");
     }
-    Ok(Found { view, surfaces: textures, mirrored: super::rr_hit::kept(w.depth.id, now), guides: OnceLock::new(), depth: w.depth.clone() })
+    let current = told.cameras.iter().filter(|c| {
+        c.frame == now && c.depth == w.depth.id && c.size == w.render && c.view.moved(w.jitter, w.render)
+    }).max_by_key(|c| c.drawn).map(|c| c.view);
+    Ok(Found {
+        view, surfaces: textures, mirrored: super::rr_hit::kept(w.depth.id, now), guides: OnceLock::new(), depth: w.depth.clone(),
+        snapshots: Default::default(), nothing: 0, vectors: w.vectors.clone(), current, previous: None, motion: OnceLock::new(),
+    })
 }
 
 /// The last frame in which the engine drew surfaces.
@@ -748,7 +794,15 @@ static USED: AtomicU64 = AtomicU64::new(0);
 
 /// What there is for a picture. Not enough: the log says why.
 pub(super) fn find(r: &Renderer, wanted: &Wanted) -> Result<Found, Missing> {
-    look(&held(&TOLD), wanted, r.space.frames()).inspect_err(|missing| without(&missing.why))
+    let frame = r.space.frames();
+    let snapshots = reflections::take(wanted, frame);
+    let mut found = look(&held(&TOLD), wanted, frame).inspect_err(|missing| without(&missing.why))?;
+    found.nothing = r.nothing.va;
+    found.snapshots = snapshots;
+    if reflections::motion() && !super::raw::goes() {
+        found.view = found.current.or(found.view);
+    }
+    Ok(found)
 }
 
 fn without(why: &str) {
@@ -787,8 +841,8 @@ pub(super) fn refused(why: &str) {
 // ---- The shape it takes ---------------------------------------------------------------------------------------------------------------------
 
 const PROGRAM: &[u8] = include_bytes!("../../shaders/guides.dxil");
-const WORDS: usize = 20;
-const READS: u32 = 9;
+const WORDS: usize = 40;
+const READS: u32 = 14;
 
 /// Colours; what is mirrored head on; the way surfaces face and how rough they are; how far what they mirror is; where the picture of now counts.
 const FORMATS: [DXGI_FORMAT; 5] =
@@ -911,6 +965,7 @@ fn poll(short: bool) {
     });
     let done = held(&GUIDES).poll(retire, pressure, through);
     drop(done);
+    reflections::poll(retire, pressure, through);
     super::rr_hit::poll(retire, pressure, through);
     super::dlss::sweep(through);
 }
@@ -919,7 +974,7 @@ fn poll(short: bool) {
 pub(super) fn ahead(device: &ID3D12Device) -> Result<(), String> {
     let mut pass = held(&PASS);
     if pass.is_none() {
-        *pass = Some(Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32)?);
+        *pass = Some(Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1)?);
     }
     Ok(())
 }
@@ -973,7 +1028,7 @@ fn words(render: [u32; 2], view: Option<&View>, flags: u32, distance: [u32; 2], 
         (w[7], w[11]) = (view.projection[0][0].to_bits(), view.projection[1][1].to_bits());
     }
     w[15] = flags;
-    w[16..].copy_from_slice(&[distance[0], distance[1], planes[0].to_bits(), planes[1].to_bits()]);
+    w[16..20].copy_from_slice(&[distance[0], distance[1], planes[0].to_bits(), planes[1].to_bits()]);
     w
 }
 
@@ -1031,7 +1086,7 @@ pub(super) fn guides_in<'a>(
     ];
     let mut flags: u32 = flags.into_iter().filter(|(on, _)| *on).map(|(_, bit)| bit).sum();
     let normal = Some((&facing.resource, seen(facing, NUMBERS)));
-    let reads = [
+    let mut reads = [
         Some((&colour.resource, seen(colour, COLOUR))),
         normal,
         normal,
@@ -1041,18 +1096,22 @@ pub(super) fn guides_in<'a>(
         depth,
         light,
         through,
+        None, None, None, None, None,
     ];
     // Only identical resource AND format allow t1's red channel to stand in for t2.
     if reads[1] == reads[2] {
         flags |= ROUGH_IN_NORMAL;
     }
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    let words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
+    let mut words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
+    if raw.is_none() {
+        found.snapshots.bind(&mut reads, &mut words);
+    }
     {
         let mut slot = held(&PASS);
         let Some(pass) = slot.as_mut() else { return Err("Ray Reconstruction guide pass is unavailable".into()) };
         turn_batch(batch.list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
-        pass.run_with(device, batch, &words, &reads, &writes, &[], render.map(|s| s.div_ceil(8)));
+        pass.run_with(device, batch, &words, &reads, &writes, &[found.nothing], render.map(|s| s.div_ceil(8)));
     }
     let mut home = guides.each_ref().map(|g| (g, Is::Written, Is::Home));
     let done = raw.map(|raw| {
@@ -1061,6 +1120,9 @@ pub(super) fn guides_in<'a>(
     });
     turn_batch(batch.list, &home);
     done.transpose()?;
+    if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
+        let _ = found.motion.set(motion);
+    }
     let [a, b, c, d, mask] = guides;
     let mask = if masked { Some(mask) } else { unread.map(|t| &t.resource) };
     Ok(Guides { surfaces: [a, b, c, d], mask })
@@ -1158,7 +1220,7 @@ fn firefly_bias_fades_only_luminance_and_preserves_the_title_masks() {
     let through = input(DXGI_FORMAT_R8_UNORM, &[0, 0, 0, 0, 153, 0]);
     let outputs = FORMATS.map(|format| texture(device, size, format).unwrap());
     let writes = [0, 1, 2, 3, 4].map(|i| (&outputs[i], FORMATS[i]));
-    let mut pass = Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32).unwrap();
+    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1).unwrap();
     let mut mask = |flags| {
         let mut reads = [None; READS as usize];
         reads[1] = Some((&normals, DXGI_FORMAT_R8G8B8A8_UNORM));
@@ -1169,7 +1231,7 @@ fn firefly_bias_fades_only_luminance_and_preserves_the_title_masks() {
         gpu.run(|list| {
             turn_batch(list, &outputs.each_ref().map(|t| (t, Is::Home, Is::Written)));
             let constants = words(size, None, flags | HAS_MASK | ROUGH_IN_NORMAL, [0; 2], [0.1, 100.0]);
-            pass.run(device, list, &constants, &reads, &writes, [1, 1]);
+            pass.run_with(device, &Batch::new(list), &constants, &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }], [1, 1]);
             turn_batch(list, &outputs.each_ref().map(|t| (t, Is::Written, Is::Home)));
         });
         gpu.copy_rows(&outputs[4], &buffer, FORMATS[4], size, 256, false);
@@ -1214,7 +1276,7 @@ fn distances_reach_as_rough_as_the_engine_traces() {
     let normals = input(size, DXGI_FORMAT_R8G8B8A8_UNORM, &|x| [smooth(x), 255, 15, 128]);
     let guides = FORMATS.map(|f| texture(device, size, f).unwrap());
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    let mut pass = Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32).unwrap();
+    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1).unwrap();
     let mut hits = |flags: u32, metres: f32| -> [f32; 8] {
         // One texel for four pixels, or one for each.
         let hit_size = if flags & HALF != 0 { [8, 4] } else { size };
@@ -1225,7 +1287,7 @@ fn distances_reach_as_rough_as_the_engine_traces() {
         reads[4] = Some((&far, DXGI_FORMAT_R32_FLOAT));
         gpu.run(|list| {
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
-            pass.run(device, list, &words(size, None, flags | HAS_DISTANCE | ROUGH_IN_NORMAL, hit_size, [0.1, 100.0]), &reads, &writes, [2, 1]);
+            pass.run_with(device, &Batch::new(list), &words(size, None, flags | HAS_DISTANCE | ROUGH_IN_NORMAL, hit_size, [0.1, 100.0]), &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }], [2, 1]);
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
         });
         gpu.copy_rows(&guides[3], &buffer, FORMATS[3], size, 256, false);
@@ -1270,7 +1332,7 @@ fn raw_hit_skip_preserves_sky_and_surface_texels_and_independent_roughness() {
     fill(&rough, input, &[0; 8]);
     let guides = FORMATS.map(|f| texture(device, size, f).unwrap());
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    let mut pass = Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32).unwrap();
+    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1).unwrap();
     let read = |i: usize, len| {
         gpu.copy_rows(&guides[i], &buffer, FORMATS[i], size, 256, false);
         gpu.read_buffer(&buffer, 0, len)
@@ -1283,7 +1345,7 @@ fn raw_hit_skip_preserves_sky_and_surface_texels_and_independent_roughness() {
         reads[2] = Some((if flags & ROUGH_IN_NORMAL == 0 { &rough } else { &normal }, input));
         gpu.run(|list| {
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
-            pass.run(device, list, &words(size, None, flags, [1, 1], [0.1, 100.0]), &reads, &writes, [1, 1]);
+            pass.run_with(device, &Batch::new(list), &words(size, None, flags, [1, 1], [0.1, 100.0]), &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }], [1, 1]);
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
         });
         let hits = read(3, 4);
