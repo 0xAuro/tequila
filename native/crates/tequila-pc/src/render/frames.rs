@@ -30,7 +30,7 @@ pub fn limit(most: Option<u32>) {
 
 /// `LARP_PC_MAP_FPS_FIX=0`: a frame rate that was raised stays at the old one until the engine asks again, and `LARP_FRAME_CAP` counts generated pictures
 /// where there are none (the map, the menus).
-fn map_fix() -> bool {
+pub(super) fn map_fix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| super::pace::on("LARP_PC_MAP_FPS_FIX"))
 }
