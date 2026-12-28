@@ -1,6 +1,45 @@
 # Changelog — Tequila
 
-## v0.8.2-rc2 (2026-12-28)
+## v0.8.2-rc3 (2026-12-28)
+
+- **A test build on top of v0.8.2-rc2.** `render.pack` stays compatible. We would most like to hear from players with an **RTX 20 or 30** card (3x and 4x frame generation), an **Intel processor with E-cores** and an **Xbox controller**.
+
+### Launcher
+- **3x and 4x frame generation on RTX 20 and 30 cards:** a `Rtx30FlipMetering` line that was in the MFG Unlocker's settings already, such as `=1` from an older guide, no longer holds the card at 2x. It gives way while 3x or 4x is chosen and comes back at 2x. Choose 3x or 4x before you start the game: the unlocker reads it once. `LARP_MFG_RTX30_DISTINCT=0` keeps your own line (by Marc Mas, reported by DreQuan).
+- **DLSS INT8 (sm86) installed by hand** no longer clashes with the MFG Unlocker, which kept Native from starting. `LARP_FG_THEIRS=0` goes back (#67, by thefrizzynero, reported by Eggman and larks).
+- **Settings from VODKA** stay away after a reset, and a stream budget too large for a card with less than 10 GiB is left out of the start (`LARP_STREAM_BUDGET_FIT=0` keeps it) (#55, by thefrizzynero).
+- **Simplified Chinese** is complete, in the launcher and in Native (#213, by Coalmeow).
+
+### Native version: stutter and CPU
+- **Intel processors with E-cores:** the graphics driver's compile threads stay on the E-cores, away from the threads a frame waits for. Elsewhere Windows places them, as in rc2. `LARP_DRIVER_THREADS=0` always leaves them to Windows, `1` holds them on the last two processors (by Marc Mas, after #49, reported by leighstappen).
+- **Less work for every recorded frame:** ordinary buffers are decoded straight from their record, and lighting layouts are tracked only where they matter. `LARP_PC_LIGHTING_OPT=0` goes back (#74, by thefrizzynero, which also covers #207 by Sebastiannnnnnnnnnnnnnnn).
+- **Starts after changing a ray tracing setting back** no longer look through all pipelines again. `LARP_PC_WARM_OPT=0` goes back (#71, by thefrizzynero).
+- **The small figures strip** draws only the words that changed. `LARP_PC_OVERLAY_OPT=0` goes back (#59, by thefrizzynero).
+
+### Native version: frame rate and frame generation
+- **DLSS 2x under a frame rate limit:** Reflex paces the frames when the limit holds them back. `LARP_PC_REFLEX_FG_CAP=0` goes back (#69, by thefrizzynero).
+- **A raised frame rate** no longer leaves the game and its map at 30. `LARP_PC_MAP_FPS_FIX=0` goes back (#65, by thefrizzynero).
+- **The log says why** when frame generation shows fewer pictures than asked for with the MFG Unlocker, with the lines of the unlocker's own log (by Marc Mas).
+
+### Native version: picture
+- **Reflections recover** after global illumination leaves Ultra. `LARP_RT_OWN_TILES=0` goes back (#57, by thefrizzynero, after VK's fix by man4red).
+- **Max Ray Tracing:** no more white dots from endless reflection samples (`LARP_RR_RAW_FINITE=0` goes back) (#66), and lamp shadow tiles and the exposure are read in the right order (#60) (by thefrizzynero).
+- **The saved draw distance** counts from the first picture of the world. `LARP_DRAW_DISTANCE_AT_START=0` goes back (#68, by thefrizzynero).
+
+### Native version: memory and stability
+- **Idle DLSS memory** is given back once the graphics card is through with it, and menus no longer start Super Resolution cold (#54, by thefrizzynero).
+- **When the game stands still**, `tequila-native.log` has what every thread is doing. The lines were missing from every report so far (by Marc Mas). It also says how long the graphics card has held a thread and how full the streaming pool is. `LARP_STALL_STACKS=0` leaves the threads out of that second report (#62, by thefrizzynero).
+- **Ray structure builds and packed file reads** are held to VK's v0.9.2 stability rules by tests (#58 and #64, by thefrizzynero).
+
+### Native version: controls and settings
+- **Xbox controllers:** the trigger vibration is as strong as in v0.7.1 again. `LARP_IMPULSE_COMFORT=1` brings the softer triggers of rc1 and rc2 back, and the launcher's "Xbox impulse triggers" switches them off (by Marc Mas, reported by PropanButanov).
+- **`settings.ini` from VODKA** is taken over with one line in the log instead of a warning for each key (#55, by thefrizzynero).
+
+### Classic version
+- **Weather** fades where it goes back to the season's schedule, and `LARP_WEATHER=varied` works with the launcher's weather fix on. `LARP_WEATHER_SMOOTH=0` turns the fades off (#56, by thefrizzynero).
+- **Heap corruption** reaches the crash log (#62, by thefrizzynero, from VK).
+
+## v0.8.2-rc3 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc1.** Updated `often.bin` runs one Prepare Shaders pass on first launch while `render.pack` stays compatible.
 
