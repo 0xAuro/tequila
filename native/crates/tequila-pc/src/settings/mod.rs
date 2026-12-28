@@ -967,7 +967,10 @@ impl Block {
 }
 
 /// What the engine gets for a field: what Max Ray Tracing holds it at, else what is chosen, unless that breaks the picture. None: its own.
-fn counts(key: &'static str, chosen: Option<f64>, own: f64) -> Option<f64> {
+fn counts(key: &'static str, chosen: Option<f64>, own: f64, output: Option<(u32, u32)>) -> Option<f64> {
+    if key == "lens_flares_screen_res_div_exponent" {
+        return held::lens_flares_held(chosen, own, output);
+    }
     crate::render::raw::holds(key).or_else(|| held::held(key, chosen, Some(own)))
 }
 
@@ -999,30 +1002,40 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut ours = Vec::new();
+    let mut picture_note = None;
     // SAFETY: by contract; the places of the fields are the table's.
     unsafe {
+        // The size of the picture is settled once, before options so resolution-aware floors (e.g. lens flares) see it on pass 1.
+        let chosen = chosen(&s.opts).map(|(shape, _)| shape.output);
+        if let Some(o) = s.opts.iter_mut().find(|o| o.def.at_launch()) {
+            let was = block.has(o.def.target).unwrap_or_default();
+            // (The engine's own size, before ours goes over it.)
+            o.own.get_or_insert(was);
+            let (w, h) = *s.output.get_or_insert_with(|| chosen.unwrap_or_else(|| shape::listed(size_of(was))));
+            block.takes(o.def.target, size(w, h));
+            interface(block, (w, h));
+            picture_note = Some(format!("the picture is {w}x{h}"));
+        }
         for o in &mut s.opts {
+            // (Settled above. The bare `resolution` here would undo `aspect_ratio`, `supersampling` and `LARP_ULTRAWIDE=1`.)
+            if o.def.at_launch() {
+                continue;
+            }
             let Some(was) = block.has(o.def.target) else { continue };
             // (The engine is just being given another black level for a moment: [`late`].)
             if o.def.key == "hdr_black_level" && late::keeps(was) {
                 continue;
             }
             let own = *o.own.get_or_insert(was);
-            let now = counts(o.def.key, o.value(), own).or_else(|| at_distance(o.def.key, own, scale?));
+            let now = counts(o.def.key, o.value(), own, s.output).or_else(|| at_distance(o.def.key, own, scale?));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
             }
         }
         tell_distance(&s.opts, scale);
-        // The size of the picture is settled once: the engine makes its pictures once.
-        if let Some(o) = s.opts.iter().find(|o| o.def.at_launch()) {
-            let (w, h) = size_of(block.has(o.def.target).unwrap_or_default());
-            let chosen = chosen(&s.opts).map(|(shape, _)| shape.output);
-            let (w, h) = *s.output.get_or_insert_with(|| chosen.unwrap_or_else(|| shape::listed((w, h))));
-            block.takes(o.def.target, size(w, h));
-            interface(block, (w, h));
-            ours.push(format!("the picture is {w}x{h}"));
+        if let Some(note) = picture_note {
+            ours.push(note);
         }
     }
     first.then(|| ours.join(", "))
@@ -1109,7 +1122,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key)) || (larger && held::BY_UPSCALER.contains(&key))) else { continue };
-        let v = counts(key, o.value(), own).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let v = counts(key, o.value(), own, s.output).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         given.push(format!("{key} = {}", o.text(v)));
@@ -1720,7 +1733,7 @@ mod tests {
                     Target::Field { at, .. } => {
                         // (Whatever the engine has there by itself, the preset's value is not held back.)
                         for own in [0.0, 1.0, 3.0] {
-                            assert!(wants.is_none() || counts(o.def.key, wants, own) == wants, "{name}: {key} = {value} is held back");
+                            assert!(wants.is_none() || counts(o.def.key, wants, own, None) == wants, "{name}: {key} = {value} is held back");
                         }
                         format!("the engine's settings, {at:#x}")
                     }
@@ -1856,6 +1869,50 @@ mod tests {
         if std::env::var_os("LARP_CONSOLE").is_none() {
             assert_eq!(of("resolution = 2560x1440\naspect_ratio = 21:9\n"), Some(((3440, 1440), None)));
             assert_eq!(of("resolution = 2560x1440\nsupersampling = 1.5\n"), Some(((3840, 2160), Some((2560, 1440)))));
+        }
+    }
+
+    /// The size the block has after two applies of settings with `resolution = 2560x1440` and `rest`, and the lens flares' divisor.
+    fn applied(rest: &str, settled: Option<(u32, u32)>) -> ((u32, u32), f64) {
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        let mut all = opts(rest);
+        let resolution = opt(&mut all, "resolution");
+        resolution.env = meant(resolution.def, "2560x1440");
+        let target = resolution.def.target;
+        let flares = setting("lens_flares_screen_res_div_exponent").target;
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: all, output: settled, changed: Vec::new() };
+        // SAFETY: a block of this test's.
+        unsafe {
+            for _ in 0..2 {
+                block.takes(target, size(1920, 1080));
+                block.takes(flares, 2.0);
+                applying(&mut s, block);
+                // The engine's own size is kept, not the one that went over it.
+                assert_eq!(opt(&mut s.opts, "resolution").own, Some(size(1920, 1080)));
+            }
+            let (w, h) = size_of(block.has(target).unwrap());
+            assert_eq!(s.output, Some((w, h)));
+            ((w, h), block.has(flares).unwrap())
+        }
+    }
+
+    #[test]
+    fn the_settled_size_is_not_undone_by_the_bare_resolution() {
+        assert_eq!(applied("", None).0, (2560, 1440));
+        if std::env::var_os("LARP_CONSOLE").is_none() {
+            assert_eq!(applied("aspect_ratio = 21:9\n", None).0, (3440, 1440));
+            assert_eq!(applied("supersampling = 1.5\n", None).0, (3840, 2160));
+        }
+        // As `LARP_ULTRAWIDE=1` settles it: a size that `resolution` does not name.
+        assert_eq!(applied("", Some((3440, 1440))).0, (3440, 1440));
+    }
+
+    #[test]
+    fn the_lens_flares_are_held_by_the_size_of_the_first_apply() {
+        if std::env::var_os("LARP_LENS_FLARES_ABOVE_RETAIL").is_none() {
+            // (2560x1440 and above is held at 3 with and without an upscaler of ours, 4 only for 2160 lines with one.)
+            assert_eq!(applied("upscaler = off\n", None).1, 3.0);
         }
     }
 

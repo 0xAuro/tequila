@@ -11,7 +11,9 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::dlss::{GONE, held};
+use super::dlss::{held, retired};
+#[cfg(test)]
+use super::dlss::GONE;
 use super::passes::{Batch, Is, Pass, plain, texture, turn, turn_pair};
 use super::textures::Tex;
 
@@ -66,7 +68,8 @@ impl Numbers {
             jitter: self.jitter.map(|j| if j.is_finite() { j } else { 0.0 }),
             vectors_scale: self.vectors_scale.map(|s| if s.is_finite() && s != 0.0 { s } else { 1.0 }),
             milliseconds: if self.milliseconds.is_finite() && self.milliseconds >= 0.0 { self.milliseconds } else { 16.667 },
-            before_exposure: if self.before_exposure.is_finite() && self.before_exposure > 0.0 { self.before_exposure } else { 1.0 },
+            // Subnormal divisors can flush to zero on the GPU.
+            before_exposure: if self.before_exposure.is_normal() && self.before_exposure > 0.0 { self.before_exposure } else { 1.0 },
         }
     }
 }
@@ -113,9 +116,22 @@ impl Masks {
     }
 }
 
+/// The passes bind one 2D view. Clipping just the sanitize dispatch would
+/// still leave NGX and the copy/tag paths using the original, larger extent.
+pub(super) fn fits(tex: &Tex, size: [u32; 2]) -> bool {
+    let t = tex.title;
+    !size.contains(&0) && t.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 && t.slices() == 1 && t.samples == 1
+        && t.width >= u64::from(size[0]) && t.height >= size[1]
+}
+
+pub(super) fn exposure(tex: &Tex) -> bool {
+    fits(tex, [1, 1]) && tex.title.width == 1 && tex.title.height == 1
+        && matches!(plain(DXGI_FORMAT(tex.format as i32)), DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT)
+}
+
 /// The format a mask of the engine's is read in, if it is one.
 pub(super) fn mask_format(tex: &Tex, render: [u32; 2]) -> Option<DXGI_FORMAT> {
-    let large = tex.title.width >= u64::from(render[0]) && tex.title.height >= render[1] && !tex.title.volume();
+    let large = fits(tex, render);
     let format = plain(DXGI_FORMAT(tex.format as i32));
     (large && matches!(format, DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT)).then_some(format)
 }
@@ -172,9 +188,9 @@ const PROGRAMS: [&[u8]; 4] = [
 
 impl Made {
     fn prune(&mut self) {
-        self.left.retain(|(since, _)| since.elapsed() < GONE);
+        self.left.retain(|(since, _)| !retired(*since));
         for slot in &mut self.textures {
-            slot.take_if(|(_, _, used)| used.elapsed() >= GONE);
+            slot.take_if(|(_, _, used)| retired(*used));
         }
     }
 
@@ -182,7 +198,7 @@ impl Made {
     fn texture(&mut self, device: &ID3D12Device, which: usize, kind: Kind) -> Result<ID3D12Resource, String> {
         let trim = vram_trim();
         if !trim {
-            self.left.retain(|(since, _)| since.elapsed() < GONE);
+            self.left.retain(|(since, _)| !retired(*since));
         }
         if let Some((_, there, used)) = self.textures[which].as_mut().filter(|(of, ..)| *of == kind) {
             if trim {
@@ -340,12 +356,11 @@ pub(super) fn mask(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, lig
 }
 
 /// Records the picture, as large as it is wanted, into `out`, which is being written. `false`: it cannot be.
-pub(super) fn large(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: &Arc<Tex>, out: (&ID3D12Resource, DXGI_FORMAT), render: [u32; 2], output: [u32; 2]) -> bool {
+pub(super) fn large(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: super::passes::Seen, out: super::passes::Seen, render: [u32; 2], output: [u32; 2]) -> bool {
     ahead(device);
     let mut made = held(&MADE);
     let Some(pass) = made.as_mut().and_then(|m| m.large.as_mut()) else { return false };
-    let seen = (&color.resource, plain(DXGI_FORMAT(color.format as i32)));
-    pass.run(device, list, &[output[0], output[1], render[0], render[1]], &[Some(seen)], &[out], output.map(|s| s.div_ceil(8)));
+    pass.run(device, list, &[output[0], output[1], render[0], render[1]], &[Some(color)], &[out], output.map(|s| s.div_ceil(8)));
     true
 }
 

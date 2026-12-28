@@ -42,6 +42,7 @@ pub(crate) mod created;
 pub mod desc;
 pub(crate) mod dlss;
 mod dlss_inputs;
+mod dlss_resets;
 pub(crate) mod neural;
 mod neural_direct;
 mod dlssg;

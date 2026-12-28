@@ -12,6 +12,21 @@ fn numbers_that_are_none_become_harmless_ones() {
     assert_eq!(bad.sound(), Numbers { jitter: [0.0, 0.25], vectors_scale: [1.0, 1.0], milliseconds: 16.667, before_exposure: 1.0 });
     let good = Numbers { jitter: [-0.5, 0.25], vectors_scale: [-1.0, 2.0], milliseconds: 0.0, before_exposure: 0.25 };
     assert_eq!(good.sound(), good);
+    assert_eq!(Numbers { before_exposure: f32::from_bits(1), ..good }.sound().before_exposure, 1.0);
+    assert_eq!(Numbers { before_exposure: 4.0, ..good }.sound().before_exposure, 4.0);
+}
+
+#[test]
+fn a_missing_exposure_or_invalid_mask_cannot_be_bound_as_a_guide() {
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    let scalar = all.of(1, &[3, 0, 0, 0, 1, 0, 1, 1 | 1 << 16, 41, 1, 0, 0, 5, 0]).unwrap();
+    let mask = made(&all, 2, 61);
+    assert!(exposure(&scalar) && !exposure(&mask));
+    assert!(mask_format(&scalar, SIZE).is_none());
+    assert!(mask_format(&mask, [0, 1]).is_none());
+    assert!(mask_format(&mask, [SIZE[0] + 1, SIZE[1]]).is_none());
+    assert_eq!(mask_format(&mask, SIZE), Some(DXGI_FORMAT_R8_UNORM));
 }
 
 #[test]
@@ -51,6 +66,45 @@ const ONE: u16 = 0x3c00;
 const TWO: u16 = 0x4000;
 const NONE: u16 = 0x7e00;
 const ENDLESS: u16 = 0x7c00;
+
+#[test]
+fn rr_mirror_guides_bound_reflectance_and_ignore_nonfinite_mask_weights() {
+    use super::super::passes::turn_batch;
+    let Some(gpu) = Gpu::get() else { return };
+    let device = &gpu.device;
+    let rgba = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let white = texture(device, SIZE, rgba).unwrap();
+    fill(&gpu, &white, rgba, |_, _| four([ONE; 4]));
+    let weight = |values: [u16; 4]| {
+        let t = texture(device, SIZE, DXGI_FORMAT_R16_FLOAT).unwrap();
+        fill(&gpu, &t, DXGI_FORMAT_R16_FLOAT, |x, _| values[x as usize % 4].to_le_bytes());
+        t
+    };
+    let light = weight([ENDLESS, NONE, 0x3800, 0]);
+    let glass = weight([0, ENDLESS, 0, ONE]);
+    let mut reads = [None; 9];
+    reads[..4].fill(Some((&white, rgba)));
+    reads[7] = Some((&light, DXGI_FORMAT_R16_FLOAT));
+    reads[8] = Some((&glass, DXGI_FORMAT_R16_FLOAT));
+    let formats = [rgba, rgba, rgba, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8_UNORM];
+    let out = formats.map(|f| texture(device, SIZE, f).unwrap());
+    let writes = [0, 1, 2, 3, 4].map(|i| (&out[i], formats[i]));
+    let mut constants = [0; 20];
+    constants[..3].copy_from_slice(&[SIZE[0], SIZE[1], 1.0f32.to_bits()]);
+    constants[15] = 2 | 16 | 32 | 128; // mask, light, transparency, packed roughness
+    let mut pass = Pass::shared(device, include_bytes!("../../shaders/guides.dxil"), 20, 9, 5).unwrap();
+    gpu.run(|list| {
+        turn_batch(list, &out.each_ref().map(|t| (t, Is::Home, Is::Written)));
+        pass.run(device, list, &constants, &reads, &writes, SIZE.map(|s| s.div_ceil(8)));
+        turn_batch(list, &out.each_ref().map(|t| (t, Is::Written, Is::Home)));
+    });
+    let specular = read(&gpu, &out[1], rgba);
+    let red = u16::from_le_bytes([specular[0], specular[1]]);
+    let bias = read(&gpu, &out[4], formats[4]);
+    assert_eq!((red, &bias[..2], bias[3]), (ONE, &[0, 0][..], 255));
+    assert!((127..=128).contains(&bias[2]));
+    assert!(gpu.complaints().is_empty());
+}
 
 fn four(v: [u16; 4]) -> [u8; 8] {
     let mut bytes = [0; 8];
@@ -106,7 +160,8 @@ fn two_masks_become_one_and_a_plain_picture_is_as_large_as_it_is_wanted() {
     let out = texture(&gpu.device, SIZE, DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap();
     gpu.run(|l| {
         turn(l, &out, Is::Home, Is::Written);
-        assert!(large(&gpu.device, l, &color, (&out, DXGI_FORMAT_R16G16B16A16_FLOAT), [16, 8], SIZE));
+        let rgba = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        assert!(large(&gpu.device, l, (&color.resource, rgba), (&out, rgba), [16, 8], SIZE));
         turn(l, &out, Is::Written, Is::Home);
     });
     let bytes = read(&gpu, &out, DXGI_FORMAT_R16G16B16A16_FLOAT);
