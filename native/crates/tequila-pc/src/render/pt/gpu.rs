@@ -1216,14 +1216,8 @@ mod tests {
     use crate::render::testgpu::{Gpu, committed};
     use windows::core::Interface;
 
-    fn empty_tlas(gpu: &Gpu) -> ID3D12Resource {
+    fn build(gpu: &Gpu, inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> ID3D12Resource {
         let device: ID3D12Device5 = gpu.device.cast().unwrap();
-        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-            ..Default::default()
-        };
         let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         unsafe {
             device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut sizes);
@@ -1253,6 +1247,98 @@ mod tests {
         out
     }
 
+    // A flat receiver at z=1.96 sees this occluder on some of its two
+    // contact rays. The same surface reflects a bright probe in Full.
+    fn occluder(gpu: &Gpu) -> [ID3D12Resource; 2] {
+        let data = Mapped::new(&gpu.device, 256).unwrap();
+        let vertices = [[-10f32, -10., 1.4], [10., -10., 1.4], [0., 10., 1.4]];
+        unsafe { (data.cpu as *mut [[f32; 3]; 3]).write(vertices) };
+        let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    VertexCount: 3,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: data.va,
+                        StrideInBytes: 12,
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        let blas = build(
+            gpu,
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                NumDescs: 1,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    pGeometryDescs: &geometry,
+                },
+                ..Default::default()
+            },
+        );
+        // build() waits for completion, so the upload can now hold the instance.
+        unsafe {
+            (data.cpu as *mut D3D12_RAYTRACING_INSTANCE_DESC).write(D3D12_RAYTRACING_INSTANCE_DESC {
+                Transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
+                _bitfield1: 0xff00_0000,
+                _bitfield2: (D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE.0 as u32) << 24,
+                AccelerationStructure: blas.GetGPUVirtualAddress(),
+            });
+        }
+        let tlas = build(
+            gpu,
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                NumDescs: 1,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: data.va },
+                ..Default::default()
+            },
+        );
+        [tlas, blas]
+    }
+
+    fn bright_probe(device: &ID3D12Device, cpu: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE) -> Mapped {
+        // One cascade, one probe, constant SH, cache-to-stock exposure of 128.
+        let data = Mapped::new(device, 2304).unwrap();
+        let words = unsafe { std::slice::from_raw_parts_mut(data.cpu as *mut u32, 2304 / 4) };
+        words.fill(0);
+        words[1420 / 4..1428 / 4].fill(1);
+        words[1436 / 4] = 5f32.to_bits();
+        words[1840 / 4] = 1;
+        words[2048 / 4] = 0x4c00_4c00; // half(16) in RGB
+        words[2048 / 4 + 1] = 0x4c00;
+        words[2176 / 4 + 1] = 128f32.to_bits();
+        words[2176 / 4 + 2] = 1f32.to_bits();
+        for (i, offset, bytes) in [(0, 0, 1844), (1, 1920, 4), (2, 2048, 56), (5, 2176, 12)] {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: if i == 1 {
+                    DXGI_FORMAT_R32_UINT
+                } else {
+                    DXGI_FORMAT_R32_TYPELESS
+                },
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: offset / 4,
+                        NumElements: bytes / 4,
+                        Flags: if i == 1 {
+                            D3D12_BUFFER_SRV_FLAG_NONE
+                        } else {
+                            D3D12_BUFFER_SRV_FLAG_RAW
+                        },
+                        ..Default::default()
+                    },
+                },
+            };
+            unsafe { device.CreateShaderResourceView(&data.resource, Some(&desc), cpu(8 + i)) };
+        }
+        data
+    }
+
     #[test]
     fn dxr_programs_and_live_dispatch() {
         let debug = std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1");
@@ -1275,7 +1361,15 @@ mod tests {
         for kernel in [LightCells, GiReuse, Cache] {
             kernel.pipeline(device).unwrap();
         }
-        let tlas = empty_tlas(&gpu);
+        let tlas = build(
+            &gpu,
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+                ..Default::default()
+            },
+        );
         let va = unsafe { tlas.GetGPUVirtualAddress() };
         let scene = Scene {
             roots: [va; 2],
@@ -1331,7 +1425,32 @@ mod tests {
             card(i as u32 + 8)
         });
         let mut ao = Pool::default();
-        for (shader, index) in [(0, 77), (1, 77), (2, 77), (3, 77), (4, 77), (5, 77), (5, 78)] {
+        let wall = occluder(&gpu);
+        let facing = make(DXGI_FORMAT_R8G8B8A8_UNORM, &[128, 255, 255, 255]);
+        let atlas = make(DXGI_FORMAT_R32_FLOAT, &100f32.to_le_bytes());
+        let dark = [0u8, 36, 0, 36, 0, 36, 0, 60]; // RGB = 1/64
+        let mut last_contact: Option<Vec<u16>> = None;
+        let empty = [(0, 77), (1, 77), (2, 77), (3, 77), (4, 77), (5, 77), (5, 78)];
+        let occluded = [(1, 79), (1, 80), (3, 81)];
+        for (lit, (shader, index)) in empty.into_iter().map(|s| (false, s)).chain(occluded.map(|s| (true, s))) {
+            let scene = if lit {
+                Scene {
+                    roots: [unsafe { wall[0].GetGPUVirtualAddress() }, va],
+                    ..scene
+                }
+            } else {
+                scene
+            };
+            let probe = (lit && shader == 3).then(|| {
+                write_srv(
+                    device,
+                    &atlas,
+                    DXGI_FORMAT_R32_FLOAT,
+                    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    cpu(11),
+                );
+                bright_probe(device, cpu)
+            });
             let lane = match shader {
                 0 => Lane::Sun,
                 2 => Lane::Guide,
@@ -1341,18 +1460,22 @@ mod tests {
             let pixel: &[u8] = match lane {
                 Lane::Sun => &[255],
                 Lane::Guide => &[0, 60],
+                Lane::Indirect if probe.is_some() => &dark,
                 Lane::Indirect => &white,
             };
             let stock = make(format, pixel);
             let reads = [
                 (&depth, DXGI_FORMAT_R32_FLOAT),
-                (&normal, DXGI_FORMAT_R8G8B8A8_UNORM),
+                (if lit { &facing } else { &normal }, DXGI_FORMAT_R8G8B8A8_UNORM),
                 (&stock, format),
             ];
             let out = passes::texture(device, size, format).unwrap();
             let mut slot = Slot::new(device, lane, size).unwrap();
             write_views(device, reads, (&slot.scratch, format), cpu);
-            let params = super::super::config::Params::default();
+            let mut params = super::super::config::Params::default();
+            if probe.is_some() {
+                params.gi_bounce_strength = 0.75;
+            }
             let frame = Frame {
                 lane,
                 lens: camera::Lens {
@@ -1365,7 +1488,7 @@ mod tests {
                 size,
                 to_sun: [0., 0., 1.],
                 sun_color: [0.; 3],
-                bound: camera::FAR_BOUND | camera::STOCK_HITS,
+                bound: camera::FAR_BOUND | camera::STOCK_HITS | if probe.is_some() { camera::IC_BOUND } else { 0 },
                 index,
                 seconds: 0.,
                 params: &params,
@@ -1392,6 +1515,9 @@ mod tests {
                 for (t, _) in reads {
                     turn(list, t, Is::Home, Is::Read);
                 }
+                if probe.is_some() {
+                    turn(list, &atlas, Is::Home, Is::Read);
+                }
                 turn(list, &slot.scratch, Is::Home, Is::Written);
                 if shader == 5 {
                     record_half(&mut ao, device, list, &frame, &mut slot, 0, scene, cpu, card).unwrap();
@@ -1401,6 +1527,9 @@ mod tests {
                 for (t, _) in reads {
                     turn(list, t, Is::Read, Is::Home);
                 }
+                if probe.is_some() {
+                    turn(list, &atlas, Is::Read, Is::Home);
+                }
                 slot.finish(list, &out);
             });
             let read = committed(device, D3D12_HEAP_TYPE_READBACK, 8192, D3D12_RESOURCE_FLAG_NONE);
@@ -1409,11 +1538,37 @@ mod tests {
             unsafe {
                 read.Map(0, None, Some(&mut p)).unwrap();
                 let rows = std::slice::from_raw_parts(p.cast::<u8>(), 8192).chunks_exact(256);
-                for row in rows {
-                    assert!(
-                        row[..32 * pixel.len()].chunks_exact(pixel.len()).all(|v| v == pixel),
-                        "empty scene must preserve the stock pixels ({shader})"
-                    );
+                if lit {
+                    let red: Vec<_> = rows
+                        .flat_map(|row| row.chunks_exact(8))
+                        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+                        .collect();
+                    if probe.is_some() {
+                        assert!(red.iter().any(|&v| v > 0x2400), "probe must contribute");
+                        assert!(red.iter().all(|&v| v <= 0x3100), "bounce exceeded 5/32");
+                    } else {
+                        // In [0.5, 1] consecutive half values differ by 1/2048.
+                        assert!(red.iter().all(|&v| (0x3800..=0x3c00).contains(&v)));
+                        assert!(red.iter().any(|&v| v < 0x3b00), "occluder must cast a shadow");
+                        if let Some(previous) = last_contact.as_ref() {
+                            let delta = red
+                                .iter()
+                                .zip(previous)
+                                .map(|(a, &b)| f32::from(a.abs_diff(b)) / 2048.)
+                                .sum::<f32>();
+                            let mean = delta / red.len() as f32;
+                            // Independent two-ray frames averaged ~0.099 on this plane.
+                            assert!(mean < 0.085, "contact flicker: {mean}");
+                        }
+                        last_contact = Some(red);
+                    }
+                } else {
+                    for row in rows {
+                        assert!(
+                            row[..32 * pixel.len()].chunks_exact(pixel.len()).all(|v| v == pixel),
+                            "empty scene must preserve the stock pixels ({shader})"
+                        );
+                    }
                 }
                 read.Unmap(0, Some(&D3D12_RANGE::default()));
             }

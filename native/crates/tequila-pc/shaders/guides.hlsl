@@ -202,7 +202,7 @@ float view_angle(uint2 pixel, float3 n) {
 void write_bias(uint2 pixel, float roughness) {
     float bias;
     if ((flags & 16u) != 0u) {
-        bias = saturate(reactive_in[pixel]);
+        bias = saturate(larp_valid(reactive_in[pixel], 0.0));
     } else {
         float3 c = color_in[pixel].rgb;
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
@@ -216,7 +216,7 @@ void write_bias(uint2 pixel, float roughness) {
     }
     // Real particle, glass and reactive weights always take precedence.
     if ((flags & 32u) != 0u) {
-        bias = max(bias, saturate(transparency_in[pixel]));
+        bias = max(bias, saturate(larp_valid(transparency_in[pixel], 0.0)));
     }
     reactive_out[pixel] = bias;
 }
@@ -268,8 +268,10 @@ float convert(uint3 id) {
     }
     float n_dot_v = view_angle(id.xy, n);
     specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
-    albedo_out[id.xy] = float4(albedo, 1.0);
-    specular_out[id.xy] = float4(larp_valid3(specular), 1.0);
+    // The BRDF fit overshoots unity on a smooth white mirror at normal
+    // incidence. These are reflectances, unlike the HDR radiance in color_in.
+    albedo_out[id.xy] = float4(saturate(albedo), 1.0);
+    specular_out[id.xy] = float4(saturate(larp_valid3(specular)), 1.0);
     normals_out[id.xy] = float4(n, roughness);
     return roughness;
 }

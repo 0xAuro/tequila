@@ -181,10 +181,28 @@ const SAID: Said =
     Said { render: [64, 32], vectors_size: [64, 32], vectors_scale: [1.0; 2], jitter: [0.0; 2], reset: false, planes: [900.0, 0.2], fov: 1.0, inverted: true, vectors_jittered: false };
 
 #[test]
+fn changing_mip_count_replaces_the_copy_even_when_the_extent_matches() {
+    let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+    let input = |mips| {
+        let mut desc = plain([64, 32], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        desc.MipLevels = mips;
+        texture(&gpu.device, &desc).unwrap()
+    };
+    let (one, two) = (input(1), input(2));
+    let mut first = None;
+    gpu.run(|list| first = Some(copy_resources(list, &one, &one, true).unwrap()));
+    let mut next = None;
+    gpu.run(|list| next = Some(copy_resources(list, &one, &two, true).unwrap()));
+    assert_ne!(first.unwrap().of, next.unwrap().of);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{said:?}");
+}
+
+#[test]
 fn inputs_reach_the_present_after_their_list_and_keep_a_reset() {
     let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
     let one = || texture(&gpu.device, &plain([64, 32], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE)).unwrap();
-    let copies = Arc::new(Copies { depth: one(), vectors: one(), of: [(64, 32, 34); 2] });
+    let copies = Arc::new(Copies::for_tests(one(), one()));
     let inputs = |x: f32, reset| Inputs { copies: copies.clone(), moves: true, said: Said { reset, jitter: [x, 0.0], ..SAID }, view: None, consumed: Default::default() };
     let mut way = Way { pending: Vec::new(), ran: None, dropped: false };
     let x = |i: &Option<Inputs>| i.as_ref().map(|i| (i.said.jitter[0], i.said.reset));

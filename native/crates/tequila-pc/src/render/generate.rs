@@ -379,7 +379,18 @@ pub(super) struct Said {
 pub(super) struct Copies {
     pub(super) depth: ID3D12Resource,
     pub(super) vectors: ID3D12Resource,
-    pub(super) of: [(u64, u32, i32); 2],
+    pub(super) of: [CopyShape; 2],
+}
+
+/// CopyResource requires the same subresources even if the active area
+/// and pixel format did not change when the engine changed targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CopyShape {
+    width: u64,
+    height: u32,
+    format: i32,
+    mips: u16,
+    depth_stencil: bool,
 }
 
 #[cfg(test)]
@@ -475,33 +486,41 @@ pub(super) fn plain([width, height]: [u32; 2], format: DXGI_FORMAT, flags: D3D12
 }
 
 fn copies(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Arc<Copies>, String> {
-    let of = Copies::are(depth, vectors);
+    let of = Copies::are(depth, vectors)?;
     let mut now = held(&COPIES);
     if let Some(copies) = now.as_ref().filter(|c| c.of == of) {
         return Ok(copies.clone());
     }
-    let made = Arc::new(Copies::like(device, depth, vectors)?);
-    tracing::info!("copies of a frame's depth and movement (width, height, format): {of:?}");
+    let made = Arc::new(Copies::new(device, of)?);
+    tracing::info!("copies of a frame's depth and movement: {of:?}");
     held(&LEFT).extend(now.replace(made.clone()).map(|old| (Instant::now(), old)));
     Ok(made)
 }
 
 impl Copies {
-    fn are(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> [(u64, u32, i32); 2] {
+    fn are(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<[CopyShape; 2], String> {
         // SAFETY: plain questions about live textures.
-        [depth, vectors].map(|t| unsafe { t.GetDesc() }).map(|d| (d.Width, d.Height, d.Format.0))
+        let descs = [depth, vectors].map(|t| unsafe { t.GetDesc() });
+        if descs.iter().any(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1) {
+            return Err("frame inputs must be single-sample 2D textures".into());
+        }
+        Ok(descs.map(|d| CopyShape {
+            width: d.Width, height: d.Height, format: d.Format.0, mips: d.MipLevels,
+            depth_stencil: d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+        }))
     }
 
     /// New ones for two such textures, at home.
     pub(super) fn like(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Copies, String> {
-        // SAFETY: plain questions about live textures.
-        let descs = [depth, vectors].map(|t| unsafe { t.GetDesc() });
-        let like = |d: &D3D12_RESOURCE_DESC| D3D12_RESOURCE_DESC1 {
-            DepthOrArraySize: d.DepthOrArraySize,
-            MipLevels: d.MipLevels,
-            ..plain([d.Width as u32, d.Height], d.Format, d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        Self::new(device, Self::are(depth, vectors)?)
+    }
+
+    fn new(device: &ID3D12Device, of: [CopyShape; 2]) -> Result<Copies, String> {
+        let like = |d: CopyShape| D3D12_RESOURCE_DESC1 {
+            MipLevels: d.mips,
+            ..plain([d.width as u32, d.height], DXGI_FORMAT(d.format), if d.depth_stencil { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_NONE })
         };
-        Ok(Copies { depth: texture(device, &like(&descs[0]))?, vectors: texture(device, &like(&descs[1]))?, of: Copies::are(depth, vectors) })
+        Ok(Copies { depth: texture(device, &like(of[0]))?, vectors: texture(device, &like(of[1]))?, of })
     }
 
     /// Records a copy of these into others like them, both at home before and after.
@@ -522,17 +541,21 @@ impl Copies {
 
 /// Copies the frame's depth, and its movements if they are `wanted`, behind what is in `list`, which is open.
 pub(super) fn copy(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex, wanted: bool) -> Result<Arc<Copies>, String> {
+    copy_resources(list, &depth.resource, &vectors.resource, wanted)
+}
+
+pub(super) fn copy_resources(list: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, vectors: &ID3D12Resource, wanted: bool) -> Result<Arc<Copies>, String> {
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: a plain question.
-    unsafe { depth.resource.GetDevice(&mut device) }.map_err(err("the card of a texture"))?;
-    let copies = copies(&device.ok_or("a texture without a card")?, &depth.resource, &vectors.resource)?;
+    unsafe { depth.GetDevice(&mut device) }.map_err(err("the card of a texture"))?;
+    let copies = copies(&device.ok_or("a texture without a card")?, depth, vectors)?;
     let ours = &[&copies.depth, &copies.vectors][..1 + usize::from(wanted)];
     // SAFETY: an open list; the engine's two textures are at home, where copies read them, and kept with it; ours are kept long enough ([`LEFT`]).
     unsafe {
         turn(list, ours, Lie::Home, Lie::CopiedInto);
-        list.CopyResource(&copies.depth, &depth.resource);
+        list.CopyResource(&copies.depth, depth);
         if wanted {
-            list.CopyResource(&copies.vectors, &vectors.resource);
+            list.CopyResource(&copies.vectors, vectors);
         }
         turn(list, ours, Lie::CopiedInto, Lie::Home);
     }
@@ -542,13 +565,19 @@ pub(super) fn copy(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex
 /// The upscaler's work is in `list`, which is open: the frame's depth and movements are copied behind it. Nothing, if nobody wants them.
 /// [`recorded`] has to follow.
 pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex, said: Said) -> Option<Inputs> {
+    copied_with_motion(list, depth, &vectors.resource, said)
+}
+
+/// Use the same finite motion field NGX saw. The sanitize pass has already
+/// returned it to COMMON with COPY_SOURCE access before this copy.
+pub(super) fn copied_with_motion(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &ID3D12Resource, said: Said) -> Option<Inputs> {
     let generates = matches!(wanted(), Ok(1..));
     if !generates && !super::warp::wanted() {
         return None;
     }
     // (Frame Warp turns a picture by its depth alone.)
     let moves = generates || super::neural::asked();
-    let copies = match copy(list, depth, vectors, moves) {
+    let copies = match copy_resources(list, &depth.resource, vectors, moves) {
         Ok(copies) => copies,
         Err(why) => {
             give_up(generator(), why);
@@ -629,7 +658,7 @@ pub(super) fn take_for_streamline() -> (Option<Inputs>, bool) {
 
 /// Copies left long ago go. (Once a frame.)
 pub(super) fn sweep() {
-    held(&LEFT).retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    held(&LEFT).retain(|(since, _)| !super::dlss::retired(*since));
 }
 
 /// Nobody wants any more pictures.
