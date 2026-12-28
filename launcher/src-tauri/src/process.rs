@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     config::{self, Config, GAME_EXE},
-    foreground, native, sessions,
+    foreground, native, players, sessions,
     settings::{self, DEFAULT, SETTINGS, Values},
     xemfg,
 };
@@ -1271,6 +1271,8 @@ struct Follow {
     why: Option<String>,
     /// How the last native game ended, while `tequila.exe` was still there.
     ended: Option<ExitStatus>,
+    /// Another player than the first plays. The classic version has no profiles: it would play with the first one's saves.
+    own_saves: bool,
 }
 
 impl Follow {
@@ -1282,12 +1284,19 @@ impl Follow {
             .and_then(|(_, value)| value.map(Into::into))
             .or_else(|| std::env::var_os("LARP_LOG_FILE"))?;
         let log = native::log_beside(Path::new(&log));
-        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false, chosen: false, why: None, ended: None })
+        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false, chosen: false, why: None, ended: None, own_saves: own_saves(first) })
+    }
+
+    /// The classic version is there, or about to be, with the saves of somebody else.
+    fn wrong_saves(&self) -> bool {
+        self.own_saves && self.classic
     }
 
     /// A line of `tequila.exe`'s own.
     fn read_starter(&mut self, line: &str) {
         self.chosen |= line.trim() == native::CLASSIC_CHOSEN;
+        // (Said before the classic version starts; for the first player `Runner::look` finds it once it runs.)
+        self.classic |= self.own_saves && line.split_whitespace().eq(["engine", "classic"]);
         if let Some(why) = line.trim().strip_prefix("engine").and_then(|rest| rest.trim_start().strip_prefix(native::NOT_USED)) {
             self.why = Some(why.trim().to_owned());
         }
@@ -1312,6 +1321,15 @@ impl Follow {
         }
         lines
     }
+}
+
+/// Whether the player profile this start names has saves apart from the first one's.
+fn own_saves(first: &Command) -> bool {
+    let named = match first.get_envs().find(|(key, _)| *key == players::VARIABLE) {
+        Some((_, value)) => value.map(Into::into),
+        None => std::env::var_os(players::VARIABLE),
+    };
+    named.is_some_and(|id| !matches!(id.to_string_lossy().trim(), "" | players::FIRST))
 }
 
 /// `lines` as `launcher.log` has them.
@@ -1564,8 +1582,13 @@ impl Runner {
             if no_xemfg {
                 output.note("XeMFG is on but not used in this start. It needs the MFG-Unlocker and Intel XeSS runtimes, DLSS INT8 off, and FSR or XeSS Frame Generation off.");
             }
+            let named = if kind == Kind::Play && !benchmark && native::chosen(&config) {
+                runner.choose_player(&mut first, &config, &mut output)
+            } else {
+                Ok(())
+            };
             let unlocker = loads_mfg_unlocker(&first);
-            let result = runner.run(first, &config, &root, &mut output);
+            let result = named.and_then(|()| runner.run(first, &config, &root, &mut output));
             embed_stop.store(true, Ordering::Relaxed);
             if let Some(handle) = embed_watcher {
                 handle.thread().unpark();
@@ -1632,6 +1655,35 @@ impl Runner {
                 .set_process_state(None, None);
             *active = Active::default();
         });
+        Ok(())
+    }
+
+    /// With more than one player profile, asks whose saves the native version is to play with.
+    fn choose_player(&self, first: &mut Command, config: &Config, output: &mut Output) -> Result<()> {
+        let named = std::env::var(players::VARIABLE).ok();
+        let players = match players::load(&config.paths.data_dir) {
+            Ok(players) => players,
+            Err(error) => {
+                output.note(format!("The player profiles could not be read, the first one plays: {error}"));
+                return Ok(());
+            }
+        };
+        if !players::asks(named.as_deref(), &players) {
+            return Ok(());
+        }
+        output.message("Who's playing?");
+        match players::ask(&players, &|| self.active.lock().unwrap().cancelled) {
+            Ok(Some(player)) => {
+                output.note(format!("Player profile: {} ({})", player.name, player.id));
+                first.env(players::VARIABLE, &player.id);
+                self.last_env.lock().unwrap().push((players::VARIABLE.into(), player.id.clone()));
+            }
+            Ok(None) => {
+                self.active.lock().unwrap().cancelled = true;
+                anyhow::bail!("No player was chosen");
+            }
+            Err(error) => output.note(format!("Could not ask who plays, the first player profile does: {error}")),
+        }
         Ok(())
     }
 
@@ -1819,6 +1871,7 @@ impl Runner {
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
+        let mut refused = false;
         let play = output.status.kind == Kind::Play;
         let (pace, most) = if play { (PLAY_PACE, 4096) } else { (JOB_PACE, 256) };
         while exit.is_none() || !disconnected {
@@ -1865,6 +1918,12 @@ impl Runner {
             if let Some(message) = update {
                 output.message(message);
             }
+            if exit.is_none() && !refused && follow.as_ref().is_some_and(Follow::wrong_saves) {
+                refused = true;
+                if let Some(child) = self.active.lock().unwrap().child.as_mut() {
+                    child.kill().context("Stopping the classic version, which would use another player's saves")?;
+                }
+            }
             if let Some(follow) = &mut follow
                 && exit.is_none()
             {
@@ -1902,6 +1961,10 @@ impl Runner {
         }
         self.active.lock().unwrap().child = None;
         let exit = exit.unwrap();
+        if refused {
+            let why = follow.and_then(|follow| follow.why).map(|why| format!(" Reason: {why}")).unwrap_or_default();
+            anyhow::bail!("The classic version has no player profiles and would use the first player's saves, so it was stopped. To play it, choose the first player.{why}");
+        }
         if let Some(follow) = follow
             && !follow.classic
             && let Some(report) = self.follow(follow, child_pid, exit, output)?
@@ -2330,6 +2393,7 @@ mod tests {
                 chosen: false,
                 why: None,
                 ended: None,
+                own_saves: false,
             };
             starter.iter().for_each(|line| follow.read_starter(line));
             follow.message()
@@ -2339,6 +2403,27 @@ mod tests {
         assert_eq!(new(&["engine         native: not used: no room", "engine         classic"], true), format!("{FAILED}. Reason: no room"));
         assert_eq!(new(&["x native: classic chosen by the player"], true), FAILED);
         assert_eq!(new(&[], false), "Game running");
+    }
+
+    #[test]
+    fn the_classic_version_never_plays_with_another_players_saves() {
+        let follow = |player: Option<&str>, lines: &[&str]| {
+            let mut config = Config::default();
+            config.launch.engine = "native".into();
+            config.paths.larp_exe = std::env::temp_dir().join("tequila.exe");
+            let mut first = Command::new("x");
+            first.env("LARP_LOG_FILE", std::env::temp_dir().join("no-such-tequila.log"));
+            // (Set, so that no variable of whoever runs the tests counts.)
+            first.env(players::VARIABLE, player.unwrap_or_default());
+            let mut follow = Follow::of(&config, &first).unwrap();
+            lines.iter().for_each(|line| follow.read_starter(line));
+            follow.wrong_saves()
+        };
+        const FELL_BACK: &[&str] = &["engine         native", "engine         native: not used: no room", "engine         classic"];
+        assert!(follow(Some("p2"), FELL_BACK));
+        assert!(!follow(Some("p2"), &FELL_BACK[..2]), "the native version plays, or nothing does yet");
+        assert!(!follow(Some(players::FIRST), FELL_BACK), "their saves are the same in both");
+        assert!(!follow(None, FELL_BACK));
     }
 
     /// The launcher says "No effect with the native engine" at these (`nativeNotes` in launcher/src/controls.ts). When

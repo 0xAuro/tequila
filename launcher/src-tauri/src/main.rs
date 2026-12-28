@@ -22,6 +22,7 @@ mod platform {
     pub(crate) mod windows;
     pub(crate) use windows::dll_search;
 }
+mod players;
 
 #[cfg(not(test))]
 mod process;

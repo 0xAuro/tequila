@@ -113,7 +113,18 @@ pub(crate) fn start() {
             tracing::info!("Mod runtime loaded: {name}");
         }
     }
+    if vodka_players_idle(module_loaded, std::env::var_os(VODKA_PLAYERS_SESSION).is_some()) {
+        tracing::warn!("{VODKA_PLAYERS} does nothing here: it is the pause menu's half of VodkaPlayers.exe, which starts VODKA with other saves. Tequila has player profiles with their own saves: F1, Profile");
+    }
     let _ = ACTIVE.set(list);
+}
+
+const VODKA_PLAYERS: &str = "VodkaPlayers.asi";
+/// The memory its program shares with it. Without it the plugin says it is fine and registers nothing.
+const VODKA_PLAYERS_SESSION: &str = "VODKAPLAYERS_SESSION_1_0";
+
+fn vodka_players_idle(loaded: impl Fn(&str) -> bool, session: bool) -> bool {
+    !session && loaded(VODKA_PLAYERS)
 }
 
 pub(crate) fn desktop_copy() -> bool {
@@ -161,6 +172,13 @@ pub(crate) fn replacement(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vodka_players_without_its_program_is_told_of() {
+        let there = |name: &str| name.eq_ignore_ascii_case("vodkaplayers.asi");
+        assert!(vodka_players_idle(there, false));
+        assert!(!vodka_players_idle(there, true));
+        assert!(!vodka_players_idle(|_| false, false));
+    }
     #[test]
     fn mod_content_only() {
         for n in ["g:/assets/car.ytd", "XG:\\data\\foo.meta"] {
