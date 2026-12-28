@@ -1221,6 +1221,8 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     const PATCH: std::ops::Range<u32> = 880..960;
     /// A frame of the engine's. (Slow, for each picture between two to be on the display for a while.)
     const EVERY: std::time::Duration = std::time::Duration::from_millis(40);
+    /// The round without a long frame of its own.
+    const CAPPED: &str = "30 FPS with a menu in between";
     larp_core::logging::init();
     unlock::before_the_device();
     let gpu = Gpu::get().unwrap();
@@ -1270,7 +1272,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     struct Came {
         what: &'static str,
         /// [`Through::told`], while the window is Streamline's.
-        told: Option<[u32; 5]>,
+        told: Option<[u32; 6]>,
         /// Pictures made by us, and by Intel's library.
         ours: u64,
         intels: Option<u64>,
@@ -1382,10 +1384,11 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     // `alone`: so many frames were shown alone; `plain`: so many had no others although they were to have some.
     let right = |came: Came, alone: u32, plain: u32| {
         let Came { what, told, between, .. } = came;
-        let [on, shown, by_itself, status, stalls] = told.unwrap_or_else(|| panic!("{what}: not Streamline's"));
+        let [on, shown, by_itself, status, stalls, ridden] = told.unwrap_or_else(|| panic!("{what}: not Streamline's"));
         // Cold DLSS-G creation can itself take >100 ms, and the round's own hitch falls on
         // the same frame. Only a measured stall accounts for another three frames of warmup.
         assert!(stalls <= 1, "{what}: repeated stalls");
+        assert_eq!(ridden > 0, stalls == 0 && streamline::safe_resume() && streamline::rides_stalls() && what != CAPPED, "{what}: {ridden} stalls ridden");
         assert_eq!((status, by_itself), (0, alone + 3 * stalls), "{what}");
         assert!(shown <= on * (each + 1) && shown >= (on - plain) * (each + 1) + plain, "{what}: {shown} to {on}");
         assert!(between > 3, "{what}: they were not seen");
@@ -1400,12 +1403,13 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     }
     assert!(super::super::pace::capped());
     let safe = streamline::safe_resume();
-    // New buffers and the pause between rounds both restart the streak.
+    // New buffers restart the streak, and so does the pause between rounds, unless DLSS's pictures stay on behind one long frame.
     // The hitch after a round's fourth frame is a measured stall, which `right` counts by itself.
     let new = if safe { 3 } else { 1 };
-    let pause = if safe { 3 } else { 0 };
+    let pause = if safe && !streamline::rides_stalls() { 3 } else { 0 };
+    let asked_anew = if safe { 3 } else { 0 };
     let menu = if safe { 3 } else { 2 };
-    right(shows(Round { what: "30 FPS with a menu in between", capped: true, frames: 50, empty: 20..30, ..one.clone() }), new + 10 + menu, 2);
+    right(shows(Round { what: CAPPED, capped: true, frames: 50, empty: 20..30, ..one.clone() }), new + 10 + menu, 2);
     right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), new, 2);
     right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), new, 2);
     // Focus recovery counts the first good frame as Anew, separately from the two remaining waits.
@@ -1422,7 +1426,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let off = shows(Round { what: "off", frames: 40, ..one.clone() });
     assert!(off.told.is_none_or(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
     generate::ask(each);
-    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { pause } else { new }, 2);
+    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { asked_anew } else { new }, 2);
     let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if named("LARP_FSR_PATH") {
         fsr::install(&gpu.device);
@@ -1440,7 +1444,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let changed = named("LARP_XESS_PATH") || named("LARP_FSR_PATH");
     generate::ask_generator(Some(1));
     let last = shows(Round { what: "after the others", ..one.clone() });
-    let alone = last.told.map_or(0, |[_, _, alone, _, stalls]| alone.saturating_sub(3 * stalls));
+    let alone = last.told.map_or(0, |[_, _, alone, _, stalls, _]| alone.saturating_sub(3 * stalls));
     assert!((pause..=if changed { 1 + menu } else { pause }).contains(&alone), "{last:?}");
     right(last, alone, 2);
     generate::ask(0);

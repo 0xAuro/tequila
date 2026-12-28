@@ -22,6 +22,7 @@
 //! * `LARP_SL_BUFFERS`: how many those are, 2 to 8 (without it 2 on an RTX 50 and 3 on all others: [`buffers_for`]).
 //! * `LARP_SL_REFLEX_MARKERS_OPT=1`: the driver goes by the markers too while nothing is generated.
 //! * `LARP_PC_FG_SAFE_RESUME=0`: use the old delay after an interruption. Failed constants or tags always disable generation.
+//! * `LARP_PC_SL_PRESENT_OPT=0`: a single long frame turns DLSS's pictures off for three presents, as any other interruption does.
 //! * `LARP_FG_ONLY_GENERATED=1`: the engine's own pictures are not shown, to look at the others.
 //! Dynamic Streamline lookup (LARP_PC_STREAMLINE_IAT=0 for direct lookup) adapted from Ememas07/tequila (GPL-3.0-or-later).
 use std::collections::VecDeque;
@@ -453,6 +454,12 @@ static SETTLED: AtomicBool = AtomicBool::new(false);
 pub(super) fn safe_resume() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| says("LARP_PC_FG_SAFE_RESUME"))
+}
+
+/// A single long frame of a world that goes on leaves DLSS's pictures on: it is only told that nothing comes before it.
+pub(super) fn rides_stalls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_SL_PRESENT_OPT"))
 }
 
 /// The first complete frames, once per process even if the swap chain is recreated.

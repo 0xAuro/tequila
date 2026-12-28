@@ -155,7 +155,7 @@ fn a_menu_opens_over_streamlines_pictures() {
             let seen = told();
             println!("menu {i}: {menu:?}, play {play:?} at the most; {seen:?}");
             assert_eq!(seen.is_none(), through_ngx, "whose the window is");
-            if let Some([on, shown, alone, status, _]) = seen {
+            if let Some([on, shown, alone, status, _, _]) = seen {
                 assert!(on > 0 && shown > on && alone >= 20 && status == 0, "{on} {shown} {alone} {status:#x}");
             }
         }
