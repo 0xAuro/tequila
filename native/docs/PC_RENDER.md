@@ -261,6 +261,26 @@ there before and back behind. The engine's formats 118, 119 and 120 are depth fo
 (The light classes depend on it: a program writes each block's class into a depth texture, and the lighting's draws test for "equal". Without the
 twin whole blocks of 128 pixels stayed dark.)
 
+The twins are made when it comes to that: before a barrier of the engine's that says shaders write the texture, or before a view of one draw for
+writing (`Textures::to_write`). A view for writing in a slot of the title's own is no reason. The title has one of nearly every texture from the
+start (1,011 of the 1,166 nothing was done with at boot), and most are never written: such a slot shows nothing until the twins are there, and
+`Views::twins_turned` writes it anew when they come or go. A barrier for shaders' writes names the twins and never the depth texture, which has no
+such layout; while there are none, nothing is said to the card.
+
+When the card's memory is short (`limit::Pressure::Tight`), twins that nobody was to write for 1,800 frames go, 128 MiB at a time, those first that
+wait longest. The texels lie in the depth texture between lists, so nothing is lost: when shaders are to write it again, there are new twins, which
+have the texels first and stay twice as long (up to sixteen times). A recorder that named them in a barrier holds them, and then they stay. What
+went waits for its frames like a texture that was given up, because lists on their way may have copies of the views.
+
+Nothing else goes by its age. That no list wrote a texture for long does not say that none reads it: programs find it by the number of its slot, and
+nobody hears of that. The engine also draws many things once and keeps them; one that came back empty would stay empty. But a texture the
+engine gave up can live on in a slot the title left as it was. When memory is short, slots that show one 600 frames after its own had passed are
+emptied.
+
+The log's line `textures:` has how many depth textures have twins, their MiB (`twins_mib`), how many were made again, refused and evicted, and what
+was given up and is held yet. `LARP_PC_LAZY_DEPTH_TWINS=0` makes the twins with their texture, as before; `LARP_PC_IDLE_TEX_EVICT=0` lets nothing go
+for want of memory.
+
 ### What the processor reads
 
 The game's code reads a few textures the card draws (the exposure, what lies under the crosshair, a map's tiles, the water's heights). Those it lays out in

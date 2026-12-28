@@ -844,7 +844,7 @@ pub(super) struct Known {
 impl Known {
     #[cfg(test)]
     pub(super) fn for_test(device: &ID3D12Device, tex: &Arc<Tex>, lists: TwinLists) -> Self {
-        let copy = Arc::new(Twin { of: Arc::downgrade(tex), twin: like(device, tex).unwrap(), bytes: tex.bytes, late: false });
+        let copy = Arc::new(Twin { of: Arc::downgrade(tex), twin: like(device, tex).unwrap(), bytes: tex.bytes(), late: false });
         Self { twins: Map::from_iter([(tex.id, Arc::new(Published { copy, lists }))]), readers: Set::from_iter([(tex.id, RAYS)]) }
     }
 
@@ -1368,7 +1368,7 @@ mod tests {
         let textures = Textures::new(&gpu.device).unwrap();
         let live = textures.of(0x100, &[3, 0, 0, 0, 16, 0, 16, 1 | 1 << 16, 10, 1, 0, 0, 5, 0]).unwrap();
         let twin = |of| Arc::new(Published {
-            copy: Arc::new(Twin { of, twin: like(&gpu.device, &live).unwrap(), bytes: live.bytes, late: false }),
+            copy: Arc::new(Twin { of, twin: like(&gpu.device, &live).unwrap(), bytes: live.bytes(), late: false }),
             lists: TwinLists::default(),
         });
         let snapshot = Arc::new(Known {

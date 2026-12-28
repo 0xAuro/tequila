@@ -1414,7 +1414,7 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         assert!(d.r.textures.get(other).is_none());
         println!("{}", d.r.views.line());
         d.rec.first_use(other, [0xffff; 3], true);
-        assert!(d.r.textures.get(other).is_some_and(|t| t.bytes >= 4 * 64));
+        assert!(d.r.textures.get(other).is_some_and(|t| t.bytes() >= 4 * 64));
         println!("{}\n{}", d.r.views.line(), d.r.textures.line());
         d.set(at::PROGRAM, compute[1]);
         d.bind(1, 2, d.record(32));
@@ -1427,6 +1427,89 @@ fn draws_of_every_kind_make_the_picture_they_should() {
     d.rec.segment();
     d.r.frame();
     d.quiet();
+}
+
+/// Compute programs write a depth texture through places the title filled at the start. What they write in its stead comes in the middle of a list
+/// that has copies of those places from before, goes after a while, and comes again with the texels of the time before. The same without any of that.
+#[test]
+fn depth_is_written_by_dispatches_whenever_what_they_write_came() {
+    const WRITES: &str = "
+        RWTexture2D<float> picture : register(u0, space2);
+        RWTexture2D<float> again : register(u1, space2);
+        [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { picture[p] = again[p] + (p.y * 8 + p.x + 1) / 256.0; }";
+    const READS: &str = "
+        Texture2D<float> picture : register(t0, space2);
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o.Store(4 * (p.y * 8 + p.x), uint(picture[p] * 256 + 0.5)); }";
+    let (Some(writes), Some(reads)) = (compiled("cs_6_0", WRITES), compiled("cs_6_0", READS)) else { return };
+    let a = u32::from(TABLE_A);
+    let programs = [
+        (0x54, 3, 0, Data { srvs: vec![[0, a, 0, 2]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written(), reads),
+        (0x55, 3, 0, Data { uavs: vec![[0, a, 1, 2], [1, a, 2, 2]], ..Data::of(COMPUTE) }.written(), writes),
+    ];
+    let objects = [0x54, 0x55].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    for lazy in [true, false] {
+        let make = |device: &ID3D12Device| Textures::thrifty(device, lazy, true);
+        let Some(mut d) = Desk::with_textures("late-twins", &programs, &objects, make) else { return };
+        let layout = d.layout(3, &[(6, 0)], &[(2, 1), (4, 2)], &[]);
+        let [reads, writes] = [1usize, 2].map(|object| {
+            let p = d.m.take(0x130);
+            put(p + 0xe8, layout);
+            put(p + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+            put(p + 0x112, [ROOT_UAV, 1]);
+            put(p + 0x120, object);
+            p
+        });
+        d.set(Pipe::Compute.values().3, RESULTS);
+        let shape = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 40, 1, 0, 0, DEPTH | UNORDERED, 0u32];
+        let depth = api::plain(shape, 0);
+        d.r.views.own(31, depth, &shape, None, false);
+        // (Not side by side: the list copies them to have them so.)
+        d.r.views.own(32, depth, &shape, None, true);
+        d.r.views.own(40, depth, &shape, None, true);
+        d.bind(0, 6, d.record(31));
+        d.bind(1, 2, d.record(32));
+        d.bind(1, 4, d.record(40));
+        let dispatch = |d: &mut Desk, program: usize| {
+            d.set(at::PROGRAM, program);
+            d.raise(engine::table_bits(0));
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch([1, 1, 1], None) };
+        };
+        let times = |n: u32| (1..=64).map(|i| n * i).collect::<Vec<_>>();
+        // Something else was done with it so far.
+        let tex = d.r.textures.of(depth, &shape).expect("a texture");
+        assert_eq!(tex.twins().is_none(), lazy);
+        // Nobody said that it is written: nothing comes of this, but the list has a copy of the place from here on.
+        dispatch(&mut d, writes);
+        assert_eq!(tex.twins().is_none(), lazy);
+        d.rec.tell();
+        assert_eq!(d.count(|c| &c.runs), 1);
+        let lists = d.ran.lock().unwrap().tokens.len();
+        d.rec.first_use(depth, [0xffff; 3], true);
+        assert!(tex.twins().is_some());
+        dispatch(&mut d, writes);
+        d.rec.first_use(depth, [0xffff; 3], false);
+        dispatch(&mut d, reads);
+        assert_eq!(d.ran.lock().unwrap().tokens.len(), lists, "all of it is in one list");
+        assert_eq!(d.results(64), times(1), "lazy: {lazy}");
+
+        // Long after that the card's memory is short.
+        d.rec.segment();
+        d.r.textures.starve(1 << 16);
+        assert!(tex.twins().is_none());
+        dispatch(&mut d, reads);
+        assert_eq!(d.results(64), times(1), "the depth texture has it");
+        d.rec.first_use(depth, [0xffff; 3], true);
+        dispatch(&mut d, writes);
+        d.rec.first_use(depth, [0xffff; 3], false);
+        dispatch(&mut d, reads);
+        assert_eq!(d.results(64), times(2), "it goes on from there");
+        assert_eq!(d.count(|c| &c.dispatches), 6);
+        d.rec.segment();
+        d.r.frame();
+        d.quiet();
+    }
 }
 
 /// The engine's objects of textures and buffers.
