@@ -669,4 +669,6 @@ export default {
   "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "既定ではオンです。Ememas07/tequila のプレリリース版やリリース候補のテストビルドも提供します。安定性が低い場合があります。recompdev/tequila の公式リリースが常に優先されます。",
   "Full-detail reflections": "フルディテールの反射",
   "Reflections in water and glass look sharper. Costs some FPS.": "水面やガラスの反射がよりシャープになります。FPS が少し下がります。",
+  "Xbox impulse triggers": "Xbox インパルストリガー",
+  "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "車の加速とブレーキの感触を、Xbox One／Series コントローラーのトリガーモーターに伝えます。オフにするとトリガーの振動は止まり、コントローラー本体の通常の振動はそのまま残ります。",
 } satisfies Record<string, string>

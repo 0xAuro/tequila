@@ -156,6 +156,8 @@ pub struct LaunchOptions {
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
     pub xbox_led: String,
+    /// Off stops the Xbox trigger motors alone (`LARP_IMPULSE_TRIGGERS=0`); grip rumble stays.
+    pub xbox_triggers: bool,
     pub ds_haptics: bool,
     /// What plays on the DualSense's own speaker: "off", "police" (the police radio alone) or "all".
     #[serde(deserialize_with = "ds_speaker_choice")]
@@ -294,6 +296,7 @@ impl Default for LaunchOptions {
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             xbox_led: "auto".into(),
+            xbox_triggers: true,
             ds_haptics: true,
             ds_speaker: "off".into(),
             ds_speaker_reviewed: true,
@@ -1096,6 +1099,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn xbox_triggers_are_on_by_default_and_in_older_files() {
+        assert!(Config::default().launch.xbox_triggers);
+        let old: Config = serde_json::from_str(r#"{"launch":{"xboxLed":"off"}}"#).unwrap();
+        assert!(old.launch.xbox_triggers);
+        let off: Config = serde_json::from_str(r#"{"launch":{"xboxTriggers":false}}"#).unwrap();
+        assert!(!off.launch.xbox_triggers);
+    }
 
     #[test]
     fn profiles_from_before_the_engine_choice_take_the_default() {

@@ -669,4 +669,6 @@ export default {
   "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "Varsayılan olarak açık. Ememas07/tequila kaynağındaki ön sürüm ve sürüm adayı test derlemelerini de sunar; bunlar daha az kararlı olabilir. recompdev/tequila resmî sürümleri her zaman önce gelir.",
   "Full-detail reflections": "Tam ayrıntılı yansımalar",
   "Reflections in water and glass look sharper. Costs some FPS.": "Su ve cam üzerindeki yansımalar daha keskin görünür. Biraz FPS düşürür.",
+  "Xbox impulse triggers": "Xbox darbeli tetikleri",
+  "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "Araçların hızlanma ve frenleme geri bildirimini Xbox One ve Series kumandalarının tetik motorlarına gönderir. Kapatırsanız tetik titreşimi durur, kumandanın normal titreşimi devam eder.",
 } satisfies Record<string, string>
