@@ -3924,6 +3924,8 @@ const PROBE: (u32, u32) = (1280, 720);
 
 /// Opens the menu where it was (the pause menu's Darner menu entry,
 /// `crate::panels::f1::base::achievements::pause`).
+// (The pause menu has no such entry here yet.)
+#[allow(dead_code)]
 pub(super) fn open_from_pause(s: &mut State) {
     menu::open_now(s);
     settle_top(s);

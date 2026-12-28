@@ -57,6 +57,8 @@ impl Opt {
         crate::settings::held_until_start(self.def.key).map_or(self.def.when, When::Start)
     }
 
+    // (Darner's log says it so; the menu shows `display_text`.)
+    #[allow(dead_code)]
     fn text(&self, pick: Pick) -> String {
         match (pick, self.def.target.layer_default(), self.title) {
             (Some(i), ..) => self.def.choices[i].text.to_owned(),
