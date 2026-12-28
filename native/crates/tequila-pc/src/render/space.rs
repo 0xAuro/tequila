@@ -72,13 +72,14 @@ pub(crate) const GRANULE: u64 = 64 << 10;
 const PER: u64 = STEP / GRANULE;
 /// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
 /// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
-const HEAP: u64 = 4 << 20;
+/// 1 MiB heaps (vodka-continued 0c36716, GPL-3.0-or-later) cut internal waste on 8-12 GiB cards without losing frame rate.
+const HEAP: u64 = 1 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
-/// ... and so many empty heaps stay available at normal pressure.
-const SPARE: usize = 12;
+/// ... and so many empty heaps stay available at normal pressure (no less than [`LOW`]).
+const SPARE: usize = (48 << 20) / HEAP as usize;
 
 /// The worker's refill threshold must not undo the trim on the next round.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,8 +95,8 @@ impl Reserve {
         // SPARE_TUNE=0 still requests prompt trimming, always respecting the burst reserve.
         let immediate = enabled && trim_empty && prompt && !tune;
         match (enabled, pressure) {
-            (true, Pressure::Tight) => Self { spare: 4, low: 2 * tiles, immediate: true },
-            (true, Pressure::Small) => Self { spare: 6, low: 4 * tiles, immediate },
+            (true, Pressure::Tight) => Self { spare: (16 << 20) / HEAP as usize, low: 8 * tiles, immediate: true },
+            (true, Pressure::Small) => Self { spare: (24 << 20) / HEAP as usize, low: 16 * tiles, immediate },
             _ => Self { spare: SPARE, low: LOW, immediate },
         }
     }
@@ -3071,16 +3072,16 @@ mod tests {
 
     #[test]
     fn normal_pressure_keeps_the_stock_burst_reserve() {
-        assert_eq!((SPARE, LOW), (12, 512));
+        assert_eq!((SPARE, LOW), (48, 512));
         assert_eq!(LOW as u64 * GRANULE, 32 << 20);
-        assert_eq!(Reserve::for_budget(Pressure::Normal, true, true, true, true), Reserve { spare: 12, low: 512, immediate: false });
+        assert_eq!(Reserve::for_budget(Pressure::Normal, true, true, true, true), Reserve { spare: 48, low: 512, immediate: false });
     }
 
     #[test]
     fn spare_and_refill_respect_the_floors_with_every_trim_setting() {
         let original = Reserve { spare: SPARE, low: LOW, immediate: false };
         let tiles = (HEAP / GRANULE) as usize;
-        for (pressure, spare, low) in [(Pressure::Normal, 12, 8), (Pressure::Small, 6, 4), (Pressure::Tight, 4, 2)] {
+        for (pressure, spare, low) in [(Pressure::Normal, 48, 32), (Pressure::Small, 24, 16), (Pressure::Tight, 16, 8)] {
             for trim in [false, true] {
                 for prompt in [false, true] {
                     for tune in [false, true] {
@@ -3335,7 +3336,10 @@ mod tests {
     fn pressure_can_return_untouched_worker_heaps_but_not_a_live_tile() {
         let Some(gpu) = Gpu::get() else { return };
         let space = Space::new(&gpu.device).unwrap();
-        for _ in 0..14 {
+        let normal_spare = Reserve::for_budget(Pressure::Normal, true, true, true, true).spare;
+        let small_spare = Reserve::for_budget(Pressure::Small, true, true, true, true).spare;
+        let tight_spare = Reserve::for_budget(Pressure::Tight, true, true, true, true).spare;
+        for _ in 0..(normal_spare + 2) {
             assert!(space.stock(space.heap(HEAP).unwrap()));
         }
         let at = 3 << 30;
@@ -3347,13 +3351,13 @@ mod tests {
             let mut b = space.lock();
             let before = b.heaps.len();
             assert_eq!(b.empty.len(), before);
-            // One live heap and thirteen idle. Each delayed trim restarts the wait for the spares, but Tight need not wait.
+            // One live heap and normal_spare + 1 idle. Each delayed trim restarts the wait for the spares, but Tight need not wait.
             for (pressure, now, idle) in [
-                (Pressure::Normal, KEPT - 1, 13),
-                (Pressure::Normal, KEPT, 12),
-                (Pressure::Small, 2 * KEPT - 1, 12),
-                (Pressure::Small, 2 * KEPT, 6),
-                (Pressure::Tight, 2 * KEPT, 4),
+                (Pressure::Normal, KEPT - 1, normal_spare + 1),
+                (Pressure::Normal, KEPT, normal_spare),
+                (Pressure::Small, 2 * KEPT - 1, normal_spare),
+                (Pressure::Small, 2 * KEPT, small_spare),
+                (Pressure::Tight, 2 * KEPT, tight_spare),
             ] {
                 let reserve = Reserve::for_budget(pressure, true, true, true, true);
                 space.heaps_go(&mut b, now, reserve);
@@ -3361,11 +3365,11 @@ mod tests {
                 assert_eq!(b.free.len(), (idle + 1) * (HEAP / GRANULE) as usize - 1);
                 assert!(space.refill(&b, reserve).is_none());
             }
-            assert_eq!(b.empty.len(), 4);
+            assert_eq!(b.empty.len(), tight_spare);
         }
         gpu.run(|_| {});
         space.frame();
-        assert_eq!(space.counts.heaps.load(Relaxed), 5 * HEAP);
+        assert_eq!(space.counts.heaps.load(Relaxed), (tight_spare as u64 + 1) * HEAP);
         let (window, offset) = space.place(at).unwrap();
         assert_eq!(gpu.read_buffer(window, offset, 64), bytes);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
