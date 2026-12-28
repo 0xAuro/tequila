@@ -131,6 +131,12 @@ pub fn open() -> bool {
     OPEN.load(Relaxed) || awards_page::is_open()
 }
 
+/// As if the player had opened the menu, or closed it.
+#[cfg(test)]
+pub(crate) fn pretend(open: bool) {
+    OPEN.store(open, Relaxed);
+}
+
 /// Whether there is anybody to paint panels and to close them again.
 pub(crate) fn there_are_any() -> bool {
     THREAD.get().is_some()

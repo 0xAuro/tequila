@@ -5,6 +5,9 @@ use windows::core::w;
 use super::super::testgpu::{Gpu, committed};
 use super::*;
 
+#[path = "screen_menu_tests.rs"]
+mod menu;
+
 #[test]
 fn explicit_vsync_never_allows_tearing() {
     assert_eq!(present_flags(1, true), DXGI_PRESENT(0));
