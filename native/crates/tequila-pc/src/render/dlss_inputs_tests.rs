@@ -158,7 +158,11 @@ fn two_masks_become_one_and_a_plain_picture_is_as_large_as_it_is_wanted() {
     fill(&gpu, &light.resource, DXGI_FORMAT_R8_UNORM, |x, _| [if x < 4 { 200 } else { 100 }]);
     fill(&gpu, &through.resource, DXGI_FORMAT_R8_UNORM, |_, y| [if y < 4 { 200 } else { 0 }]);
     let mut both = None;
-    gpu.run(|l| both = mask(&gpu.device, l, Some(&light), &through, SIZE));
+    gpu.run(|l| {
+        let batch = Batch::new(l);
+        assert!(mask(&gpu.device, &batch, None, &through, SIZE).is_some());
+        both = mask(&gpu.device, &batch, Some(&light), &through, SIZE);
+    });
     let bytes = read(&gpu, &both.unwrap(), DXGI_FORMAT_R8_UNORM);
     let at = |x: u32, y: u32| bytes[(y * PITCH + x) as usize];
     assert_eq!([at(0, 8), at(8, 0), at(8, 8)], [255, 255, 0]);

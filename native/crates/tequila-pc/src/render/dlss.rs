@@ -1113,11 +1113,12 @@ fn rays_guides<'a>(
     (color, masks, planes, inverted): (&'a Arc<super::textures::Tex>, &'a [Option<Arc<super::textures::Tex>>; 2], [f32; 2], bool),
     render: [u32; 2],
     jitter: [f32; 2],
+    sanitize: Option<(&Arc<super::textures::Tex>, &mut Option<dlss_inputs::Clean>)>,
 ) -> Result<rr::Guides<'a>, String> {
     let beside = rr::Beside { color, masks: masks.each_ref().map(Option::as_ref), planes, inverted };
     let depth = found.depth.view_format(0, false, 0).map(|f| (&found.depth.resource, DXGI_FORMAT(f as i32)));
     let raw = depth.and_then(|d| raw::has_distance((d, found.depth.id), (found.view.as_ref(), jitter), render, renderer.space.frames()));
-    let guides = rr::guides_in(&renderer.device, batch, found, render, &beside, raw)?;
+    let guides = rr::guides_in(&renderer.device, batch, found, render, &beside, raw, sanitize)?;
     if let Some(depth) = depth {
         let [.., facing, far] = guides.seen();
         if super::pt::is_active() && let Some(view) = &found.view {
@@ -1237,6 +1238,13 @@ extern "system" fn dispatch(context: *mut usize, desc: *const u8) -> u32 {
 /// The recorder has not called back.
 fn no_list<T>() -> Result<T, String> {
     Err("no list to be had".to_owned())
+}
+
+/// A cached overlap target can outlive the picture or a change in the input path.
+/// Any original binding still needs its snapshot, even if another slot with the
+/// same texture ID already has a private copy.
+fn needs_snapshot(id: u32, late: bool, rays_only: impl FnOnce() -> bool, originals: &[Option<u32>; 4]) -> bool {
+    late || originals.contains(&Some(id)) || !rays_only()
 }
 
 /// # Safety
@@ -1392,33 +1400,65 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         inverted: asked.flags & DEPTH_INVERTED != 0,
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
+    let prepare = |batch: &Batch| {
+        let standalone = || dlss_inputs::clean(&renderer.device, batch, [(&color, render), (&vectors, area)]);
+        let joint = found.is_some() && dlss_inputs::joint_guides();
+        let mut clean = if joint { None } else { Some(standalone()) };
+        let guides = found.as_ref().map(|found| {
+            let inputs = (&color, &masks, planes, said.inverted);
+            rays_guides(&renderer, batch, found, inputs, render, jitter, joint.then_some((&vectors, &mut clean)))
+        });
+        // A guide allocation can fail before sanitization starts. SR still needs its inputs.
+        (clean.unwrap_or_else(standalone), guides)
+    };
     // Ray Reconstruction as it goes on from picture to picture, beside the engine's next frame ([`overlap`]).
     let goes_on = asked.other.is_none() && asked.last == Some(true) && asked.steady >= STEADY && !reset && !raw::begins();
     let beside = found.as_ref().filter(|_| goes_on && r.may_end_beside()).zip(asked.rays.as_ref()).zip(NGX.get());
     overlap::lives(beside.is_some());
     if let Some(((found, f), ngx)) = beside {
         let known = overlap::known();
-        let twins = known.all();
+        let mut twins = known.all();
         used.extend(twins.iter().map(|t| t.0.clone()));
         used.sort_by_key(|t| t.id);
         used.dedup_by_key(|t| t.id);
         // First what goes by textures the next frame draws anew, on the engine's queue.
         let mut made = None;
         let mut depth_copy = None;
+        let mut vectors_copy = None;
         // SAFETY: the caller's.
         unsafe {
             r.aside(&used, |list| {
                 let _one = held(&ONE);
                 let batch = Batch::new(list);
-                let clean = dlss_inputs::clean(&renderer.device, &batch, [(&color, render), (&vectors, area)]);
-                let guides = rays_guides(&renderer, &batch, found, (&color, &masks, planes, asked.flags & DEPTH_INVERTED != 0), render, jitter);
+                let (clean, guides) = prepare(&batch);
                 inputs = super::generate::copied_with_motion(list, &depth, clean[1].as_ref().unwrap_or(&vectors.resource), said);
-                made = Some(guides.map(|guides| (clean, guides)));
                 neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
                 // (Pictures between the frames are made of a copy of the depth too: one does for both.)
                 depth_copy = inputs.as_ref().map(|i| &i.copies).or(neural.as_ref().map(|i| &i.copies)).filter(|_| known.is_for_rays(depth.id) && !super::sides::before("depth")).map(|c| c.depth.clone());
-                let needed = twins.iter().filter(|(tex, _)| tex.id != depth.id || depth_copy.is_none());
-                needed.for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin));
+                if dlss_inputs::rr_gpu_opt() {
+                    // A generator's unmodified motion is interchangeable only when no sanitize
+                    // output exists. Warp alone may have copied just depth.
+                    if clean[1].is_none() && known.twin(vectors.id, overlap::RAYS).is_some_and(|t| !t.late) && known.is_for_rays(vectors.id) {
+                        vectors_copy = match &inputs {
+                            Some(i) => i.moves.then(|| i.copies.vectors.clone()),
+                            None => neural.as_ref().map(|i| i.copies.vectors.clone()),
+                        };
+                    }
+                    // The overlap cache also holds previous pictures' targets. Publish only
+                    // snapshots actually recorded here. Never drop a different reader's copy.
+                    let reads = [
+                        clean[0].is_none().then_some(color.id),
+                        depth_copy.is_none().then_some(depth.id),
+                        (clean[1].is_none() && vectors_copy.is_none()).then_some(vectors.id),
+                        exposure.as_ref().map(|t| t.id),
+                    ];
+                    twins.retain(|(tex, twin)| needs_snapshot(tex.id, twin.late, || known.is_for_rays(tex.id), &reads));
+                    twins.iter().for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin));
+                } else {
+                    let needed = twins.iter().filter(|(tex, _)| tex.id != depth.id || depth_copy.is_none());
+                    needed.for_each(|(tex, twin)| overlap::copy(list, &known, tex, &twin.twin));
+                }
+                made = guides.map(|result| result.map(|guides| (clean, guides)));
             });
         }
         if let Some(inputs) = inputs.take() {
@@ -1437,7 +1477,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     tex.resource.clone()
                 })
             };
-            let (color, depth, vectors) = (seen(&color, clean[0].as_ref()), seen(&depth, depth_copy.as_ref()), seen(&vectors, clean[1].as_ref()));
+            let color = seen(&color, clean[0].as_ref());
+            let depth = seen(&depth, depth_copy.as_ref());
+            let vectors = seen(&vectors, clean[1].as_ref().or(vectors_copy.as_ref()));
             let exposure = exposure.as_ref().map(|t| seen(t, None));
             let mut done = None;
             let record = |list: &ID3D12GraphicsCommandList7| {
@@ -1551,7 +1593,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         turn_pair(list, [Some(&out.resource), between], Is::Home, Is::Written);
         // The plain shader clamps +Inf to 65000. Sanitize before interpolation
         // as well as before NGX, including a fallback if the plain pass fails.
-        let clean = dlss_inputs::clean(&renderer.device, &batch, [(&color, render), (&vectors, area)]);
+        let (clean, guides) = prepare(&batch);
         let source = clean[0].as_ref().unwrap_or(&color.resource);
         let target = between.unwrap_or(&out.resource);
         // What both of its kinds are told; the answer of the library.
@@ -1572,9 +1614,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             tell(ngx, list, f, &told)
         };
         let made: Result<(), String> = (|| {
-            if let Some(found) = &found {
+            if let (Some(found), Some(guides)) = (&found, guides) {
                 let made = (|| {
-                    let guides = rays_guides(&renderer, &batch, found, (&color, &masks, planes, asked.flags & DEPTH_INVERTED != 0), render, jitter)?;
+                    let guides = guides?;
                     if asked.rays.is_none() {
                         asked.rays = Some(feature(ngx, list.as_raw(), request, true)?);
                     }
@@ -1628,6 +1670,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             if refused {
                 return Err("it was refused for this size and model".into());
             }
+            // Only steady SR has no intervening SDK, guide or fallback pass that
+            // could have rebound the heap since sanitization.
+            let reuse = dlss_inputs::rr_gpu_opt() && found.is_none() && !plainly && !cold && asked.feature.is_some();
             if asked.feature.is_none() {
                 match feature(ngx, list.as_raw(), request, false) {
                     Ok(f) => asked.feature = Some(f),
@@ -1638,7 +1683,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             let made = match &masks[1] {
-                Some(through) => dlss_inputs::mask(&renderer.device, list, masks[0].as_ref(), through, render),
+                Some(through) => {
+                    let fresh = Batch::new(list);
+                    dlss_inputs::mask(&renderer.device, if reuse { &batch } else { &fresh }, masks[0].as_ref(), through, render)
+                }
                 None => None,
             };
             let mask = made.as_ref().or(masks[0].as_ref().map(|m| &m.resource));
@@ -1702,6 +1750,19 @@ mod tests {
         assert_eq!(run(), 11);
         assert_eq!(table[4].compare_exchange(callback, original, AcqRel, Acquire), Ok(callback));
         assert_eq!(run(), 1);
+    }
+
+    #[test]
+    fn only_unread_rr_snapshots_can_be_omitted() {
+        // Clean color and private depth, original motion and exposure.
+        let reads = [None, None, Some(3), Some(1)];
+        let needed = |id, late, only| needs_snapshot(id, late, || only, &reads);
+        assert!(needed(1, false, true)); // exposure aliases the original color
+        assert!(!needed(2, false, true));
+        assert!(needed(3, false, true));
+        assert!(!needed(4, false, true)); // previous picture
+        assert!(needed(4, true, true));
+        assert!(needed(4, false, false));
     }
 
     #[test]

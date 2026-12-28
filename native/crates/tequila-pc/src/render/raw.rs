@@ -523,6 +523,7 @@ fn layer(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, reads: [Seen;
 
 /// Snapshot the exact inputs before deciding to omit the ordinary distance guide. A
 /// later recording can replace a trace or change GOES between the two dispatches.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Distance<'a> {
     depth: Seen<'a>,
     trace: [ID3D12Resource; 2],
@@ -571,6 +572,15 @@ fn distance_for<'a>(
 }
 
 impl Distance<'_> {
+    #[cfg(test)]
+    pub(super) fn untraced<'a>(device: &ID3D12Device, depth: Seen<'a>, size: [u32; 2]) -> Distance<'a> {
+        make_passes(device).unwrap();
+        let trace = TRACED.map(|format| texture(device, size, format).unwrap());
+        let mut words = [0; 18];
+        words[..4].copy_from_slice(&[size[0], size[1], size[0], size[1]]);
+        Distance { depth, trace, words }
+    }
+
     /// The guide converter left both views in the UAV layout, but wrote only the normals.
     /// Make those readable and leave the distance writable until the last batch of barriers.
     pub(super) fn record(self, device: &ID3D12Device, batch: &Batch, facing: Seen, out: Seen) -> Result<(), String> {

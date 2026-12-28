@@ -927,7 +927,7 @@ impl<K, T> Cache<K, T> {
 }
 
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
-static GUIDES: Mutex<Cache<[u32; 2], Made5>> = Mutex::new(Cache::new());
+static GUIDES: Mutex<Cache<([u32; 2], bool), Made5>> = Mutex::new(Cache::new());
 // The renderer and its Submission are installed once for the life of the process.
 static LISTS: OnceLock<Arc<dyn Lists>> = OnceLock::new();
 
@@ -1034,7 +1034,7 @@ fn words(render: [u32; 2], view: Option<&View>, flags: u32, distance: [u32; 2], 
 
 #[cfg(test)]
 fn guides<'a>(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &'a Found, render: [u32; 2], beside: &Beside<'a>) -> Result<Guides<'a>, String> {
-    guides_in(device, &Batch::new(list), found, render, beside, None)
+    guides_in(device, &Batch::new(list), found, render, beside, None, None)
 }
 
 /// Records the guides and any replacement distance together. All textures are at home before and after.
@@ -1045,16 +1045,21 @@ pub(super) fn guides_in<'a>(
     render: [u32; 2],
     beside: &Beside<'a>,
     raw: Option<super::raw::Distance>,
+    sanitize: Option<(&Arc<Tex>, &mut Option<dlss_inputs::Clean>)>,
 ) -> Result<Guides<'a>, String> {
     ahead(device)?;
     if found.guides.get().is_none() {
-        let cached = held(&GUIDES).acquire(|size| *size == render);
+        // Only downsize u4 for a fixed mask-off policy. A temporarily missing
+        // title mask must not force reallocation when it returns next frame.
+        let small_mask = dlss_inputs::rr_gpu_opt() && Masks::now() == Masks::None && beside.masks.iter().all(Option::is_none);
+        let key = (render, small_mask);
+        let cached = held(&GUIDES).acquire(|size| *size == key);
         let lease = match cached {
             Some(lease) => lease,
             None => {
-                let [a, b, c, d, e] = FORMATS.map(|f| texture(device, render, f));
+                let [a, b, c, d, e] = FORMATS.map(|f| texture(device, if small_mask && f == FORMATS[4] { [1, 1] } else { render }, f));
                 let made = [a?, b?, c?, d?, e?];
-                held(&GUIDES).install(render, made)
+                held(&GUIDES).install(key, made)
             }
         };
         let _ = found.guides.set(lease);
@@ -1107,18 +1112,22 @@ pub(super) fn guides_in<'a>(
     if raw.is_none() {
         found.snapshots.bind(&mut reads, &mut words);
     }
-    {
+    let clean = {
         let mut slot = held(&PASS);
         let Some(pass) = slot.as_mut() else { return Err("Ray Reconstruction guide pass is unavailable".into()) };
-        turn_batch(batch.list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
+        // RR accepts only render-resolution motion. Keep the copies for SR too if
+        // recording the raw distance or evaluating RR subsequently fails.
+        let clean = sanitize.map(|(vectors, out)| {
+            out.insert(dlss_inputs::clean_for_guides(device, batch, [(beside.color, render), (vectors, render)], guides))
+        }).map_or([None, None], |clean| clean.each_ref().map(Option::as_ref));
+        if clean == [None, None] {
+            turn_batch(batch.list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
+        }
         pass.run_with(device, batch, &words, &reads, &writes, &[found.nothing], render.map(|s| s.div_ceil(8)));
-    }
-    let mut home = guides.each_ref().map(|g| (g, Is::Written, Is::Home));
-    let done = raw.map(|raw| {
-        home[2].1 = Is::Read;
-        raw.record(device, batch, writes[2], writes[3])
-    });
-    turn_batch(batch.list, &home);
+        clean
+    };
+    let done = raw.map(|raw| raw.record(device, batch, writes[2], writes[3]));
+    dlss_inputs::guide_barriers(batch.list, guides, clean, false, done.is_some());
     done.transpose()?;
     if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
         let _ = found.motion.set(motion);
