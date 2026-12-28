@@ -94,6 +94,15 @@ loads first, whatever the order says, and the other mods wait until its log says
 found the game, 3 seconds at most. `load-order.txt` is not changed. `TEQUILA_HOMESTEAD_START=0`
 turns this off. Without Homestead, or with only part of VISE installed, nothing changes.
 
+And, also with the native PC renderer: FasterMP's `sixm_host.dll` and `sixm.dll` load before all
+others, Homestead too, when both lie in the same active mods folder and no earlier folder holds
+either of them. The other mods wait until the host has found the game, 12 seconds at most. While
+they are loaded, F8 and F9 are FasterMP's during play. With the stock host and client of
+build 198, Tequila starts the client through an adapter of its own, once the world is on screen.
+The adapter lies in `native\tequila-fmp-v7\`; FasterMP's own files are not changed.
+`TEQUILA_FMP_ADAPTER=0` starts without the adapter. Any other host or client, a `sixm-mods` folder
+or a `larp_freemode.dll` beside the pair does the same.
+
 ## Command line
 
 ```

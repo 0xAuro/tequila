@@ -472,6 +472,10 @@ mod tests {
         let made = make(original, [7; 32], "Seven (d7)", &windows_has).unwrap();
         println!("from Windows {}, from us {}", made.from_windows, made.from_us);
         assert!(made.from_windows > 0);
+        mapped_as_made(&made, look);
+    }
+
+    fn mapped_as_made(made: &Made, look: impl FnOnce(windows_sys::Win32::Foundation::HMODULE)) {
         let path = std::env::temp_dir().join(format!("tequila-program-{}-{:?}.exe", std::process::id(), std::thread::current().id()));
         std::fs::write(&path, &made.bytes).unwrap();
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -558,6 +562,30 @@ mod tests {
         // A program without the console's ways is left alone: this one is a library.
         assert!(make(&std::fs::read(r"C:\Windows\System32\version.dll").unwrap(), [0; 32], "", &windows_has).is_err());
         assert!(own().is_none(), "the test's own program is not one of ours");
+    }
+
+    #[test]
+    fn only_with_fastermp_the_program_shows_where_its_thread_slot_is() {
+        const GETTER: &std::ffi::CStr = c"TequilaNativeTlsSlot";
+        let original = small_program();
+        let [without, with] = [false, true].map(|tls| make_with_mod_tls(&original, [7; 32], "", &windows_has, tls).unwrap());
+        assert!(without.bytes == make(&original, [7; 32], "", &windows_has).unwrap().bytes);
+        mapped_as_made(&without, |module| {
+            // SAFETY: a name that ends in a zero.
+            assert!(unsafe { GetProcAddress(module, GETTER.as_ptr().cast()) }.is_none());
+        });
+        mapped_as_made(&with, |module| {
+            // SAFETY: mapped by Windows as one of ours; the getter reads this thread's own block and nothing else.
+            unsafe {
+                assert_eq!(read(module as usize).expect("one of ours").hash, [7; 32]);
+                let getter = GetProcAddress(module, GETTER.as_ptr().cast()).expect("exported");
+                let getter: unsafe extern "system" fn() -> usize = std::mem::transmute(getter);
+                let slots: usize;
+                std::arch::asm!("mov {}, gs:[0x58]", out(reg) slots, options(nostack, readonly, preserves_flags));
+                assert_ne!(slots, 0);
+                assert_eq!(getter(), slots);
+            }
+        });
     }
 
     #[test]
