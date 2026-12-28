@@ -57,6 +57,7 @@ use super::cvv;
 use super::files;
 use super::limit::{self, Pressure};
 use super::mapper::{Bytes, Mapper, Row};
+use super::reaper::Reaper;
 use super::slow::{self, On};
 use super::views::Mapped;
 use crate::d3d::err;
@@ -717,6 +718,7 @@ pub(super) struct IdleBuildBuffer {
 
 /// See the module.
 pub(crate) struct Space {
+    reaper: Option<Arc<Reaper>>,
     device: ID3D12Device,
     /// A successful L0 allocation in place of GPU_UPLOAD indicates a refusal only with a local provider.
     local_upload: bool,
@@ -873,6 +875,9 @@ fn low_addresses() -> Option<Second> {
 impl Drop for Space {
     fn drop(&mut self) {
         self.mapper.settle();
+        if let Some(reaper) = &self.reaper {
+            reaper.flush();
+        }
     }
 }
 
@@ -947,6 +952,7 @@ impl Space {
     fn with(device: &ID3D12Device, staged: bool) -> Result<Space, String> {
         let second = second();
         Ok(Space {
+            reaper: Reaper::shared(),
             staged,
             second_from: second.as_ref().map_or(0, |s| s.from),
             device: device.clone(),
@@ -1761,7 +1767,7 @@ impl Space {
         } else {
             let gone = self.past(&mut b);
             drop(b);
-            self.let_heaps_go(gone);
+            self.let_heaps_go(gone, false);
         }
     }
 
@@ -1830,7 +1836,7 @@ impl Space {
         let keep = if heap.spill { self.placement.spill_now(&b, pressure) } else { !self.placement.guard(pressure) };
         if !keep {
             drop(b);
-            self.let_heaps_go(vec![heap]);
+            self.let_heaps_go(vec![heap], true);
             return false;
         }
         let n = Self::deal(&mut b, heap);
@@ -1866,7 +1872,7 @@ impl Space {
                 room = None;
             }
         };
-        self.let_heaps_go(gone);
+        self.let_heaps_go(gone, true);
         if let Some(properties) = more
             && (properties == SPILL || !self.placement.guard(limit::pressure()))
         {
@@ -1881,24 +1887,43 @@ impl Space {
             return Vec::new();
         }
         let done = self.mapper.done();
-        let count = b.gone.iter().take_while(|(sent, _)| *sent <= done).count();
+        // Bound a handoff even after a long gap between mapper signals.
+        let limit = if self.reaper.is_some() && !self.worker.load(Acquire) { (64 << 20) / HEAP as usize } else { usize::MAX };
+        let count = b.gone.iter().take(limit).take_while(|(sent, _)| *sent <= done).count();
         b.gone.drain(..count).map(|(_, h)| h).collect()
     }
 
-    fn let_heaps_go(&self, gone: Vec<Heap>) {
+    fn let_heaps_go(&self, gone: Vec<Heap>, on_worker: bool) {
+        if gone.is_empty() {
+            return;
+        }
+        let count = gone.len() as u64;
         let spilled = gone.iter().filter(|heap| heap.spill).count() as u64;
+        let local = gone.iter().filter(|heap| heap.local).count() as u64;
+        if local != 0 && self.staged {
+            self.mapper.retire_copies();
+        }
+        // Keep pc-memory available for refills unless memory is short. Only
+        // that worker can safely release overflow without stalling a frame.
+        if let Some(reaper) = &self.reaper && !(on_worker && card::short()) {
+            let bytes = HEAP * (count + if self.staged { local } else { 0 });
+            if let Err(back) = reaper.offer(gone, bytes) && !on_worker {
+                // Already unmapped. Retry from the existing mapper books.
+                let mut b = self.lock();
+                for heap in back.into_iter().rev() {
+                    b.gone.push_front((0, heap));
+                }
+                return;
+            }
+        }
         if spilled != 0 {
             self.counts.spilled.fetch_sub(HEAP * spilled, Relaxed);
         }
-        let local = gone.iter().filter(|heap| heap.local).count() as u64;
         if local != 0 {
-            if self.staged {
-                self.mapper.retire_copies();
-            }
             self.counts.local.fetch_sub(HEAP * local, Relaxed);
         }
-        self.counts.heaps.fetch_sub(HEAP * gone.len() as u64, Relaxed);
-        self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
+        self.counts.heaps.fetch_sub(HEAP * count, Relaxed);
+        self.counts.heaps_gone.fetch_add(count, Relaxed);
     }
 
     /// The granules of a heap are there for whoever needs some.
@@ -2137,7 +2162,14 @@ impl Space {
         let cpu = first_heap.cpu;
         let upload = first_heap.gpu_upload;
         let on_card = if first_heap.local { card * GRANULE } else { 0 };
-        let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose().inspect_err(|_| self.unaccount_arena(&heaps))?;
+        let copy = match (own != 0).then(|| self.heap(own * GRANULE)).transpose() {
+            Ok(copy) => copy,
+            Err(why) => {
+                drop(b);
+                self.discard_arena(heaps);
+                return Err(why);
+            }
+        };
         let copy_local = copy.as_ref().is_some_and(|h| h.local);
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
         let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
@@ -2360,11 +2392,15 @@ impl Space {
             }
             Ok(None)
         })();
+        if let Ok(Some(pair)) = found {
+            self.discard_arena(unused);
+            return Ok(pair);
+        }
+        // A retry can need all the memory the failed probes occupied.
         self.unaccount_arena(&unused);
         drop(unused);
         match found {
-            Ok(Some(pair)) => return Ok(pair),
-            Ok(None) => tracing::warn!("PC renderer: {} MiB of card and {} MiB of ordinary memory were never in a row, using ordinary memory for all", card >> 20, own >> 20),
+            Ok(_) => tracing::warn!("PC renderer: {} MiB of card and {} MiB of ordinary memory were never in a row, using ordinary memory for all", card >> 20, own >> 20),
             Err(why) if retry => tracing::warn!("PC renderer: could not allocate adjacent frame heaps ({why}), trying a shared arena"),
             Err(why) => return Err(why),
         }
@@ -2372,6 +2408,14 @@ impl Space {
     }
 
     /// Only for unpublished arena heaps, which never enter the tile retirement queue.
+    fn discard_arena(&self, heaps: Vec<(u64, Heap)>) {
+        self.unaccount_arena(&heaps);
+        if !heaps.is_empty() && let Some(reaper) = &self.reaper {
+            let bytes = heaps.iter().map(|(bytes, _)| bytes).sum();
+            let _ = reaper.offer(heaps, bytes);
+        }
+    }
+
     fn unaccount_arena(&self, heaps: &[(u64, Heap)]) {
         self.counts.local.fetch_sub(heaps.iter().filter(|(_, h)| h.local).map(|(bytes, _)| bytes).sum(), Relaxed);
         self.counts.heaps.fetch_sub(heaps.iter().map(|(bytes, _)| bytes).sum(), Relaxed);
@@ -2680,6 +2724,50 @@ mod tests {
 
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn reaper_retries_a_full_queue_without_unaccounting_the_heap_twice() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut space = Space::new(&gpu.device).unwrap();
+        let (reaper, open) = crate::render::reaper::tests::blocked();
+        space.reaper = Some(reaper.clone());
+        let heap = space.heap(HEAP).unwrap();
+        let seen = crate::render::reaper::tests::watch(&heap.whole);
+        space.lock().gone.push_back((0, heap));
+        space.frame();
+        space.frame();
+        assert!(seen.try_recv().is_err());
+        assert_eq!(space.counts.heaps.load(Relaxed), HEAP);
+        assert_eq!(space.counts.heaps_gone.load(Relaxed), 0);
+        open.send(()).unwrap();
+        reaper.flush();
+        space.frame();
+        assert_eq!(space.counts.heaps.load(Relaxed), 0);
+        assert_eq!(space.counts.heaps_gone.load(Relaxed), 1);
+        drop(space);
+        assert_eq!(seen.try_recv().unwrap(), reaper.thread().id());
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn reaper_only_receives_heaps_past_the_mapper() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).unwrap();
+        let heap = space.heap(HEAP).unwrap();
+        let seen = crate::render::reaper::tests::watch(&heap.whole);
+        space.lock().gone.push_back((u64::MAX, heap));
+        space.frame();
+        assert!(seen.try_recv().is_err());
+        assert_eq!(space.counts.heaps.load(Relaxed), HEAP);
+        // The heap was never published. Model the unmap completing.
+        space.lock().gone.front_mut().unwrap().0 = 0;
+        space.frame();
+        let worker = space.reaper.as_ref().map(|r| r.thread().id());
+        assert_eq!(worker.is_some(), Reaper::enabled());
+        drop(space);
+        assert_eq!(seen.try_recv().unwrap(), worker.unwrap_or_else(|| std::thread::current().id()));
+        assert!(gpu.complaints().is_empty());
+    }
 
     /// Different bytes for every place: a command that takes a wrong one must not find the same.
     fn bytes_of(n: usize, len: u32) -> Vec<u8> {
