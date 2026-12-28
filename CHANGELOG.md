@@ -6,6 +6,9 @@
 
 ### Lights & Visuals
 - **Dark square blocks in the sky, clouds and fog on RTX 50 cards** fixed: the cloud shadow is read only inside its map, as the title's own shader does (Ememas07/tequila #9, by jorjanion). Tested by its author on one RTX 5060 Ti.
+## Unreleased
+
+- **New PlayStation button pictures** in Native and Classic: every button, stick direction and the direction pad (drawn by Kole, the triangle by AeroWeak).
 
 ## v0.8.2-rc4 (2026-12-28)
 
