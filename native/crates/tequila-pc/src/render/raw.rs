@@ -223,7 +223,6 @@ fn armed_status(asked: bool, enabled: bool, paused: bool, goes: bool) -> &'stati
 
 static GOES: AtomicBool = AtomicBool::new(false);
 static LAST_OPAQUE_FRAME: AtomicU64 = AtomicU64::new(0);
-static LAST_FAIL_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[inline]
 fn backing_off() -> bool {
@@ -235,8 +234,7 @@ pub(super) fn paused() -> bool {
 }
 
 pub(super) fn reset_backoff() {
-    BACKOFF.reset();
-    LAST_FAIL_FRAME.store(u64::MAX, Relaxed);
+    BACKOFF.reset(None);
 }
 
 /// The rays of the frame that is recorded are raw.
@@ -306,15 +304,19 @@ pub(super) fn made(it: bool) {
     }
 }
 
-/// Multiple passes and even late reports from a parallel list count at most once per frame.
-fn count_failure(backoff: &rr::Backoff, last: &AtomicU64, frame: u64, now_ms: u64, recover: bool) -> Option<u64> {
-    if recover && last.try_update(Relaxed, Relaxed, |old| (old == u64::MAX || frame > old).then_some(frame)).is_err() {
+/// GOES can stay set across menus. Only charge a failed pass to a frame that
+/// actually traced opaque rays. Optional inputs have no failed pass to charge.
+fn count_failure(backoff: &rr::Backoff, frame: Option<u64>, opaque: u64, now_ms: u64, recover: bool) -> Option<u64> {
+    if !recover {
+        return backoff.fail(now_ms, false, None);
+    }
+    if opaque == 0 || frame != Some(opaque) {
         return None;
     }
-    backoff.fail(now_ms, recover)
+    backoff.fail(now_ms, true, frame)
 }
 
-fn fails(now: u64, why: &str) {
+fn fails(frame: Option<u64>, why: &str) {
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = held(&SAID);
     if said.len() < 20 && !said.iter().any(|s| s == why) {
@@ -322,7 +324,7 @@ fn fails(now: u64, why: &str) {
         said.push(why.to_owned());
     }
     drop(said);
-    if let Some(seconds) = count_failure(&BACKOFF, &LAST_FAIL_FRAME, now, rr::now_ms(), rr::recover()) {
+    if let Some(seconds) = count_failure(&BACKOFF, frame, LAST_OPAQUE_FRAME.load(Relaxed), rr::now_ms(), rr::recover()) {
         if rr::recover() {
             tracing::warn!("Max Ray Tracing: temporarily stepped aside after repeated missing frames; retrying in {seconds}s");
         } else {
@@ -534,7 +536,8 @@ fn distance_for<'a>(
     let frames = held(&FRAMES);
     let kept = frames.traces.iter().find(|t| t.depth == of && now.abs_diff(t.frame) <= FRESH && (t.size == render || t.size == half(render)));
     let (Some(kept), Some(view)) = (kept, view) else {
-        fails(now, "how far the rays of this picture went is not known");
+        // RR can still make this picture with its ordinary distance guide.
+        fails(None, "how far the rays of this picture went is not known");
         return None;
     };
     let lens = view.lens();
@@ -639,7 +642,13 @@ impl Recorder {
     ///
     /// # Safety
     /// As [`Self::says`].
-    unsafe fn shown(&mut self, pipe: Pipe, (slot, entry): Place, what: &str) -> Result<Shown, String> {
+    unsafe fn shown(&mut self, pipe: Pipe, place: Place, what: &str) -> Result<Shown, String> {
+        // SAFETY: the caller's.
+        unsafe { self.shown_if_present(pipe, place, what) }?.ok_or_else(|| format!("{what} is not there"))
+    }
+
+    /// As above, distinguishing an absent input from an invalid view.
+    unsafe fn shown_if_present(&mut self, pipe: Pipe, (slot, entry): Place, what: &str) -> Result<Option<Shown>, String> {
         const FLAT: u32 = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
         // SAFETY: the caller's.
         let says = unsafe { self.says(pipe, slot, entry) };
@@ -653,7 +662,7 @@ impl Recorder {
             }
             _ => (None, None, false),
         };
-        let tex = object.and_then(|object| textures.get(object)).ok_or_else(|| format!("{what} is not there"))?;
+        let Some(tex) = object.and_then(|object| textures.get(object)) else { return Ok(None) };
         let (words, part) = tex.view(words.as_ref(), unordered).ok_or_else(|| format!("{what} is a view that the card cannot have"))?;
         // (`D3D12_UAV_DIMENSION_TEXTURE2D` is the same number. Another order of the colours is a view our programs do not know.)
         let colours = match words[0] {
@@ -666,7 +675,7 @@ impl Recorder {
         if !plain || tex.title.samples > 1 {
             return Err(format!("{what} is not all of a flat texture ({words:x?})"));
         }
-        Ok(Shown { tex, format: DXGI_FORMAT(words[0] as i32) })
+        Ok(Some(Shown { tex, format: DXGI_FORMAT(words[0] as i32) }))
     }
 
     /// The card's address of at least so many bytes of constants. (The scales of light lie in a buffer: the engine has the card write them.)
@@ -696,12 +705,7 @@ impl Recorder {
             match (compute, vertex, pixel) {
                 (Some(OPAQUE), ..) => self.remember_rays(pipe),
                 (Some(CULL), ..) => self.keep_words(),
-                (Some(RESOLVE), ..) => self.raw_solid(pipe, counted).inspect(|()| {
-                    if BACKOFF.reset() {
-                        tracing::info!("Max Ray Tracing: active again");
-                        super::dlss::log_state("raw_resumed");
-                    }
-                }),
+                (Some(RESOLVE), ..) => self.raw_solid(pipe, counted),
                 (Some(c), ..) if LAYERS.contains(&c) => self.raw_layer(pipe, counted),
                 (Some(BEHIND), ..) => self.keep_trace(pipe, TRACE),
                 (None, Some(v), Some(p)) if v == BEHIND_DRAWN.0 && BEHIND_DRAWN.1.contains(&p) => self.keep_trace(pipe, TRACE_DRAWN),
@@ -709,7 +713,7 @@ impl Recorder {
             }
         };
         if let Err(why) = done {
-            fails(self.shared().space.frames(), &why);
+            fails(Some(self.shared().space.frames()), &why);
         }
     }
 
@@ -768,7 +772,12 @@ impl Recorder {
         unsafe {
             let samples = self.shown(pipe, SAMPLES, "the samples of what is mirrored")?.is(DXGI_FORMAT_R11G11B10_FLOAT, "the samples of what is mirrored")?;
             let surfaces = self.shown(pipe, SURFACES, "how surfaces face")?;
-            let exposure = self.shown(pipe, EXPOSURE, "how bright the picture is")?;
+            // Some pictures have no exposure. Leave the engine's result in place
+            // as before, without treating this as either a failure or a recovery.
+            let Some(exposure) = self.shown_if_present(pipe, EXPOSURE, "how bright the picture is")? else {
+                fails(None, "how bright the picture is is not there");
+                return Ok(());
+            };
             let [a, b] = [0, 1].map(|i| self.shown(pipe, OUTPUTS[i], "a place for what is mirrored").and_then(|t| t.is(WORDS, "a place for what is mirrored")));
             let outputs = [a?, b?];
             let scales = self.constants_shown(pipe, SCALES, 8, "the scales of light")?;
@@ -804,7 +813,12 @@ impl Recorder {
             };
             let mut done = Err("no list to be had".to_owned());
             self.aside_at(&read, &written, |list| done = energy(&r.device, list, &what));
-            done
+            done.inspect(|()| {
+                if BACKOFF.reset(rr::recover().then_some(now)) {
+                    tracing::info!("Max Ray Tracing: active again");
+                    super::dlss::log_state("raw_resumed");
+                }
+            })
         }
     }
 
@@ -856,25 +870,22 @@ mod status_tests {
     #[test]
     fn no_reflections_or_no_camera_is_not_a_missing_trace() {
         let backoff = rr::Backoff::new(MOST);
-        let last = AtomicU64::new(u64::MAX);
         assert!(!expects_distance(1, 0, true));
         assert!(expects_distance(1 + FRESH, 1, true));
         for now in 2 + FRESH..602 + FRESH {
             for (opaque, view) in [(1, true), (now, false)] {
                 if expects_distance(now, opaque, view) {
-                    count_failure(&backoff, &last, now, now * 16, true);
+                    count_failure(&backoff, Some(now), opaque, now * 16, true);
                 }
             }
         }
         assert_eq!(backoff.failed(), 0);
         assert!(!backoff.waiting(|| 0));
-        assert_eq!(last.load(Relaxed), u64::MAX);
     }
 
     #[test]
     fn five_failed_passes_count_once_and_retries_slow_until_success() {
         let backoff = rr::Backoff::new(MOST);
-        let last = AtomicU64::new(u64::MAX);
         let mut frame = 0;
         let mut ms = 0;
         for (attempt, seconds) in [10, 30, 60, 60, 10].into_iter().enumerate() {
@@ -882,7 +893,7 @@ mod status_tests {
                 frame += 1;
                 ms += 16;
                 for pass in 0..5 {
-                    let pause = count_failure(&backoff, &last, frame, ms, true);
+                    let pause = count_failure(&backoff, Some(frame), frame, ms, true);
                     assert_eq!(pause, (bad == MOST && pass == 0).then_some(seconds));
                 }
                 assert_eq!(backoff.failed(), bad % MOST);
@@ -893,13 +904,13 @@ mod status_tests {
             assert_eq!(backoff.failed(), 0);
             // A new opaque run clears a partial streak, but keeps the accumulated delay.
             frame += 1;
-            assert_eq!(count_failure(&backoff, &last, frame, ms, true), None);
+            assert_eq!(count_failure(&backoff, Some(frame), frame, ms, true), None);
             assert_eq!(backoff.failed(), 1);
             backoff.restart_count();
             assert_eq!(backoff.failed(), 0);
             if attempt == 3 {
-                assert!(backoff.reset());
-                assert!(!backoff.reset());
+                assert!(backoff.reset(Some(frame)));
+                assert!(!backoff.reset(Some(frame)));
             }
         }
     }

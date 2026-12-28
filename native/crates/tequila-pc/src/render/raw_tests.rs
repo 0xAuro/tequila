@@ -6,6 +6,63 @@ use super::*;
 const PITCH: u32 = 256;
 
 #[test]
+fn thirty_minutes_of_raw_rays_with_menus_cutscenes_and_missing_inputs() {
+    let backoff = rr::Backoff::new(MOST);
+    let mut opaque = 0;
+    let mut resolved = 0;
+    // Roughly the reported frame rate, including a long gap around frame 82,500.
+    for frame in 1..=30 * 60 * 48 {
+        let ms = frame * 1000 / 48;
+        let menu = (82_500..83_200).contains(&frame) || frame % 4800 < 240;
+        let cutscene = frame % 7200 < 360;
+        if !menu {
+            opaque = frame;
+        }
+        if menu {
+            // GOES is still true. Other lists can report errors without new opaque rays.
+            assert_eq!(count_failure(&backoff, Some(frame), opaque, ms, true), None);
+        } else if cutscene {
+            // Exposure is absent even though reflection dispatches continue.
+            assert_eq!(count_failure(&backoff, None, opaque, ms, true), None);
+        } else if frame % 241 < 3 {
+            for _ in 0..5 {
+                assert_eq!(count_failure(&backoff, Some(frame), opaque, ms, true), None);
+            }
+        } else {
+            assert!(!backoff.reset(Some(frame)));
+            resolved += 1;
+            assert_eq!(backoff.failed(), 0);
+        }
+        // A phone camera can have a view but no trace for its depth.
+        if frame % 3600 < 300 && expects_distance(frame, opaque, true) {
+            assert_eq!(count_failure(&backoff, None, opaque, ms, true), None);
+        }
+        assert!(backoff.failed() <= 3);
+        assert!(!backoff.waiting(|| ms));
+    }
+    assert!(resolved > 70_000);
+    assert!(!backoff.permanent());
+}
+
+#[test]
+fn gaps_break_a_streak_even_when_no_solid_resolve_runs_between_misses() {
+    let backoff = rr::Backoff::new(MOST);
+    let mut frame = 0;
+    for _ in 0..5 {
+        for bad in 1..MOST {
+            frame += 1;
+            assert_eq!(count_failure(&backoff, Some(frame), frame, frame * 16, true), None);
+            assert_eq!(backoff.failed(), bad);
+        }
+        // One frame without opaque rays, still within FRESH for reading guides.
+        frame += 1;
+        assert_eq!(count_failure(&backoff, Some(frame), frame - 1, frame * 16, true), None);
+        assert_eq!(count_failure(&backoff, None, frame, frame * 16, true), None);
+    }
+    assert!(!backoff.waiting(|| frame * 16));
+}
+
+#[test]
 fn the_variable_goes_before_the_setting_and_the_other_only_takes_it_back() {
     let on = |title, raw, setting| wants(title, raw, setting).0;
     assert!(!on(None, None, false) && on(None, None, true));

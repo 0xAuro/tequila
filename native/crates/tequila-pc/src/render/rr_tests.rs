@@ -4,6 +4,52 @@ use super::super::textures::Textures;
 use super::*;
 
 #[test]
+fn a_successful_raw_resolve_wins_over_late_reports_from_parallel_lists() {
+    let raw = Backoff::new(3);
+    assert_eq!(raw.fail(10, true, Some(1)), None);
+    assert_eq!(raw.fail(20, true, Some(2)), None);
+    assert!(!raw.reset(Some(1))); // Late success cannot erase frame 2.
+    assert_eq!(raw.failed(), 2);
+    assert!(!raw.reset(Some(2)));
+    for frame in [2, 1, 2] {
+        assert_eq!(raw.fail(21, true, Some(frame)), None);
+    }
+    assert_eq!(raw.failed(), 0);
+    assert_eq!(raw.fail(30, true, Some(3)), None);
+    assert_eq!(raw.failed(), 1);
+    assert!(!raw.reset(Some(4)));
+    assert_eq!(raw.fail(41, true, Some(4)), None);
+    assert_eq!(raw.failed(), 0);
+}
+
+#[test]
+fn repeated_raw_pauses_expire_independently_of_rr_and_success_restores_the_short_retry() {
+    let raw = Backoff::new(2);
+    let rr = Backoff::new(30);
+    let mut ms = 0;
+    let mut frame = 0;
+    for (attempt, seconds) in [10, 30, 60, 60, 10].into_iter().enumerate() {
+        assert_eq!(raw.fail(ms, true, Some(frame)), None);
+        assert_eq!(raw.fail(ms + 16, true, Some(frame + 1)), Some(seconds));
+        assert!(!raw.permanent());
+        assert!(!raw.reset(Some(frame))); // An older list finishes during the pause.
+        let retry = ms + 16 + seconds * 1000;
+        assert!(raw.waiting(|| retry - 1));
+        assert_eq!(raw.fail(retry - 1, true, Some(frame + 2)), None);
+        assert_eq!(raw.failed(), 0);
+        assert!(!rr.waiting(|| retry - 1));
+        assert!(!raw.waiting(|| retry));
+        ms = retry;
+        frame += 2 + seconds * 60;
+        if attempt == 3 {
+            assert!(raw.reset(Some(frame)));
+            assert!(!raw.reset(Some(frame + 1)));
+            frame += 2;
+        }
+    }
+}
+
+#[test]
 fn a_small_card_has_no_room_for_it_beside_generated_pictures() {
     const GIB: u64 = 1 << 30;
     let first = |room, generates, short| no_room(room, generates, short, false, 5, 0);

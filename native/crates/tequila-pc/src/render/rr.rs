@@ -53,11 +53,14 @@ pub(super) struct Backoff {
 struct Streak {
     failed: u32,
     level: usize,
+    /// Raw passes can finish out of order. Remember successful frames too, so a
+    /// late report cannot start another streak. RR itself counts evaluations.
+    last_frame: Option<u64>,
 }
 
 impl Backoff {
     pub(super) const fn new(limit: u32) -> Self {
-        Self { limit, until: AtomicU64::new(0), streak: Mutex::new(Streak { failed: 0, level: 0 }) }
+        Self { limit, until: AtomicU64::new(0), streak: Mutex::new(Streak { failed: 0, level: 0, last_frame: None }) }
     }
 
     /// Only the rollback switch retains the old permanent refusal.
@@ -87,11 +90,23 @@ impl Backoff {
 
     /// Seconds until the next attempt if this failure started a pause. Ignore late
     /// failures from lists already being recorded during the pause.
-    pub(super) fn fail(&self, now: u64, recover: bool) -> Option<u64> {
+    pub(super) fn fail(&self, now: u64, recover: bool, frame: Option<u64>) -> Option<u64> {
         const SECONDS: [u64; 3] = [10, 30, 60];
         let mut streak = self.streak.lock().unwrap_or_else(|e| e.into_inner());
         if self.until.load(Relaxed) != 0 {
             return None;
+        }
+        if let Some(frame) = frame {
+            if let Some(last) = streak.last_frame {
+                if frame <= last {
+                    return None;
+                }
+                // The engine can stop tracing without ever switching the opaque form off.
+                if frame - last > 1 {
+                    streak.failed = 0;
+                }
+            }
+            streak.last_frame = Some(frame);
         }
         streak.failed += 1;
         if streak.failed < self.limit {
@@ -115,13 +130,13 @@ impl Backoff {
     }
 
     /// A successful picture or an explicit change of setting. Whether we recovered.
-    pub(super) fn reset(&self) -> bool {
+    pub(super) fn reset(&self, frame: Option<u64>) -> bool {
         let mut streak = self.streak.lock().unwrap_or_else(|e| e.into_inner());
-        if self.permanent() {
+        if self.permanent() || matches!((frame, streak.last_frame), (Some(now), Some(last)) if now < last) {
             return false;
         }
         let retried = streak.level != 0;
-        *streak = Streak::default();
+        *streak = Streak { last_frame: frame, ..Streak::default() };
         self.until.store(0, Release);
         retried
     }
@@ -140,7 +155,7 @@ pub(super) fn paused() -> bool {
 pub(crate) fn ask(on: bool) {
     let changed = ASKED.swap(on, Relaxed) != on;
     if recover() {
-        BACKOFF.reset();
+        BACKOFF.reset(None);
         if on {
             super::raw::reset_backoff();
         }
@@ -688,7 +703,7 @@ fn without(why: &str) {
 
 /// It made a picture.
 pub(super) fn made() {
-    if BACKOFF.reset() {
+    if BACKOFF.reset(None) {
         tracing::info!("Ray Reconstruction: active again");
         super::dlss::log_state("rr_resumed");
     }
@@ -700,7 +715,7 @@ pub(super) fn made() {
 /// Thirty consecutive refusals give the library time to recover.
 pub(super) fn refused(why: &str) {
     without(why);
-    if let Some(seconds) = BACKOFF.fail(now_ms(), recover()) {
+    if let Some(seconds) = BACKOFF.fail(now_ms(), recover(), None) {
         if recover() {
             tracing::warn!("Ray Reconstruction: temporarily stepped aside after repeated failures; retrying in {seconds}s");
         } else {
@@ -1011,7 +1026,7 @@ fn refusals_retry_after_a_pause_or_immediately_on_request() {
         ask(true);
         assert!(BACKOFF.permanent() && !on());
         BACKOFF.until.store(0, Relaxed);
-        BACKOFF.reset();
+        BACKOFF.reset(None);
     }
     // Forced, it is back at once from where memory was short; Max Ray Tracing that needed the force holds it.
     assert!(!forced_by_environment(), "the test needs an environment without it");
