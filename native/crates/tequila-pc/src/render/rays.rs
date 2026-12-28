@@ -394,6 +394,8 @@ pub(crate) struct Counts {
     refused: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
+    /// The engine's room for the corners of moving objects.
+    pub(super) corners: room::Fill,
 }
 
 /// Batches that wait behind the one being freed, at the most.
@@ -1085,7 +1087,7 @@ impl Rays {
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
-             build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async",
+             build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1114,6 +1116,7 @@ impl Rays {
             n(&c.listed),
             n(&c.no_queue),
             n(&c.eligible),
+            c.corners.line(),
         )
     }
 }
