@@ -30,6 +30,8 @@ use crate::title::get;
 
 #[path = "rr_reflections.rs"]
 mod reflections;
+#[path = "rr_objects.rs"]
+mod objects;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 static THERE: AtomicBool = AtomicBool::new(false);
@@ -614,6 +616,7 @@ impl Recorder {
         // Where the camera's constants are, and whether its picture is the one that is drawn for sure.
         let (camera, drawn) = match (compute, vertex, pixel) {
             // SAFETY: the caller's.
+            (Some(objects::TRACE), ..) => return unsafe { self.reflection_trace(pipe) },
             (Some(c), ..) if reflections::water_pass(c) => {
                 unsafe { self.capture_reflections(pipe, c) };
                 return;
@@ -658,6 +661,9 @@ impl Recorder {
             } else {
                 size(&depth)
             };
+            if compute == Some(FILTERED_GROUPS) || vertex == Some(FILTERED) {
+                self.reflection_filter(pipe, depth.id, r.space.frames());
+            }
             keep(&mut held(&TOLD).cameras, Camera { frame: r.space.frames(), depth: depth.id, size: picture, drawn, view });
         }
     }
@@ -689,6 +695,7 @@ pub(super) struct Found {
     /// Both the conversion and a possible second, overlapping list borrow these.
     guides: OnceLock<Arc<Made5>>,
     snapshots: reflections::Snapshots,
+    objects: Option<objects::Input>,
     nothing: u64,
     vectors: Arc<Tex>,
     current: Option<View>,
@@ -781,7 +788,7 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, Missing> {
     }).max_by_key(|c| c.drawn).map(|c| c.view);
     Ok(Found {
         view, surfaces: textures, mirrored: super::rr_hit::kept(w.depth.id, now), guides: OnceLock::new(), depth: w.depth.clone(),
-        snapshots: Default::default(), nothing: 0, vectors: w.vectors.clone(), current, previous: None, motion: OnceLock::new(),
+        snapshots: Default::default(), objects: None, nothing: 0, vectors: w.vectors.clone(), current, previous: None, motion: OnceLock::new(),
     })
 }
 
@@ -799,6 +806,7 @@ pub(super) fn find(r: &Renderer, wanted: &Wanted) -> Result<Found, Missing> {
     let mut found = look(&held(&TOLD), wanted, frame).inspect_err(|missing| without(&missing.why))?;
     found.nothing = r.nothing.va;
     found.snapshots = snapshots;
+    found.objects = objects::find(r, wanted, frame);
     if reflections::motion() && !super::raw::goes() {
         found.view = found.current.or(found.view);
     }
@@ -927,7 +935,7 @@ impl<K, T> Cache<K, T> {
 }
 
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
-static GUIDES: Mutex<Cache<[u32; 2], Made5>> = Mutex::new(Cache::new());
+static GUIDES: Mutex<Cache<([u32; 2], bool), Made5>> = Mutex::new(Cache::new());
 // The renderer and its Submission are installed once for the life of the process.
 static LISTS: OnceLock<Arc<dyn Lists>> = OnceLock::new();
 
@@ -965,6 +973,7 @@ fn poll(short: bool) {
     });
     let done = held(&GUIDES).poll(retire, pressure, through);
     drop(done);
+    objects::poll(retire, pressure, through);
     reflections::poll(retire, pressure, through);
     super::rr_hit::poll(retire, pressure, through);
     super::dlss::sweep(through);
@@ -974,7 +983,7 @@ fn poll(short: bool) {
 pub(super) fn ahead(device: &ID3D12Device) -> Result<(), String> {
     let mut pass = held(&PASS);
     if pass.is_none() {
-        *pass = Some(Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1)?);
+        *pass = Some(Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 2)?);
     }
     Ok(())
 }
@@ -996,6 +1005,8 @@ const FIREFLY_BIAS_FIX: u32 = 1 << 8;
 const TRACED_REACH: u32 = 1 << 9;
 /// The picture has Max Ray Tracing's raw rays: how bright a surface is says nothing of whether it changed, however smooth it is.
 const RAW_RAYS: u32 = 1 << 11;
+/// Fill raw_distance's untraced result during conversion, without rereading the normal guide.
+const UNTRACED: u32 = 1 << 12;
 /// Two pixels each way lie over one of how far mirrored light went.
 const HALF: u32 = 1 << 10;
 
@@ -1034,7 +1045,7 @@ fn words(render: [u32; 2], view: Option<&View>, flags: u32, distance: [u32; 2], 
 
 #[cfg(test)]
 fn guides<'a>(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &'a Found, render: [u32; 2], beside: &Beside<'a>) -> Result<Guides<'a>, String> {
-    guides_in(device, &Batch::new(list), found, render, beside, None)
+    guides_in(device, &Batch::new(list), found, render, beside, None, None)
 }
 
 /// Records the guides and any replacement distance together. All textures are at home before and after.
@@ -1045,16 +1056,21 @@ pub(super) fn guides_in<'a>(
     render: [u32; 2],
     beside: &Beside<'a>,
     raw: Option<super::raw::Distance>,
+    sanitize: Option<(&Arc<Tex>, &mut Option<dlss_inputs::Clean>)>,
 ) -> Result<Guides<'a>, String> {
     ahead(device)?;
     if found.guides.get().is_none() {
-        let cached = held(&GUIDES).acquire(|size| *size == render);
+        // Only downsize u4 for a fixed mask-off policy. A temporarily missing
+        // title mask must not force reallocation when it returns next frame.
+        let small_mask = dlss_inputs::rr_gpu_opt() && Masks::now() == Masks::None && beside.masks.iter().all(Option::is_none);
+        let key = (render, small_mask);
+        let cached = held(&GUIDES).acquire(|size| *size == key);
         let lease = match cached {
             Some(lease) => lease,
             None => {
-                let [a, b, c, d, e] = FORMATS.map(|f| texture(device, render, f));
+                let [a, b, c, d, e] = FORMATS.map(|f| texture(device, if small_mask && f == FORMATS[4] { [1, 1] } else { render }, f));
                 let made = [a?, b?, c?, d?, e?];
-                held(&GUIDES).install(render, made)
+                held(&GUIDES).install(key, made)
             }
         };
         let _ = found.guides.set(lease);
@@ -1070,6 +1086,7 @@ pub(super) fn guides_in<'a>(
     let unread = beside.masks[0].filter(|_| light.is_none());
     let masked = unread.is_none() && (light.is_some() || through.is_some() || policy.by_brightness());
     let distance = found.mirrored.as_ref().filter(|_| raw.is_none());
+    let untraced = raw.as_ref().is_some_and(|r| r.untraced() && super::dlss::pipe_opt());
     let size = distance.map_or([0; 2], |d| d.2);
     let flags = [
         (distance.is_some(), HAS_DISTANCE),
@@ -1079,6 +1096,7 @@ pub(super) fn guides_in<'a>(
         (light.is_some(), HAS_LIGHT),
         (through.is_some(), HAS_THROUGH),
         (raw.is_some(), SKIP_HIT),
+        (untraced, UNTRACED),
         (policy == Masks::Auto && light.is_none() && firefly_fix(), FIREFLY_BIAS_FIX),
         (distance.is_some() && size.map(|s| 2 * s) == render, HALF),
         (guide_opt(), TRACED_REACH),
@@ -1107,18 +1125,22 @@ pub(super) fn guides_in<'a>(
     if raw.is_none() {
         found.snapshots.bind(&mut reads, &mut words);
     }
-    {
+    let clean = {
         let mut slot = held(&PASS);
         let Some(pass) = slot.as_mut() else { return Err("Ray Reconstruction guide pass is unavailable".into()) };
-        turn_batch(batch.list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
-        pass.run_with(device, batch, &words, &reads, &writes, &[found.nothing], render.map(|s| s.div_ceil(8)));
-    }
-    let mut home = guides.each_ref().map(|g| (g, Is::Written, Is::Home));
-    let done = raw.map(|raw| {
-        home[2].1 = Is::Read;
-        raw.record(device, batch, writes[2], writes[3])
-    });
-    turn_batch(batch.list, &home);
+        // RR accepts only render-resolution motion. Keep the copies for SR too if
+        // recording the raw distance or evaluating RR subsequently fails.
+        let clean = sanitize.map(|(vectors, out)| {
+            out.insert(dlss_inputs::clean_for_guides(device, batch, [(beside.color, render), (vectors, render)], guides))
+        }).map_or([None, None], |clean| clean.each_ref().map(Option::as_ref));
+        if clean == [None, None] {
+            turn_batch(batch.list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
+        }
+        pass.run_with(device, batch, &words, &reads, &writes, &[found.nothing; 2], render.map(|s| s.div_ceil(8)));
+        clean
+    };
+    let done = raw.filter(|_| !untraced).map(|raw| raw.record(device, batch, writes[2], writes[3]));
+    dlss_inputs::guide_barriers(batch.list, guides, clean, false, done.is_some());
     done.transpose()?;
     if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
         let _ = found.motion.set(motion);
@@ -1220,7 +1242,7 @@ fn firefly_bias_fades_only_luminance_and_preserves_the_title_masks() {
     let through = input(DXGI_FORMAT_R8_UNORM, &[0, 0, 0, 0, 153, 0]);
     let outputs = FORMATS.map(|format| texture(device, size, format).unwrap());
     let writes = [0, 1, 2, 3, 4].map(|i| (&outputs[i], FORMATS[i]));
-    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1).unwrap();
+    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 2).unwrap();
     let mut mask = |flags| {
         let mut reads = [None; READS as usize];
         reads[1] = Some((&normals, DXGI_FORMAT_R8G8B8A8_UNORM));
@@ -1231,7 +1253,7 @@ fn firefly_bias_fades_only_luminance_and_preserves_the_title_masks() {
         gpu.run(|list| {
             turn_batch(list, &outputs.each_ref().map(|t| (t, Is::Home, Is::Written)));
             let constants = words(size, None, flags | HAS_MASK | ROUGH_IN_NORMAL, [0; 2], [0.1, 100.0]);
-            pass.run_with(device, &Batch::new(list), &constants, &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }], [1, 1]);
+            pass.run_with(device, &Batch::new(list), &constants, &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }; 2], [1, 1]);
             turn_batch(list, &outputs.each_ref().map(|t| (t, Is::Written, Is::Home)));
         });
         gpu.copy_rows(&outputs[4], &buffer, FORMATS[4], size, 256, false);
@@ -1276,7 +1298,7 @@ fn distances_reach_as_rough_as_the_engine_traces() {
     let normals = input(size, DXGI_FORMAT_R8G8B8A8_UNORM, &|x| [smooth(x), 255, 15, 128]);
     let guides = FORMATS.map(|f| texture(device, size, f).unwrap());
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1).unwrap();
+    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 2).unwrap();
     let mut hits = |flags: u32, metres: f32| -> [f32; 8] {
         // One texel for four pixels, or one for each.
         let hit_size = if flags & HALF != 0 { [8, 4] } else { size };
@@ -1287,7 +1309,7 @@ fn distances_reach_as_rough_as_the_engine_traces() {
         reads[4] = Some((&far, DXGI_FORMAT_R32_FLOAT));
         gpu.run(|list| {
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
-            pass.run_with(device, &Batch::new(list), &words(size, None, flags | HAS_DISTANCE | ROUGH_IN_NORMAL, hit_size, [0.1, 100.0]), &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }], [2, 1]);
+            pass.run_with(device, &Batch::new(list), &words(size, None, flags | HAS_DISTANCE | ROUGH_IN_NORMAL, hit_size, [0.1, 100.0]), &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }; 2], [2, 1]);
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
         });
         gpu.copy_rows(&guides[3], &buffer, FORMATS[3], size, 256, false);
@@ -1332,12 +1354,12 @@ fn raw_hit_skip_preserves_sky_and_surface_texels_and_independent_roughness() {
     fill(&rough, input, &[0; 8]);
     let guides = FORMATS.map(|f| texture(device, size, f).unwrap());
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1).unwrap();
+    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 2).unwrap();
     let read = |i: usize, len| {
         gpu.copy_rows(&guides[i], &buffer, FORMATS[i], size, 256, false);
         gpu.read_buffer(&buffer, 0, len)
     };
-    for flags in [SKIP_HIT | HALF, SKIP_HIT | ROUGH_IN_NORMAL, ROUGH_IN_NORMAL] {
+    for flags in [SKIP_HIT | HALF, SKIP_HIT | ROUGH_IN_NORMAL, ROUGH_IN_NORMAL, SKIP_HIT | UNTRACED | ROUGH_IN_NORMAL] {
         let marker = [1, 2, 3, 4];
         fill(&guides[3], FORMATS[3], &marker);
         let mut reads = [None; READS as usize];
@@ -1345,11 +1367,26 @@ fn raw_hit_skip_preserves_sky_and_surface_texels_and_independent_roughness() {
         reads[2] = Some((if flags & ROUGH_IN_NORMAL == 0 { &rough } else { &normal }, input));
         gpu.run(|list| {
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
-            pass.run_with(device, &Batch::new(list), &words(size, None, flags, [1, 1], [0.1, 100.0]), &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }], [1, 1]);
+            pass.run_with(device, &Batch::new(list), &words(size, None, flags, [1, 1], [0.1, 100.0]), &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }; 2], [1, 1]);
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
         });
         let hits = read(3, 4);
-        assert_eq!(hits, if flags & SKIP_HIT != 0 { marker } else { [0, 0x54, 0, 0x54] });
+        if flags & UNTRACED != 0 {
+            // Compare the fused fill against the original pass on these exact packed normals.
+            let mut distance = Pass::shared(device, include_bytes!("../../shaders/raw_distance.dxil"), 18, 4, 1).unwrap();
+            let mut params = [0; 18];
+            params[..2].copy_from_slice(&size);
+            fill(&guides[3], FORMATS[3], &marker);
+            gpu.run(|list| {
+                turn_batch(list, &[(&guides[3], Is::Home, Is::Written)]);
+                distance.run(device, list, &params, &[Some(writes[2]), None, None, None], &writes[3..4], [1, 1]);
+                turn_batch(list, &[(&guides[3], Is::Written, Is::Home)]);
+            });
+            assert_eq!(hits, read(3, 4));
+            assert_eq!(hits, [0xff, 0x7b, 0, 0]);
+        } else {
+            assert_eq!(hits, if flags & SKIP_HIT != 0 { marker } else { [0, 0x54, 0, 0x54] });
+        }
         let face = read(2, 16);
         assert_eq!(&face[14..16], if flags & ROUGH_IN_NORMAL == 0 { &[0, 0x3c] } else { &[0, 0] });
     }

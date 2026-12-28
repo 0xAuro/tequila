@@ -188,7 +188,15 @@ float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, ou
     float3 t, bt;
     Basis(Ns, t, bt);
     uint samples = clamp(spp, 1u, 8u);
-    BlockSequence sequence = MakeBlockSequence(px, frame_index, samples, 0x9E3779B9u);
+    BlockSequence sequence;
+    if (Has(STEADY_SAMPLES)) {
+        sequence = MakeSteadyBlockSequence(px, frame_index, samples, 0x9E3779B9u);
+    } else {
+        uint state = SeedPixel(px, frame_index ^ 0x9E3779B9u);
+        sequence.first = 0u;
+        sequence.seeds.x = NextUint(state);
+        sequence.seeds.y = NextUint(state);
+    }
     float reach = bounce > 0.0 ? max(gi_bounce_radius, gi_radius) : gi_radius;
     // Stock is already exposed. Don't let an exposure swing raise the
     // dark-surface floor without bound. Filter relative to this pixel's

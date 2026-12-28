@@ -120,6 +120,8 @@ import './trophies/trophies.css'
 import './picker/picker.css'
 import { createTrophiesPage } from './trophies/trophies'
 import { createSettingsSearch, SETTING_ROWS } from './settings-search'
+import './debug-tab.css'
+import { createDebugTab } from './debug-tab'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
 type Bootstrap = Omit<BaseBootstrap, 'config' | 'defaultLaunch'> & { config: Config; defaultLaunch: LaunchOptions }
@@ -148,6 +150,9 @@ const TITLE_CASE: Values = {
   cas: 'CAS',
   off: 'Off',
   on: 'On',
+  pageup: 'Page Up',
+  pagedown: 'Page Down',
+  scrolllock: 'Scroll Lock',
   boost: 'Boost',
   hardware: 'Hardware',
   native: 'Native / DLAA (Experimental)',
@@ -426,7 +431,7 @@ function getFieldDimState(key: string): DimState {
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
   }
-  if (key === 'neural_rendering_scale' && settingValue('neural_rendering') !== 'on') {
+  if (key === 'neural_rendering_scale' && !isNeuralRenderingOn(settingValue('neural_rendering'))) {
     return { disabled: true, offHint: 'Turn on Neural Rendering to change its resolution.' }
   }
   if (key === 'frame_warp_reach' && settingValue('frame_warp') !== 'on') {
@@ -439,6 +444,13 @@ function getFieldDimState(key: string): DimState {
   }
   if ((key === 'path_tracing' || key === 'standalone_rtao') && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use this DXR 1.1 feature.' }
+  }
+  if (key === 'ray_tracing' && config.launch.engine !== 'native') {
+    return { disabled: true, offHint: 'Select Native to turn ray tracing off.' }
+  }
+  if (['path_tracing', 'standalone_rtao', 'beer_rr', 'full_reflections', 'rtFarObjects'].includes(key) &&
+      config.launch.engine === 'native' && settingValue('ray_tracing') === 'off') {
+    return { disabled: true, offHint: 'Turn on Ray Tracing first.' }
   }
   if (key === 'sharper_textures' && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use Sharper Textures.' }
@@ -832,6 +844,8 @@ function flushSettingWrites(flashLabel?: string): Promise<boolean> {
 
 /** On, or "force on" (never paused for low memory). */
 const isRayReconstructionOn = (value: string | undefined): boolean => value === 'on' || value === 'force on'
+/** On, or "force on" (skips VRAM, guardrail and backoff pauses). */
+const isNeuralRenderingOn = (value: string | undefined): boolean => value === 'on' || value === 'force on'
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
   // The switch of 0.8.0 (Force Ray Reconstruction) is a choice of this setting now: the choice counts alone.
@@ -2313,7 +2327,7 @@ function renderDlssRuntimeCallouts(): string {
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
   const xemfg = config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled
   const xessEngine = config.launch.dlssInt8FgEngine === 'xess' && !getFieldDimState('dlssInt8FgEngine').disabled
-  const nr = settingValue('neural_rendering') === 'on'
+  const nr = isNeuralRenderingOn(settingValue('neural_rendering'))
   const gpu = hardware?.gpu ?? ''
   const features = [
     { enabled: settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: 'Reflex 2 Frame Warp' },
@@ -3035,7 +3049,7 @@ function drawSettingsTabContent(): void {
   // Update Reset Tab button label/visibility
   const resetBtn = el<HTMLButtonElement>('reset-tab-btn')
   if (resetBtn) {
-    resetBtn.hidden = settingsTab === 'game'
+    resetBtn.hidden = settingsTab === 'game' || settingsTab === 'debug'
   }
 
   if (settingsTab === 'keybinds' && !bindingsState && !bindingsLoading && !bindingsError) {
@@ -3046,6 +3060,7 @@ function drawSettingsTabContent(): void {
   host.innerHTML = settingsTabHtml(settingsTab, search)
   lightFoundSetting()
   if (settingsTab === 'game') updateChrome()
+  if (settingsTab === 'debug') debugTab.drawn()
 }
 
 /** The content of one settings tab; `filter` is what the Advanced tab's own field says. */
@@ -3074,6 +3089,8 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
   if (id === 'sound') return `<div class="flat-rows">${soundTabFields.map(renderFieldByKey).join('')}</div>`
 
   if (id === 'keybinds') return renderKeybindsTab()
+
+  if (id === 'debug') return debugTab.render()
 
   if (id === 'game') {
     return `
@@ -3212,6 +3229,11 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
     </div>
     ${sections || `<div class="empty-state">No advanced settings match “${esc(filter.trim())}”.</div>`}`
 }
+
+const debugTab = createDebugTab({
+  launch: () => config.launch,
+  save: label => void saveConfig(label).catch(() => undefined),
+})
 
 const settingsSearch = createSettingsSearch({
   html: id => settingsTabHtml(id),
@@ -4380,6 +4402,12 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
+  // The switch counts again, and not the mode the game kept from the last time.
+  if (key === 'perfOverlay' && config.paths.dataDir) {
+    delete values.overlay_mode
+    pendingSettingWrites.overlay_mode = 'default'
+    void flushSettingWrites()
+  }
   // Each console has its preset: graphics quality back to the game's own for that
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
@@ -5446,6 +5474,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       capturingBind = null
       await refreshBindings(true)
       break
+    case 'debug-add':
+      debugTab.add(triggerBtn?.dataset.debugName ?? '')
+      break
+    case 'debug-clear':
+      debugTab.clear()
+      break
     case 'reset-tab':
       await resetActiveSettingsTab()
       break
@@ -6098,7 +6132,7 @@ function wireEvents(): void {
   app.addEventListener('input', event => {
     const target = event.target as HTMLInputElement
 
-    if (marketPage.input(target)) return
+    if (marketPage.input(target) || debugTab.input(target)) return
     if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value

@@ -66,6 +66,8 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+/// Streamline 2.14.16, sl::kBufferTypeUIAlpha.
+const BUFFER_UI_ALPHA: u32 = 69;
 /// `kBufferTypeBidirectionalDistortionField`.
 const BUFFER_DISTORTION: u32 = 50;
 /// The window's own: only which part of it the picture has.
@@ -1178,6 +1180,7 @@ pub(super) struct Tags<'a> {
     pub(super) vectors: Tag<'a>,
     /// The picture as the window shows it, but without what lies over it.
     pub(super) hudless: Option<Tag<'a>>,
+    pub(super) ui_alpha: Option<Tag<'a>>,
     /// How the picture was turned after it was drawn ([`super::warp`]).
     pub(super) distortion: Option<Tag<'a>>,
     /// The picture's extent, including when it fills the back buffer.
@@ -1186,7 +1189,11 @@ pub(super) struct Tags<'a> {
 
 impl Tags<'_> {
     fn fit(&self) -> bool {
-        self.depth.fits() && self.vectors.fits() && self.hudless.as_ref().is_none_or(Tag::fits) && self.distortion.as_ref().is_none_or(Tag::fits)
+        self.depth.fits()
+            && self.vectors.fits()
+            && self.hudless.as_ref().is_none_or(Tag::fits)
+            && self.ui_alpha.as_ref().is_none_or(|t| t.fits() && self.hudless.is_some_and(|s| t.extent == s.extent))
+            && self.distortion.as_ref().is_none_or(Tag::fits)
             && self.window.is_none_or(|window| {
                 extent_fits(u32::MAX.into(), u32::MAX, window) && self.hudless.is_none_or(|tag| tag.extent == window)
             })
@@ -1196,7 +1203,7 @@ impl Tags<'_> {
 // Air signals its list fence *before* Present. The default D3D12 queue mode
 // orders subsequent GPU writes, but the CPU can retire a flight and release
 // its last references while the plugin is still reading those inputs.
-type Textures = [Option<ID3D12Resource>; 4];
+type Textures = [Option<ID3D12Resource>; 5];
 
 #[derive(Default)]
 struct Tagged {
@@ -1227,23 +1234,25 @@ impl Tagged {
 }
 
 /// Tells it what frame `frame`'s pictures are made of. Never send a partial set of the requested tags.
+/// Returns None on failure, or whether UI coverage was included for this frame.
 ///
 /// # Safety
 /// `list` is open and submitted on the presenting queue. The textures stay alive, unmodified and in COMMON through the present.
-pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tags) -> bool {
-    let Some((api, token)) = api().and_then(|api| Some((api, token(api, frame)?))) else { return false };
+pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tags) -> Option<bool> {
+    let (api, token) = api().and_then(|api| Some((api, token(api, frame)?)))?;
     if !of.fit() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("Streamline: a tag does not fit its texture (depth {:?}, motion {:?}, HUD-less {:?}, distortion {:?})",
                 of.depth.extent, of.vectors.extent, of.hudless.map(|t| t.extent), of.distortion.map(|t| t.extent));
         }
-        return false;
+        return None;
     }
     let mut resources: Vec<(Resource, u32, Extent)> = [
         (Some(of.depth), BUFFER_DEPTH),
         (Some(of.vectors), BUFFER_MOTION_VECTORS),
         (of.hudless, BUFFER_HUDLESS),
+        (of.ui_alpha, BUFFER_UI_ALPHA),
         (of.distortion, BUFFER_DISTORTION),
     ]
     .into_iter()
@@ -1264,14 +1273,31 @@ pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tag
     // SAFETY: filled structures that live for the call; the caller's list.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
     if result == RESULT_OK && lifecycle == VALID_UNTIL_PRESENT {
-        let keep = [Some(of.depth), Some(of.vectors), of.hudless, of.distortion].map(|tag| tag.map(|t| t.texture.clone()));
+        let keep = [Some(of.depth), Some(of.vectors), of.hudless, of.ui_alpha, of.distortion].map(|tag| tag.map(|t| t.texture.clone()));
         INPUTS.lock().unwrap_or_else(PoisonError::into_inner).current = Some(keep);
     }
     said("slSetTagForFrame", result);
-    result == RESULT_OK
+    if result != RESULT_OK && of.ui_alpha.is_some() {
+        skip_coverage("slSetTagForFrame failed with a UI mask");
+    }
+    (result == RESULT_OK).then_some(of.ui_alpha.is_some())
 }
 
 // ---- DLSS's pictures ------------------------------------------------------------------------------------------------------------------------
+
+// UI recomposition is opt-in on Native Streamline. A runtime that rejects it can still use ordinary DLSS-G.
+static UI_REJECTED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn wants_coverage() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| super::screen::on("LARP_FG_UI_ALPHA")) && !UI_REJECTED.load(Relaxed)
+}
+
+pub(super) fn skip_coverage(why: &str) {
+    if !UI_REJECTED.swap(true, Relaxed) {
+        tracing::warn!("Streamline: disabling UI recomposition for this session: {why}");
+    }
+}
 
 /// A refused call also consumes the SDK's one options update for this present.
 /// The fallback off call, resize and recovery all share this gate.
@@ -1285,16 +1311,16 @@ struct Options {
 static GIVEN: Mutex<Options> = Mutex::new(Options { accepted: 0, sent: false, retry: None });
 
 impl Options {
-    fn apply(&mut self, on: bool, requested: u32, send: impl FnOnce(u32) -> bool) -> Option<u32> {
+    fn apply(&mut self, on: bool, requested: u32, recompose: bool, send: impl FnOnce(u32, bool) -> bool) -> Option<u32> {
         let count = if on { requested.min(self.retry.unwrap_or(MOST)) } else { requested };
-        let key = options_key(on, count);
+        let key = options_key(on, count, recompose);
         if self.accepted != key {
             if self.sent {
                 return None;
             }
             self.sent = true;
-            if !send(count) {
-                if on {
+            if !send(count, recompose) {
+                if on && !recompose {
                     self.retry = (count > 1).then_some(count - 1);
                 }
                 return None;
@@ -1309,8 +1335,8 @@ impl Options {
 }
 
 /// (Off is off, for however many it would be.)
-const fn options_key(on: bool, count: u32) -> u32 {
-    if on { 1 + count } else { 1 }
+const fn options_key(on: bool, count: u32, recompose: bool) -> u32 {
+    if on { (count << 1) | recompose as u32 } else { 1 }
 }
 
 /// It refused more than so many pictures to a frame (0: it did not).
@@ -1347,15 +1373,16 @@ fn most_of(offered: u32, said: u32, refused_above: Option<u32>) -> u32 {
 /// comes back without a halt. It is told only what is new. How many it makes: fewer if it refuses so many. None: it refuses them all.
 ///
 /// Only the thread that presents may call this.
-pub(super) fn dlssg(on: bool, count: u32) -> Option<u32> {
-    options(api()?, on, count)
+pub(super) fn dlssg(on: bool, count: u32, recompose: bool) -> Option<u32> {
+    options(api()?, on, count, recompose)
 }
 
-fn options(api: &Api, on: bool, count: u32) -> Option<u32> {
+fn options(api: &Api, on: bool, count: u32, recompose: bool) -> Option<u32> {
     let first = if on { count.max(1).min(stepped_down_max().unwrap_or(MOST)) } else { count.clamp(1, MOST) };
+    let apart = on && recompose && wants_coverage();
     let viewport = viewport();
     let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let count = given.apply(on, first, |count| {
+    let count = given.apply(on, first, apart, |count, apart| {
         let options = DlssgOptions {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
             mode: on.into(),
@@ -1376,15 +1403,25 @@ fn options(api: &Api, on: bool, count: u32) -> Option<u32> {
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0, // eBlockPresentingClientQueue orders the next frame's writes
-            enable_user_interface_recomposition: 0,
+            enable_user_interface_recomposition: u8::from(apart),
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: filled structures that live for the call.
         let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
         if dlssg_result_ok(result) {
+            if apart {
+                static REPORTED: AtomicBool = AtomicBool::new(false);
+                if !REPORTED.swap(true, Relaxed) {
+                    tracing::info!("Streamline: UI recomposition enabled with an R8 mask at {}x", count + 1);
+                }
+            }
             tracing::debug!("Streamline: DLSS's pictures {}, {count} to a frame ({result})", if on { "on" } else { "off" });
             true
         } else {
+            if apart {
+                // UI quality is optional. Disable it so the next present retries the same multiplier without it.
+                skip_coverage(&format!("slDLSSGSetOptions returned {result}"));
+            }
             said("slDLSSGSetOptions", result);
             false
         }
@@ -1400,7 +1437,7 @@ fn options(api: &Api, on: bool, count: u32) -> Option<u32> {
 /// back after the window was behind another, or when they do not come any more. (Twice for one present it is not to be told.) How many there will be;
 /// none: it refuses.
 pub(super) fn dlssg_rearm(count: u32) -> Option<u32> {
-    dlssg(false, 1)?;
+    dlssg(false, 1, false)?;
     Some(count.max(1).min(stepped_down_max().unwrap_or(MOST)))
 }
 
@@ -1408,7 +1445,7 @@ pub(super) fn dlssg_rearm(count: u32) -> Option<u32> {
 /// and nothing else: what it hears twice for one it warns of.
 pub(super) fn resizing() {
     if let Some(api) = set_up() {
-        options(api, false, 1);
+        options(api, false, 1, false);
     }
 }
 
@@ -1796,13 +1833,14 @@ mod tests {
         let resource = texture(&gpu.device, &plain([64, 32], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE)).unwrap();
         let good = Tag { texture: &resource, extent: Extent { left: 0, top: 0, width: 64, height: 32 } };
         let bad = Tag { extent: Extent { left: 1, ..good.extent }, ..good };
-        let tags = Tags { depth: good, vectors: good, hudless: None, distortion: None, window: None };
+        let tags = Tags { depth: good, vectors: good, hudless: None, ui_alpha: None, distortion: None, window: None };
         assert!(tags.fit());
-        let full = Tags { hudless: Some(good), distortion: Some(good), ..tags };
+        let full = Tags { hudless: Some(good), ui_alpha: Some(good), distortion: Some(good), ..tags };
         assert!(full.fit());
         assert!(!Tags { depth: bad, ..full }.fit());
         assert!(!Tags { vectors: bad, ..full }.fit());
         assert!(!Tags { hudless: Some(bad), ..full }.fit());
+        assert!(!Tags { ui_alpha: Some(bad), ..full }.fit());
         assert!(!Tags { distortion: Some(bad), ..full }.fit());
         assert!(Tags { window: Some(good.extent), ..full }.fit());
         assert!(!Tags { window: Some(Extent::default()), ..full }.fit());
@@ -1853,27 +1891,32 @@ mod tests {
     #[test]
     fn a_refusal_defers_lower_counts_and_never_sets_options_twice_per_present() {
         let mut options = Options::default();
-        assert_eq!(options.apply(false, 1, |_| true), Some(1));
-        assert_eq!(options.apply(false, 3, |_| panic!("already off")), Some(3));
-        assert_eq!(options.apply(true, 3, |_| panic!("resize consumed the frame")), None);
+        assert_eq!(options.apply(false, 1, false, |_, _| true), Some(1));
+        assert_eq!(options.apply(false, 3, false, |_, _| panic!("already off")), Some(3));
+        assert_eq!(options.apply(true, 3, false, |_, _| panic!("resize consumed the frame")), None);
         options.sent = false;
-        assert_eq!(options.apply(true, 3, |n| { assert_eq!(n, 3); false }), None);
-        assert_eq!(options.apply(false, 1, |_| panic!("same-frame fallback")), Some(1));
-        assert_eq!(options.apply(true, 3, |_| panic!("same-frame retry")), None);
+        assert_eq!(options.apply(true, 3, false, |n, _| { assert_eq!(n, 3); false }), None);
+        assert_eq!(options.apply(false, 1, false, |_, _| panic!("same-frame fallback")), Some(1));
+        assert_eq!(options.apply(true, 3, false, |_, _| panic!("same-frame retry")), None);
         options.sent = false;
-        assert_eq!(options.apply(true, 3, |n| n == 2), Some(2));
+        assert_eq!(options.apply(true, 3, false, |n, _| n == 2), Some(2));
         options.sent = false;
-        assert_eq!(options.apply(true, 2, |_| panic!("already accepted")), Some(2));
-        assert_eq!(options.apply(false, 1, |_| true), Some(1));
-        assert_eq!(options.apply(false, 1, |_| panic!("already rearmed")), Some(1));
+        assert_eq!(options.apply(true, 2, false, |_, _| panic!("already accepted")), Some(2));
+        assert_eq!(options.apply(false, 1, false, |_, _| true), Some(1));
+        assert_eq!(options.apply(false, 1, false, |_, _| panic!("already rearmed")), Some(1));
     }
 
     #[test]
     fn it_hears_of_each_change_of_what_is_asked_for() {
-        let off = options_key(false, 1);
+        let off = options_key(false, 1, false);
         let mut keys = std::collections::HashSet::from([0, off]);
         assert_eq!(keys.len(), 2);
-        assert!((1..=MOST).all(|count| keys.insert(options_key(true, count)) && options_key(false, count) == off));
+        for count in 1..=MOST {
+            for ui in [false, true] {
+                assert!(keys.insert(options_key(true, count, ui)));
+                assert_eq!(options_key(false, count, ui), off);
+            }
+        }
     }
 
     #[test]
@@ -1886,7 +1929,7 @@ mod tests {
     #[test]
     fn without_it_nothing_is_asked_of_it() {
         assert!(!active() && !takes_window(true) && !has_window());
-        assert_eq!((dlssg(true, 2), dlssg_rearm(2), dlssg_state(), dlssg_vsync_supported()), (None, None, None, None));
+        assert_eq!((dlssg(true, 2, false), dlssg_rearm(2), dlssg_state(), dlssg_vsync_supported()), (None, None, None, None));
         assert!(!reflex_sleep(1) && !marker(0, 1) && !reflex_mode_with_limit(1, 0, false) && !set_constants(1, &Constants::default()));
         assert_eq!((most(1), offers(Ok(2)), offers(Err("none".into()))), (1, Ok(2), Err("none".into())));
         resizing();

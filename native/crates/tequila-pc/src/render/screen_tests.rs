@@ -611,7 +611,41 @@ fn drawn_on(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, whi
     }
 }
 
-const PLAIN: Wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: true };
+const PLAIN: Wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: true, zone: 1.0 };
+
+/// The coverage seen by DLSS-G must line up with what the player sees, including rescaled HUD elements.
+#[test]
+fn ui_coverage_matches_the_composited_interface() {
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    let size = [64, 36];
+    let scene = texture(&gpu, &all, 0x100, size, 28, |_, _| 0xff00_0000);
+    let ui = texture(&gpu, &all, 0x200, size, 28, |x, y| match (x, y) {
+        (2..10, 29..34) | (24..40, 26..30) => 0xffff_ffff,
+        (24..40, 30) => 0x8080_8080,
+        _ => 0,
+    });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    pass.pipeline(&gpu.device, DXGI_FORMAT_R8_UNORM, Draw::InlinePanel).unwrap();
+    let mask = drawn(&gpu, &mut pass, size, DXGI_FORMAT_R8_UNORM, 0.0, &scene, false, Some(&ui));
+    let normal = drawn(&gpu, &mut pass, size, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &scene, false, Some(&ui));
+    let alpha = |s: &Shot, x: u32, y: u32| s.rows[s.pitch * y as usize + x as usize];
+    // Premultiplied white over black makes the red channel a reference for coverage.
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let expected = (at(&normal, x, y) & 255) as u8;
+            assert!(alpha(&mask, x, y).abs_diff(expected) <= 1, "coverage at ({x}, {y})");
+        }
+    }
+    assert_eq!([29, 30, 31].map(|y| alpha(&mask, 30, y)), [255, 128, 0]);
+    pass.wanted = || Wanted { scale: 0.5, ..PLAIN };
+    let moved = drawn(&gpu, &mut pass, size, DXGI_FORMAT_R8_UNORM, 0.0, &scene, false, Some(&ui));
+    assert_eq!((alpha(&moved, 2, 34), alpha(&moved, 6, 33)), (255, 0));
+    let empty = drawn(&gpu, &mut pass, size, DXGI_FORMAT_R8_UNORM, 0.0, &scene, false, None);
+    assert_eq!(alpha(&empty, 30, 29), 0);
+    assert!(gpu.complaints().is_empty());
+}
 
 /// The radar's corner gets smaller, larger or goes to the edge; the rest of the interface stays where it is.
 #[test]
@@ -648,6 +682,15 @@ fn the_radar_has_a_size_and_a_place_of_its_own() {
     // No radar: a menu may have something there.
     let shot = look(&under, PLANE, || Wanted { scale: 1.5, radar: false, ..PLAIN });
     assert_eq!(count(&shot, RADAR), 40);
+    // In a narrow zone the radar is further in, x 18..26, and gets half as large from the zone's corner: x 17..21, y 32.5..35.
+    let inside = texture(&gpu, &textures, 0x400, PLANE, 28, |x, y| if (18..26).contains(&x) && (29..34).contains(&y) { RADAR } else { interface(x + 64, y) });
+    pass.wanted = || Wanted { scale: 0.5, zone: 0.5, ..PLAIN };
+    let shot = drawn(&gpu, &mut pass, PLANE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under, false, Some(&inside));
+    assert_eq!((at(&shot, 17, 34), at(&shot, 22, 33), at(&shot, 24, 31), at(&shot, 9, 34)), (RADAR, 0xff00_0000, 0xff00_0000, 0xff00_0000));
+    let mut look = |under: &Tex, size: [u32; 2], wanted: fn() -> Wanted| {
+        pass.wanted = wanted;
+        drawn(&gpu, &mut pass, size, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, under, false, Some(&over))
+    };
     // On a wider picture the interface keeps its shape in the middle, and the radar goes to the edge if it is to.
     let shot = look(&wide, [64, 24], || PLAIN);
     assert_eq!((at(&shot, 14, 21), at(&shot, 4, 21), at(&shot, 50, 2), at(&shot, 60, 2)), (RADAR, 0xff00_0000, REST, 0xff00_0000));
@@ -687,6 +730,15 @@ fn a_window_has_two_to_four_buffers() {
     assert_eq!([None, Some("2"), Some(" 4 "), Some("9"), Some("0"), Some("many")].map(buffers_asked), [3, 2, 4, 4, 2, 3]);
     assert_eq!((buffers_for(None, false), buffers_for(None, true)), (3, 4));
     assert_eq!((buffers_for(Some("3"), true), buffers_for(Some("2"), true)), (3, 2));
+}
+
+#[test]
+fn streamlines_window_has_a_third_buffer_while_nothing_is_generated() {
+    assert_eq!(resting_buffers(2, false, None, true), 3);
+    // Who names a number of the window's; of Streamline's; and as before.
+    assert_eq!([Some("2"), Some("4")].map(|said| resting_buffers(2, false, said, true)), [2, 4]);
+    assert_eq!([2, 4].map(|its| resting_buffers(its, true, Some("3"), true)), [2, 4]);
+    assert_eq!(resting_buffers(2, false, Some("3"), false), 2);
 }
 
 /// A larger picture than the window is for: a pixel is the mean of what is under it, as light.
@@ -1426,7 +1478,16 @@ fn streamline_makes_pictures_between_those_of_a_window() {
         assert!(between > 3, "{what}: they were not seen");
     };
     let one = Round { what: "", capped: false, ten: false, frames: 30, empty: 0..0, away: 0..0, wide: false, turned: false };
+    let count = || lock(&screen.0).chain.as_ref().map(|c| (c.count, c.targets.len()));
+    let is = |dlss| Some((proxied_buffers(dlss), proxied_buffers(dlss) as usize));
     generate::ask_generator(Some(1));
+    // Made while nothing is asked for: with the third buffer, and with new buffers as the first pictures are.
+    generate::ask(0);
+    let none = shows(Round { what: "before any", ..one.clone() });
+    assert!(none.told.is_none_or(|[on, ..]| on == 0) && none.between == 0, "{none:?}");
+    if streamline::takes_window(false) {
+        assert_eq!(count(), is(false));
+    }
     generate::ask(each);
     assert_eq!(generate::wanted(), Ok(each));
     // The one-time startup settle is longer than the first round. Measure the per-resume delay separately.
@@ -1441,7 +1502,8 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let pause = if safe && !streamline::rides_stalls() { 3 } else { 0 };
     let asked_anew = if safe { 3 } else { 0 };
     let menu = if safe { 3 } else { 2 };
-    right(shows(Round { what: CAPPED, capped: true, frames: 50, empty: 20..30, ..one.clone() }), new + 10 + menu, 2);
+    let first = if is(true) == is(false) && streamline::takes_window(false) { asked_anew } else { new };
+    right(shows(Round { what: CAPPED, capped: true, frames: 50, empty: 20..30, ..one.clone() }), first + 10 + menu, 2);
     right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), new, 2);
     right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), new, 2);
     // Focus recovery counts the first good frame as Anew, separately from the two remaining waits.
@@ -1457,8 +1519,13 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     generate::ask(0);
     let off = shows(Round { what: "off", frames: 40, ..one.clone() });
     assert!(off.told.is_none_or(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
+    // (That alone makes no new ones.)
+    if streamline::takes_window(false) {
+        assert_eq!(count(), is(true));
+    }
     generate::ask(each);
     right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { asked_anew } else { new }, 2);
+    assert_eq!(count(), is(true));
     let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if named("LARP_FSR_PATH") {
         fsr::install(&gpu.device);

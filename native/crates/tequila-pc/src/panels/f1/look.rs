@@ -385,6 +385,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+ds_lightbar",
                     "+ds_haptics",
                     "+haptics_gain",
+                    "+haptics_boost",
+                    "+ds_trigger_boost",
+                    "+ds_touchpad",
+                    "+ds_touch_speed",
+                    "+pad_background",
                     "+generic_pads",
                     "*pad_map",
                     "+hid_pads",
@@ -3124,7 +3129,7 @@ fn view(s: &State) -> View {
                     let r = neural::row(k);
                     Line::Row {
                         label: neural::label(k), value: r.values[r.at].clone(), values: r.values,
-                        control: if matches!(k, "enabled" | "mask" | "ui") { Control::Switch(r.at == 1) } else { Control::Choice }, dim: false, pending: false,
+                        control: if matches!(k, "mask" | "ui") { Control::Switch(r.at == 1) } else { Control::Choice }, dim: false, pending: false,
                     }
                 }
                 Item::Heap => {

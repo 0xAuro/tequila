@@ -318,7 +318,14 @@ impl File {
     }
 
     fn some(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
-        self.with_handle(super::quiet::now(), |handle| Self::read_at(handle, at, out))
+        self.with_handle(super::quiet::now(), |handle| {
+            if crate::engine::fast_startup::active() && self.name.ends_with("shaders.rpf")
+                && crate::engine::fast_startup::shaders::copy(handle, at, out)
+            {
+                return Ok(out.len());
+            }
+            Self::read_at(handle, at, out)
+        })
     }
 
     /// `handle` is nobody else's just now, and not for overlapped reads.

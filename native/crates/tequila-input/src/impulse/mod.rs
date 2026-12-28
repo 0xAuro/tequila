@@ -251,7 +251,7 @@ fn output() {
         }
         if let Some(current) = &pad {
             let turning = last_sent.map_or([false; 2], |(told, _)| [told.LeftTrigger > 0.0, told.RightTrigger > 0.0]);
-            let next = levels(now_ms(), frame::is_the_games(), turning);
+            let next = levels(now_ms(), frame::is_the_pads(), turning);
             let now = Instant::now();
             if should_send(last_sent, next, now, if comfort() { TRIGGER_EPS } else { CHANGE_EPS }) {
                 match current.SetVibration(next) {

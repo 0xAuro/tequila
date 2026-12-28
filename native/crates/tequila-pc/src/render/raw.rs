@@ -76,6 +76,65 @@ pub(super) fn wanted() -> bool {
     decided().0
 }
 
+/// How rough a surface may be and still have its raw rays: the rougher ones keep what the engine's own passes made of them. One raw ray a pixel on
+/// brushed metal or rough paint is more noise than Ray Reconstruction smooths away, and those turn grainy; water, glass, wet roads and polished cars,
+/// which are what it is for, lie well below.
+const ROUGH: f32 = 0.35;
+
+/// `LARP_RR_RAW_ROUGH`: a roughness between 0 and 1 (none: [`ROUGH`]); `1`, `all` or `off` give every surface its raw rays, as before. And what is to
+/// be said of it.
+fn rough_from(said: Option<&str>) -> (f32, Option<String>) {
+    let Some(said) = said.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else { return (ROUGH, None) };
+    if matches!(said.as_str(), "all" | "off") {
+        return (1.0, None);
+    }
+    match said.parse::<f32>() {
+        Ok(v) if v >= 1.0 => (1.0, None),
+        Ok(v) if v > 0.0 => (v, None),
+        _ => (ROUGH, Some(format!("LARP_RR_RAW_ROUGH={said}: a roughness between 0 and 1, or `all`, is known; {ROUGH} it is"))),
+    }
+}
+
+/// How many of the 81 pixels around one (itself among them) must face and shine as it does for its raw rays: fewer, and it is a small or thin thing that
+/// keeps the engine's own. A door handle or a hinge has a few, the corner of a wall 25, its edge 45.
+const ALIKE: u32 = 20;
+
+/// `LARP_RR_RAW_ALIKE`: 0 to 81 (none: [`ALIKE`]); 0 or `off` give small things their raw rays, as before. And what is to be said of it.
+fn alike_from(said: Option<&str>) -> (u32, Option<String>) {
+    let Some(said) = said.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else { return (ALIKE, None) };
+    if said == "off" {
+        return (0, None);
+    }
+    match said.parse::<u32>() {
+        Ok(n) if n <= 81 => (n, None),
+        _ => (ALIKE, Some(format!("LARP_RR_RAW_ALIKE={said}: a number from 0 to 81, or `off`, is known; {ALIKE} it is"))),
+    }
+}
+
+/// What [`alike_from`] comes to in this run.
+fn alike() -> u32 {
+    static ALIKE_NOW: OnceLock<u32> = OnceLock::new();
+    *ALIKE_NOW.get_or_init(|| {
+        let (alike, why) = alike_from(std::env::var("LARP_RR_RAW_ALIKE").ok().as_deref());
+        if let Some(why) = why {
+            tracing::warn!("Max Ray Tracing: {why}");
+        }
+        alike
+    })
+}
+
+/// What [`rough_from`] comes to in this run.
+fn rough() -> f32 {
+    static ROUGHEST: OnceLock<f32> = OnceLock::new();
+    *ROUGHEST.get_or_init(|| {
+        let (rough, why) = rough_from(std::env::var("LARP_RR_RAW_ROUGH").ok().as_deref());
+        if let Some(why) = why {
+            tracing::warn!("Max Ray Tracing: {why}");
+        }
+        rough
+    })
+}
+
 /// The programs that say which rays are traced, and for what surfaces. The last writes how smooth surfaces are.
 const OPAQUE: u64 = 0xfd83_93c7_f4e0_e3da;
 const CULL: u64 = 0x03e3_e267_83a5_799b;
@@ -461,7 +520,7 @@ fn make_passes(device: &ID3D12Device) -> Result<(), String> {
     let mut passes = held(&PASSES);
     if passes.is_none() {
         *passes = Some(Passes {
-            energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 6, 4, 2, 3)?,
+            energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 8, 4, 2, 3)?,
             layers: Pass::with_buffers(device, include_bytes!("../../shaders/raw_layers.dxil"), 4, 2, 2, 1)?,
             distance: Pass::shared(device, include_bytes!("../../shaders/raw_distance.dxil"), 18, 4, 1)?,
         });
@@ -491,6 +550,10 @@ struct Energy<'a> {
     half: bool,
     /// [`finite_only`].
     finite: bool,
+    /// Rougher surfaces keep the engine's own (1: none).
+    rough: f32,
+    /// What has fewer pixels alike around it keeps the engine's own (0: none).
+    alike: u32,
 }
 
 /// `LARP_RR_RAW_FINITE=0`: a pixel in a place without traced rays keeps an endless sample, as before. It is packed as the brightest there is: a white dot.
@@ -503,7 +566,16 @@ fn energy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) 
     let mut passes = held(&PASSES);
     let pass = &mut passes.as_mut().ok_or("no programs of ours")?.energy;
     let [first, second] = e.writes;
-    let words = [e.size[0], e.size[1], e.half.into(), (first.0 != second.0).into(), e.counted.is_some().into(), e.finite.into()];
+    let words = [
+        e.size[0],
+        e.size[1],
+        e.half.into(),
+        (first.0 != second.0).into(),
+        e.counted.is_some().into(),
+        e.finite.into(),
+        e.rough.to_bits(),
+        e.alike,
+    ];
     let buffers = [e.scales, e.frame, e.counted.unwrap_or(e.scales)];
     let [samples, rays, surfaces] = e.reads;
     let reads = [Some(samples), Some(rays), Some(surfaces), e.exposure];
@@ -523,6 +595,7 @@ fn layer(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, reads: [Seen;
 
 /// Snapshot the exact inputs before deciding to omit the ordinary distance guide. A
 /// later recording can replace a trace or change GOES between the two dispatches.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Distance<'a> {
     depth: Seen<'a>,
     trace: [ID3D12Resource; 2],
@@ -571,6 +644,20 @@ fn distance_for<'a>(
 }
 
 impl Distance<'_> {
+    #[cfg(test)]
+    pub(super) fn test_untraced<'a>(device: &ID3D12Device, depth: Seen<'a>, size: [u32; 2]) -> Distance<'a> {
+        make_passes(device).unwrap();
+        let trace = TRACED.map(|format| texture(device, size, format).unwrap());
+        let mut words = [0; 18];
+        words[..4].copy_from_slice(&[size[0], size[1], size[0], size[1]]);
+        Distance { depth, trace, words }
+    }
+
+    /// With another camera's jitter, raw_distance only distinguishes sky from surfaces.
+    pub(super) fn untraced(&self) -> bool {
+        self.words[17] == 0
+    }
+
     /// The guide converter left both views in the UAV layout, but wrote only the normals.
     /// Make those readable and leave the distance writable until the last batch of barriers.
     pub(super) fn record(self, device: &ID3D12Device, batch: &Batch, facing: Seen, out: Seen) -> Result<(), String> {
@@ -924,6 +1011,8 @@ impl Recorder {
                 size,
                 half: grid != size,
                 finite: finite_only(),
+                rough: rough(),
+                alike: alike(),
             };
             let mut done = Err("no list to be had".to_owned());
             let buffers = [(scales, 8), (frame, u64::from(FRAME_BYTES)), (counted.unwrap_or(0), 12)];

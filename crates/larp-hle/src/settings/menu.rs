@@ -801,9 +801,9 @@ fn neural_key_free(raw_vks: &[u8], bound: &[(larp_core::pad::PadControl, Vec<u8>
 /// F3: neural rendering on or off at once, saved like the menu's row.
 fn toggle_neural_rendering(s: &mut State) {
     let Some(o) = s.opts.iter().position(|o| o.def.target == Target::NeuralRendering) else { return };
-    let on = s.opts[o].written() != Some(1.0);
+    let on = s.opts[o].written().is_none_or(|v| v == 0.0);
     change(s, o, Some(usize::from(on)));
-    if (s.opts[o].written() == Some(1.0)) == on {
+    if (s.opts[o].written().is_some_and(|v| v != 0.0)) == on {
         tracing::info!(on, "settings: neural rendering toggled (F3)");
         let body = if on { dlss::nr::status() } else { "Press F3 to turn it on again.".to_owned() };
         neural_toast(if on { "ON" } else { "OFF" }, body);
@@ -3019,6 +3019,13 @@ mod tests {
         toggle_neural_rendering(&mut s);
         assert!(nr::asked());
         assert!(std::fs::read_to_string(&s.path).unwrap().contains("neural_rendering = on"));
+        change(&mut s, on, Some(2));
+        assert!(nr::asked() && nr::force_asked());
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("neural_rendering = force on"));
+        // F3 from force on turns it off cleanly.
+        toggle_neural_rendering(&mut s);
+        assert!(!nr::asked() && !nr::force_asked());
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("neural_rendering = off"));
         change(&mut s, on, None);
         change(&mut s, scale, None);
         assert!(!nr::asked());

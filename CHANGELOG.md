@@ -1,5 +1,43 @@
 # Changelog — Tequila
 
+## v0.8.2-rc5 (2026-12-28)
+
+- **A test build on top of v0.8.2-rc4**, promoting all validated changes from `rc4-exp` plus new fixes and launcher features. `render.pack` stays compatible; some shader programs are rebuilt on first start.
+
+### Lights, Reflections & Visuals
+- **RTX 50 dark sky/cloud/fog blocks fixed:** bounds-checks the cloud shadow sample in `gather_classified` (Ememas07/tequila #9, by jorjanion).
+- **Path Tracing fixes (#153):** fixes `PtSlots::snapshot` publishing `raw_bias = 0` for `R32_UINT` typed uint descriptors (which caused plain index buffers to fail bounds checks and cutout sun shadows to fall back to `stock * stock`, plus 4× oversized typed-uint bounds) and preserves reservoir `age` in `pt_reuse_spatial.hlsl` so 24-frame GI aging and disturbed-cell resets work properly.
+- **Car-bumper shadow trail fix (#150):** restricts GI history searches to foliage in Native `34fb51b8a0312e82.compute.hlsl` (ported from Fidelity `hustler-10` `09f0495d` by 808squigg).
+- **Milder night lens-flare resolution floor (#149):** raises the BrightPass ceiling to 270 px and caps the automatic floor at `div = 3` in Native and Classic so 1080p+DLSS stays at retail `div = 2` and 4K+DLSS keeps night starbursts visible (`div = 3` instead of `div = 4`).
+- **Smoother tree LOD crossfade (#154):** lengthens the Native tree imposter-to-3D dither fade from 5 m to 10 m by default (`LARP_TREE_FADE=15` for 15 m, `LARP_TREE_FADE=0` for stock 5 m).
+- **DLSS 5 (`neural_rendering`) Force On (#151):** adds `Off / On / Force on` across Native, Classic, F1/F10, and the Launcher (matching Ray Reconstruction), bypassing VRAM pressure, over-budget, relapse, and crash-lockout auto-disables while keeping DLL/hardware/format safety checks intact.
+- **Full-detail reflections upscale fix (#139):** full-detail reflections below Ultra are no longer enlarged as if they were half size (Native and Classic).
+- **Sun shadows & Sharp Shadows (#45):** keeps sun shadows at full resolution and Sharp Shadows no coarser than stock.
+- **Max Ray Tracing reflections:** leaves rough and small surfaces to the engine's own reflections (`LARP_RR_RAW_ROUGH`, `LARP_RR_RAW_ALIKE`).
+- **Path Tracing activation & GI stability (#70):** logs clear activation blockers and settles indirect GI / contact rays sooner.
+- **Ultrawide Safe Zone:** the game's Safe Zone goes in as far as 16:9 on wider aspect ratios.
+
+### Stability, Performance & VRAM
+- **Hybrid Intel CPU aiming/streaming hitch fix (#148):** automatically detects shared-E-core hybrid CPUs (such as 6P+8E i9-13900H and 6P+4E i7-13620H/i5-14450HX), caps automatic `pc-reads` workers to 2, and avoids automatic Full `ReaderShield` so streaming bursts no longer starve frame preparation (reported by leighstappen; `LARP_PC_READ_WORKERS` overrides still apply).
+- **XeSS / XeFG / XeMFG fixes (#152):** fixes Enhanced Barriers state mismatch on sanitized XeSS inputs, passes sanitized motion vectors to Frame Generation under XeSS/FSR, stops leaking a 1× V-Sync refresh hint into `tickhold` under Intel XeFG, pauses/resets XeFG before changing multipliers live, checks `xefgSwapChainGetLastPresentStatus` error returns, and fixes Launcher `own_int8` INI section scoping and `settings::save` ordering.
+- **Faster Startup (#136):** integrates Faster Startup for the first world load in Native with a launcher toggle (by Zlizz3R, MIT).
+- **Map & pause menu frame rate (#137):** the map and pause menu now follow the player's frame rate cap instead of staying held at the engine's 30 fps request in Native.
+- **Cutscene-pause crash fix (#145):** fixes a crash at startup or while loading a save when "Frame gen paused in cutscenes" is on in Native.
+- **Hitch diagnostics log (#138):** Native's log now notes whether a hitch came from the GPU, the engine, or driver sleep.
+- **Native GPU, RT, PT, RR & CPU/streaming optimizations (#78, #79, #118, #121, #122, #125, #129, #130, #133, #135):** batched DLSS/RR/RT/PT barriers and in-place PT lit output, precomputed reflected hit displacement, shared BLAS barriers, packed texture transitions and deferred UAV restores, trimmed sparse SIMD uploads and empty buffer walks, reduced tile-copy lock contention, intact streaming submissions with urgent reader reservation, third swap-chain back buffer on Streamline windows when FG is off, releasing unused large interface targets, keeping 5 auto workers with async compute below 24 threads, opt-in SDR UI recomposition on Streamline DLSS-G, and opt-in validated `drawn-pipelines.txt` import.
+
+### Prompts, Controllers, Launcher & Mods
+- **New PlayStation button pictures (#140):** redrawn prompts in Native and Classic for every button, stick direction, and the D-pad (drawn by Kole, triangle by AeroWeak).
+- **New keyboard and mouse pictures (#146):** redrawn prompts in Native and Classic for every bindable key, mouse buttons, and wheel (icon set by Kole and AeroWeak).
+- **DualSense feel:** opt-in USB haptics chain, boosts, touchpad map, and background pads (from GIN TONIC AMERICA).
+- **Total FPS Cap (#142):** caps total displayed frames including generated frames in Native and Classic (requested by raduagc). Off by default.
+- **Debug tab (#143):** set `LARP_*` / `TEQUILA_*` variables right in Launcher Settings without a command window, with a searchable list of ~1,680 variables.
+- **Ray Tracing toggle (#144):** turn Ray Tracing on or off in Launcher Settings › Graphics (Native), matching the F10 menu switch.
+- **Configurable performance overlay hotkey (#72):** customize the performance overlay key and persist Off/Simple/Full mode.
+- **Steady Indirect Light warning (#141):** warns across all languages that the toggle can make trees flicker.
+- **VISE one-click switch (#147):** the pinned VISE 1.2.0 runner (by letilav0) appears as an off-by-default switch under **Mods → Installed**; turning it on downloads the SHA-256-verified archive and installs it automatically into the right Classic and Native folders. Nothing is downloaded, installed, or loaded while it is off.
+- **Mod sources pagination & thumbnails (#102):** crawls all pages of user-added mod sources and eagerly resolves card thumbnails.
+
 ## v0.8.2-rc4 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc3.** `render.pack` stays compatible.

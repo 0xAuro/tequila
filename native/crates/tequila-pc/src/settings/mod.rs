@@ -198,7 +198,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Darkening if text.ends_with('%') || text.parse::<f64>().is_ok() => part(text, 0.0, 1.0),
         Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
         Target::Sharpening if word != "off" => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
-        Target::RayReconstruction if matches!(word.as_str(), "2" | "force") => Some(2.0),
+        Target::RayReconstruction | Target::NeuralRendering if matches!(word.as_str(), "2" | "force" | "force on") => Some(2.0),
         // (Only its own words: `raw` names another mode, which is not here.)
         Target::BeerRr => match word.as_str() {
             "0" | "off" => Some(0.0),
@@ -244,6 +244,17 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             (_, [letter @ b'a'..=b'o']) => Some(f64::from(letter - b'a' + 1)),
             _ => None,
         },
+        // (As the overlay itself reads it: what is no other word is all of it.)
+        Target::OverlayMode => match word.as_str() {
+            "off" | "false" | "no" => Some(0.0),
+            "mini" => Some(1.0),
+            "small" | "simple" => Some(2.0),
+            _ => Some(3.0),
+        },
+        Target::OverlayKey | Target::FirstPersonKey => match word.as_str() {
+            "0" | "none" => Some(0.0),
+            _ => choice(of, text).flatten().map(|i| of.choices[i].value),
+        },
         Target::DisplayMode => match word.as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => Some(1.0),
@@ -276,7 +287,15 @@ fn environment(of: &Setting) -> Option<f64> {
     let name = variable(of.env?);
     let text = std::env::var(name).ok()?;
     if of.target == Target::PathTracing {
-        return Some(crate::render::pt::boot_profile_mode() as u8 as f64);
+        let mode = crate::render::pt::boot_override();
+        if mode.is_none() {
+            tracing::warn!("settings: {name}={text} is neither 1 nor 0; the file counts");
+        }
+        return mode.map(|mode| f64::from(mode as u8));
+    }
+    // (The launcher's switch, which it always says: only what the overlay starts with until the player has chosen something in the game.)
+    if of.target == Target::OverlayMode && matches!(text.trim(), "" | "0" | "1") {
+        return None;
     }
     let value = meant(of, &text);
     if value.is_none() {
@@ -469,6 +488,7 @@ pub fn load(path: PathBuf) {
     tequila_input::pad_bindings::load(file.entries().map(|e| (e.key, e.value)));
     let mut opts = options(&path, &file);
     let turned_off = without_what_lost_the_card(&path, &mut opts);
+    path_tracing_brings_its_denoiser(&mut opts);
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
     let [now, later] = [now, later].map(|some| some.into_iter().filter_map(|o| Some((o.def.key, o.text(o.value()?)))).collect::<Vec<_>>());
@@ -527,6 +547,50 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
     Some((o.def.key, said))
 }
 
+/// Path Tracing works only with DLSS and Ray Reconstruction, whose default is off. Whoever chose the one and said nothing of the other gets both;
+/// what he did choose stays (`render::start` says that Path Tracing does not run then).
+fn path_tracing_brings_its_denoiser(opts: &mut [Opt]) {
+    if path_tracing_lacks(opts) != [("ray_reconstruction", "on")] {
+        return;
+    }
+    if let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::RayReconstruction && o.value().is_none()) {
+        o.pick = choice(o.def, "on").flatten();
+        o.running = o.pick;
+        tracing::info!("settings: ray_reconstruction = on, which path_tracing needs");
+    }
+}
+
+/// What has to be chosen beside Path Tracing for it to run, as far as it is on.
+fn path_tracing_lacks(opts: &[Opt]) -> Vec<(&'static str, &'static str)> {
+    let value = |target| opts.iter().find(|o| o.def.target == target).and_then(Opt::value);
+    if value(Target::PathTracing).is_none_or(|v| v == 0.0) {
+        return Vec::new();
+    }
+    let lacks = [
+        (value(Target::Upscaler).is_some_and(|v| v != 1.0), ("upscaler", "dlss")),
+        (value(Target::RayReconstruction).is_none_or(|v| v == 0.0), ("ray_reconstruction", "on")),
+    ];
+    lacks.into_iter().filter_map(|(lacks, what)| lacks.then_some(what)).collect()
+}
+
+/// The player turned Path Tracing on in a menu: what it needs goes on with it, as in the launcher, and he hears why it does not start yet.
+fn path_tracing_chosen(path: &Path) {
+    let lacks = state().as_ref().map_or_else(Vec::new, |s| path_tracing_lacks(&s.opts));
+    if crate::render::pt::rr_offered() {
+        for (key, value) in lacks {
+            let done = named(key, value).and_then(|pick| take(key, pick)).and_then(|(_, def)| keep_chosen(path, def));
+            if let Err(why) = done {
+                tracing::warn!("settings: path_tracing needs {key} = {value}: {why}");
+            }
+        }
+    }
+    if wanted(Target::PathTracing).is_some_and(|v| v != 0.0)
+        && let Some(why) = crate::render::pt::why_not_now()
+    {
+        crate::panels::notice("Path Tracing", why);
+    }
+}
+
 // ---- What is ours -------------------------------------------------------------------------------------------------------------------------
 
 /// Tells who has to know of an option that is not only a field of the engine's settings.
@@ -543,7 +607,10 @@ fn tell(o: &Opt) {
         Target::NrPasses => crate::render::neural::ask_passes(value.unwrap_or(1.0) as u32),
         Target::NrColorTone => crate::render::neural::ask_color(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
-        Target::NeuralRendering => crate::render::neural::ask(value == Some(1.0)),
+        Target::NeuralRendering => {
+            crate::render::neural::ask_force(value == Some(2.0));
+            crate::render::neural::ask(value.is_some_and(|v| v != 0.0));
+        }
         Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
         Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
@@ -588,7 +655,7 @@ fn tell(o: &Opt) {
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Ours(what) => tell_ours(what, value),
-        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
+        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts | Target::OverlayMode | Target::OverlayKey | Target::FirstPersonKey) => crate::panels::tequila::settings_are(of, value),
         Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
         // Fields of the engine's settings go to it with them ([`applying`], [`changing`]); so does how far things are drawn. The figures have one side.
         // (Full-detail reflections are asked for once, before the engine runs: `engine::ultra`.)
@@ -758,8 +825,8 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// It changes nothing in a picture of this size.
 fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     match target {
-        // (The interface is as wide as such a picture.)
-        Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
+        // (The interface is as wide as such a picture, and as any other that it is laid out for: the radar is as far out as it can be.)
+        Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16 || engine::wide::plane().is_some(),
         // (It has no picture of its own then: [`interface`].)
         Target::HudScale => (width, height) == (3840, 2160) && !engine::budget::apart(),
         _ => false,
@@ -776,7 +843,11 @@ fn idle(of: &Setting) -> bool {
 /// does not, or that it only counts until the game ends.
 pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
     let (path, def) = take(key, pick)?;
-    keep_chosen(&path, def)
+    let kept = keep_chosen(&path, def);
+    if kept.is_ok() && def.target == Target::PathTracing {
+        path_tracing_chosen(&path);
+    }
+    kept
 }
 
 /// An option gets another of its choices until the game ends. (While the player goes through them.)
@@ -882,7 +953,7 @@ pub fn change_first_person() {
         (s.path.clone(), o.def, on)
     };
     camera_notice(on);
-    keep_later(path, def, on);
+    keep_later(path, def, if on { "on" } else { "off" });
 }
 
 /// Applies `key = value` immediately in memory and persists it on a background thread via [`keep_later_value`].
@@ -892,9 +963,26 @@ pub(crate) fn choose_later(key: &str, value: &'static str) -> Result<Option<std:
     Ok(keep_later_value(path, def, value))
 }
 
-/// The file keeps what a key turned on or off. (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
-fn keep_later(path: PathBuf, def: &'static Setting, on: bool) {
-    let _ = keep_later_value(path, def, if on { "on" } else { "off" });
+/// The overlay's key was pressed, and this is how much of the overlay there is now: the next start begins with it. (After VK v0.9.1's
+/// `cycle_overlay`, GPL-3.0-or-later.) Where the environment says how much there is, a press counts until the game ends.
+pub(crate) fn keep_overlay_mode(size: u32) {
+    let (path, def, text) = {
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else { return };
+        let Some(o) = s.opts.iter_mut().find(|o| o.def.target == Target::OverlayMode) else { return };
+        let Some(pick) = o.def.choices.iter().position(|c| c.value == f64::from(size)) else { return };
+        if o.env.is_some() || o.pick == Some(pick) {
+            return;
+        }
+        o.select(Some(pick));
+        (s.path.clone(), o.def, o.def.choices[pick].text)
+    };
+    keep_later(path, def, text);
+}
+
+/// The file keeps what a key changed. (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
+fn keep_later(path: PathBuf, def: &'static Setting, said: &'static str) {
+    let _ = keep_later_value(path, def, said);
 }
 
 fn keep_later_value(path: PathBuf, def: &'static Setting, value: &'static str) -> Option<std::thread::JoinHandle<()>> {
@@ -912,11 +1000,11 @@ fn keep_later_value(path: PathBuf, def: &'static Setting, value: &'static str) -
 /// F3: neural rendering on or off, at once; the file keeps it, as the menu's row does.
 fn change_neural_rendering() {
     const KEY: &str = "neural_rendering";
-    let on = wanted(Target::NeuralRendering) != Some(1.0);
+    let on = wanted(Target::NeuralRendering).is_none_or(|v| v == 0.0);
     match named(KEY, if on { "on" } else { "off" }).and_then(|pick| take(KEY, pick)) {
         Ok((path, def)) => {
             crate::panels::brief(if on { "Neural Rendering on" } else { "Neural Rendering off" });
-            keep_later(path, def, on);
+            keep_later(path, def, if on { "on" } else { "off" });
         }
         Err(why) => crate::panels::brief(&format!("Neural Rendering: {why}")),
     }
@@ -951,6 +1039,7 @@ fn look_at_keys() {
         let front = unsafe { GetForegroundWindow() } as usize;
         crate::system::window::handle() == Some(front)
             && !crate::panels::f1::has_f3()
+            && !crate::panels::is_overlay_key(VK_F3.into())
             && !crate::panels::open()
             && !tequila_input::mnk::capturing_rebind()
             && !down(VK_MENU)
@@ -1352,7 +1441,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
                 false
             });
             engine::budget::fit(base, w, h)?;
-            if !wide {
+            if wide {
+                engine::hud_width::install(base, w, h);
+            } else {
                 engine::shapes::fit(base, w, h)?;
             }
             crate::render::canvas::set_smaller(smaller);
@@ -1418,6 +1509,32 @@ mod tests {
             }
         }
         assert!(named("path_tracing", "ultra").is_err());
+    }
+
+    #[test]
+    fn path_tracing_brings_ray_reconstruction_unless_the_player_said_no() {
+        let rr = |text: &str| {
+            let mut all = opts(text);
+            path_tracing_brings_its_denoiser(&mut all);
+            opt(&mut all, "ray_reconstruction").value()
+        };
+        let lacks = |text: &str| path_tracing_lacks(&opts(text));
+        for mode in ["lite", "full"] {
+            assert_eq!(rr(&format!("path_tracing = {mode}")), Some(1.0));
+            assert_eq!(rr(&format!("path_tracing = {mode}\nupscaler = dlss\nray_reconstruction = default")), Some(1.0));
+            assert_eq!(rr(&format!("path_tracing = {mode}\nray_reconstruction = force on")), Some(2.0));
+            // An own choice stays, and the menu knows what to change.
+            assert_eq!(rr(&format!("path_tracing = {mode}\nray_reconstruction = off")), Some(0.0));
+            assert_eq!(rr(&format!("path_tracing = {mode}\nupscaler = fsr")), None);
+            assert_eq!(lacks(&format!("path_tracing = {mode}\nupscaler = fsr")), [("upscaler", "dlss"), ("ray_reconstruction", "on")]);
+            assert_eq!(lacks(&format!("path_tracing = {mode}\nray_reconstruction = on")), []);
+        }
+        for off in ["", "path_tracing = off", "path_tracing = default"] {
+            assert_eq!((rr(off), lacks(off).len()), (None, 0));
+        }
+        for (key, value) in lacks("path_tracing = full\nupscaler = off") {
+            assert!(named(key, value).unwrap().is_some());
+        }
     }
 
     #[test]
@@ -1720,6 +1837,16 @@ mod tests {
             ("panel_scale", "1.2", Some(1.2)),
             ("panel_scale", "60%", None),
             ("panel_opacity", "20%", Some(0.2)),
+            ("overlay_mode", "off", Some(0.0)),
+            ("overlay_mode", "MINI", Some(1.0)),
+            ("overlay_mode", "small", Some(2.0)),
+            ("overlay_mode", "full", Some(3.0)),
+            ("overlay_mode", "on", Some(3.0)),
+            ("overlay_key", "F8", Some(119.0)),
+            ("overlay_key", "none", Some(0.0)),
+            ("overlay_key", "off", Some(0.0)),
+            ("overlay_key", "F10", None),
+            ("first_person_key", "off", Some(0.0)),
             ("hdr_paper_white", "203", Some(203.0)),
             ("hdr_paper_white", "9000", Some(500.0)),
             ("upscaler_mode", "0.5", Some(0.5)),
@@ -1728,6 +1855,12 @@ mod tests {
             ("ray_reconstruction", "1", Some(1.0)),
             ("ray_reconstruction", "Force on", Some(2.0)),
             ("ray_reconstruction", "force", Some(2.0)),
+            ("neural_rendering", "off", Some(0.0)),
+            ("neural_rendering", "on", Some(1.0)),
+            ("neural_rendering", "yes", Some(1.0)),
+            ("neural_rendering", "Force on", Some(2.0)),
+            ("neural_rendering", "force", Some(2.0)),
+            ("neural_rendering", "2", Some(2.0)),
             ("adapter", "#2", Some(2.0)),
             ("adapter", "0", None),
             ("pace", "auto", Some(-1.0)),
@@ -2038,8 +2171,9 @@ mod tests {
     #[test]
     fn the_lens_flares_are_held_by_the_size_of_the_first_apply() {
         if std::env::var_os("LARP_LENS_FLARES_ABOVE_RETAIL").is_none() {
-            // (2560x1440 and above is held at 3 with and without an upscaler of ours, 4 only for 2160 lines with one.)
-            assert_eq!(applied("upscaler = off\n", None).1, 3.0);
+            // (3840x2160 is held at 3 even without an external upscaler; 2560x1440 without one stays at 2.)
+            assert_eq!(applied("upscaler = off\n", Some((3840, 2160))).1, 3.0);
+            assert_eq!(applied("upscaler = off\n", None).1, 2.0);
         }
     }
 
@@ -2206,6 +2340,24 @@ mod tests {
         assert_eq!(start(), (None, Some(1.0)));
         assert!(std::fs::read_to_string(&path).unwrap().contains("vignette = on"));
         std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_press_of_the_overlays_key_is_not_kept_where_the_environment_says_the_mode() {
+        let _alone = alone();
+        let folder = std::env::temp_dir().join(format!("tequila-overlay-env-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        let text = "[picture]\noverlay_mode = simple\n";
+        std::fs::write(&path, text).unwrap();
+        let mut all = opts(text);
+        opt(&mut all, "overlay_mode").env = Some(3.0);
+        *state() = Some(State { path: path.clone(), unread: None, turned_off: None, opts: all, output: None, changed: Vec::new() });
+        keep_overlay_mode(0);
+        assert_eq!(opt(&mut state().as_mut().unwrap().opts, "overlay_mode").pick, Some(2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        *state() = None;
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

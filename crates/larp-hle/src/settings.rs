@@ -382,8 +382,8 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         },
         // Off, HDR10 or RenoDX HDR, by the words `larp_gpu::hdr` reads too.
         Target::Hdr => larp_gpu::hdr::parse_mode(text).map(|mode| f64::from(mode as u8)),
-        Target::RayReconstruction if matches!(text.trim().to_ascii_lowercase().as_str(), "2" | "force" | "force on") => Some(2.0),
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::FullReflections => {
+        Target::RayReconstruction | Target::NeuralRendering if matches!(text.trim().to_ascii_lowercase().as_str(), "2" | "force" | "force on") => Some(2.0),
+        Target::RayReconstruction | Target::NeuralRendering | Target::ScreenEffect(_) | Target::FullReflections => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -406,7 +406,6 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         // `perf_alerts` is settings.ini only, like `frame_warp`: no
         // launch variable, nothing in the shader cache's key.
         Target::FirstPersonFov
-        | Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::NrLevel(_)
         | Target::RainFix
@@ -457,7 +456,10 @@ fn ours(target: Target, value: Option<f64>) {
         }
         // Read once, before the replacement shaders open ([`prepare_beer`]).
         Target::BeerRr => larp_gpu::rrraw::ask_beer(value == Some(1.0)),
-        Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
+        Target::NeuralRendering => {
+            larp_gpu::dlss::nr::ask_force(value == Some(2.0));
+            larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0));
+        }
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::NrLevel(of) => {
             use larp_game::settings::NrLevel;
@@ -1315,13 +1317,14 @@ fn title_mip_bias_left_out(key: &str, written: Option<f64>, title: Option<f64>, 
     key == "manual_mip_bias" && written.is_none() && title.is_some_and(|t| t < 0.0) && left_out()
 }
 
-/// Dynamic floor (`2..=4`) for `lens_flares_screen_res_div_exponent` so BrightPass stays `<= 180px` tall
-/// at >1080p or with external upscalers (prevents oversized night starbursts; Issue #129 by wbkepler,
-/// adapted from larp-more-better ce391be/fb6174f/9fc9098 and neon-flamingo 534a9de/55dab14).
+/// Dynamic floor (`2..=3`) for `lens_flares_screen_res_div_exponent` so BrightPass stays `<= 270px` tall
+/// at >1080p or with external upscalers (prevents oversized night starbursts without crushing flares to 135px
+/// at 1080p/4K with DLSS; Issue #129 by wbkepler, adapted from larp-more-better ce391be/fb6174f/9fc9098
+/// and neon-flamingo 534a9de/55dab14).
 fn lens_flares_min_div((out_w, out_h): (u32, u32), external_upscaler: bool) -> u32 {
     let (pw, ph) = if external_upscaler { (out_w, out_h) } else { (out_w * 2 / 3, out_h * 2 / 3) };
     let mut div = 2u32;
-    while div < 4 && (ph >> div) > 180 {
+    while div < 3 && (ph >> div) > 270 {
         div += 1;
     }
     while div > 2 && (pw.max(ph) >> div) < 128 {
@@ -3017,10 +3020,20 @@ mod tests {
         assert_eq!(def.key, "neural_rendering");
         assert_eq!(def.target.layer_default(), Some("off"));
         assert_eq!(def.choices[0].text, "off");
+        assert_eq!(def.choices[2].text, larp_game::settings::NR_FORCE);
+        assert_eq!(def.env, Some("LARP_NEURAL_RENDERING"));
         assert_eq!(parse(def, "default"), Some(None));
         assert_eq!(parse(def, "off"), Some(Some(0)));
         assert_eq!(parse(def, "on"), Some(Some(1)));
+        assert_eq!(parse(def, "force on"), Some(Some(2)));
+        assert_eq!(parse(def, "2"), Some(Some(2)));
         assert_eq!(parse(def, "unknown"), None);
+        assert_eq!(env_value(def, "off"), Some(0.0));
+        assert_eq!(env_value(def, "on"), Some(1.0));
+        assert_eq!(env_value(def, "force on"), Some(2.0));
+        assert_eq!(env_value(def, "force"), Some(2.0));
+        assert_eq!(env_value(def, "2"), Some(2.0));
+        assert_eq!(env_value(def, "maybe"), None);
     }
 
     #[test]
@@ -3198,12 +3211,12 @@ mod tests {
     #[test]
     fn lens_flares_min_div_matches_issue_129_table() {
         assert_eq!(lens_flares_min_div((1280, 720), true), 2);
-        assert_eq!(lens_flares_min_div((1920, 1080), true), 3);
+        assert_eq!(lens_flares_min_div((1920, 1080), true), 2);
         assert_eq!(lens_flares_min_div((2560, 1440), true), 3);
         assert_eq!(lens_flares_min_div((3440, 1440), true), 3);
-        assert_eq!(lens_flares_min_div((3840, 2160), true), 4);
+        assert_eq!(lens_flares_min_div((3840, 2160), true), 3);
         assert_eq!(lens_flares_min_div((1920, 1080), false), 2);
-        assert_eq!(lens_flares_min_div((2560, 1440), false), 3);
+        assert_eq!(lens_flares_min_div((2560, 1440), false), 2);
         assert_eq!(lens_flares_min_div((3840, 2160), false), 3);
     }
 
@@ -3212,12 +3225,12 @@ mod tests {
         let key = "lens_flares_screen_res_div_exponent";
         // Clamps engine default (None + title=2.0) and explicit lower choices up to min_div.
         assert_eq!(clamp_lens_flares(key, None, Some(2.0), Some((2560, 1440)), true, false), Some(3.0));
-        assert_eq!(clamp_lens_flares(key, Some(0.0), Some(2.0), Some((3840, 2160)), true, false), Some(4.0));
-        assert_eq!(clamp_lens_flares(key, Some(1.0), Some(2.0), Some((1920, 1080)), true, false), Some(3.0));
+        assert_eq!(clamp_lens_flares(key, Some(0.0), Some(2.0), Some((3840, 2160)), true, false), Some(3.0));
+        assert_eq!(clamp_lens_flares(key, Some(1.0), Some(2.0), Some((1920, 1080)), true, false), Some(2.0));
         // Preserves coarser user values.
-        assert_eq!(clamp_lens_flares(key, Some(4.0), Some(2.0), Some((1920, 1080)), true, false), Some(4.0));
-        // Relaxes cleanly when external upscaler is off at 1080p.
-        assert_eq!(clamp_lens_flares(key, None, Some(2.0), Some((1920, 1080)), false, false), None);
+        assert_eq!(clamp_lens_flares(key, Some(4.0), Some(2.0), Some((3840, 2160)), true, false), Some(4.0));
+        // Relaxes cleanly when external upscaler is off at 1440p.
+        assert_eq!(clamp_lens_flares(key, None, Some(2.0), Some((2560, 1440)), false, false), None);
         // Opt-out disables the dynamic floor completely.
         assert_eq!(clamp_lens_flares(key, Some(0.0), Some(2.0), Some((3840, 2160)), true, true), Some(0.0));
         assert_eq!(clamp_lens_flares(key, None, Some(2.0), Some((3840, 2160)), true, true), None);

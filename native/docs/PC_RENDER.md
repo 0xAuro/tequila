@@ -812,6 +812,11 @@ draws a triangle into the next buffer of the window: the engine's picture, its i
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
 buffers are ours, three of them. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
 
+**UI recomposition with Streamline.** Set `LARP_FG_UI_ALPHA=1` to try it with DLSS Frame Generation on an SDR screen. Native draws the interface's
+coverage into an R8 texture using the same coordinates as the final image, including radar scaling. Streamline receives the mask and the picture without
+the interface together. This can help keep subtitle edges stable over moving scenery. Text already drawn into the scene cannot be separated this way.
+The extra pass is off by default on Native Streamline. If the runtime rejects the option, Native retries the same multiplier without recomposition.
+
 With generated pictures, with neural rendering beside the engine's frame, with Ray Reconstruction (see below) and on cards with less than 10 GB the window has a queue of its own, which goes before the engine's
 (`LARP_PRESENT_QUEUE`; `0`: never, `1`: always). A present waits for all its queue was given earlier; on the engine's a generated picture would wait for a good part
 of the next frame. With Frame Warp alone it has none: the engine's queue would wait for it between two frames, 0.2 ms at 4K. Fences keep the order: the window's list comes after the engine's picture is finished, and the engine goes on with that picture after the list.
@@ -930,8 +935,10 @@ ordinary chain through DirectComposition with tearing disabled. The log records 
 What the player wants of the finished picture stands in `laid.rs`, and the same draw does it. `exposure` multiplies the light of the engine's picture, on a
 screen in HDR in nits, on another one with a gamma of 2.2; the interface and the panels stay as they are. `hud_scale` and `hud_placement` are for the radar: the
 lower left corner of the interface's picture (a fifth of its width, a quarter of its height) is laid down larger, smaller or further left than the rest.
+On a picture wider than 16:9 the game's slider for its Safe Zone (Settings > Display) goes on past its own 93 % until the interface is as wide as 16:9, 2560 of 5120 pixels; the world keeps the whole width (`engine/hud_width.rs`). In such a zone that corner begins at the edge of the zone, and is only as wide as the radar needs.
 A menu may have something in that corner, so this is done only while the engine draws into the texture its radar has for itself. On a picture wider than
-the interface, that lies in the middle in its own shape. At 3840x2160 the engine would draw it into the picture; ours
+the interface, that lies in the middle in its own shape. (An interface laid out for the whole picture has no other edge to go to: `hud_placement` does nothing
+then, and the menus say so or leave it out.) At 3840x2160 the engine would draw it into the picture; ours
 has it keep the picture of its own there too (`engine/budget.rs`; `LARP_UI_PLANE_4K=0`: it does not, and neither option does anything).
 
 F10 **Native** previews the following controls live and saves them in `settings.ini`. Drag a slider or use Left and Right. Down resets a slider,
@@ -1329,8 +1336,16 @@ went, and the camera; all of those are the engine's, found by the formats of its
 (`Ray Reconstruction: a picture without it`), and DLSS makes that picture alone. Where DLSS's own feature is not there the last clean picture stands for one or
 a few such pictures (`LARP_RR_HOLD_FRAMES`, 8 at the most; 0: none), and those of a menu are only made large evenly. On a card with 10 GiB or more that feature is made
 beside Ray Reconstruction's when there is room (`LARP_RR_PREWARM_SR=0`: not; `LARP_DLSS_KEEP_SR=1` or `0`: it always stays, or never). It can be switched while the game runs. The engine's own filters of mirrored light stay on with it, as in
-Tequila; `LARP_TITLE_DENOISERS=reflections` leaves them out from the start, `0` their histories too. How far mirrored light went is copied behind one of
-the engine's programs (`rr_hit.rs`); without it (`LARP_RR_HIT_DISTANCE=0`) every surface is told 64 m.
+Tequila; `LARP_TITLE_DENOISERS=reflections` leaves them out from the start, `0` their histories too. Native captures visible water and the signed reflection distances on the GPU
+(`rr_reflections.rs`). Set `LARP_RR_WATER=0` to omit water or `LARP_RR_GPU_DISTANCE=0` to use the older distance copy (`rr_hit.rs`).
+`LARP_RR_HIT_DISTANCE=0` disables both distance captures.
+
+Consecutive RR pictures with matching cameras can supply `GBuffer.SpecularMvec`. Set `LARP_RR_SPECULAR_MOTION=0` to disable this guide.
+`LARP_PC_RR_MOTION_OPT=0` keeps camera reprojection and skips object tracking and its GPU buffers. With tracking enabled, opaque reflection
+hits use the nearest instance of the same BLAS within four metres. The low 24 bits of InstanceID can break an exact distance tie only after
+two consecutive unambiguous matches, and only when one tied candidate has that nonzero ID. The visibility mask never counts.
+A missing hit buffer skips the search and pairing passes while the current instance list still becomes history. Each matched instance
+stores three rows of the relative transform minus identity, with the camera offset included (48 bytes).
 With Max Ray Tracing an endless sample of what is mirrored counts as none everywhere (`LARP_RR_RAW_FINITE=0`: not where no ray was traced, as before;
 packed, it was a white dot that nothing behind it could tell from light).
 

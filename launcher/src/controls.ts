@@ -98,7 +98,7 @@ export const nativeNotes: Record<string, string> = {
 }
 
 /** Options only the native engine reads: greyed out while the classic one is chosen. */
-export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix']
+export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix', 'overlay_mode', 'overlay_key', 'first_person_key', 'fastStartup']
 
 export const launchFields: LaunchFieldMeta[] = [
   {
@@ -179,6 +179,13 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'XeMFG (XeSS Multi Frame Generation)',
     description: 'Experimental, off by default. MFG-Unlocker makes the extra frames with Intel XeSS instead of DLSS: 2× to 6× or Dynamic, chosen in its own menu (Backspace) while you play. Needs the Intel XeSS and MFG-Unlocker runtimes. RTX: keep Frame Generation on with DLSS. AMD and Intel: use FSR or XeSS upscaling and leave Frame Generation off. While this is off, your DLSS Frame Generation stays as it is.',
     control: 'toggle',
+  },
+  {
+    key: 'frameCap',
+    label: 'Total FPS Cap',
+    description: 'Highest number of frames shown per second, generated ones included. With 60 and 2× Frame Generation the game draws 30; where nothing is generated, as on the map, it draws up to 60. Auto stays just below your screen\'s refresh rate, for G-SYNC and FreeSync. The frame rate setting above still limits the game\'s own frames: with RivaTuner or another limiter, pick 240 there and leave this off. From the next start.',
+    control: 'segmented',
+    choices: [['off', 'Off'], ['auto', 'Auto'], ['30', '30'], ['60', '60'], ['90', '90'], ['120', '120'], ['144', '144'], ['165', '165'], ['180', '180'], ['240', '240']],
   },
   {
     key: 'fgCamera',
@@ -363,7 +370,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'steadyLight',
     label: 'Steady Indirect Light',
-    description: 'Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).',
+    description: 'Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if trees flicker, or if light or shade trails behind vehicles (applies on next launch).',
     control: 'toggle',
   },
   {
@@ -382,6 +389,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: 'Jumps straight past startup logos to the title screen.',
+    control: 'toggle',
+  },
+  {
+    key: 'fastStartup',
+    label: 'Fast Startup',
+    description: 'Continues with your signed-in account and skips the opening camera flight and waits on the first load.',
     control: 'toggle',
   },
   {
@@ -528,6 +541,7 @@ export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'keybinds', label: 'Keybinds' },
   { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
+  { id: 'debug', label: 'Debug' },
 ]
 
 export interface KeybindActionMeta {
@@ -635,6 +649,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 /** Player-facing primary Graphics tab fields (in clean player priority order). */
 export const graphicsTabFields: string[] = [
   'console',
+  'ray_tracing',
   'beer_rr',
   'path_tracing',
   'sharpShadows',
@@ -646,6 +661,7 @@ export const graphicsTabFields: string[] = [
   'allowTearing',
   'vsync',
   'frame_rate',
+  'frameCap',
   'texture_detail',
   'sharper_textures',
   'full_reflections',
@@ -653,6 +669,9 @@ export const graphicsTabFields: string[] = [
   'rtFarObjects',
   'gamma',
   'perfOverlay',
+  'overlay_mode',
+  'overlay_key',
+  'first_person_key',
   'hidePipelineBanner',
 ]
 
@@ -757,7 +776,7 @@ export const soundTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['engine', 'skipIntro', 'weatherFix', 'allowDevUpdates']
+export const gameTabLaunchFields: string[] = ['engine', 'skipIntro', 'fastStartup', 'weatherFix', 'allowDevUpdates']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -794,12 +813,13 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (needs the most VRAM; Series S draws it with DLSS up to 2560x1440).',
-  neural_rendering: 'Experimental DLSS 5 lighting and detail. Requires native Windows, a current driver and an active upscaler. Install the signed RTX 50 or unsigned openNR RTX 20/30/40 package in Runtimes. Uses more VRAM and reduces FPS.',
+  neural_rendering: 'Experimental DLSS 5 lighting and detail. Requires native Windows, a current driver and an active upscaler. Install the signed RTX 50 or unsigned openNR RTX 20/30/40 package in Runtimes. Force on skips VRAM pressure, over-budget, guardrail and backoff pauses; it can overfill the card\'s memory and cause stutter. Uses more VRAM and reduces FPS.',
   neural_rendering_scale: 'Lower settings reduce GPU work and fine detail while keeping the display resolution unchanged.',
   frame_warp: 'Experimental camera correction just before display. Requires an RTX GPU, an upscaler and nvngx_latewarp.dll from Runtimes. Works with frame generation off or set to DLSS.',
   frame_warp_reach: 'Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.',
   ray_reconstruction: 'DLSS Ray Reconstruction cleans up ray tracing instead of the game\'s own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card\'s memory and cause stutter.',
   beer_rr: 'Beer RR reflections: sharper and cleaner on water, wet roads, glass and cars. Needs a GeForce RTX card, best with 12 GB or more. Turning it on also turns on DLSS and Ray Reconstruction (applies on next launch).',
+  ray_tracing: 'Ray-traced light, shadows and reflections. Off is faster and uses less video memory, with darker rooms and simpler reflections. The same switch as in the game\'s F10 menu. Requires Native (applies on next launch).',
   path_tracing: 'Experimental path tracing. Lite traces contact shadows and fills reflection guides; Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.',
   sharper_textures: 'Loads textures based on screen resolution rather than the smaller DLSS/FSR render resolution, and keeps loading texture detail above ~100 km/h. Great for blurry roads at lower upscaling modes or high-speed driving. Uses more VRAM — keep off when video memory is almost full. Requires Native (takes effect immediately).',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR). If fabric or fine patterns show moiré or shimmer, set this to 0 (Off) and Texture Mip Bias (Advanced) to Off.',
@@ -862,6 +882,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   neural_rendering: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
+    { value: 'force on', label: 'Force on' },
   ],
   neural_rendering_scale: [
     { value: 'default', label: '100%', matches: ['default', '100%'] },
@@ -880,6 +901,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '2.5', label: '2.5°' },
     { value: '3.0', label: '3°' },
     { value: '4.0', label: '4°' },
+  ],
+  ray_tracing: [
+    { value: 'off', label: 'Off' },
+    { value: 'hardware', label: 'On', matches: ['default', 'hardware', 'software'] },
   ],
   path_tracing: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
@@ -939,6 +964,13 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '0', label: 'Off (0)' },
     { value: '1', label: '1' },
     { value: '2', label: '2' },
+  ],
+  overlay_mode: [
+    { value: 'default', label: 'Auto' },
+    { value: 'off', label: 'Off' },
+    { value: 'mini', label: 'Mini' },
+    { value: 'simple', label: 'Simple' },
+    { value: 'full', label: 'Full' },
   ],
   audio_mute_background: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },

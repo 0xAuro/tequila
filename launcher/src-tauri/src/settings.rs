@@ -10,7 +10,7 @@ use serde::Serialize;
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
-pub use title::{Page, RR_FORCE, SETTINGS};
+pub use title::{NR_FORCE, Page, RR_FORCE, SETTINGS};
 
 // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
 // Native-only INI choices share the parser, writer, presets and import validation.
@@ -56,6 +56,13 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
         key: s.key, page: s.page, label: s.label, about: s.about, choices: s.choices,
         default_detail: s.target.layer_default(), at_launch: s.at_launch(), free: None,
     }).chain([
+        // The native version's own row, by its key and choices (`ray_tracing` in its F10 menu).
+        FileSetting {
+            key: "ray_tracing", page: Page::Picture, label: "Ray Tracing",
+            about: "Off: faster and lighter on video memory, with darker rooms and simpler reflections. Requires Native. Applies at the next launch.",
+            choices: TitleChoices::Fixed(&[Choice { text: "hardware", value: 1.0 }, Choice { text: "software", value: 2.0 }, Choice { text: "off", value: 0.0 }]),
+            default_detail: Some("hardware"), at_launch: false, free: None,
+        },
         FileSetting {
             key: "path_tracing", page: Page::Picture, label: "Path Tracing",
             about: "Lite traces contact shadows and fills reflection guides. Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.",
@@ -74,7 +81,39 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
-    ]).chain(sound())
+    ]).chain(overlay()).chain(sound())
+}
+
+/// The performance overlay's mode and key and the camera's key, which only the native version keeps. (After VK v0.9.1's `perf_overlay`, `panel_key`
+/// and `first_person_key`, GPL-3.0-or-later. The choices are those of `native/crates/larp-game/src/settings.rs`.)
+fn overlay() -> [FileSetting; 3] {
+    use title::Choice;
+    const fn c(text: &'static str, value: f64) -> Choice {
+        Choice { text, value }
+    }
+    const MODES: &[Choice] = &[c("off", 0.0), c("mini", 1.0), c("simple", 2.0), c("full", 3.0)];
+    const F7: &[Choice] = &[c("f7", 118.0), c("off", 0.0)];
+    const KEYS: &[Choice] = &[
+        c("f1", 112.0), c("f2", 113.0), c("f3", 114.0), c("f4", 115.0), c("f5", 116.0), c("f6", 117.0), c("f7", 118.0), c("f8", 119.0), c("f9", 120.0),
+        c("insert", 45.0), c("home", 36.0), c("end", 35.0), c("pageup", 33.0), c("pagedown", 34.0), c("pause", 19.0), c("scrolllock", 145.0), c("off", 0.0),
+    ];
+    [
+        native(
+            "overlay_mode",
+            "Performance overlay mode",
+            "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.",
+            MODES,
+            "launcher",
+        ),
+        native(
+            "overlay_key",
+            "Performance overlay key",
+            "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.",
+            KEYS,
+            "f9",
+        ),
+        native("first_person_key", "First-person key", "Choose Off to free F7 for another action.", F7, "f7"),
+    ]
 }
 
 /// The Sound page, which only the native version has. (The rows, their choices and texts are those of its own menu, after COROQ 1.5.1,
@@ -1129,6 +1168,7 @@ mod tests {
             assert_eq!(values.get("hdr").is_some(), before.contains("hdr"));
         }
         assert!(valid_choice("ray_reconstruction", RR_FORCE));
+        assert!(valid_choice("neural_rendering", NR_FORCE));
     }
 
     #[test]
@@ -1403,6 +1443,42 @@ mod tests {
         let shown = definitions();
         assert_eq!(shown.iter().filter(|def| def.key.starts_with("audio_")).count(), 7);
         assert!(shown.iter().all(|def| !def.label.is_empty()));
+    }
+
+    #[test]
+    fn the_overlays_mode_and_keys_round_trip_and_presets_leave_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        // As the game writes it when the overlay's key is pressed.
+        let text = "[picture]\noverlay_mode = simple\noverlay_key = f8\nfirst_person_key = off\n";
+        fs::create_dir_all(path(dir).parent().unwrap()).unwrap();
+        fs::write(path(dir), text).unwrap();
+        let own = load(dir).unwrap();
+        assert_eq!([&own["overlay_mode"], &own["overlay_key"], &own["first_person_key"]], ["simple", "f8", "off"]);
+        apply_console_preset(dir, "series-x").unwrap();
+        apply_ps5_pro_preset_for(dir, None).unwrap();
+        let after = load(dir).unwrap();
+        assert!(own.iter().all(|(key, value)| after.get(key) == Some(value)), "{after:?}");
+        // What Performance Overlay writes when it is switched: the mode follows it again.
+        let after = save(dir, &Values::from([("overlay_mode".into(), DEFAULT.into())])).unwrap();
+        assert!(!after.contains_key("overlay_mode") && after["overlay_key"] == "f8");
+        for key in ["overlay_mode", "overlay_key", "first_person_key"] {
+            assert!(shareable_keys().any(|of| of == key) && definitions().iter().any(|def| def.key == key && !def.advanced), "{key}");
+        }
+        assert!(!valid_choice("overlay_key", "f10") && !valid_choice("overlay_mode", "huge"));
+    }
+
+    #[test]
+    fn the_overlays_choices_are_the_native_versions() {
+        let source = include_str!("../../../native/crates/larp-game/src/settings.rs");
+        let texts = |rows: &str| rows.split("c(\"").skip(1).map(|c| c.split_once('"').unwrap().0.to_owned()).collect::<Vec<_>>();
+        for def in overlay() {
+            let row = source.split_once(&format!("key: \"{}\",", def.key)).unwrap().1.split_once("when:").unwrap().0;
+            assert!(row.contains(&format!("label: \"{}\",", def.label)), "{}", def.key);
+            let list = ["OVERLAY_MODES", "OVERLAY_KEYS"].into_iter().find(|name| row.contains(name));
+            let theirs = list.map_or(row, |name| source.split_once(&format!("const {name}: &[Choice] = &[")).unwrap().1.split_once("];").unwrap().0);
+            assert_eq!(def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), texts(theirs), "{}", def.key);
+        }
     }
 
     #[test]

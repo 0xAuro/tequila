@@ -295,6 +295,11 @@ export function createModsPage(host: ModsHost): ModsPage {
     if (section==='Installed') {
       body=`<div class="v-sub">${search}<span>Drop ZIP, ASI, DLL or Luau files here</span><button class="btn sm ghost" data-action="mods-folder">${icons.folder} Open folder</button></div>`
       if (missingDeps.length) body+=note('Missing dependencies · '+missingDeps.join(', '),action('page','Browse','Find dependencies'))
+      // VISE stays off by default; turning it on here downloads and installs the pinned runner automatically.
+      const vise=releases.find(r=>r.id==='vise')
+      const ownVise=vise && !selected('vise') && !lib.hosts.includes('vise')
+      if (vise && ownVise) body+=line(vise.name,`${vise.version} · Downloaded when you turn it on · Runs VISE mods and Luau scripts. While it is on, some of Tequila’s CPU optimizations are off.`,
+        `<label class="switch"><input type="checkbox" data-vise aria-label="Enable ${esc(vise.name)}" ${lock}><span class="switch-track"></span></label>`,'Off','idle')
       body+=packages.map(p=>{
         const missingFiles=missing[p.id]||[]
         const files=[...new Set(Object.keys(p.files).map(f=>f.split('/').pop()))].join(', ')
@@ -303,7 +308,7 @@ export function createModsPage(host: ModsHost): ModsPage {
         const state=!p.enabled?'Disabled':off?'Paused':missingFiles.length?'Missing files':'Enabled'
         const tools=(p.manual?action('adopt',p.id,'Import'):action('remove',p.id,'Remove'))+toggle
         return line(p.title,missingFiles.length?'Needs '+missingFiles.join(', '):detail,tools,state,!p.enabled||off?'idle':missingFiles.length?'warn':'on')
-      }).join('') || '<div class="v-empty">Drop a ZIP here or choose Install mod to start your library.</div>'
+      }).join('') || ownVise && ' ' || '<div class="v-empty">Drop a ZIP here or choose Install mod to start your library.</div>'
     } else if(section==='Browse' || section==='Updates') {
       const browse=section==='Browse'
       body=`<div class="v-sub">${search}<button class="btn sm" data-tab="Marketplace">Marketplace</button></div>`
@@ -602,6 +607,10 @@ export function createModsPage(host: ModsHost): ModsPage {
       return false
     },
     change(input) {
+      if(input.dataset.vise!==undefined){
+        confirm={op:'install',id:'vise'};redraw()
+        return true
+      }
       if(input.dataset.vtoggle){void manage('toggle',input.dataset.vtoggle);return true}
       if (input.dataset.modProfile) {
         void change('set_mod_profile', { id: input.dataset.modProfile, enabled: (input as HTMLInputElement).checked })

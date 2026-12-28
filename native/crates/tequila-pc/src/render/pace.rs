@@ -31,6 +31,8 @@ const FLIP: u32 = 2;
 const BEGINS_ANYWAY: u32 = 2;
 /// The shortest frame the engine asks for.
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// The length it begins with.
+const THIRTIETH: Duration = Duration::from_micros(33_333);
 /// Windows wakes a thread somewhat late: the end of a wait is not slept. So much of it at first, then as much as it was late lately, between these two.
 const AWAKE: Duration = Duration::from_micros(1500);
 const LEAST: Duration = Duration::from_micros(500);
@@ -51,6 +53,28 @@ fn length(asked: Duration, cap: Option<u32>) -> Duration {
 }
 
 // LMB v0.9.0 larp-gpu/frame.rs and overlay/ingame.rs (GPL-3.0-or-later).
+/// What the engine asks for, on the map and in its pause menu. There it can go back to the thirtieth of a second it began with, whatever the player
+/// chose since, and stays at it until he changes the limit once more. No film plays there, so who wants more than 30 gets it. (`LARP_PC_MAP_FPS_FIX=0`:
+/// the engine's word counts there too.) `still`: whether the map or that menu is open; only asked where it matters.
+fn on_the_map(asked: Duration, cap: Option<u32>, still: impl FnOnce() -> bool) -> Duration {
+    let begins_with = asked.abs_diff(THIRTIETH) <= Duration::from_micros(2);
+    if begins_with && cap.is_some_and(|cap| cap > 30) && still() { SIXTIETH } else { asked }
+}
+
+/// [`length`], by what [`on_the_map`] leaves of the request. The first time that is another one the log says so.
+fn wanted(asked: Duration, cap: Option<u32>) -> Duration {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let taken = on_the_map(asked, cap, still);
+    if taken != asked && !SAID.swap(true, Relaxed) {
+        tracing::info!("pace: the engine asks for a frame every {asked:?} on the map or in its menu; the player's limit counts there");
+    }
+    length(taken, cap)
+}
+
+fn still() -> bool {
+    super::frames::map_fix() && tequila_input::paused()
+}
+
 fn parse_loading_cap(raw: Option<&str>) -> Duration {
     match raw.and_then(|s| s.trim().parse::<u32>().ok()) {
         Some(0) => Duration::ZERO,
@@ -320,7 +344,7 @@ impl Pace {
             let mut c = self.clock();
             let now = Instant::now();
             // (The player may have changed it.)
-            let every = scheduled(length(c.asked, (self.cap)()), loading, super::vblanks::paced);
+            let every = scheduled(wanted(c.asked, (self.cap)()), loading, super::vblanks::paced);
             let turn = c.begin(place, limit, every, now, rules);
             if event == FLIP && limit >= every && turn.left <= limit {
                 let held = c.flips.observe(every, turn.left, !loading.is_zero());
@@ -722,6 +746,19 @@ mod tests {
             sleep(us(3000), 1);
             assert!(began.elapsed() >= us(3000));
         }
+    }
+
+    #[test]
+    fn the_map_goes_by_the_players_limit() {
+        let of = |asked, cap, open| on_the_map(asked, cap, || open);
+        assert_eq!(of(THIRTIETH, Some(240), true), SIXTIETH);
+        assert_eq!(length(of(THIRTIETH, Some(240), true), Some(240)), Duration::from_secs(1) / 240);
+        // A film of 30 pictures, who wants 30 or has no limit, and any other length.
+        assert_eq!(of(THIRTIETH, Some(240), false), THIRTIETH);
+        assert_eq!([Some(30), None].map(|cap| of(THIRTIETH, cap, true)), [THIRTIETH; 2]);
+        assert_eq!(of(50 * MS, Some(240), true), 50 * MS);
+        let unasked = |asked| on_the_map(asked, Some(240), || panic!("nobody has to look"));
+        assert_eq!(unasked(SIXTIETH), SIXTIETH);
     }
 
     #[test]

@@ -43,13 +43,38 @@ mod over;
 mod through;
 use through::{Record, Through, Turn};
 
-/// Buffers of the window: one is on the screen, one waits for it, one is drawn into (four with frame generation or MFG unlocker). (`LARP_SWAP_BUFFERS`: 2 to 4, as in Tequila.)
+/// Buffers of the window: one is on the screen, one waits for it, one is drawn into (four with frame generation or MFG unlocker). (`LARP_SWAP_BUFFERS`: 2 to 4, as in Tequila;
+/// `LARP_SWAPCHAIN_BUFFERS`, VK's name for it, says the same.)
 fn buffers() -> u32 {
     static COUNT: OnceLock<u32> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let fg_ready = super::generate::asked().0 > 0 || super::unlock::loaded();
-        buffers_for(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref(), fg_ready)
+        buffers_for(buffers_said().as_deref(), fg_ready)
     })
+}
+
+fn buffers_said() -> Option<String> {
+    ["LARP_SWAP_BUFFERS", "LARP_SWAPCHAIN_BUFFERS"].into_iter().find_map(|name| std::env::var(name).ok())
+}
+
+/// Buffers of a window that is Streamline's. While DLSS's pictures are asked for as many as Streamline is to have: two, by which an RTX 50's flip metering
+/// engages. Without them there is nothing to meter, and with two the engine's queue, on which this window presents, may stand until the screen lets go of
+/// the other one: then it is made with a third, as every other window is (VK v0.9.0's triple buffering, GPL-3.0-or-later, which leaves Streamline's at two).
+/// `LARP_PC_SL_TRIPLE=0`: two at all times. Who names a number with `LARP_SL_BUFFERS` always has that.
+fn proxied_buffers(dlss: bool) -> u32 {
+    static RESTING: OnceLock<u32> = OnceLock::new();
+    let making = streamline::buffers();
+    if dlss {
+        return making;
+    }
+    *RESTING.get_or_init(|| {
+        let named = std::env::var("LARP_SL_BUFFERS").is_ok_and(|v| v.trim().parse::<u32>().is_ok());
+        resting_buffers(making, named, buffers_said().as_deref(), super::dlss_inputs::says("LARP_PC_SL_TRIPLE"))
+    })
+}
+
+fn resting_buffers(making: u32, named: bool, said: Option<&str>, triple: bool) -> u32 {
+    if named || !triple { making } else { buffers_for(said, false) }
 }
 
 fn buffers_for(said: Option<&str>, fg_ready: bool) -> u32 {
@@ -64,7 +89,7 @@ fn buffers_asked(said: Option<&str>) -> u32 {
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
-const TEXEL_WORDS: usize = 21;
+const TEXEL_WORDS: usize = 23;
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
 
@@ -398,6 +423,8 @@ impl State {
             // SAFETY: the engine's array of as many resources.
             let object = unsafe { get::<usize>(p.resources as usize) };
             let tex = self.textures.get(object).ok_or("nothing was drawn into its picture")?;
+            // (The back buffers and the interface's plane are never given back as idle.)
+            tex.presented.store(true, std::sync::atomic::Ordering::Relaxed);
             let format = shown_as(tex.format).ok_or_else(|| format!("no window shows format {}", tex.format))?;
             Ok((tex, format))
         };
@@ -431,7 +458,7 @@ impl State {
         // Streamline's VALID_UNTIL_PRESENT tags rely on this ordering on the engine direct queue:
         // generate::copied, the window list and Present, then the next frame's writes.
         let wanted = Whose::is_to_be((self.apart)() && hands == Hands::Windows, request.0 > 0 || super::neural::asked());
-        let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || intel && (c.size, c.format) != (size, shown);
+        let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || c.too_many(dlss) || intel && (c.size, c.format) != (size, shown);
         // The frame's end stays beside the next frame, unless the window changes.
         let resize = |c: &Chain| (c.size, c.format) != (size, shown) || c.targets.len() != c.count as usize;
         let as_ever = self.chain.as_ref().is_some_and(|c| wanted == self.whose && !another(c) && !resize(c));
@@ -465,7 +492,7 @@ impl State {
                 if let Err(why) = self.pass.prewarm(&self.device, shown, &mut self.sheets) {
                     tracing::warn!(why, "PC renderer: overlay prewarm failed; falling back to lazy init");
                 }
-                let make = |owner| Chain::new(&self.device, queue, window, size, shown, owner);
+                let make = |owner| Chain::new(&self.device, queue, window, size, shown, owner, dlss);
                 self.chain = Some(make_chain(hands, make, streamline::leave)?);
                 window
             }
@@ -537,7 +564,7 @@ impl State {
         let list = flight.list.clone();
         // SAFETY: a plain query.
         let turn = unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize;
-        let (buffer, view) = &chain.targets[turn];
+        let (buffer, view) = chain.targets.get(turn).ok_or("the window has a buffer nobody named")?;
         let mut told = match &mut chain.streamline {
             Some(through) if dlss => Some(through.begins(request, looked, chain.window)),
             _ => None,
@@ -555,11 +582,15 @@ impl State {
             };
             let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
             let white = chain.white();
+            let ui = over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright });
             let turned = match (&mut chain.streamline, &mut told) {
                 (Some(through), Some(told)) if told.tells() => {
                     let picture = Part { texture, format: format_of_it, bright };
                     let (device, pass, warp, keeps, holds) = (&self.device, &mut self.pass, &mut self.warp, &mut flight.keeps, &mut flight.holds);
-                    through.records(told, Record { device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps, holds })
+                    through.records(told, Record {
+                        device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps, holds,
+                        ui, panes: &panes, sheets: &mut self.sheets, done,
+                    })
                 }
                 _ if self.generated.on() || chain.intel.is_some() => None,
                 _ => self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, apart, &mut flight.keeps),
@@ -583,8 +614,8 @@ impl State {
             barrier(&list, buffer, Use::Shown, Use::Target);
             let laid = Laid {
                 under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
-                over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
-                white: chain.white(),
+                over: ui,
+                white,
                 shines: hdr::laid_as_light(chain.bright, picture_is),
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
@@ -655,7 +686,7 @@ impl State {
         tickhold::presented(marked, number);
         let makes = told.as_ref().is_some_and(Turn::makes);
         let out = Out { loose: dlss && chain.streamline.is_some() && through::unsynced(), ..chain.out() };
-        tickhold::synced_to(if makes || out.loose { None } else { refresh::waited(chain.window) });
+        tickhold::synced_to(if makes || chain.intel.is_some() || out.loose { None } else { refresh::waited(chain.window) });
         let began = Instant::now();
         let paced = self.generated.on() || chain.intel.is_some() || makes;
         let (done, mut more) = match &mut chain.intel {
@@ -1257,9 +1288,9 @@ impl Chain {
         }
     }
 
-    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, hands: Hands) -> Result<Chain, String> {
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, hands: Hands, dlss: bool) -> Result<Chain, String> {
         let hwnd = HWND(window as *mut _);
-        let count = if hands == Hands::Streamlines { streamline::buffers() } else { buffers() };
+        let count = if hands == Hands::Streamlines { proxied_buffers(dlss) } else { buffers() };
         // SAFETY: plain creations for a window of this process.
         let mut chain = unsafe {
             let factory: IDXGIFactory5 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err("a window's buffers"))?;
@@ -1308,9 +1339,9 @@ impl Chain {
             if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
                 tracing::warn!("PC renderer: DXGI still handles Alt+Enter: {e}");
             }
-            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: count + 1, ..Default::default() };
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: count + 2, ..Default::default() };
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
-            // (Behind those of the buffers: what the window shows without the interface.)
+            // (Behind the window buffers are the HUD-less image and the UI coverage mask.)
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + step * count as usize };
             let intel = match proxy {
@@ -1321,7 +1352,7 @@ impl Chain {
                     Some(Intel { proxy, bare: (texture, view) })
                 }
             };
-            let streamline = (hands == Hands::Streamlines).then(|| Through::new(view));
+            let streamline = (hands == Hands::Streamlines).then(|| Through::new(view, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view.ptr + step }));
             Chain { targets: Vec::new(), views, streamline, composition, swap, count, window, size, format, tears, bright: false, intel }
         };
         chain.take(device)?;
@@ -1352,6 +1383,12 @@ impl Chain {
         }
         self.bright = hdr::dress(&self.swap, self.format);
         Ok(())
+    }
+
+    /// Whether DLSS's pictures are asked for and Streamline has more buffers than it is to have for them: then the window gets new ones. (Resizing says it
+    /// went well with another number, but Streamline keeps the one it began with. Fewer stay when nobody asks any more: that is no reason for new ones.)
+    fn too_many(&self, dlss: bool) -> bool {
+        dlss && self.streamline.is_some() && self.count > proxied_buffers(true)
     }
 
     /// The engine's picture has another size or format. (The card is through with every present.)
@@ -1435,6 +1472,7 @@ fn flags(tears: bool) -> DXGI_SWAP_CHAIN_FLAG {
 // ---------------------------------------------------------------------------
 
 /// A picture of the engine's.
+#[derive(Clone, Copy)]
 struct Part<'a> {
     texture: &'a ID3D12Resource,
     format: DXGI_FORMAT,
@@ -1526,6 +1564,7 @@ impl PanelSlots {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Draw {
     Picture,
+    Coverage,
     Panel,
     InlinePanel,
 }
@@ -1534,7 +1573,7 @@ struct Pass {
     signature: ID3D12RootSignature,
     pane_signature: Option<ID3D12RootSignature>,
     slots: PanelSlots,
-    /// Two views for each list, and two more for what it draws beside the window.
+    /// Independent pairs per flight for the back buffer, HUD-less image, and R8 UI coverage.
     views: ID3D12DescriptorHeap,
     /// Keep both panel pipelines alive if we fall back after recording any CBV draws.
     made: Vec<((DXGI_FORMAT, Draw), ID3D12PipelineState)>,
@@ -1642,7 +1681,7 @@ impl Pass {
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let heap = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 4 * IN_THE_AIR as u32,
+                NumDescriptors: 6 * IN_THE_AIR as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             };
@@ -1672,12 +1711,18 @@ impl Pass {
             return Err("injected pipeline failure".into());
         }
         let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
-        let pane = draw != Draw::Picture;
+        let pane = matches!(draw, Draw::Panel | Draw::InlinePanel);
+        let pixel: &[u8] = match draw {
+            Draw::Coverage => include_bytes!("../../shaders/screen_ui_alpha.dxil"),
+            Draw::Picture => TEXEL,
+            _ if format == DXGI_FORMAT_R8_UNORM => include_bytes!("../../shaders/screen_ui_pane.dxil"),
+            _ => PANE,
+        };
         let signature = if draw == Draw::Panel { self.pane_signature.as_ref().ok_or("no panel signature")? } else { &self.signature };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(signature.clone())),
             VS: code(CORNER),
-            PS: code(if pane { PANE } else { TEXEL }),
+            PS: code(pixel),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -1723,7 +1768,11 @@ impl Pass {
     ) -> Result<(), String> {
         let ([x, y], [width, height]) = (pane.at, pane.size);
         let constants = [x, y, width, height, white.to_bits(), 0, 0, 0];
-        let panel = if self.pane_signature.is_some() && (!self.slots.shared || self.slots.next < SHARED_PANES) {
+        // The extra pass precedes the regular panel CBV allocation. Its constants are inline.
+        let panel = if self.pane_signature.is_some()
+            && format != DXGI_FORMAT_R8_UNORM
+            && (!self.slots.shared || self.slots.next < SHARED_PANES)
+        {
             self.pipeline(device, format, Draw::Panel)
                 .and_then(|p| self.slots.put(device, &constants).map(|va| (p, va)))
                 .inspect_err(|why| tracing::warn!("PC renderer: falling back to inline panel constants: {why}"))
@@ -1775,14 +1824,16 @@ impl Pass {
         const OVER_IS_BRIGHT: u32 = 16;
         const IN_LIGHT: u32 = 32;
         const RENODX: u32 = 64;
-        let pipeline = self.pipeline(device, format, Draw::Picture)?;
-        let beside_the_window = n >= IN_THE_AIR as u32;
+        let coverage = format == DXGI_FORMAT_R8_UNORM;
+        let pipeline = self.pipeline(device, format, if coverage { Draw::Coverage } else { Draw::Picture })?;
+        let beside_the_window = coverage || n >= IN_THE_AIR as u32;
         if !beside_the_window {
             // Both the ordinary and generated present call draw once before all their lay calls.
             self.slots.flight = n as usize;
             self.slots.next = 0;
         }
-        let slot = 2 * (n % (2 * IN_THE_AIR as u32));
+        let pair = if coverage { (2 * IN_THE_AIR) as u32 + n % IN_THE_AIR as u32 } else { n % (2 * IN_THE_AIR as u32) };
+        let slot = 2 * pair;
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
             let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
@@ -1828,6 +1879,7 @@ impl Pass {
                 tequila_input::interface_at(canvas.interface(places[0]));
             }
             let [fit, radar, edge] = places.map(f32::to_bits);
+            let [first, last] = wanted.across(own).map(f32::to_bits);
             let [left, top] = canvas.at.map(|n| (n as f32).to_bits());
             // (Only beside an interface there is something to make black.)
             let beside = if places[0] < 1.0 && laid.over.is_some() { canvas::beside() } else { 0.0 };
@@ -1838,7 +1890,7 @@ impl Pass {
             let constants: [u32; TEXEL_WORDS] = [
                 slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top,
                 by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits(), red, green, blue,
-                hdr::peak().to_bits(),
+                hdr::peak().to_bits(), first, last,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);

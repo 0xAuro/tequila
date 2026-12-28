@@ -84,7 +84,7 @@ pub(super) struct Menu {
 fn page_of(def: &Setting) -> usize {
     use larp_game::settings::Page;
     match def.key {
-        "pad_first_person" | "camera_notice" => return HDR_FX_PAGE,
+        "pad_first_person" | "camera_notice" | "overlay_mode" | "overlay_key" | "first_person_key" => return HDR_FX_PAGE,
         "rr_preset" | "path_tracing" | "standalone_rtao" => return PICTURE_PAGE,
         "exposure" | "hdr_brightness_multiplier" | "hdr_peak_nits" => return HDR_FX_PAGE,
         _ => {}
@@ -108,8 +108,11 @@ fn page_of(def: &Setting) -> usize {
 fn on_page(page: usize) -> Vec<Shown> {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
     for (key, after) in [
+        ("overlay_mode", "taa"),
+        ("overlay_key", "panel_scale"),
         ("pad_first_person", "first_person"),
-        ("camera_notice", "pad_first_person"),
+        ("first_person_key", "pad_first_person"),
+        ("camera_notice", "first_person_key"),
         ("rr_preset", "beer_rr"),
         ("path_tracing", "rr_preset"),
         ("standalone_rtao", "path_tracing"),
@@ -151,8 +154,45 @@ fn begins_at(o: &Shown) -> usize {
     if default_is_off(o.def) { index(o.pick).max(1) } else { index(o.pick) }
 }
 
+/// A key as the menu says it: by its choice's word.
+fn key_name(word: &str) -> String {
+    match word {
+        "pageup" => "Page Up".into(),
+        "pagedown" => "Page Down".into(),
+        "scrolllock" => "Scroll Lock".into(),
+        _ => word[..1].to_uppercase() + &word[1..],
+    }
+}
+
+/// Whether somebody else has the key of this choice, so that the menu passes it over. (After VK v0.9.1's `shortcut_conflict`, GPL-3.0-or-later. The
+/// default is always to be had, so that there is a way back.)
+fn taken(def: &Setting, to: Pick) -> bool {
+    let vk = to.map_or(0, |i| def.choices[i].value as u8);
+    match def.target {
+        _ if vk == 0 => false,
+        Target::OverlayKey => crate::screenshot::is_key(vk.into()) || (vk == 0x76 && crate::panels::first_person_key()) || bound(vk),
+        Target::FirstPersonKey => crate::panels::is_overlay_key(vk.into()),
+        _ => false,
+    }
+}
+
+/// The choice `by` places on from the edit index `e`, or the next after it that is to be had.
+fn step(def: &Setting, e: usize, by: usize) -> usize {
+    let n = def.choices.len() + 1;
+    (1..=n).map(|i| (e + i * by) % n).find(|&to| !taken(def, pick(to))).unwrap_or(e)
+}
+
+/// Whether the player has a control on a key.
+fn bound(vk: u8) -> bool {
+    let name = mnk::vk_name(vk);
+    mnk::CONTROLS.iter().any(|control| mnk::format_binding(control.key).split(", ").any(|key| key == name))
+}
+
 fn text(o: &Shown, pick: Pick) -> String {
     let target = o.def.target;
+    if matches!(target, Target::OverlayKey | Target::FirstPersonKey) {
+        return pick.map_or_else(|| format!("default ({})", key_name(&o.usual)), |i| key_name(o.def.choices[i].text));
+    }
     if target == Target::PathTracing {
         return ["Off", "Lite", "Full"][pick.unwrap_or(0)].into();
     }
@@ -558,9 +598,9 @@ impl Menu {
             let step = if act & (UP | LEFT) != 0 { count - 1 } else { 1 };
             self.look_at(o, 1 + (e.saturating_sub(1) + step) % count);
         } else if act & (UP | LEFT) != 0 {
-            self.look_at(o, (e + n - 1) % n);
+            self.look_at(o, step(o.def, e, n - 1));
         } else if act & (DOWN | RIGHT) != 0 {
-            self.look_at(o, (e + 1) % n);
+            self.look_at(o, step(o.def, e, 1));
         } else if act & CONFIRM != 0 {
             self.keep(o, pick(e));
         } else if act & BACK != 0 {

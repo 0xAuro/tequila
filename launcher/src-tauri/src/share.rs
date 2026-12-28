@@ -32,6 +32,7 @@ const LOCAL_LAUNCH: &[&str] = &[
     "xemfgStandalone",
     "dlssInt8FgEngine",
     "allowDevUpdates",
+    "debugVars",
     "prewarmReviewed",
     "workersReviewed",
     "weatherFixReviewed",

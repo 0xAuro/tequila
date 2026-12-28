@@ -165,6 +165,10 @@ pub fn environment(config: &Config, logs: &Path, inherited_log: Option<PathBuf>)
         set.push(("LARP_RDNA2_BENT_CONES", "0".into()));
         set.push(("LARP_RDNA2_NIGHT_SHADOWS", "0".into()));
     }
+    // Native defaults to on. Leave an inherited troubleshooting override intact.
+    if !launch.fast_startup {
+        set.push(("LARP_FAST_STARTUP", "0".into()));
+    }
     if inherited_log.is_none() {
         set.push(("LARP_LOG_FILE", logs.join(START_LOG).to_string_lossy().into_owned()));
     }
@@ -821,6 +825,22 @@ mod tests {
         has("apps/larp/src/native/prepare.rs", &["ROOM: u64 = 3 << 30", LATER_LOCK, LATER_STOP]);
         has("native/crates/tequila-pc/src/system/program.rs", &["*b\"HUSTLER2\"", "b\".pcdata\\0\"", LIBRARY]);
         has("native/crates/tequila-pc/src/system/ending.rs", &["ASIDE: Duration = Duration::from_secs(1)", "SAVES: Duration = Duration::from_secs(8)"]);
+    }
+
+    #[test]
+    fn fast_startup_is_independent_of_intro_movies() {
+        let logs = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = logs.path().into();
+        config.launch = serde_json::from_str(r#"{"skipIntro":false}"#).unwrap();
+        assert!(config.launch.fast_startup);
+        let vars = environment(&config, logs.path(), None);
+        assert!(!vars.iter().any(|(key, _)| matches!(*key, "LARP_SKIP_INTRO" | "LARP_FAST_STARTUP")));
+        config.launch = serde_json::from_str(r#"{"skipIntro":true,"fastStartup":false}"#).unwrap();
+        let vars = environment(&config, logs.path(), None);
+        assert!(vars.contains(&("LARP_SKIP_INTRO", "on".into())));
+        assert!(vars.contains(&("LARP_FAST_STARTUP", "0".into())));
+        assert_eq!(serde_json::to_value(&config.launch).unwrap()["fastStartup"], false);
     }
 
     #[test]
