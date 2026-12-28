@@ -19,9 +19,10 @@
 //! * `LARP_NATIVE_STREAMLINE=0`: there is nothing of this.
 //! * `LARP_SL_ON_DEMAND=1`: the window's buffers are Streamline's only while DLSS's pictures are asked for ([`takes_window`]).
 //! * `LARP_SL_VALID_UNTIL_PRESENT=0`: have Streamline copy the textures when tagged.
-//! * `LARP_SL_BUFFERS`: how many those are, 2 (without it) to 8.
+//! * `LARP_SL_BUFFERS`: how many those are, 2 to 8 (without it 2 on an RTX 50 and 3 on all others: [`buffers_for`]).
 //! * `LARP_SL_REFLEX_MARKERS_OPT=1`: the driver goes by the markers too while nothing is generated.
 //! * `LARP_PC_FG_SAFE_RESUME=0`: use the old delay after an interruption. Failed constants or tags always disable generation.
+//! * `LARP_PC_SL_PRESENT_OPT=0`: a single long frame turns DLSS's pictures off for three presents, as any other interruption does.
 //! * `LARP_FG_ONLY_GENERATED=1`: the engine's own pictures are not shown, to look at the others.
 //! Dynamic Streamline lookup (LARP_PC_STREAMLINE_IAT=0 for direct lookup) adapted from Ememas07/tequila (GPL-3.0-or-later).
 use std::collections::VecDeque;
@@ -455,6 +456,12 @@ pub(super) fn safe_resume() -> bool {
     *ON.get_or_init(|| says("LARP_PC_FG_SAFE_RESUME"))
 }
 
+/// A single long frame of a world that goes on leaves DLSS's pictures on: it is only told that nothing comes before it.
+pub(super) fn rides_stalls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_SL_PRESENT_OPT"))
+}
+
 /// The first complete frames, once per process even if the swap chain is recreated.
 pub(super) fn settled(front: bool) -> bool {
     static START: Mutex<Calm> = Mutex::new(Calm { first: None, last: None, since: None, over: false });
@@ -625,10 +632,22 @@ pub(super) fn window_is(its: bool) {
     WINDOW.store(its, Relaxed);
 }
 
-/// How many buffers a window of its own has. With two an RTX 50's flip metering engages.
+/// How many buffers a window of its own has.
 pub(super) fn buffers() -> u32 {
     static COUNT: OnceLock<u32> = OnceLock::new();
-    *COUNT.get_or_init(|| std::env::var("LARP_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(2).clamp(2, 8))
+    *COUNT.get_or_init(|| buffers_for(std::env::var("LARP_SL_BUFFERS").ok().as_deref(), super::figures::card_name().as_deref()))
+}
+
+/// With two an RTX 50's flip metering engages. Every other card has three: with two Streamline still reads the one it has got from us two frames ago, to
+/// make pictures of it, when it gives it to us again, and no queue waits for that. Rare with one picture to a frame; with three, as an unlocker makes
+/// them, the debug layer hears of it several times a second (`screen_menu_tests.rs`). What is drawn into a texture that is read, from a layout it does not
+/// have, is nobody's to foretell, up to a card that hangs.
+fn buffers_for(said: Option<&str>, card: Option<&str>) -> u32 {
+    let meters = card.is_some_and(|name| {
+        let name = name.to_ascii_uppercase();
+        name.contains("GEFORCE RTX 50") || name.contains("BLACKWELL")
+    });
+    said.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(if meters { 2 } else { 3 }).clamp(2, 8)
 }
 
 /// See [`SHOW_ONLY_GENERATED`].
@@ -1799,6 +1818,19 @@ mod tests {
             assert!(!extent_fits(1707, 960, wrong), "{wrong:?}");
         }
         assert!(!extent_fits(u32::MAX.into(), u32::MAX, at(u32::MAX, u32::MAX, u32::MAX, u32::MAX)));
+    }
+
+    #[test]
+    fn only_a_card_that_meters_its_flips_has_two_buffers() {
+        for card in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 3060 Laptop GPU", "NVIDIA RTX 5000 Ada Generation"] {
+            assert_eq!(buffers_for(None, Some(card)), 3, "{card}");
+        }
+        for card in ["NVIDIA GeForce RTX 5070 Ti", "NVIDIA GeForce RTX 5090 Laptop GPU", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"] {
+            assert_eq!(buffers_for(None, Some(card)), 2, "{card}");
+        }
+        // The player's word goes before that.
+        assert_eq!([Some("2"), Some("5"), Some("1"), Some("9"), Some("x")].map(|said| buffers_for(said, Some("NVIDIA GeForce RTX 4090"))), [2, 5, 2, 8, 3]);
+        assert_eq!(buffers_for(None, None), 3);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //!
 //! Recorders tell of those ([`targets`], [`Recorder::tell_of_rays`]); [`find`] takes what fits the picture that is to be made. Without surfaces, which
 //! is said once, DLSS makes the picture alone. From Darner's `dlss/rr.rs` and Tequila's `rr.rs`, `rr/convert.rs`, `rrdecode.rs` (GPL-3.0-or-later).
+use std::cell::LazyCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
@@ -26,6 +27,9 @@ use super::recorder::{Lists, Recorder, Renderer};
 use super::records::Says;
 use super::textures::Tex;
 use crate::title::get;
+
+#[path = "rr_reflections.rs"]
+mod reflections;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 static THERE: AtomicBool = AtomicBool::new(false);
@@ -204,7 +208,13 @@ pub(super) fn is_offered() -> bool {
 
 /// Whether to prepare it at startup. A temporary budget pause is reversible.
 pub(super) fn enabled() -> bool {
-    asked() && is_offered() && !BACKOFF.permanent()
+    usable(asked(), is_offered(), BACKOFF.permanent(), super::light::rays)
+}
+
+/// Not without rays (`ray_tracing` off): there would be nothing to reconstruct but empty buffers. They are asked about last, when a card is chosen
+/// and the settings are read: the first answer holds for the run.
+pub(super) fn usable(asked: bool, offered: bool, given_up: bool, rays: impl FnOnce() -> bool) -> bool {
+    asked && offered && !given_up && rays()
 }
 
 #[inline]
@@ -212,15 +222,16 @@ pub(super) fn no_room_active() -> bool {
     NO_ROOM.load(Relaxed)
 }
 
-/// Whether it is to make the pictures.
+/// Whether it is to make the pictures: never while another than DLSS makes them, whatever the player said of it. (Then the engine's surfaces are
+/// not kept for it, nothing runs beside the next frame for it, and its shadows and reflections stay the engine's.)
 #[inline]
 pub(super) fn on() -> bool {
-    enabled() && !no_room_active() && !backing_off()
+    super::upscaler::may_be_dlss() && enabled() && !no_room_active() && !backing_off()
 }
 
 /// The card has too little memory for it just now.
 static NO_ROOM: AtomicBool = AtomicBool::new(false);
-/// On a card with less than this what it needs does not fit beside generated pictures, nor while memory is short. (One of 10 GB has some 9.3 GiB for us.)
+/// On a card with less than this what it needs may not fit beside generated pictures, nor while memory is short. (One of 10 GB has some 9.3 GiB for us.)
 const NEEDS_CARD: u64 = 19 << 29;
 /// Keep the long hold after exhaustion or Frame Generation. The card's early warning
 /// (less than 768 MiB free) gets a grace period and a shorter hold of its own.
@@ -232,6 +243,45 @@ const RR_RECOVERY_HEADROOM: u64 = 1536 << 20;
 const RETRIP_MS: u64 = 30_000;
 const STABLE_MS: u64 = 60_000;
 const COOLDOWN_MS: [u64; 4] = [RECOVER_MS, 15_000, 60_000, 300_000];
+
+/// `LARP_PC_RR_CAR_OPT=0`: on a card with less than [`NEEDS_CARD`] it steps aside whenever pictures are generated or less than 768 MiB are free, as before.
+/// (Super Resolution, which then takes its place without a word in the picture, leaves the grain of mirrored light on the paint of cars.)
+fn car_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| dlss_inputs::says("LARP_PC_RR_CAR_OPT"))
+}
+
+/// What [`need`] says of the picture that is made now (0: none was asked for yet).
+static NEED: AtomicU64 = AtomicU64::new(0);
+
+/// A picture drawn and shown so large is asked for.
+pub(super) fn shows(render: [u32; 2], output: [u32; 2]) {
+    if car_opt() {
+        NEED.store(need(render, output), Relaxed);
+    }
+}
+
+/// The bytes it takes of the card for a picture: the library's part, and our [`FORMATS`] with the distance that is kept. The library's is a line through
+/// what an RTX 4080 with driver 621.14 gave each of its models (`dlss::tests::what_each_kind_takes_of_the_card_s_memory`), the most of them:
+///
+/// | drawn, shown | D, E | F | Super Resolution K | M |
+/// |---|---|---|---|---|
+/// | 720p, 1080p | 157 MiB | 176 | 80 | 164 |
+/// | 960p, 1440p | 334 | 307 | 141 | 287 |
+/// | 1440p, 2160p | 606 | 688 | 303 | 646 |
+/// | 2160p, 2160p | 1314 | 1308 | 303 | 1085 |
+///
+/// So Super Resolution in its place, which is M by itself, gives next to nothing back: in play at 960p for 1440p with 7400 MiB, 6480 to 6544 MiB were in
+/// use with M and 6566 to 6583 with E. (668 MiB less were seen while neither was there.)
+fn need(render: [u32; 2], output: [u32; 2]) -> u64 {
+    let [drawn, shown] = [render, output].map(|[w, h]| u64::from(w) * u64::from(h));
+    let library = (138 * drawn + 24 * shown).max(158 * drawn + 6 * shown);
+    // MiB for a million pixels; and bytes for each.
+    (library << 20) / 1_000_000 + 31 * drawn
+}
+
+/// So much stays free beside it, at the least and at the most: as much as it takes, for whoever takes its place is made before it is gone.
+const LEFT: [u64; 2] = [256 << 20, 768 << 20];
 
 fn forced(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
@@ -289,13 +339,15 @@ struct Pressure {
     soft_until: u64,
     recovered_at: Option<u64>,
     trips: usize,
+    /// What it takes for the picture of now ([`need`]; 0: there is none yet). None: the card's size and its early warning alone count.
+    need: Option<u64>,
 }
 
 static PRESSURE: LazyLock<Mutex<Pressure>> = LazyLock::new(|| Mutex::new(Pressure::new(dlss_inputs::says("LARP_PC_RR_THRASH_GUARD"))));
 
 impl Pressure {
     fn new(guard: bool) -> Self {
-        Self { guard, hard: None, short_since: None, soft_until: 0, recovered_at: None, trips: 0 }
+        Self { guard, hard: None, short_since: None, soft_until: 0, recovered_at: None, trips: 0, need: None }
     }
 
     fn reset_trips(&mut self, now: u64) {
@@ -315,9 +367,15 @@ impl Pressure {
         if self.recovered_at.is_some_and(|at| now.saturating_sub(at) >= STABLE_MS) {
             self.reset_trips(now);
         }
-        let warning = room < NEEDS_CARD && short;
-        // card::look gives us the budget alone. Query usage only for exhaustion or a due retry.
-        let exhausted = warning && !generates && memory().is_some_and(|[used, budget]| budget != 0 && used >= budget);
+        // Generated pictures are no reason by themselves where it is known what fits: they are in what is used.
+        let left = self.need.map(|need| need.clamp(LEFT[0], LEFT[1]));
+        let generates = generates && left.is_none();
+        // card::look gives us the budget alone. Query usage once at the most, and only for a warning, exhaustion or a due retry.
+        let memory = LazyCell::new(memory);
+        let free = || memory.map(|[used, budget]| budget.saturating_sub(used));
+        // (More free than the early warning asks for: memory was refused.)
+        let warning = room < NEEDS_CARD && short && left.is_none_or(|left| free().is_none_or(|free| free < left || free >= LEFT[1]));
+        let exhausted = warning && !generates && memory.is_some_and(|[used, budget]| budget != 0 && used >= budget);
         let (hard, last) = no_room(room, generates, exhausted, self.hard.is_some(), now, self.hard.unwrap_or_default());
         self.hard = hard.then_some(last);
         let sustained = if warning {
@@ -335,7 +393,10 @@ impl Pressure {
         if retrip || sustained || (warning && self.soft_until != 0) {
             self.soft_until = now.saturating_add(COOLDOWN_MS[self.trips]);
         } else if self.soft_until != 0 && now >= self.soft_until
-            && (!self.guard || (!hard && !short && memory().is_some_and(|[used, budget]| budget.saturating_sub(used) >= RR_RECOVERY_HEADROOM)))
+            && (!self.guard || match self.need.zip(left) {
+                None => !hard && !short && free().is_some_and(|free| free >= RR_RECOVERY_HEADROOM),
+                Some((need, left)) => !hard && !warning && free().is_some_and(|free| free >= need + left),
+            })
         {
             self.soft_until = 0;
         }
@@ -366,6 +427,7 @@ pub(super) fn has_room(room: u64, short: bool) {
     }
     let generates = room != 0 && room < NEEDS_CARD && super::generate::wanted().is_ok_and(|n| n > 0);
     let mut pressure = held(&PRESSURE);
+    pressure.need = car_opt().then(|| NEED.load(Relaxed)).filter(|&n| n != 0);
     let is = pressure.update(room, generates, short, now_ms(), super::card::memory_used);
     let was = NO_ROOM.swap(is, Relaxed);
     drop(pressure);
@@ -373,7 +435,7 @@ pub(super) fn has_room(room: u64, short: bool) {
         (false, true) => tracing::info!(
             "Ray Reconstruction: {} MiB of the card's memory are less than it needs while {}: Super Resolution takes its place (Ray Reconstruction on \"force on\": it does not)",
             room >> 20,
-            if generates { "pictures are generated" } else { "memory is short" }
+            if generates && !car_opt() { "pictures are generated" } else { "memory is short" }
         ),
         (true, false) => tracing::info!("Ray Reconstruction: there is room for it again"),
         _ => {}
@@ -552,7 +614,20 @@ impl Recorder {
         // Where the camera's constants are, and whether its picture is the one that is drawn for sure.
         let (camera, drawn) = match (compute, vertex, pixel) {
             // SAFETY: the caller's.
-            (Some(super::rr_hit::RESOLVE), ..) => return unsafe { self.keep_distance(pipe) },
+            (Some(c), ..) if reflections::water_pass(c) => {
+                unsafe { self.capture_reflections(pipe, c) };
+                return;
+            }
+            (Some(c @ super::rr_hit::RESOLVE), ..) => {
+                // The resolve's 480-byte block is the previous view. Use the current
+                // motion draw or trace for the camera, even when both are recorded now.
+                unsafe {
+                    if !self.capture_reflections(pipe, c) {
+                        self.keep_distance(pipe);
+                    }
+                }
+                return;
+            }
             (Some(c), ..) if TRACED.contains(&c) => ((1, 18), false),
             (Some(FILTERED_GROUPS), ..) => ((1, 11), false),
             (None, Some(v), Some(p)) if [v, p] == MOVED || [p, v] == MOVED => ((1, 1), true),
@@ -613,10 +688,34 @@ pub(super) struct Found {
     mirrored: Option<(Arc<ID3D12Resource>, DXGI_FORMAT, [u32; 2])>,
     /// Both the conversion and a possible second, overlapping list borrow these.
     guides: OnceLock<Arc<Made5>>,
+    snapshots: reflections::Snapshots,
+    nothing: u64,
+    vectors: Arc<Tex>,
+    current: Option<View>,
+    previous: Option<(View, [f32; 2])>,
+    motion: OnceLock<Arc<ID3D12Resource>>,
     pub(super) depth: Arc<Tex>,
 }
 
 impl Found {
+    pub(super) fn history(&self, frame: u64, render: [u32; 2]) -> Option<(u64, [u32; 2], View)> {
+        self.current.map(|view| (frame, render, view))
+    }
+
+    pub(super) fn previous(&mut self, last: Option<(u64, [u32; 2], View)>, frame: u64, render: [u32; 2], scale: [f32; 2]) {
+        if reflections::motion() && self.current.is_some()
+            && let Some((at, size, view)) = last
+            && at.checked_add(1) == Some(frame) && size == render
+            && scale.iter().all(|v| v.is_finite() && *v != 0.0)
+        {
+            self.previous = Some((view, scale));
+        }
+    }
+
+    pub(super) fn specular_motion(&self) -> Option<&ID3D12Resource> {
+        self.motion.get().map(Arc::as_ref)
+    }
+
     /// All that is read of the engine's.
     pub(super) fn textures(&self) -> impl Iterator<Item = &Arc<Tex>> {
         self.surfaces.iter()
@@ -677,7 +776,13 @@ fn look(told: &Told, w: &Wanted, now: u64) -> Result<Found, Missing> {
     if view.is_none() {
         without("the engine's camera is not found: it goes on with the surfaces");
     }
-    Ok(Found { view, surfaces: textures, mirrored: super::rr_hit::kept(w.depth.id, now), guides: OnceLock::new(), depth: w.depth.clone() })
+    let current = told.cameras.iter().filter(|c| {
+        c.frame == now && c.depth == w.depth.id && c.size == w.render && c.view.moved(w.jitter, w.render)
+    }).max_by_key(|c| c.drawn).map(|c| c.view);
+    Ok(Found {
+        view, surfaces: textures, mirrored: super::rr_hit::kept(w.depth.id, now), guides: OnceLock::new(), depth: w.depth.clone(),
+        snapshots: Default::default(), nothing: 0, vectors: w.vectors.clone(), current, previous: None, motion: OnceLock::new(),
+    })
 }
 
 /// The last frame in which the engine drew surfaces.
@@ -689,7 +794,15 @@ static USED: AtomicU64 = AtomicU64::new(0);
 
 /// What there is for a picture. Not enough: the log says why.
 pub(super) fn find(r: &Renderer, wanted: &Wanted) -> Result<Found, Missing> {
-    look(&held(&TOLD), wanted, r.space.frames()).inspect_err(|missing| without(&missing.why))
+    let frame = r.space.frames();
+    let snapshots = reflections::take(wanted, frame);
+    let mut found = look(&held(&TOLD), wanted, frame).inspect_err(|missing| without(&missing.why))?;
+    found.nothing = r.nothing.va;
+    found.snapshots = snapshots;
+    if reflections::motion() && !super::raw::goes() {
+        found.view = found.current.or(found.view);
+    }
+    Ok(found)
 }
 
 fn without(why: &str) {
@@ -728,8 +841,8 @@ pub(super) fn refused(why: &str) {
 // ---- The shape it takes ---------------------------------------------------------------------------------------------------------------------
 
 const PROGRAM: &[u8] = include_bytes!("../../shaders/guides.dxil");
-const WORDS: usize = 20;
-const READS: u32 = 9;
+const WORDS: usize = 40;
+const READS: u32 = 14;
 
 /// Colours; what is mirrored head on; the way surfaces face and how rough they are; how far what they mirror is; where the picture of now counts.
 const FORMATS: [DXGI_FORMAT; 5] =
@@ -852,6 +965,7 @@ fn poll(short: bool) {
     });
     let done = held(&GUIDES).poll(retire, pressure, through);
     drop(done);
+    reflections::poll(retire, pressure, through);
     super::rr_hit::poll(retire, pressure, through);
     super::dlss::sweep(through);
 }
@@ -860,7 +974,7 @@ fn poll(short: bool) {
 pub(super) fn ahead(device: &ID3D12Device) -> Result<(), String> {
     let mut pass = held(&PASS);
     if pass.is_none() {
-        *pass = Some(Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32)?);
+        *pass = Some(Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1)?);
     }
     Ok(())
 }
@@ -914,7 +1028,7 @@ fn words(render: [u32; 2], view: Option<&View>, flags: u32, distance: [u32; 2], 
         (w[7], w[11]) = (view.projection[0][0].to_bits(), view.projection[1][1].to_bits());
     }
     w[15] = flags;
-    w[16..].copy_from_slice(&[distance[0], distance[1], planes[0].to_bits(), planes[1].to_bits()]);
+    w[16..20].copy_from_slice(&[distance[0], distance[1], planes[0].to_bits(), planes[1].to_bits()]);
     w
 }
 
@@ -972,7 +1086,7 @@ pub(super) fn guides_in<'a>(
     ];
     let mut flags: u32 = flags.into_iter().filter(|(on, _)| *on).map(|(_, bit)| bit).sum();
     let normal = Some((&facing.resource, seen(facing, NUMBERS)));
-    let reads = [
+    let mut reads = [
         Some((&colour.resource, seen(colour, COLOUR))),
         normal,
         normal,
@@ -982,18 +1096,22 @@ pub(super) fn guides_in<'a>(
         depth,
         light,
         through,
+        None, None, None, None, None,
     ];
     // Only identical resource AND format allow t1's red channel to stand in for t2.
     if reads[1] == reads[2] {
         flags |= ROUGH_IN_NORMAL;
     }
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    let words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
+    let mut words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
+    if raw.is_none() {
+        found.snapshots.bind(&mut reads, &mut words);
+    }
     {
         let mut slot = held(&PASS);
         let Some(pass) = slot.as_mut() else { return Err("Ray Reconstruction guide pass is unavailable".into()) };
         turn_batch(batch.list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
-        pass.run_with(device, batch, &words, &reads, &writes, &[], render.map(|s| s.div_ceil(8)));
+        pass.run_with(device, batch, &words, &reads, &writes, &[found.nothing], render.map(|s| s.div_ceil(8)));
     }
     let mut home = guides.each_ref().map(|g| (g, Is::Written, Is::Home));
     let done = raw.map(|raw| {
@@ -1002,6 +1120,9 @@ pub(super) fn guides_in<'a>(
     });
     turn_batch(batch.list, &home);
     done.transpose()?;
+    if let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
+        let _ = found.motion.set(motion);
+    }
     let [a, b, c, d, mask] = guides;
     let mask = if masked { Some(mask) } else { unread.map(|t| &t.resource) };
     Ok(Guides { surfaces: [a, b, c, d], mask })
@@ -1013,6 +1134,8 @@ mod tests;
 
 #[test]
 fn refusals_retry_after_a_pause_or_immediately_on_request() {
+    // (A test before this one may have left the engine with another upscaler.)
+    super::upscaler::dlss_stands_in();
     let was = asked();
     let there = THERE.swap(true, Relaxed);
     let used = USED.load(Relaxed);
@@ -1097,7 +1220,7 @@ fn firefly_bias_fades_only_luminance_and_preserves_the_title_masks() {
     let through = input(DXGI_FORMAT_R8_UNORM, &[0, 0, 0, 0, 153, 0]);
     let outputs = FORMATS.map(|format| texture(device, size, format).unwrap());
     let writes = [0, 1, 2, 3, 4].map(|i| (&outputs[i], FORMATS[i]));
-    let mut pass = Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32).unwrap();
+    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1).unwrap();
     let mut mask = |flags| {
         let mut reads = [None; READS as usize];
         reads[1] = Some((&normals, DXGI_FORMAT_R8G8B8A8_UNORM));
@@ -1108,7 +1231,7 @@ fn firefly_bias_fades_only_luminance_and_preserves_the_title_masks() {
         gpu.run(|list| {
             turn_batch(list, &outputs.each_ref().map(|t| (t, Is::Home, Is::Written)));
             let constants = words(size, None, flags | HAS_MASK | ROUGH_IN_NORMAL, [0; 2], [0.1, 100.0]);
-            pass.run(device, list, &constants, &reads, &writes, [1, 1]);
+            pass.run_with(device, &Batch::new(list), &constants, &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }], [1, 1]);
             turn_batch(list, &outputs.each_ref().map(|t| (t, Is::Written, Is::Home)));
         });
         gpu.copy_rows(&outputs[4], &buffer, FORMATS[4], size, 256, false);
@@ -1153,7 +1276,7 @@ fn distances_reach_as_rough_as_the_engine_traces() {
     let normals = input(size, DXGI_FORMAT_R8G8B8A8_UNORM, &|x| [smooth(x), 255, 15, 128]);
     let guides = FORMATS.map(|f| texture(device, size, f).unwrap());
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    let mut pass = Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32).unwrap();
+    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1).unwrap();
     let mut hits = |flags: u32, metres: f32| -> [f32; 8] {
         // One texel for four pixels, or one for each.
         let hit_size = if flags & HALF != 0 { [8, 4] } else { size };
@@ -1164,7 +1287,7 @@ fn distances_reach_as_rough_as_the_engine_traces() {
         reads[4] = Some((&far, DXGI_FORMAT_R32_FLOAT));
         gpu.run(|list| {
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
-            pass.run(device, list, &words(size, None, flags | HAS_DISTANCE | ROUGH_IN_NORMAL, hit_size, [0.1, 100.0]), &reads, &writes, [2, 1]);
+            pass.run_with(device, &Batch::new(list), &words(size, None, flags | HAS_DISTANCE | ROUGH_IN_NORMAL, hit_size, [0.1, 100.0]), &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }], [2, 1]);
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
         });
         gpu.copy_rows(&guides[3], &buffer, FORMATS[3], size, 256, false);
@@ -1209,7 +1332,7 @@ fn raw_hit_skip_preserves_sky_and_surface_texels_and_independent_roughness() {
     fill(&rough, input, &[0; 8]);
     let guides = FORMATS.map(|f| texture(device, size, f).unwrap());
     let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
-    let mut pass = Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32).unwrap();
+    let mut pass = Pass::with_buffers(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32, 1).unwrap();
     let read = |i: usize, len| {
         gpu.copy_rows(&guides[i], &buffer, FORMATS[i], size, 256, false);
         gpu.read_buffer(&buffer, 0, len)
@@ -1222,7 +1345,7 @@ fn raw_hit_skip_preserves_sky_and_surface_texels_and_independent_roughness() {
         reads[2] = Some((if flags & ROUGH_IN_NORMAL == 0 { &rough } else { &normal }, input));
         gpu.run(|list| {
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
-            pass.run(device, list, &words(size, None, flags, [1, 1], [0.1, 100.0]), &reads, &writes, [1, 1]);
+            pass.run_with(device, &Batch::new(list), &words(size, None, flags, [1, 1], [0.1, 100.0]), &reads, &writes, &[unsafe { buffer.GetGPUVirtualAddress() }], [1, 1]);
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
         });
         let hits = read(3, 4);
@@ -1290,6 +1413,88 @@ mod pressure_tests {
             assert!(p.update(ROOM, false, false, 499 + STAYS_AWAY_MS, || panic!("still in the hard hold")));
             assert!(!p.update(ROOM, false, false, 500 + STAYS_AWAY_MS, roomy));
         }
+    }
+
+    /// Drawn and shown, and the most the library took for any of D, E and F, in MiB: `dlss::tests::what_each_kind_takes_of_the_card_s_memory`.
+    #[test]
+    fn what_it_needs_is_no_less_than_what_was_measured() {
+        for (render, output, measured) in [
+            ([1280, 720], [1920, 1080], 176),
+            ([1920, 1080], [1920, 1080], 339),
+            ([1280, 720], [2560, 1440], 213),
+            ([1707, 960], [2560, 1440], 334),
+            ([2560, 1440], [2560, 1440], 597),
+            ([2293, 960], [3440, 1440], 446),
+            ([1920, 1080], [3840, 2160], 464),
+            ([2560, 1440], [3840, 2160], 688),
+            ([3840, 2160], [3840, 2160], 1314),
+        ] {
+            let need = need(render, output) >> 20;
+            assert!((measured..=measured * 5 / 4 + 16).contains(&need), "{render:?} to {output:?}: {need}, measured {measured}");
+        }
+        assert_eq!(need([0; 2], [0; 2]), 0);
+    }
+
+    /// An 8 GB card with 6.4 GiB for the game and 5.8 in use, a picture of 720p shown in 1080p, and two pictures generated for each: Super Resolution had
+    /// always made it, whatever model of Ray Reconstruction was chosen. Now it stays for as long as it fits.
+    #[test]
+    fn generated_pictures_leave_it_where_it_fits() {
+        const MIB: u64 = 1 << 20;
+        let room = 6554 * MIB;
+        let memory = |free: u64| move || Some([room - free * MIB, room]);
+        let mut old = Pressure::new(true);
+        assert!(old.update(room, true, true, 0, memory(615)));
+        let new = || {
+            let mut p = Pressure::new(true);
+            p.need = Some(need([1280, 720], [1920, 1080]));
+            p
+        };
+        let mut p = new();
+        for ms in (0..60_000).step_by(16) {
+            assert!(!p.update(room, true, true, ms, memory(615 - ms / 16 % 300)), "{ms}");
+        }
+        // Less than what its place would take is left: not for one frame, but where it stays so.
+        assert!(!p.update(room, true, true, 60_000, memory(200)));
+        assert!(p.update(room, true, true, 60_000 + GRACE_MS, memory(200)));
+        // Back only where all of it fits beside that.
+        assert!(p.update(room, true, true, 70_000, memory(400)));
+        assert!(!p.update(room, true, true, 70_001, memory(615)));
+        // Nothing left at all: at once, and for long.
+        assert!(p.update(room, true, true, 70_100, memory(0)));
+        assert!(p.update(room, true, true, 70_099 + STAYS_AWAY_MS, memory(615)));
+        assert!(!p.update(room, true, true, 70_100 + STAYS_AWAY_MS, memory(615)));
+        // Memory was refused though Windows says there is plenty.
+        let mut p = new();
+        assert!(!p.update(room, false, true, 0, memory(2000)));
+        assert!(p.update(room, false, true, GRACE_MS, memory(2000)));
+        // No budget to be had: the early warning alone counts, and it does not come back blindly.
+        let mut p = new();
+        assert!(!p.update(room, true, true, 0, || None));
+        assert!(p.update(room, true, true, GRACE_MS, || None));
+        assert!(p.update(room, true, false, 60_000, || None));
+    }
+
+    /// A run at 1440p with 7400 MiB sent it away sixteen times, with never less than 397 MiB free. 2160p keeps nearly the old marks.
+    #[test]
+    fn a_swinging_budget_does_not_send_it_away_while_there_is_room() {
+        const MIB: u64 = 1 << 20;
+        let room = 7400 * MIB;
+        let away = |need: Option<u64>| {
+            let mut p = Pressure::new(true);
+            p.need = need;
+            let mut pictures = 0;
+            for ms in (0..300_000u64).step_by(16) {
+                let free = if ms / 5_000 % 4 == 0 { 397 } else { 1600 };
+                pictures += u32::from(p.update(room, false, free < 768, ms, || Some([room - free * MIB, room])));
+            }
+            pictures
+        };
+        // (Most of the 18750.)
+        assert!(away(None) > 9_375, "{}", away(None));
+        assert_eq!(away(Some(need([1712, 960], [2560, 1440]))), 0);
+        let large = need([2560, 1440], [3840, 2160]);
+        assert_eq!(large.clamp(LEFT[0], LEFT[1]), 768 * MIB);
+        assert!((large + LEFT[1]).abs_diff(RR_RECOVERY_HEADROOM) < 96 * MIB);
     }
 
     #[test]

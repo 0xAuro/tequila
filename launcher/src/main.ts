@@ -7,7 +7,7 @@ import tequilaLogoUrl from './assets/tequila-logo.png'
 import cinemaStageUrl from './assets/cinema-stage.jpg'
 import { version as packageVersion } from '../package.json'
 import { initLiquidGlass } from './liquid-glass'
-import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, watchDom } from './i18n'
+import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, t, watchDom } from './i18n'
 import { initPicker } from './picker/picker'
 import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
@@ -455,7 +455,7 @@ function getFieldDimState(key: string): DimState {
   if (key === 'beer_rr' && !isNvidiaGpu()) {
     return { disabled: true, offHint: 'Needs a GeForce RTX card: it runs on DLSS Ray Reconstruction.' }
   }
-  if (key === 'amdFoliageFix' && hardware?.gpu && !isAmdGpu()) {
+  if ((key === 'amdFoliageFix' || key === 'rdna2ShadowFix') && hardware?.gpu && !isAmdGpu()) {
     return { disabled: true, offHint: 'Only for AMD Radeon GPUs.' }
   }
   if (key === 'upscaler_sharpener') {
@@ -1042,12 +1042,12 @@ const CLEAR_SHADERS_HINT = 'Delete the compiled shaders and pipelines of both en
 const PREPARE_NATIVE_SHADERS_HINT = 'Convert the game\'s shaders and build native pipelines ahead of play'
 
 function getPageTitleHtml(): string {
-  if (tab === 'Setup') return 'PC <b>Setup</b>'
+  if (tab === 'Setup') return t('PC <b>Setup</b>')
   if (tab !== 'Play') return esc(tab)
   if (gameRuns()) return 'Playing'
-  if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
-  if (!ready) return 'Set up <b>TEQUILA</b>'
-  return 'Ready to <b>play</b>'
+  if (process?.active && process.kind === 'shaders') return t('Preparing <b>shaders</b>')
+  if (!ready) return t('Set up <b>TEQUILA</b>')
+  return t('Ready to <b>play</b>')
 }
 
 function getTopbarSubtitle(): string {
@@ -1258,7 +1258,7 @@ function updateChrome(): void {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.share-settings button, .ps5-pill, .ps5-undo')) {
-    btn.disabled = presetDisabled()
+    btn.disabled = btn.dataset.action === 'export-settings' ? exportSettingsDisabled() : presetDisabled()
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="replay-intro"]')) {
     btn.disabled = gameRuns()
@@ -2225,6 +2225,10 @@ function presetDisabled(): boolean {
   return !config.paths.dataDir || isBusyProcess() || presetBusy
 }
 
+function exportSettingsDisabled(): boolean {
+  return !config.paths.dataDir || presetBusy
+}
+
 function presetActive(presetValues: Values | null): boolean {
   if (!presetValues) return false
   const preset = Object.entries(presetValues)
@@ -2244,7 +2248,8 @@ function renderPs5ProPill(): string {
 }
 
 function renderShareSettings(): string {
-  const disabled = presetDisabled() ? ' disabled' : ''
+  const exportDisabled = exportSettingsDisabled() ? ' disabled' : ''
+  const importDisabled = presetDisabled() ? ' disabled' : ''
   return `
     <div class="callout share-settings" role="note">
       <div class="callout-body">
@@ -2255,8 +2260,8 @@ function renderShareSettings(): string {
         </p>
       </div>
       <div class="callout-actions">
-        <button type="button" class="btn sm" data-action="export-settings"${disabled}>${icons.upload}<span>Export</span></button>
-        <button type="button" class="btn sm primary" data-action="import-settings"${disabled}>${icons.download}<span>Import</span></button>
+        <button type="button" class="btn sm" data-action="export-settings"${exportDisabled}>${icons.upload}<span>Export</span></button>
+        <button type="button" class="btn sm primary" data-action="import-settings"${importDisabled}>${icons.download}<span>Import</span></button>
       </div>
     </div>`
 }
@@ -4465,7 +4470,7 @@ async function loadPs5PresetValues(): Promise<void> {
 }
 
 async function exportSettings(): Promise<void> {
-  if (presetDisabled()) return
+  if (exportSettingsDisabled()) return
   const date = new Date().toISOString().slice(0, 10)
   const path = await save({
     title: 'Export settings',

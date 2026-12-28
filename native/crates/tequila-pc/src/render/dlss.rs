@@ -382,6 +382,8 @@ struct Asked {
     rebuilt: Option<Rebuilt>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
     last: Option<bool>,
+    /// Only a successful, consecutive RR evaluation can supply reflection history.
+    reflection: Option<(u64, [u32; 2], rr::View)>,
     /// A film may present many frames without dispatching the upscaler at all.
     last_frame: Option<u64>,
     /// Memory for what a picture uses, and what of the engine's own it reads beside the next frame. Empty between pictures.
@@ -522,6 +524,8 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         if asked.other.is_none() {
             DLSS_CONTEXTS.fetch_add(1, Release);
             if there() {
+                // (Also where FSR or XeSS was chosen and could not be made.)
+                upscaler::dlss_stands_in();
                 make_ahead(&asked, [field(desc, 0x1C), field(desc, 0x20)]);
             }
         }
@@ -667,7 +671,7 @@ fn evaluation_result(said: u32, accepted: u32, rays: bool) -> Result<(), String>
 
 pub(super) fn log_state(reason: &str) {
     let rr_backoff = rr::paused();
-    let rr_on = rr::enabled() && !rr::no_room_active() && !rr_backoff;
+    let rr_on = upscaler::may_be_dlss() && rr::enabled() && !rr::no_room_active() && !rr_backoff;
     if !rr_on {
         raw::without_rr(reason);
     }
@@ -1189,6 +1193,7 @@ fn tell_guides(f: &Feature, found: &rr::Found, guides: &rr::Guides, evaluate: im
     let names = [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"];
     names.iter().zip(&guides.surfaces).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
     map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
+    map.resource(c"GBuffer.SpecularMvec", found.specular_motion().map_or(std::ptr::null_mut(), |t| t.as_raw()));
     // (It reads them during the call.)
     let camera = found.view.as_ref().map(|view| (view.of_world(), view.projection));
     map.pointer(c"WorldToViewMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.0.as_ptr().cast()));
@@ -1291,6 +1296,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let exposure = exposure.filter(|t| asked.other.is_some() || (asked.flags & AUTO_EXPOSURE == 0 && t.resource != out.resource && dlss_inputs::exposure(t)));
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
     let request = Request::of(asked.flags, asked.most, render, output, auto_exposure);
+    if asked.other.is_none() {
+        rr::shows(request.render, output);
+    }
     let fits = |f: &Feature, model: Option<u32>| {
         f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure)
     };
@@ -1324,9 +1332,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let menu = asked.other.is_none() && rr::enabled() && menu_open();
     let trim_sr = asked.idle_sr() && super::card::short() && dlss_inputs::vram_trim() && smart_sr();
     let plain_menu = menu_fallback(menu, asked.feature.is_some(), trim_sr, keep_override());
+    let frame = renderer.space.frames();
+    let previous = asked.reflection.take();
     let looked = (rr::on() && asked.other.is_none()).then(|| rr::find(&renderer, &rr::Wanted { render, jitter, depth: &depth, vectors: &vectors, hdr, vectors_at_output }));
     let (found, menu_or_brief) = match looked {
-        Some(Ok(found)) => {
+        Some(Ok(mut found)) => {
+            if !reset && asked.last == Some(true) && asked.rays.is_some() && !raw::begins()
+                && asked.flags & (VECTORS_JITTERED | DEPTH_INVERTED) == DEPTH_INVERTED {
+                found.previous(previous, frame, render, numbers.vectors_scale);
+            }
             asked.missed = 0;
             (Some(found), false)
         }
@@ -1453,6 +1467,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         done_with(&mut asked.reads, reads);
         match made {
             Ok(()) => {
+                asked.reflection = found.history(frame, render);
                 rr::made();
                 raw::made(true);
                 raw_shadows::took(true, renderer.space.frames());
@@ -1568,6 +1583,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 })();
                 match made {
                     Ok(()) => {
+                        asked.reflection = found.history(frame, render);
                         rr::made();
                         raw::made(true);
                         raw_shadows::took(true, renderer.space.frames());
@@ -1927,6 +1943,196 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What `rr::need` goes by: how much of the card's memory each kind takes once it has made a picture.
+    #[test]
+    #[ignore = "needs a card and a driver that have it, and NVIDIA's files"]
+    fn what_each_kind_takes_of_the_card_s_memory() {
+        use super::super::passes::{texture, turn};
+        use super::super::testgpu::Gpu;
+        use windows::Win32::Graphics::Dxgi::{Common::*, *};
+        let gpu = Gpu::get().expect("a card");
+        prepare(&gpu.device, &super::super::nvidia_files::folders()).unwrap();
+        let ngx = NGX.get().expect("the driver's part");
+        // SAFETY: plain creations and questions.
+        let adapter: IDXGIAdapter3 = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap().EnumAdapterByLuid(gpu.device.GetAdapterLuid()) }.unwrap();
+        let used = || {
+            let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: as above.
+            unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut said) }.unwrap();
+            said.CurrentUsage as i64
+        };
+        for output in [[1920, 1080], [2560, 1440], [3440, 1440], [3840, 2160]] {
+            for part in [0.5, 2.0 / 3.0, 1.0] {
+                let render = output.map(|n: u32| (f64::from(n) * part).round() as u32);
+                let request = Request::of(HDR | DEPTH_INVERTED, render, render, output, false);
+                for (rays, model) in [(true, RAYS_F), (true, RAYS_E), (true, 4), (false, PRESET_M), (false, PRESET_K)] {
+                    let of = |size, format| texture(&gpu.device, size, format).unwrap();
+                    let (wide, one) = (DXGI_FORMAT_R16G16B16A16_FLOAT, [1, 1]);
+                    let given = [
+                        (c"Color", of(render, wide)),
+                        (c"Depth", of(render, DXGI_FORMAT_R32_FLOAT)),
+                        (c"MotionVectors", of(render, DXGI_FORMAT_R16G16_FLOAT)),
+                        (c"ExposureTexture", of(one, DXGI_FORMAT_R32_FLOAT)),
+                        (c"DLSS.Input.Bias.Current.Color.Mask", of(render, DXGI_FORMAT_R8_UNORM)),
+                        (c"DLSS.Input.DiffuseAlbedo", of(render, wide)),
+                        (c"DLSS.Input.SpecularAlbedo", of(render, wide)),
+                        (c"GBuffer.Normals", of(render, wide)),
+                        (c"DLSSD.SpecularHitDistance", of(render, DXGI_FORMAT_R16_FLOAT)),
+                    ];
+                    let out = of(output, wide);
+                    let before = used();
+                    let made = on_a_list_of_ours(&gpu.device, |list| feature_with(ngx, list.as_raw(), request, rays, Some(model), model, [model; 6])).expect("a feature");
+                    let map = Map(made.params as *mut Params);
+                    given.iter().take(if rays { 9 } else { 5 }).for_each(|(name, t)| map.resource(name, t.as_raw()));
+                    map.resource(c"Output", out.as_raw());
+                    for (name, value) in [(c"MV.Scale.X", 1.0), (c"MV.Scale.Y", 1.0), (c"DLSS.Pre.Exposure", 1.0), (c"DLSS.Exposure.Scale", 1.0), (c"FrameTimeDeltaInMsec", 16.0), (c"Jitter.Offset.X", 0.0), (c"Jitter.Offset.Y", 0.0), (c"Sharpness", 0.0)] {
+                        map.f32(name, value);
+                    }
+                    map.u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+                    map.u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+                    map.i32(c"Reset", 1);
+                    let mut quickest = Duration::MAX;
+                    for _ in 0..20 {
+                        let began = Instant::now();
+                        gpu.run(|l| {
+                            turn(l, &out, Is::Home, Is::Written);
+                            // SAFETY: an open list; all that is named lives until it has run.
+                            assert!(well(unsafe { (ngx.evaluate)(l.as_raw(), made.handle as *const c_void, map.0, std::ptr::null()) }));
+                            turn(l, &out, Is::Written, Is::Home);
+                        });
+                        quickest = quickest.min(began.elapsed());
+                    }
+                    let taken = used() - before;
+                    println!("{render:?} to {output:?} {} {}: {} MiB, {quickest:.2?}", if rays { "RR" } else { "SR" }, letter(model), taken >> 20);
+                    // SAFETY: made by the library for us; the card is through with it.
+                    unsafe {
+                        (ngx.release)(made.handle as *mut c_void);
+                        (ngx.destroy)(made.params as *mut Params);
+                    }
+                }
+            }
+        }
+    }
+
+    /// How much paint that mirrors sunlight with noisy rays still trembles in what is shown, by the model that made it. (The mask that says where the frame
+    /// of now counts changes nothing for any of them, though it does for DLSS's older E and F.)
+    #[test]
+    #[ignore = "needs a card and a driver that have it, and NVIDIA's files"]
+    fn ray_reconstruction_cleans_paint_that_super_resolution_leaves_grainy() {
+        use super::super::passes::{texture, turn};
+        use super::super::testgpu::{Gpu, committed};
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        const RENDER: [u32; 2] = [640, 360];
+        const OUTPUT: [u32; 2] = [960, 540];
+        const FRAMES: u32 = 24;
+        let gpu = Gpu::get().expect("a card");
+        prepare(&gpu.device, &super::super::nvidia_files::folders()).unwrap();
+        let ngx = NGX.get().expect("the driver's part");
+        let (w, h) = (RENDER[0] as usize, RENDER[1] as usize);
+        // Stripes of 6 and 10, and how each ray of a frame differs from them: by up to 0.6 of it.
+        let light = |frame: u32| -> Vec<f32> {
+            let mut seed = 0x9e37_79b9u32.wrapping_mul(frame + 1);
+            let mut random = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                f64::from(seed) / f64::from(u32::MAX)
+            };
+            (0..w * h).map(|i| (if i % w / 80 % 2 == 0 { 6.0 } else { 10.0 } * (0.4 + 1.2 * random())) as f32).collect()
+        };
+        let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16 << 20, D3D12_RESOURCE_FLAG_NONE);
+        // Rows of a texture begin at every 256 bytes.
+        let fill = |t: &ID3D12Resource, format, bytes: usize, texel: &dyn Fn(usize) -> Vec<u8>| {
+            let pitch = (w * bytes).next_multiple_of(256);
+            let mut rows = vec![0; pitch * h];
+            for i in 0..w * h {
+                let at = i / w * pitch + i % w * bytes;
+                rows[at..at + bytes].copy_from_slice(&texel(i));
+            }
+            gpu.write_buffer(&buffer, 0, &rows);
+            gpu.copy_rows(t, &buffer, format, RENDER, pitch as u32, true);
+        };
+        let floats = |v: &[f32]| v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        let of = |size, format| texture(&gpu.device, size, format).unwrap();
+        let wide = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let given = [
+            (c"Color", wide, None),
+            (c"Depth", DXGI_FORMAT_R32_FLOAT, Some(vec![0.02])),
+            (c"MotionVectors", DXGI_FORMAT_R16G16_FLOAT, Some(vec![0.0])),
+            (c"DLSS.Input.Bias.Current.Color.Mask", DXGI_FORMAT_R8_UNORM, None),
+            (c"DLSS.Input.DiffuseAlbedo", wide, Some(vec![0.6, 0.3, 0.4, 1.0])),
+            (c"DLSS.Input.SpecularAlbedo", wide, Some(vec![0.3, 0.3, 0.3, 1.0])),
+            (c"GBuffer.Normals", wide, Some(vec![0.0, 0.0, 1.0, 0.1])),
+            (c"DLSSD.SpecularHitDistance", DXGI_FORMAT_R32_FLOAT, Some(vec![6.0])),
+        ]
+        .map(|(name, format, value)| {
+            let t = of(RENDER, format);
+            if let Some(value) = value {
+                fill(&t, format, 4 * value.len(), &|_| floats(&value));
+            }
+            (name, t)
+        });
+        let mut found = Vec::new();
+        for (rays, model) in [(false, PRESET_M), (true, 4), (true, RAYS_E), (true, RAYS_F)] {
+            for mask in [0u8, 255] {
+                let request = Request::of(HDR | DEPTH_INVERTED | AUTO_EXPOSURE, RENDER, RENDER, OUTPUT, true);
+                let made = on_a_list_of_ours(&gpu.device, |list| feature_with(ngx, list.as_raw(), request, rays, Some(model), model, [model; 6])).expect("a feature");
+                let out = of(OUTPUT, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                let map = Map(made.params as *mut Params);
+                given.iter().take(if rays { 8 } else { 4 }).for_each(|(name, t)| map.resource(name, t.as_raw()));
+                map.resource(c"Output", out.as_raw());
+                for (name, value) in [(c"MV.Scale.X", 1.0), (c"MV.Scale.Y", 1.0), (c"DLSS.Pre.Exposure", 1.0), (c"DLSS.Exposure.Scale", 1.0), (c"FrameTimeDeltaInMsec", 16.0), (c"Sharpness", 0.0)] {
+                    map.f32(name, value);
+                }
+                map.u32(c"DLSS.Render.Subrect.Dimensions.Width", RENDER[0]);
+                map.u32(c"DLSS.Render.Subrect.Dimensions.Height", RENDER[1]);
+                let mut shown: Vec<Vec<f32>> = Vec::new();
+                for frame in 0..FRAMES {
+                    let light = light(frame);
+                    fill(&given[0].1, wide, 16, &|i| floats(&[light[i], light[i], light[i], 1.0]));
+                    fill(&given[3].1, DXGI_FORMAT_R8_UNORM, 1, &|_| vec![mask]);
+                    let count = phases(RENDER[0], OUTPUT[0]);
+                    let place = frame as i32 % count + 1;
+                    map.f32(c"Jitter.Offset.X", halton(place, 2) - 0.5);
+                    map.f32(c"Jitter.Offset.Y", halton(place, 3) - 0.5);
+                    map.i32(c"Reset", i32::from(frame == 0));
+                    gpu.run(|l| {
+                        turn(l, &out, Is::Home, Is::Written);
+                        // SAFETY: an open list; all that is named lives until it has run.
+                        assert!(well(unsafe { (ngx.evaluate)(l.as_raw(), made.handle as *const c_void, map.0, std::ptr::null()) }));
+                        turn(l, &out, Is::Written, Is::Home);
+                    });
+                    if frame >= FRAMES - 8 {
+                        let pitch = (OUTPUT[0] * 8).next_multiple_of(256);
+                        gpu.copy_rows(&out, &buffer, DXGI_FORMAT_R16G16B16A16_FLOAT, OUTPUT, pitch, false);
+                        let all = gpu.read_buffer(&buffer, 0, u64::from(pitch * OUTPUT[1]));
+                        let half = |b: &[u8]| {
+                            let v = u16::from_le_bytes([b[0], b[1]]);
+                            (1.0 + f32::from(v & 0x3ff) / 1024.0) * 2f32.powi(i32::from(v >> 10 & 31) - 15)
+                        };
+                        shown.push((100..440).flat_map(|y| (100..860).map(move |x| (y * pitch + x * 8) as usize)).map(|at| half(&all[at..at + 2])).collect());
+                    }
+                }
+                let n = shown.len() as f32;
+                let noise = (0..shown[0].len()).map(|i| {
+                    let mean = shown.iter().map(|s| s[i]).sum::<f32>() / n;
+                    (shown.iter().map(|s| (s[i] - mean).powi(2)).sum::<f32>() / n).sqrt() / mean
+                });
+                let noise = 100.0 * noise.sum::<f32>() / shown[0].len() as f32;
+                println!("{} {}, mask {mask}: {noise:.2}% from frame to frame", if rays { "RR" } else { "SR" }, letter(model));
+                found.push(noise);
+                // SAFETY: made by the library for us; the card is through with it.
+                unsafe {
+                    (ngx.release)(made.handle as *mut c_void);
+                    (ngx.destroy)(made.params as *mut Params);
+                }
+            }
+        }
+        // (E and F, with none and with all of the mask, against Super Resolution's M.)
+        assert!(found[4..].iter().all(|noise| 2.0 * noise < found[0]), "{found:?}");
+        assert!(found[6] * 4.0 < found[0], "{found:?}");
     }
 
     #[test]

@@ -98,7 +98,7 @@ export const nativeNotes: Record<string, string> = {
 }
 
 /** Options only the native engine reads: greyed out while the classic one is chosen. */
-export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects']
+export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix']
 
 export const launchFields: LaunchFieldMeta[] = [
   {
@@ -143,6 +143,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'amdFoliageFix',
     label: 'AMD Foliage Fix (RX 6000)',
     description: 'Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.',
+    control: 'toggle',
+  },
+  {
+    key: 'rdna2ShadowFix',
+    label: 'AMD RDNA2 shadow fix',
+    description: 'Native only, on by default. Applies to AMD Radeon RX 6000 (RDNA 2) GPUs with ray tracing: fixes daytime bent-cone tilt and nighttime shadow exposure artifacts (by zadyma). Turn off to compare against the unpatched pack shaders.',
     control: 'toggle',
   },
   {
@@ -769,6 +775,7 @@ export const advancedEngineFields: string[] = [
   'quadPrewarm',
   'rainBarriers',
   'amdFoliageFix',
+  'rdna2ShadowFix',
   'dstorageCacheGb',
   'scaling_mode',
   'taa',

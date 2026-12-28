@@ -372,9 +372,13 @@ an object there, when it closes a lock it wrote through, when its film player ha
 
 ## A limit for the card's memory
 
-By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`SHORT`, `RESERVE`). `limit.rs` takes
+By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`limit::margin`, `RESERVE`). `limit.rs` takes
 less than that as the whole: `LARP_CARD_BUDGET_MB`, or the menu's "Video memory limit" while the game runs. Everything that asks how much there is goes
 by it: whether a card counts as a small one (at the start only), when textures of the files are taken away, the figures, the log.
+
+A card of 6 GB counts as one with 5,632 MiB, though Windows gives about 5,150, and its margins are 512 MiB (768 with generated pictures) instead of 768
+and 1,024: the game needs 5.0 to 5.6 GiB there. That ends for 30 seconds when Windows puts some of ours away (`strayed.rs`), and while it gives less than
+5 GiB. The player's own limit still holds. `LARP_PC_VRAM_6GB_OPT=0`: as other cards.
 
 `LARP_RRB=1` (the menu's "Reverse ReBAR") is for a card that is too small for the textures of the files: when there is no more room, further heaps for
 them are made in the PC's memory, where the card reads them over the bus, instead of taking textures away. Only these textures go there: the card
@@ -658,6 +662,10 @@ Hence `sampler_places.rs`: the 27 samplers of the game's 27,649 programs are nam
 one order, and stay. **The list may only grow at its end.** A pipeline with a sampler that is not in it is not kept. And because somebody else may
 have been first, an overlay or a mod, one program is kept with the others (`places.bin`) that reads through all 27 and has to read what it should;
 if it does not, the kept pipelines are left alone in this run, and the log says why. That takes 5 ms.
+
+Five of the 27 are anisotropic, with 2 to 8 samples: 276 pixel programs read surfaces through them, the ground among them. They get 16 in the root
+signature, as the engine's own samplers do (`samplers.rs`). The four that makes have places behind the 27, whether they are used or not, so the places
+before them and `places.bin` stay good. Pipelines with them have other names, and one more preparation compiles those. `LARP_PC_STATIC_ANISO=0`: as the game has them.
 
 ## Structures for rays
 
@@ -1211,6 +1219,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_DEFER_VIEWS=1` | force six-frame descriptor heap rotation. `0` disables it. By default Native checks for `wine_get_version` in `ntdll.dll` once and enables rotation on Wine and Proton. |
 | `LARP_ULTRAWIDE=1` | the size of the picture, the camera's angle and the size of the interface come from `ultrawide\uw-options.ini` beside the program, made at the first such start (`engine/wide.rs`). A `resolution` the engine does not list comes before it. `0`: at such a size the interface keeps 16:9 in the middle instead of taking the whole width |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
+| `LARP_PC_SPACE_BURST_STOCK=0` | a card of more than 8 GB gives its empty buffer heaps back, and makes none ahead, as soon as its caches have to go; otherwise it keeps that stock until less than 256 MiB are left |
 | `LARP_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver |
 | `LARP_UPLOAD_HEAPS_OPT_IN=0` | a Windows before 11 24H2 is not asked for heaps of the card's that the processor writes |
 | `LARP_VSYNC=1` | every present waits for the screen's refresh, including generated pictures |
@@ -1222,6 +1231,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PANEL_CORNER` | the corner of F9's panels: `top-left`, `top-right`, `bottom-left`, `bottom-right` |
 | `LARP_PANEL_SMALL_DETAIL=0` | the strip without the frame time, the 1% low and the RAM |
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=0` | Slanted surfaces use 16 samples by default, including trilinear samplers. Set `LARP_ANISO_ALL=0` to restrict this to anisotropic samplers or `LARP_ANISO_16=0` to use the engine's settings. |
+| `LARP_PC_STATIC_ANISO=0` | the anisotropic samplers in programs (ground and other surfaces) keep the engine's 2 to 8 samples instead of 16. They keep them too where `LARP_ANISO` is not 16 |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 60 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_OVERLAP=0` | Ray Reconstruction and what follows it in a frame run on the engine's queue, not beside the next frame; `says`: the log has all that stands in the way |
@@ -1232,6 +1242,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
 | `LARP_NATIVE_MESHES=0` | the title's mesh programs as translated, none of those written anew (`shaders/native`) |
+| `LARP_PC_MESH_2EE0=1` | opts back into the embedded `2ee026ab4e20bbd5` mesh override (off by default to avoid local light/shadow flickering) |
 | `LARP_PC_RENDER_NAMES=1` | pipelines carry the names of their programs, for a profiler of the card's maker |
 | `LARP_T4_P78_BUILDS=1` | structures for rays are built beside the graphics queue, not in the engine's order on it |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock (`LARP_CARD_TIMES=1`: the first) |
@@ -1246,6 +1257,8 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_JOB_LOOK=0` | the engine's workers sleep at once when there is no work; so it is by itself while a mod is loaded |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_SHADER_REPLACE=0`, `LARP_SHADER_REPLACE_SKIP=<hash>,..`, `LARP_STEADY_SHADOW_EDGES=0` | the title's own programs run in the place of Tequila's: all, these, or the four of the edge of the sun's shadow (`theirs.rs`; the pack's form 82). What is then missing is compiled before play. A folder as `LARP_SHADER_REPLACE` changes nothing |
+| `LARP_RDNA2_BENT_CONES=0` | Radeon RX 6000 with ray tracing: the pack's own program for the bent cones runs instead of the one that keeps a negative tilt (`renewed.rs`) |
+| `LARP_RDNA2_NIGHT_SHADOWS=0` | Radeon RX 6000 with ray tracing: the pack's own upscaled pixel pass runs instead of the dark-shadow exposure compensation (`pack/night.rs`) |
 | `LARP_STEADY_INDIRECT_LIGHT=1` | opts into the updated indirect light program (`renewed.rs`) to reduce flashing soft spots on small surfaces. Off by default from 0.8.1; Steady Indirect Light in the launcher |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_EXACT_WAITS=0` | every wait the engine asks for is one for everything |

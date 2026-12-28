@@ -23,6 +23,7 @@ fn a_preparation_goes_by_our_own_programs_and_lists() {
     assert!(of.starts_with(b"a card") && has(OFTEN) && has(created::MET) && has(b"0123:7"));
     assert!(has(&super::super::pack::ours().to_le_bytes()), "a version with other programs of its own prepares again");
     assert!(has(&super::super::renewed::named().to_le_bytes()), "and one with newer programs, or another choice of them");
+    assert_eq!(has(b"static aniso 16"), super::super::samplers::programs_finer(), "other samplers in programs are other pipelines");
 }
 
 #[test]
@@ -885,12 +886,13 @@ fn another_process_compiles_what_is_missing() {
 }
 
 /// A driver whose compiler crashes on one pipeline, takes memory without end over another, and crashes once on a third: all others are made, the two are
-/// on the list, and the next start does not come near them. (Programs of our own: the game's are not needed.)
+/// on the list, and the next start does not come near them. Where it crashes on ours for the sun's shadow, the title's own is made in the same go. (Programs of our own: the game's are not needed.)
 #[test]
 fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     use crate::render::broken::tests::{CRASHES, ONCE, TAKEN, crash_on_purpose};
     const OF: &str = "TEQUILA_TEST_CRASHING";
     const ALL: u64 = 12;
+    const SHADOW: u64 = 0xbe6c_e5d8_49d5_1127;
     let Some(gpu) = Gpu::get() else { return };
     let open = |folder: &Path| Compiled::open(folder, compiled::card(&gpu.device).unwrap()).unwrap();
     let files = |folder: &Path| (folder.join("kept"), folder.join("some.pack"), folder.join("some.pipelines"), folder.join("starts"));
@@ -916,9 +918,13 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         let Some(code) = program("cs_6_0", &format!("[numthreads({hash}, 1, 1)] void main() {{}}")) else { return };
         programs.push((hash, 3, 0, Data::of(COMPUTE).written(), code));
     }
+    for (form, wide) in [(0, 1), (crate::render::pack::TITLES, 2)] {
+        let Some(code) = program("cs_6_0", &format!("[numthreads(1, {wide}, 1)] void main() {{}}")) else { return };
+        programs.push((SHADOW, 3, form, Data::of(COMPUTE).written(), code));
+    }
     std::fs::write(&pack, crate::render::pack::tests::written(&programs)).unwrap();
     let words = |hash: u64| [&[1, 5][..], &hash.to_le_bytes(), &[0]].concat();
-    let records = (1..=ALL).flat_map(|hash| [&(words(hash).len() as u32).to_le_bytes()[..], &words(hash)].concat());
+    let records = (1..=ALL).chain([SHADOW]).flat_map(|hash| [&(words(hash).len() as u32).to_le_bytes()[..], &words(hash)].concat());
     std::fs::write(&list, created::TAG.iter().copied().chain(records).collect::<Vec<u8>>()).unwrap();
     // (From a place of its own, always the same: Windows' file of finished code belongs to the path, and the tests beside this one use it, too.)
     let program = folder.with_file_name("crashing.exe");
@@ -938,26 +944,27 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         all.sort();
         all
     };
-    const CRASHING: &str = "0000000000000003,0000000000000008!,0000000000000005?";
+    const CRASHING: &str = "0000000000000003,0000000000000008!,0000000000000005?,be6ce5d849d51127~";
     let (came, far, count, forward) = start(CRASHING);
     println!("{came:?}, {far:?}, {count} starts");
     assert_eq!(came, Ok(true));
     assert!(forward && far.made == far.missing && far.done == far.work, "{far:?}");
-    assert_eq!(named(), ["compute 0000000000000003", "compute 0000000000000008"]);
-    assert_eq!(open(&kept).len() as u64, ALL - 2);
-    // Each of the two crashed twice, among others or alone; the third once at the most by itself.
-    assert!((4..=6).contains(&count), "{count} starts");
+    assert_eq!(named(), ["compute 0000000000000003", "compute 0000000000000008", "compute be6ce5d849d51127"]);
+    // (With the title's own for the shadow.)
+    assert_eq!(open(&kept).len() as u64, ALL - 2 + 1);
+    // Each of the three crashed twice, among others or alone; the other once at the most by itself.
+    assert!((4..=8).contains(&count), "{count} starts");
     // The next start leaves them alone and has nothing left to do.
     let (came, far, count, _) = start(CRASHING);
-    assert_eq!((came, far.looked as u64, far.missing, count), (Ok(true), ALL, 0, 1));
+    assert_eq!((came, far.looked as u64, far.missing, count), (Ok(true), ALL + 1, 0, 1));
     // In play their draws have nothing to wait for, and the reason has the name; the others come from disk.
     {
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack, 2, Some(open(&kept))).unwrap().without(known_broken(&gpu.device, Some(&kept)));
         let of = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None, form: 0 };
-        let made = [3, 4, 5].map(|hash| pipelines.get(&of(hash), false));
+        let made = [3, 4, 5, SHADOW].map(|hash| pipelines.get(&of(hash), false));
         let there = made.each_ref().map(|made| made.wait(Duration::from_secs(20)).is_some());
-        assert_eq!((there, pipelines.stats().from_disk), ([false, true, true], 2));
+        assert_eq!((there, pipelines.stats().from_disk), ([false, true, true, true], 3));
         let why = made[0].failed().unwrap();
         println!("{why}");
         assert!(why.starts_with("compute 0000000000000003: this driver's compiler crashes on it"), "{why}");
@@ -966,7 +973,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     // Where it crashes whatever it does, it ends after a few tries, and no pipeline is blamed.
     let (came, _, count, _) = start("the start");
     assert!(came.is_err_and(|why| why.contains("ended with")) && count == Runs::IDLE as usize, "{count} starts");
-    assert_eq!(named().len(), 2);
+    assert_eq!(named().len(), 3);
     let _ = std::fs::remove_file(&program);
     let _ = std::fs::remove_dir_all(&folder);
 }

@@ -181,6 +181,31 @@ float2 OwenSobol2(uint index, uint2 seeds) {
     return float2(ToUnit(OwenScramble(index, seeds.x)), ToUnit(OwenScramble(SobolSecondReversed(index), seeds.y)));
 }
 
+// One Owen-scrambled Sobol sequence for the 8x8 pixels of a block and all its
+// frames. Pixels that draw on their own leave clumps, whose mean wanders from
+// frame to frame: a denoiser keeps that as light, and it boils. Here `place` is
+// in Morton order, so every 2x2, 4x4 and 8x8 of a frame has a stratified set.
+// The xor is a digital shift of the sequence: what a pixel draws from frame to
+// frame is as even, so none keeps an error of its own.
+struct BlockSequence {
+    uint  first;
+    uint2 seeds;
+};
+
+BlockSequence MakeBlockSequence(uint2 px, uint frame, uint samples, uint salt) {
+    BlockSequence s;
+    uint state = SeedPixel(px >> 3u, salt);
+    uint seed_x = NextUint(state);
+    s.seeds = uint2(seed_x, NextUint(state));
+    uint2 at = px & 7u;
+    at = (at & 1u) | ((at & 2u) << 1u) | ((at & 4u) << 2u);
+    uint place = at.x | (at.y << 1u);
+    s.first = (place ^ frame) * samples;
+    return s;
+}
+
+float2 BlockSample(BlockSequence s, uint i) { return OwenSobol2(s.first + i, s.seeds); }
+
 void Basis(float3 n, out float3 t, out float3 bt) {
     float s = n.z >= 0.0 ? 1.0 : -1.0;
     float k = -1.0 / (s + n.z);

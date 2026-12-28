@@ -1249,9 +1249,13 @@ mod tests {
 
     // A flat receiver at z=1.96 sees this occluder on some of its two
     // contact rays. The same surface reflects a bright probe in Full.
-    fn occluder(gpu: &Gpu) -> [ID3D12Resource; 2] {
+    const WALL: [[f32; 3]; 3] = [[-10., -10., 1.4], [10., -10., 1.4], [0., 10., 1.4]];
+    // Its edge crosses the receiver: every pixel sees both the open side and
+    // the lit side, and those under the edge see part of the sun.
+    const EDGE: [[f32; 3]; 3] = [[0., -20., 1.4], [40., 0., 1.4], [0., 20., 1.4]];
+
+    fn occluder(gpu: &Gpu, vertices: [[f32; 3]; 3]) -> [ID3D12Resource; 2] {
         let data = Mapped::new(&gpu.device, 256).unwrap();
-        let vertices = [[-10f32, -10., 1.4], [10., -10., 1.4], [0., 10., 1.4]];
         unsafe { (data.cpu as *mut [[f32; 3]; 3]).write(vertices) };
         let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
@@ -1337,6 +1341,47 @@ mod tests {
             unsafe { device.CreateShaderResourceView(&data.resource, Some(&desc), cpu(8 + i)) };
         }
         data
+    }
+
+    /// How much the picture boils: the deviation over time of the mean of each
+    /// 4x4 block, which is the noise Ray Reconstruction cannot tell from light.
+    fn boil(frames: &[Vec<f32>]) -> f32 {
+        let blocks = |frame: &Vec<f32>| -> Vec<f32> {
+            (0..64)
+                .map(|b| {
+                    let (x, y) = (4 * (b % 8), 4 * (b / 8));
+                    (0..16).map(|i| frame[(y + i / 4) * 32 + x + i % 4]).sum::<f32>() / 16.
+                })
+                .collect()
+        };
+        let all: Vec<_> = frames.iter().map(blocks).collect();
+        let n = all.len() as f32;
+        let variance = |b: usize| {
+            let mean = all.iter().map(|f| f[b]).sum::<f32>() / n;
+            all.iter().map(|f| (f[b] - mean).powi(2)).sum::<f32>() / (n - 1.)
+        };
+        ((0..64).map(variance).sum::<f32>() / 64.).sqrt()
+    }
+
+    /// How far pixels stay from the others along the edge, which see the same,
+    /// when all frames are taken together.
+    fn pattern(frames: &[Vec<f32>]) -> f32 {
+        let at = |i: usize| frames.iter().map(|f| f[i]).sum::<f32>() / frames.len() as f32;
+        let column = |x: usize| {
+            let all: Vec<_> = (0..32).map(|y| at(y * 32 + x)).collect();
+            let mean = all.iter().sum::<f32>() / 32.;
+            all.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / 32.
+        };
+        ((0..32).map(column).sum::<f32>() / 32.).sqrt()
+    }
+
+    /// A positive, normal half.
+    fn half(bits: u16) -> f32 {
+        f32::from_bits((u32::from(bits) << 13) + (112 << 23))
+    }
+
+    fn mean(frames: &[Vec<f32>]) -> f32 {
+        frames.iter().flatten().sum::<f32>() / (frames.len() * 32 * 32) as f32
     }
 
     #[test]
@@ -1425,17 +1470,26 @@ mod tests {
             card(i as u32 + 8)
         });
         let mut ao = Pool::default();
-        let wall = occluder(&gpu);
+        let wall = occluder(&gpu, WALL);
+        let edge = occluder(&gpu, EDGE);
         let facing = make(DXGI_FORMAT_R8G8B8A8_UNORM, &[128, 255, 255, 255]);
         let atlas = make(DXGI_FORMAT_R32_FLOAT, &100f32.to_le_bytes());
         let dark = [0u8, 36, 0, 36, 0, 36, 0, 60]; // RGB = 1/64
         let mut last_contact: Option<Vec<u16>> = None;
+        const BOIL: std::ops::Range<u32> = 100..116;
+        let mut seen: [Vec<Vec<f32>>; 4] = Default::default();
         let empty = [(0, 77), (1, 77), (2, 77), (3, 77), (4, 77), (5, 77), (5, 78)];
         let occluded = [(1, 79), (1, 80), (3, 81)];
-        for (lit, (shader, index)) in empty.into_iter().map(|s| (false, s)).chain(occluded.map(|s| (true, s))) {
+        let steady = BOIL.flat_map(|i| [(0, i), (3, i)]);
+        for (lit, (shader, index)) in empty
+            .into_iter()
+            .map(|s| (false, s))
+            .chain(occluded.into_iter().chain(steady).map(|s| (true, s)))
+        {
+            let boiling = BOIL.contains(&index);
             let scene = if lit {
                 Scene {
-                    roots: [unsafe { wall[0].GetGPUVirtualAddress() }, va],
+                    roots: [unsafe { (if boiling { &edge } else { &wall })[0].GetGPUVirtualAddress() }, va],
                     ..scene
                 }
             } else {
@@ -1476,17 +1530,23 @@ mod tests {
             if probe.is_some() {
                 params.gi_bounce_strength = 0.75;
             }
+            let sun = boiling && lane == Lane::Sun;
+            // A narrow view of a wide sun: the edge's penumbra fills most of it.
+            let zoom = if sun { 0.02 } else { 1. };
+            if sun {
+                params.sun_radius_deg = 3.;
+            }
             let frame = Frame {
                 lane,
                 lens: camera::Lens {
-                    rays: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+                    rays: [[zoom, 0., 0.], [0., zoom, 0.], [0., 0., 1.]],
                     depth: [1., 1., 0.01],
                     inv_size: [1. / 32.; 2],
                     jitter: [0.; 2],
                     depth_inverted: true,
                 },
                 size,
-                to_sun: [0., 0., 1.],
+                to_sun: [0., 0., if sun { -1. } else { 1. }],
                 sun_color: [0.; 3],
                 bound: camera::FAR_BOUND | camera::STOCK_HITS | if probe.is_some() { camera::IC_BOUND } else { 0 },
                 index,
@@ -1538,7 +1598,14 @@ mod tests {
             unsafe {
                 read.Map(0, None, Some(&mut p)).unwrap();
                 let rows = std::slice::from_raw_parts(p.cast::<u8>(), 8192).chunks_exact(256);
-                if lit {
+                if sun {
+                    let mask = rows.flat_map(|row| &row[..32]).map(|&v| f32::from(v) / 255.);
+                    // The mask is a square root of the light that arrives.
+                    seen[shader].push(mask.map(|v| v * v).collect());
+                } else if boiling {
+                    let red = rows.flat_map(|row| row.chunks_exact(8));
+                    seen[shader].push(red.map(|v| half(u16::from_le_bytes([v[0], v[1]]))).collect());
+                } else if lit {
                     let red: Vec<_> = rows
                         .flat_map(|row| row.chunks_exact(8))
                         .map(|v| u16::from_le_bytes([v[0], v[1]]))
@@ -1583,5 +1650,16 @@ mod tests {
             assert_eq!(gpu.complaints(), Vec::<String>::new());
         }
         assert_eq!(ao.halves[0].as_ref().unwrap().prior, 2);
+        // Pixels and frames that each drew two rays on their own gave 0.058 and
+        // 0.0048, and left a pattern of 0.058 and 0.0026. The light is the same.
+        for (name, frames, light, boils, stays) in [
+            ("sun", &seen[0], 0.5, 0.036, 0.035),
+            ("bounce", &seen[3], 0.065, 0.003, 0.0032),
+        ] {
+            let (is, boil, pattern) = (mean(frames), boil(frames), pattern(frames));
+            assert!((is - light).abs() < 0.02 * light, "{name}: light {is}");
+            assert!(boil < boils, "{name} boils: {boil}");
+            assert!(pattern < stays, "{name} keeps a pattern: {pattern}");
+        }
     }
 }

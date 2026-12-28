@@ -187,10 +187,8 @@ float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, ou
     float3 origin = BiasedOrigin(P, Ng, z);
     float3 t, bt;
     Basis(Ns, t, bt);
-    uint state = SeedPixel(px, frame_index ^ 0x9E3779B9u);
-    uint seed_x = NextUint(state);
-    uint2 seeds = uint2(seed_x, NextUint(state));
     uint samples = clamp(spp, 1u, 8u);
+    BlockSequence sequence = MakeBlockSequence(px, frame_index, samples, 0x9E3779B9u);
     float reach = bounce > 0.0 ? max(gi_bounce_radius, gi_radius) : gi_radius;
     // Stock is already exposed. Don't let an exposure swing raise the
     // dark-surface floor without bound. Filter relative to this pixel's
@@ -202,7 +200,7 @@ float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, ou
     float replaced = 0.0;
     float3 light = 0.0;
     for (uint i = 0u; i < samples; ++i) {
-        float3 dir = CosineHemisphere(Ns, t, bt, OwenSobol2(i, seeds));
+        float3 dir = CosineHemisphere(Ns, t, bt, BlockSample(sequence, i));
         Struck struck;
         if (!(dot(dir, Ng) > 0.0) || !Strikes(origin, dir, reach, struck)) {
             open += 1.0;

@@ -31,6 +31,8 @@ const THROUGH: u32 = 2 * IN_THE_AIR as u32;
 const READY: u8 = 4;
 /// Legacy delay after a missing picture with LARP_PC_FG_SAFE_RESUME=0.
 const WAITS: u32 = 2;
+/// The longest frame DLSS's pictures stay on behind. Streamline itself gives up waiting for the card after half a second.
+const RIDDEN: std::time::Duration = std::time::Duration::from_millis(500);
 /// How often the log hears how it goes.
 const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -117,6 +119,8 @@ struct Flow {
     anew: bool,
     /// They were on with the last present.
     on: bool,
+    /// They stayed on behind a long frame, and that was the last one ([`Self::rides`]).
+    rode: bool,
     /// So many presents in a row were refused something, or failed.
     refusals: u32,
     status: u32,
@@ -125,6 +129,19 @@ struct Flow {
 }
 
 impl Flow {
+    /// Whether DLSS's pictures stay on behind a frame that took `long` (none: no longer than others): it has nothing before it then, which is what the
+    /// camera's reset says. Turned off, the next present is one Streamline hands over by itself, while its own thread may still have the last pictures
+    /// to show: it does not wait for that thread but drops the present ("Couldn't lock the mutex on sync present"), up to all three of the warmup, and
+    /// one long frame became a halt of several. `goes_on`: all else is as it was. Only one in a row: where each frame is so long they do go off.
+    fn rides(&mut self, long: Option<std::time::Duration>, goes_on: bool) -> bool {
+        let before = std::mem::take(&mut self.rode);
+        self.rode = !before && goes_on && self.on && self.ready_frames == READY && long.is_some_and(|long| long <= RIDDEN);
+        if self.rode {
+            self.earlier = None;
+        }
+        self.rode
+    }
+
     /// Take the streak out of the flow until the present succeeds. An abandoned list breaks it too.
     fn start(&mut self, seen: Seen, sizes: Option<[[u32; 2]; 2]>, reset: bool, eligible: bool, safe: bool) -> Turn {
         let mut does = self.decides(seen);
@@ -214,6 +231,8 @@ struct Tally {
     anew: u32,
     /// Gaps between enabled frames within this sample that restarted warmup.
     stalls: u32,
+    /// Those that did not ([`Flow::rides`]).
+    ridden: u32,
     /// So many were asked for to each of them.
     count: u32,
 }
@@ -254,10 +273,11 @@ impl Tally {
             format!("showed {each:.2} pictures to each of {} frames", all.on)
         };
         format!(
-            "frame generation: Streamline {result} ({} are asked for); shown alone: {alone}; turned on anew: {}; last status {status:#x}; restarts after a stall: {}",
+            "frame generation: Streamline {result} ({} are asked for); shown alone: {alone}; turned on anew: {}; last status {status:#x}; restarts after a stall: {}; stalls without one: {}",
             count + 1,
             all.anew,
-            all.stalls
+            all.stalls,
+            all.ridden
         )
     }
 }
@@ -504,7 +524,7 @@ impl Through {
     /// The engine shows a frame while DLSS's pictures are asked for; its list is not recorded yet. `looked`: somebody takes a picture of the window.
     pub(super) fn begins(&mut self, request: (u32, Generator), looked: bool, window: usize) -> Turn {
         let number = reflex::present_prepare();
-        let (_, stalled) = self.flow.pace.frame(Instant::now());
+        let (since, stalled) = self.flow.pace.frame(Instant::now());
         let front = in_front(window);
         let regained = self.flow.recovery.focus(front);
         let safe = streamline::safe_resume();
@@ -517,10 +537,14 @@ impl Through {
         let seen = Seen { count, looked, menu, whole: frame.is_some(), numbered: number != 0, front, regained };
         let frame = frame.filter(|_| number != 0);
         let sizes = frame.as_ref().map(|(k, _)| [k.said.render, k.said.vectors_size]);
-        let reset = stalled || safe && (dropped || frame.as_ref().is_some_and(|(k, _)| k.said.reset));
+        let anew = safe && (dropped || frame.as_ref().is_some_and(|(k, _)| k.said.reset));
         // Darner 772a180 (GPL-3.0-or-later). Still draw and warp the real frame, but leave Streamline untagged until the world settles.
         let eligible = frame.is_some() && streamline::settled(front) && (!safe || front);
-        if safe && stalled && eligible && self.flow.on && !regained && self.flow.tally.since.is_some() {
+        let goes_on = streamline::rides_stalls() && safe && eligible && !anew && !regained && sizes == self.flow.sizes;
+        let rides = self.flow.rides(stalled.then_some(since), goes_on);
+        self.flow.tally.ridden += u32::from(rides);
+        let reset = stalled && !rides || anew;
+        if safe && stalled && !rides && eligible && self.flow.on && !regained && self.flow.tally.since.is_some() {
             self.flow.tally.stalls += 1;
         }
         let turn = self.flow.start(seen, sizes, reset, eligible, safe);
@@ -739,10 +763,10 @@ impl Through {
 
 #[cfg(test)]
 impl Through {
-    /// Enabled presents, pictures shown, frames alone, status and stalls within this round.
-    pub(super) fn told(&mut self) -> [u32; 5] {
+    /// Enabled presents, pictures shown, frames alone, status, and stalls within this round that restarted the warmup and that did not.
+    pub(super) fn told(&mut self) -> [u32; 6] {
         let all = std::mem::take(&mut self.flow.tally);
-        [all.on, all.shown, all.alone.iter().sum(), self.flow.status, all.stalls]
+        [all.on, all.shown, all.alone.iter().sum(), self.flow.status, all.stalls, all.ridden]
     }
 }
 
@@ -895,6 +919,41 @@ mod tests {
                 assert_eq!(finish(&mut flow, turn, true, true, true), expected);
             }
         }
+    }
+
+    #[test]
+    fn one_long_frame_keeps_the_pictures_on_with_nothing_before_it() {
+        let long = Some(std::time::Duration::from_millis(130));
+        let ready = || {
+            let mut flow = Flow::default();
+            warm_up(&mut flow);
+            flow.on = true;
+            flow
+        };
+        let mut flow = ready();
+        assert!(!flow.rides(None, true) && flow.earlier.is_some(), "an ordinary frame keeps the one before it");
+        assert!(flow.rides(long, true));
+        let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        assert!(turn.earlier.is_none(), "the camera is told of a reset");
+        assert_eq!(finish(&mut flow, turn, true, true, true), Does::Makes, "no present goes without them");
+        // The next has that one before it, and the one after may be long again.
+        assert!(!flow.rides(None, true));
+        let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        assert!(turn.earlier.is_some());
+        assert_eq!(finish(&mut flow, turn, true, true, true), Does::Makes);
+        assert!(flow.rides(long, true));
+        // Two on end, one too long, one with anything else about it, and one before they were on: as ever.
+        assert!(!flow.rides(long, true));
+        assert!(!ready().rides(Some(RIDDEN + std::time::Duration::from_millis(1)), true));
+        assert!(!ready().rides(long, false));
+        assert!(!Flow { on: false, ..ready() }.rides(long, true));
+        assert!(!Flow { ready_frames: READY - 1, ..ready() }.rides(long, true));
+        // What refuses its camera or its tags is still shown alone, and starts the streak anew.
+        let mut flow = ready();
+        assert!(flow.rides(long, true));
+        let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        assert_eq!(finish(&mut flow, turn, false, true, true), Does::Alone(Why::Refused));
+        warm_up(&mut flow);
     }
 
     #[test]

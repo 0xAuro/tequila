@@ -5,6 +5,9 @@ use windows::core::w;
 use super::super::testgpu::{Gpu, committed};
 use super::*;
 
+#[path = "screen_menu_tests.rs"]
+mod menu;
+
 #[test]
 fn explicit_vsync_never_allows_tearing() {
     assert_eq!(present_flags(1, true), DXGI_PRESENT(0));
@@ -770,7 +773,7 @@ fn the_picture_is_cooler_or_warmer_under_the_interface() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
-/// Dark parts get lighter and bright ones do not, nor does the interface, nor anything on a screen in HDR.
+/// Dark parts get lighter and bright ones do not, nor does the interface.
 #[test]
 fn dark_parts_of_the_picture_are_lifted() {
     let Some(gpu) = Gpu::get() else { return };
@@ -787,11 +790,43 @@ fn dark_parts_of_the_picture_are_lifted() {
         assert!(near(eight(at(&shot, x, 2)), [want.round() as i32; 3], 1), "{x}: {:x} for {want}", at(&shot, x, 2));
         assert_eq!(at(&shot, x, 0), 0xff00_0000, "the interface");
     }
-    let mut plain = Pass::new(&gpu.device).unwrap();
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// On a screen in HDR they get more light, by up to four times: black stays black, and from 40 nits on the picture stays to the bit.
+#[test]
+fn dark_parts_of_a_bright_picture_get_more_light() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [64, 4];
+    let textures = Textures::new(&gpu.device).unwrap();
+    // Greys from nothing to about 1,500 nits.
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, |x: u32, _: u32| 3 << 30 | (x * 13) * 0x10_0401);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |_, y| if y == 0 { 0xff00_0000 } else { 0 });
+    let [mut most, mut half, mut plain] = [(); 3].map(|()| Pass::new(&gpu.device).unwrap());
+    most.wanted = || Wanted { lift: 0.3, ..PLAIN };
+    half.wanted = || Wanted { lift: 0.15, ..PLAIN };
     plain.wanted = || PLAIN;
     let ten_bits = DXGI_FORMAT_R10G10B10A2_UNORM;
-    let [bright, want] = [&mut pass, &mut plain].map(|p| drawn(&gpu, p, SIZE, ten_bits, 100.0, &under, false, None));
-    assert_eq!(bright.rows, want.rows);
+    let [most, half, plain] = [&mut most, &mut half, &mut plain].map(|p| drawn(&gpu, p, SIZE, ten_bits, 200.0, &under, true, Some(&over)));
+    let grey = |shot: &Shot, x: u32| (at(shot, x, 2) & 1023) as i32;
+    assert_eq!([grey(&most, 0), grey(&half, 0)], [0, 0], "black");
+    let (mut dark, mut lit) = (0, 0);
+    for x in 1..SIZE[0] {
+        let had = light(grey(&plain, x));
+        assert!(grey(&most, x) > grey(&most, x - 1) && grey(&half, x) > grey(&half, x - 1), "{x}: what was brighter is brighter");
+        assert_eq!(at(&most, x, 0), at(&plain, x, 0), "the interface");
+        if had >= 40.0 {
+            assert_eq!([at(&most, x, 2), at(&half, x, 2)], [at(&plain, x, 2); 2], "{had} nits");
+            lit += 1;
+        } else if (0.05..0.5).contains(&had) {
+            // (Ten bits are coarse down there.)
+            let [by_most, by_half] = [&most, &half].map(|shot| light(grey(shot, x)) / had);
+            assert!((by_most - 4.0).abs() < 0.2 && (by_half - 2.5).abs() < 0.15, "{had} nits: {by_most} and {by_half} times");
+            dark += 1;
+        }
+    }
+    assert!(dark >= 3 && lit >= 20, "{dark} dark ones, {lit} bright ones");
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
@@ -1218,6 +1253,8 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     const PATCH: std::ops::Range<u32> = 880..960;
     /// A frame of the engine's. (Slow, for each picture between two to be on the display for a while.)
     const EVERY: std::time::Duration = std::time::Duration::from_millis(40);
+    /// The round without a long frame of its own.
+    const CAPPED: &str = "30 FPS with a menu in between";
     larp_core::logging::init();
     unlock::before_the_device();
     let gpu = Gpu::get().unwrap();
@@ -1267,7 +1304,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     struct Came {
         what: &'static str,
         /// [`Through::told`], while the window is Streamline's.
-        told: Option<[u32; 5]>,
+        told: Option<[u32; 6]>,
         /// Pictures made by us, and by Intel's library.
         ours: u64,
         intels: Option<u64>,
@@ -1379,10 +1416,11 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     // `alone`: so many frames were shown alone; `plain`: so many had no others although they were to have some.
     let right = |came: Came, alone: u32, plain: u32| {
         let Came { what, told, between, .. } = came;
-        let [on, shown, by_itself, status, stalls] = told.unwrap_or_else(|| panic!("{what}: not Streamline's"));
+        let [on, shown, by_itself, status, stalls, ridden] = told.unwrap_or_else(|| panic!("{what}: not Streamline's"));
         // Cold DLSS-G creation can itself take >100 ms, and the round's own hitch falls on
         // the same frame. Only a measured stall accounts for another three frames of warmup.
         assert!(stalls <= 1, "{what}: repeated stalls");
+        assert_eq!(ridden > 0, stalls == 0 && streamline::safe_resume() && streamline::rides_stalls() && what != CAPPED, "{what}: {ridden} stalls ridden");
         assert_eq!((status, by_itself), (0, alone + 3 * stalls), "{what}");
         assert!(shown <= on * (each + 1) && shown >= (on - plain) * (each + 1) + plain, "{what}: {shown} to {on}");
         assert!(between > 3, "{what}: they were not seen");
@@ -1397,12 +1435,13 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     }
     assert!(super::super::pace::capped());
     let safe = streamline::safe_resume();
-    // New buffers and the pause between rounds both restart the streak.
+    // New buffers restart the streak, and so does the pause between rounds, unless DLSS's pictures stay on behind one long frame.
     // The hitch after a round's fourth frame is a measured stall, which `right` counts by itself.
     let new = if safe { 3 } else { 1 };
-    let pause = if safe { 3 } else { 0 };
+    let pause = if safe && !streamline::rides_stalls() { 3 } else { 0 };
+    let asked_anew = if safe { 3 } else { 0 };
     let menu = if safe { 3 } else { 2 };
-    right(shows(Round { what: "30 FPS with a menu in between", capped: true, frames: 50, empty: 20..30, ..one.clone() }), new + 10 + menu, 2);
+    right(shows(Round { what: CAPPED, capped: true, frames: 50, empty: 20..30, ..one.clone() }), new + 10 + menu, 2);
     right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), new, 2);
     right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), new, 2);
     // Focus recovery counts the first good frame as Anew, separately from the two remaining waits.
@@ -1419,7 +1458,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let off = shows(Round { what: "off", frames: 40, ..one.clone() });
     assert!(off.told.is_none_or(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
     generate::ask(each);
-    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { pause } else { new }, 2);
+    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { asked_anew } else { new }, 2);
     let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if named("LARP_FSR_PATH") {
         fsr::install(&gpu.device);
@@ -1437,7 +1476,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let changed = named("LARP_XESS_PATH") || named("LARP_FSR_PATH");
     generate::ask_generator(Some(1));
     let last = shows(Round { what: "after the others", ..one.clone() });
-    let alone = last.told.map_or(0, |[_, _, alone, _, stalls]| alone.saturating_sub(3 * stalls));
+    let alone = last.told.map_or(0, |[_, _, alone, _, stalls, _]| alone.saturating_sub(3 * stalls));
     assert!((pause..=if changed { 1 + menu } else { pause }).contains(&alone), "{last:?}");
     right(last, alone, 2);
     generate::ask(0);

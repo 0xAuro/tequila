@@ -416,3 +416,16 @@ fn how_far_light_went_is_what_the_rays_say() {
     assert!(others.iter().all(|o| *o == left), "{others:x?}");
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
+
+#[test]
+fn ray_tracing_off_keeps_raw_and_ray_reconstruction_inactive() {
+    for (title, setting) in [(None, true), (Some("beer"), false)] {
+        let (on, why) = wants_with_rays(wants(title, None, setting), || false);
+        assert!(!on && why.is_some_and(|why| why.contains("ray tracing is off")));
+        assert_eq!(wants_with_rays(wants(title, None, setting), || true), (true, None));
+    }
+    assert_eq!(wants_with_rays(wants(None, None, false), || panic!("not asked while it is not wanted")), (false, None));
+    assert!(!rr::usable(true, true, false, || false));
+    assert!(rr::usable(true, true, false, || true));
+    assert!(!rr::usable(false, true, false, || panic!("not asked while it is not wanted")));
+}

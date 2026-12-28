@@ -57,6 +57,7 @@ pub mod shapes;
 mod small;
 mod spins;
 mod split;
+mod steady_areas;
 mod steady_reflections;
 mod tables;
 mod textures;
@@ -169,6 +170,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
+        steady_areas::install(crate::title::BUILD, base);
         color_filter::install(crate::title::BUILD, base);
         rain_range::install(base, hooks)?;
     }

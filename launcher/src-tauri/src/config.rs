@@ -79,6 +79,9 @@ pub struct LaunchOptions {
     /// Classic AMD RX 6000 (RDNA 2) foliage outline fix (`LARP_KILLS_GO_ON=all`, adapted from zadyma / mati Classic).
     /// Off by default leaves `LARP_KILLS_GO_ON` unset so non-RX-6000 AMD cards keep 0.8's built-in default.
     pub amd_foliage_fix: bool,
+    /// Native AMD RX 6000 (RDNA 2) ray-tracing shadow fixes (`LARP_RDNA2_BENT_CONES`, `LARP_RDNA2_NIGHT_SHADOWS`, by zadyma).
+    /// On by default; when off, passes `=0` for both variables so Native runs the unpatched pack shaders.
+    pub rdna2_shadow_fix: bool,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
@@ -258,6 +261,7 @@ impl Default for LaunchOptions {
             prewarm_reviewed: true,
             rain_barriers: None,
             amd_foliage_fix: false,
+            rdna2_shadow_fix: true,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
@@ -532,6 +536,10 @@ impl Config {
                     dirty = true;
                 }
                 dirty |= config.repair_values();
+                if config.launch.drop_idle_card_budget(crate::settings::detected_vram) {
+                    eprintln!("launcher: Card VRAM Budget set back to Auto: the saved limit was not below what the graphics card has");
+                    dirty = true;
+                }
                 if dirty && let Err(error) = config.save(base) {
                     eprintln!("launcher: could not save the repaired configuration: {error:#}");
                 }
@@ -764,6 +772,23 @@ fn texture_policy_supported(value: &str) -> bool {
 
 fn rain_barriers_supported(value: &str) -> bool {
     value == "off"
+}
+
+impl LaunchOptions {
+    /// A Card VRAM Budget not below the card's own memory limits nothing: both versions go by the lower of it and what
+    /// Windows gives. It can come from another PC (a shared settings file) and reads as if the player had raised the
+    /// budget, so it goes back to Auto. `vram`: the card's bytes, 0 when unknown, asked only when there is a limit. Returns
+    /// whether it did.
+    pub(crate) fn drop_idle_card_budget(&mut self, vram: impl FnOnce() -> u64) -> bool {
+        let idle = self.card_budget.is_some_and(|mib| match vram() {
+            0 => false,
+            bytes => mib >= bytes >> 20,
+        });
+        if idle {
+            self.card_budget = None;
+        }
+        idle
+    }
 }
 
 fn budget_mb_supported(amount: u64) -> bool {
@@ -1598,11 +1623,28 @@ mod tests {
     }
 
     #[test]
+    fn a_card_budget_that_limits_nothing_goes_back_to_auto() {
+        // An RTX 4060 has 7956 MiB, and Windows gives about 7.0 GiB of them.
+        let after = |saved, vram_mib: u64| {
+            let mut launch = LaunchOptions { card_budget: saved, ..LaunchOptions::default() };
+            let changed = launch.drop_idle_card_budget(|| vram_mib << 20);
+            assert_eq!(changed, launch.card_budget != saved);
+            launch.card_budget
+        };
+        assert_eq!([8000, 8192, 7956].map(|mib| after(Some(mib), 7956)), [None; 3]);
+        assert_eq!(after(Some(6144), 7956), Some(6144), "a real limit stays");
+        assert_eq!(after(Some(8000), 12_028), Some(8000), "a real limit on a larger card");
+        assert_eq!(after(Some(8000), 0), Some(8000), "an unknown card");
+        assert_eq!(after(None, 7956), None);
+    }
+
+    #[test]
     fn config_round_trips_paths_launch_and_palette() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
         config.launch.resolution = "2560x1440".into();
-        config.launch.card_budget = Some(6144);
+        // (Below what any card has, or `load` takes it for no limit.)
+        config.launch.card_budget = Some(64);
         config.theme.preset = "paper".into();
         config
             .theme
@@ -1658,6 +1700,20 @@ mod tests {
         assert!(json.contains(r#""amdFoliageFix":true"#), "{json}");
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(back.launch.amd_foliage_fix);
+    }
+
+    #[test]
+    fn rdna2_shadow_fix_defaults_on_and_round_trips() {
+        let old: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert!(old.launch.rdna2_shadow_fix);
+
+        let mut cfg = Config::default();
+        assert!(cfg.launch.rdna2_shadow_fix);
+        cfg.launch.rdna2_shadow_fix = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""rdna2ShadowFix":false"#), "{json}");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(!back.launch.rdna2_shadow_fix);
     }
 
     #[test]

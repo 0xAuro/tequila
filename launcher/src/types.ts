@@ -38,6 +38,7 @@ export interface LaunchOptions {
   quadPrewarm: boolean
   rainBarriers: string | null
   amdFoliageFix: boolean
+  rdna2ShadowFix: boolean
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string

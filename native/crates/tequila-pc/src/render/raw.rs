@@ -60,10 +60,20 @@ fn wants(title: Option<&str>, raw: Option<&str>, setting: bool) -> (bool, Option
     if taken_back { (false, Some("LARP_RR_RAW says no; it stays off".into())) } else { (on, why) }
 }
 
+/// [`wants`], but never where rays find nothing: the buffers it would hand on are empty then. (`rays` is asked only if it is wanted at all.)
+fn wants_with_rays((on, why): (bool, Option<String>), rays: impl FnOnce() -> bool) -> (bool, Option<String>) {
+    if on && !rays() { (false, Some("ray tracing is off; it stays off".into())) } else { (on, why) }
+}
+
+/// What this start is to have, of the switches, the setting and ray tracing.
+fn decided() -> (bool, Option<String>) {
+    let of = |name| std::env::var(name).ok();
+    wants_with_rays(wants(of("LARP_RR_RAW_TITLE").as_deref(), of("LARP_RR_RAW").as_deref(), ASKED.load(Relaxed)), super::light::rays)
+}
+
 /// Whether this start is to have it.
 pub(super) fn wanted() -> bool {
-    let of = |name| std::env::var(name).ok();
-    wants(of("LARP_RR_RAW_TITLE").as_deref(), of("LARP_RR_RAW").as_deref(), ASKED.load(Relaxed)).0
+    decided().0
 }
 
 /// The programs that say which rays are traced, and for what surfaces. The last writes how smooth surfaces are.
@@ -105,7 +115,7 @@ fn in_pack(pack: &Pack) -> Result<(), String> {
 /// The program of this build is mapped at `base` and nothing of it runs yet. Behind [`upscaler::install`].
 pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) -> Result<(), String> {
     let of = |name| std::env::var(name).ok();
-    let (on, why) = wants(of("LARP_RR_RAW_TITLE").as_deref(), of("LARP_RR_RAW").as_deref(), ASKED.load(Relaxed));
+    let (on, why) = decided();
     if let Some(why) = why {
         tracing::warn!("Max Ray Tracing: {why}");
     }

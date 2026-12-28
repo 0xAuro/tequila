@@ -1,11 +1,13 @@
 //! Mod Manager V2. Blobs are immutable, placements are reversible, and imports
 //! never execute package contents. Unmanaged files are inventoried in place.
 use super::*;
+mod bundle;
 use larp_modman::catalog;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::{Read, Write};
+mod assets;
 type Files = Map<String, String>;
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Package {
@@ -92,12 +94,14 @@ fn policy(rel: &str) -> Result<()> {
     let k = rel.to_ascii_lowercase();
     let s = k.strip_prefix("native/").unwrap_or(&k);
     let file = install::file_part(s);
-    let ok = matches!(
-        s,
-        "vicehook.dll" | "vise_core.dll" | "vicehook.ini" | "vise.ini" | "xinput1_4.dll"
-    ) || ["mods/", "plugins/", "scripts/", "profiles/"]
-        .iter()
-        .any(|a| s.starts_with(a));
+    let ok = bundle::private(s).is_some()
+        || matches!(
+            s,
+            "vicehook.dll" | "vise_core.dll" | "vicehook.ini" | "vise.ini" | "xinput1_4.dll"
+        )
+        || ["mods/", "plugins/", "scripts/", "profiles/"]
+            .iter()
+            .any(|a| s.starts_with(a));
     ensure!(
         ok && !s.split('/').any(|p| p.starts_with('.')
             || matches!(
@@ -320,9 +324,11 @@ fn current(root: &Path) -> Result<Library> {
 fn placements(pkg: &Map<String, Package>) -> Result<Map<String, (String, String)>> {
     let mut files = Map::new();
     for p in pkg.values() {
+        bundle::validate_owners(&p.files)?;
         for (rel, h) in &p.files {
             if !p.enabled
                 && (entrypoint(rel)
+                    || assets::active_file(rel)
                     || !rel.contains('/')
                     || rel.starts_with("mods/compat/")
                     || rel.starts_with("native/") && !rel[7..].contains('/')
@@ -350,7 +356,27 @@ fn config_file(rel: &str) -> bool {
     install::has_extension(rel, install::SETTINGS)
 }
 fn apply(root: &Path, old: &Library, new: &mut Library) -> Result<()> {
-    let before = placements(&old.packages)?;
+    assets::mirror(root, new)?;
+    let mut before = placements(&old.packages)?;
+    // Older launchers left root assets on disk when disabling a package.
+    // Include those placements in the journal so disabling stays reversible.
+    for p in old.packages.values().filter(|p| !p.enabled && !p.manual) {
+        for (rel, hash) in &p.files {
+            if assets::recognized(rel)
+                && !p.files.contains_key(&format!("native/{rel}"))
+                && check(root, rel)?.is_file()
+                // Someone else's by now: it stays where it is.
+                && digest(&check(root, rel)?)? == *hash
+            {
+                ensure!(
+                    before
+                        .insert(filekey(rel), (rel.clone(), hash.clone()))
+                        .is_none(),
+                    "Two packages own {rel}"
+                );
+            }
+        }
+    }
     let after = placements(&new.packages)?;
     let mut j = Journal {
         old: old.clone(),
@@ -388,7 +414,7 @@ fn apply(root: &Path, old: &Library, new: &mut Library) -> Result<()> {
             if actual.is_empty() && h.is_empty() {
                 bail!("Manual file missing: {rel}")
             }
-        } else if !actual.is_empty() {
+        } else if !actual.is_empty() && !b.is_some_and(|(_, h)| assets::copied_by_hand(rel, h, &actual)) {
             bail!("Existing file {rel} belongs to another installation. Kept in place.")
         }
         let mut wanted = b.map(|(_, h)| h.clone()).unwrap_or_default();
@@ -583,6 +609,7 @@ fn select_loader_variant(
 fn route(
     root: &Path,
     items: &[install::Item],
+    mapped: bool,
     label: &str,
     release: Option<&Release>,
     notes: &mut Vec<String>,
@@ -687,7 +714,10 @@ fn route(
                 .rsplit_once('.')
                 .is_some_and(|(stem, _)| vise_entries.contains(&filekey(stem)))
             && idx.is_none_or(|i| dirs[i].eq_ignore_ascii_case("mods") && i + 2 == dirs.len());
-        let mut dest = if trusted_helper {
+        let private = mapped && bundle::private(&filekey(rel)).is_some();
+        let mut dest = if private {
+            rel.to_owned()
+        } else if trusted_helper {
             "plugins/PhoneKit/phone-kit-host.exe".to_owned()
         } else if matches!(
             k.as_str(),
@@ -755,7 +785,8 @@ fn route(
             entries.push(file)
         }
         let mut targets = vec![dest.clone()];
-        if (dest.starts_with("scripts/")
+        if (private
+            || dest.starts_with("scripts/")
             || dest.starts_with("plugins/")
             || dest.starts_with("profiles/")
             || matches!(
@@ -773,15 +804,24 @@ fn route(
             data.push((target, &item.from));
         }
     }
-    ensure!(
-        !entries.is_empty() || shader_id.is_some(),
-        "{label} has no supported plugin, script or shader profile"
-    );
     entries.sort_by_key(|f| (!metadata(root, f).is_some(), !f.ends_with(".asi"), f.len()));
-    let (mut id, mut title) = identity(
-        root,
-        entries.first().copied().or(shader_id.as_deref()).unwrap(),
-    );
+    let (mut id, mut title) = if let Some(entry) = entries.first().copied().or(shader_id.as_deref())
+    {
+        identity(root, entry)
+    } else {
+        // A VISE asset pack needs no script or ASI. Only import its data files.
+        data.retain(|(rel, _)| assets::recognized(rel));
+        ensure!(
+            !data.is_empty(),
+            "{label} has no supported plugin, script, shader profile or VISE assets"
+        );
+        let name = Path::new(label)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(label);
+        let key = hex::encode(Sha256::digest(filekey(name).as_bytes()));
+        (format!("vise-assets-{}", &key[..16]), name.to_owned())
+    };
     if vise
         && entries
             .iter()
@@ -805,6 +845,7 @@ fn route(
     for (dest, from) in data {
         files.insert(dest, remember(root, from)?);
     }
+    bundle::validate_owners(&files)?;
     Ok(Package {
         id,
         title,
@@ -845,10 +886,19 @@ pub(super) fn add(
             loose.extend(items);
             continue;
         }
+        // Folder imports and archives must select the same payload.
+        items.retain(|i| {
+            !install::is_document(install::file_part(&i.rel)) && !install::is_clutter(&i.rel)
+        });
         select_loader_variant(root, &mut items, &mut out.notes)?;
+        let loader_install = release
+            .or(verified.as_ref())
+            .is_some_and(|r| r.id == "vise");
+        let mapped = !loader_install && bundle::select(root, &mut items, &mut out.notes)?;
         batch.push(route(
             root,
             &items,
+            mapped,
             label,
             release.or(verified.as_ref()),
             &mut out.notes,
@@ -858,6 +908,7 @@ pub(super) fn add(
         batch.push(route(
             root,
             &loose,
+            false,
             install::file_part(&loose[0].rel),
             release,
             &mut out.notes,
@@ -1286,6 +1337,7 @@ pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()
     if !root.join("ModLibrary").exists() {
         return Ok(());
     }
+    let _held = super::hold_changes();
     ensure!(
         !check(root, PENDING)?.exists(),
         "Open Mods and recover the unfinished installation before playing"
@@ -1305,6 +1357,13 @@ pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()
                 );
             }
         }
+    }
+    // Backfill managed packages installed before Native asset support, or
+    // before VISE itself. Never change the library from the read-only overview.
+    let mut next = l.clone();
+    if assets::mirror(root, &mut next)? {
+        install::check_writable(&root.join("mods"))?;
+        apply(root, &l, &mut next)?;
     }
     Ok(())
 }
@@ -1521,6 +1580,62 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn zip_documents_do_not_collide_with_other_packages_or_existing_files() -> Result<()> {
+        use std::io::Write;
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::create_dir(root.join("mods"))?;
+        fs::write(root.join("mods/README.md"), b"keep")?;
+        let archive = |name: &str, paths: &[&str]| -> Result<PathBuf> {
+            let path = root.join(name);
+            let mut zip = ZipWriter::new(fs::File::create(&path)?);
+            for rel in paths {
+                zip.start_file(*rel, SimpleFileOptions::default())?;
+                zip.write_all(rel.as_bytes())?;
+            }
+            zip.finish()?;
+            Ok(path)
+        };
+        let first = archive(
+            "a.zip",
+            &[
+                "scripts/a.luau",
+                "mods/README.md",
+                "mods/readme.MD",
+                "NOTES.markdown",
+                "notes.MARKDOWN",
+                "Read_Me.txt",
+                "LICENSE.txt",
+                "Thumbs.db",
+                "thumbs.DB",
+            ],
+        )?;
+        let second = archive("b.zip", &["scripts/b.luau", "mods/README.md"])?;
+        let out = add(root, &[first, second], false, None)?;
+        assert_eq!(out.installed.len(), 2);
+        let installed = read(root)?;
+        for p in installed.packages.values() {
+            assert_eq!(p.files.len(), 1);
+            assert!(p.files.keys().all(|rel| rel.ends_with(".luau")));
+            action(root, "toggle", &p.id, "")?;
+            action(root, "toggle", &p.id, "")?;
+        }
+        assert_eq!(fs::read(root.join("mods/README.md"))?, b"keep");
+        for paths in [
+            ["scripts/c.luau", "scripts/C.LUAU"],
+            ["scripts/c.luau", "../README.md"],
+            ["scripts/c.luau", "mods/../LICENSE.txt"],
+        ] {
+            let bad = archive("bad.zip", &paths)?;
+            assert!(add(root, &[bad], false, None).is_err());
+            assert!(!root.join("scripts/c.luau").exists());
+        }
+        Ok(())
+    }
+
     #[test]
     fn variant_selection_does_not_hide_duplicates_or_guess_a_loader() -> Result<()> {
         let t = tempfile::tempdir()?;

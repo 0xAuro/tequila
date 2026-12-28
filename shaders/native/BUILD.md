@@ -25,6 +25,17 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 - `restore_mad` (`build_ada_lighting.py`): `-Gis` also marks explicit `mad`s precise. This lets them fuse again.
 - `surface_barycentrics` (`build_wave21.py`): restores the declared `SV_Barycentrics` mask.
 
+## The step before dxc
+
+`programs/117143a278e9a631.dxil` is `shaders/replace/117143a278e9a631.compute.hlsl` with the one line rewritten that
+works out the side a surface faces. `programs/build_bent_cones.py` makes it; the command in the table alone gives the
+program without that change. `--verify-compile` rewrites the line in a temporary copy first. The tracked program
+came from `dxcompiler.dll` 1.9.2602.17: 1.8 gives the same instructions and other bytes.
+
+`programs/7c649c422f6208e4.pixel.dxil` is `shaders/replace/7c649c422f6208e4.pixel.hlsl` with `nightGain` inserted and
+applied to dark colors before the optional power curve. `programs/build_night_shadows.py` makes it; `--verify-compile`
+applies the same edits in a temporary copy before running Windows SDK 10.0.26100.0 `dxc`.
+
 ## Concrete road normals
 
 Both `d4f7cbbbf181e452` entries use `road_normals.hlsli` to compute fine gradients before the layer branches
@@ -42,7 +53,7 @@ and compensate for up to two levels of negative sampler bias on the four normal 
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
-## Programs new or changed since `207a096c` (162)
+## Programs new or changed since `207a096c` (164)
 
 | DXIL | HLSL source | Profile | Entry | Defines | After dxc | Command |
 |---|---|---|---|---|---|---|
@@ -175,7 +186,9 @@ and compensate for up to two levels of negative sampler bias on the four normal 
 | `neural.dxil` | `native/crates/tequila-pc/shaders/neural.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -Fo neural.dxil native/crates/tequila-pc/shaders/neural.hlsl` |
 | `plain.dxil` | `native/crates/tequila-pc/shaders/plain.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo plain.dxil native/crates/tequila-pc/shaders/plain.hlsl` |
 | `programs/0e90505eff274aa4.dxil` | `native/crates/tequila-pc/shaders/programs/0e90505eff274aa4.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Fo 0e90505eff274aa4.dxil native/crates/tequila-pc/shaders/programs/0e90505eff274aa4.compute.hlsl` |
+| `programs/117143a278e9a631.dxil` | `shaders/replace/117143a278e9a631.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Fo 117143a278e9a631.dxil shaders/replace/117143a278e9a631.compute.hlsl` |
 | `programs/34fb51b8a0312e82.dxil` | `native/crates/tequila-pc/shaders/programs/34fb51b8a0312e82.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -Fo 34fb51b8a0312e82.dxil native/crates/tequila-pc/shaders/programs/34fb51b8a0312e82.compute.hlsl` |
+| `programs/7c649c422f6208e4.pixel.dxil` | `shaders/replace/7c649c422f6208e4.pixel.hlsl` | `ps_6_6` | `main` | - | - | `dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Fo 7c649c422f6208e4.pixel.dxil shaders/replace/7c649c422f6208e4.pixel.hlsl` |
 | `programs/rays_corners4.dxil` | `native/crates/tequila-pc/shaders/programs/rays.hlsl` | `cs_6_6` | `corners4` | - | - | `dxc -T cs_6_6 -E corners4 -Fo rays_corners4.dxil native/crates/tequila-pc/shaders/programs/rays.hlsl` |
 | `pt/pt_ao_apply.dxil` | `native/crates/tequila-pc/shaders/pt/pt_ao_apply.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -I native/crates/tequila-pc/shaders/pt -Fo pt_ao_apply.dxil native/crates/tequila-pc/shaders/pt/pt_ao_apply.hlsl` |
 | `pt/pt_ao_trace.dxil` | `native/crates/tequila-pc/shaders/pt/pt_standalone_ao.hlsl` | `cs_6_6` | `main` | `HALF_RES_TRACE` | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -D HALF_RES_TRACE -I native/crates/tequila-pc/shaders/pt -Fo pt_ao_trace.dxil native/crates/tequila-pc/shaders/pt/pt_standalone_ao.hlsl` |

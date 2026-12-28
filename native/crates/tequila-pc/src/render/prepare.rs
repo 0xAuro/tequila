@@ -480,6 +480,8 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     let Ok(head) = compiled::card(device) else { return (Came::Unknown, false) };
     let Ok(program) = std::env::current_exe() else { return (Came::Unknown, false) };
     let seconds = seconds();
+    // (Before what it goes by is put together: programs that crashed in an earlier run have others in their place, which may not be compiled yet.)
+    theirs::crashed_on(&broken::Broken::open(&folder, &head));
     let mut ready = Ready::new(&folder, &program, &goes_by(&head, &seconds), &depends(places));
     if super::dlss_inputs::says(WARM) {
         ready = ready.choices(&seconds, head);
@@ -716,7 +718,9 @@ fn named_in(seconds: &str) -> impl Iterator<Item = Wanted> {
 /// its own and other lists: without those here it would take the last one's preparation for whole, and compile them in the middle of play.
 fn goes_by(head: &[u8], seconds: &str) -> Vec<u8> {
     let (ours, renewed) = (super::pack::ours().to_le_bytes(), super::renewed::named().to_le_bytes());
-    [head, OFTEN, created::MET, &ours, &renewed, seconds.as_bytes(), theirs::named().as_bytes()].concat()
+    // (Pipelines with other samplers have other names. Without the choice nothing is added: that preparation is whole already.)
+    let aniso: &[u8] = if super::samplers::programs_finer() { b"static aniso 16" } else { b"" };
+    [head, OFTEN, created::MET, &ours, &renewed, seconds.as_bytes(), theirs::named().as_bytes(), aniso].concat()
 }
 
 /// What was met on other drives ([`created::met`]) and this pack has the programs of.
@@ -1113,6 +1117,8 @@ fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> HashMap<Name, usize> {
         tracing::warn!("PC renderer: the driver's compiler crashed on this pipeline again, or took too much memory, when it was made alone, so it is left out from now on: {name:032x} {of}");
         if let Some(broken) = pipelines.broken() {
             broken.add(name, of);
+            // (Before anything is looked at: what stands in for it is compiled in this same run.)
+            theirs::crashed_on(broken);
         }
         sheet.listed.fetch_add(1, Release);
     });

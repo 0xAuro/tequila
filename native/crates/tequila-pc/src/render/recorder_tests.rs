@@ -579,6 +579,79 @@ fn transient_words_match_the_general_walk_through_rebinds() {
     assert_eq!(record(true), Some(reference));
 }
 
+#[test]
+fn ordinary_words_match_across_layout_changes_and_holes() {
+    let Some(mut d) = Desk::new("ordinary-words", &[], &[]) else { return };
+    assert_eq!(d.rec.recorder_opt, super::super::dlss_inputs::says("LARP_PC_RECORDER_OPT"));
+    persistent(&d);
+    d.bind(0, 2, d.record(7));
+    d.bind(0, 4, d.record(8));
+    d.constants(2, ARENA + 0x100, 80);
+    let mut roots = Roots::default();
+    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, dwords: 0 };
+    let layouts = [
+        d.layout(16, &[(2, 0), (4, 15)], &[], &[(2, 3)]),
+        d.layout(16, &[(2, 1), (4, 1)], &[], &[]),
+        d.layout(0, &[], &[], &[]),
+        d.layout(1, &[], &[], &[(2, 0)]),
+        d.layout(17, &[(4, 15)], &[], &[(2, 16)]),
+    ];
+    let mut record = |opt| {
+        d.rec.recorder_opt = opt;
+        let mut result = vec![];
+        for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
+            for layout in layouts {
+                roots.tables[0] = (layout, TABLE_A);
+                // SAFETY: the desk owns each layout, record and upload.
+                unsafe {
+                    d.rec.table(pipe, n, 0, &roots);
+                    let count = d.rec.tables[n][0].cells.len();
+                    for packed in [false, true] {
+                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[]);
+                        assert_eq!(d.rec.words(n, 0, TABLE_A, packed, &plan, &[]), at);
+                        for e in 0..count {
+                            result.push(get::<u32>(d.r.views.tables.cpu + at as usize + e * 4));
+                        }
+                    }
+                }
+            }
+        }
+        result
+    };
+    assert_eq!(record(false), record(true));
+    d.quiet();
+}
+
+#[test]
+fn overread_copies_keep_zeroes_and_count_only_new_uploads() {
+    if std::env::var("LARP_CBV_PAD").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+        return;
+    }
+    let Some(mut d) = Desk::new("constant-padding", &[], &[]) else { return };
+    let mut roots = Roots::default();
+    roots.tables[0] = (d.layout(1, &[], &[], &[(2, 0)]), TABLE_A);
+    for j in 0..10 {
+        let offset = 256 * j;
+        d.arena_words(offset, &[0xaaaa_aaaa; 64]);
+        d.constants(2, ARENA + offset as u64, 80);
+        d.rec.tables[0][0].dirty = true;
+        // SAFETY: the desk owns the title bytes and the entire upload.
+        unsafe {
+            d.rec.table(Pipe::Graphics, 0, 0, &roots);
+            let (va, reusable) = d.rec.cbv_va(0, 0, 0, 84);
+            assert!(reusable);
+            assert_eq!(d.rec.cbv_va(0, 0, 0, 128), (va, true));
+            let at = (va - d.r.views.tables.va) as usize;
+            let data = get::<[u32; 64]>(d.r.views.tables.cpu + at);
+            assert_eq!(&data[..20], &[0xaaaa_aaaa; 20]);
+            assert_eq!(&data[20..], &[0; 44]);
+            assert_ne!(d.rec.cbv_va(0, 0, 0, 80).0, va);
+        }
+    }
+    assert_eq!((d.rec.tally.beside, d.rec.tally.beside_bytes), (10, 2560));
+    assert!(d.r.line().contains(&format!("({PADDED_CONSTANTS:?}, 10)")));
+}
+
 /// Every way a program gets at something, in a dispatch between draws; then what a change costs. Both kinds of programs: those that find
 /// a raw view's shift in a list, and those that find it in the table's word.
 #[test]
@@ -914,6 +987,10 @@ fn drawing(topology: u32, pixel: u64, writes: bool) -> Object {
 /// Two graphics PSOs share a signature. A third adds a descriptor after
 /// the existing parameters, so unchanged words and handles must be rebound.
 fn state_fixture() -> Option<(Desk, [usize; 3], [usize; 2])> {
+    state_fixture_with_words(false)
+}
+
+fn state_fixture_with_words(table_word: bool) -> Option<(Desk, [usize; 3], [usize; 2])> {
     let vs = compiled("vs_6_0", PLACES)?;
     let ps = compiled("ps_6_0", "
         Buffer<float4> src : register(t0, space2);
@@ -923,7 +1000,10 @@ fn state_fixture() -> Option<(Desk, [usize; 3], [usize; 2])> {
         Buffer<float4> src : register(t0, space2);
         RWByteAddressBuffer o : register(u4, space1);
         [numthreads(1,1,1)] void main() { o.InterlockedAdd(0, step + uint(src[0].x)); }")?;
-    let words = vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0]];
+    let mut words = vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0]];
+    if table_word {
+        words.push([1, u32::from(TABLE_A), TABLE, 0]);
+    }
     let mut programs = vec![(0x51, 1, 0, Data { words: words.clone(), ..Data::of(VERTEX) }.written(), vs)];
     for i in 0..2 {
         let srvs: Vec<_> = (0..=i).map(|n| [n, u32::from(TABLE_A), n, 10]).collect();
@@ -1011,6 +1091,98 @@ fn draw_state(d: &mut Desk) -> Vec<&'static str> {
 fn dispatch_state(d: &mut Desk) -> Vec<&'static str> {
     // SAFETY: the fixture owns all resources and the context on this thread.
     setters(|| unsafe { d.rec.dispatch([1; 3], None) })
+}
+
+/// Release-only, fixed inputs and ABBA ordering. Query just the recording
+/// thread. Allocation of the list, closing it and any GPU work are excluded.
+#[test]
+#[ignore = "manual CPU microbenchmark, requires D3D12 and DXC"]
+fn recorder_cycles() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessorNumber, GetCurrentThread, SetThreadAffinityMask};
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    fn cycles() -> u64 {
+        let mut cycles = 0;
+        // SAFETY: the calling thread and one writable result.
+        assert_ne!(unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) }, 0);
+        cycles
+    }
+    // One logical processor for both sides on hybrid CPUs.
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: restore only the test thread's original affinity.
+            unsafe { SetThreadAffinityMask(GetCurrentThread(), self.0) };
+        }
+    }
+    const N: u64 = PIECE / (8 * 4);
+    let (mut d, _, _) = state_fixture_with_words(true).expect("D3D12 and DXC");
+    let mut roots = Roots::default();
+    roots.tables[0] = (d.layout(8, &[(2, 0), (4, 1), (6, 2), (8, 3), (2, 4), (4, 5)], &[], &[(2, 6), (4, 7)]), TABLE_A);
+    put(ctx!(d.rec, at::LAYOUT, usize) + 0x30, roots.tables[0].0);
+    put(ctx!(d.rec, at::PROGRAM, usize) + 0xe8, roots.tables[0].0);
+    d.bind(0, 6, d.record(7));
+    d.bind(0, 8, d.record(8));
+    d.constants(2, ARENA + 0x100, 256);
+    d.constants(4, ARENA + 0x240, 64);
+    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, dwords: 0 };
+    let work = Work::Indices { count: 3, instances: 1, first: 0, base: 0 };
+    // SAFETY: current processor in the calling thread's group.
+    let mask = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << GetCurrentProcessorNumber()) };
+    assert_ne!(mask, 0);
+    let _restore = Restore(mask);
+    for case in ["table+words", "draw", "dispatch"] {
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..17 {
+            for opt in [false, true, true, false] {
+                d.rec.recorder_opt = opt;
+                // SAFETY: only this fixture uses the context. Discard the list
+                // after each sample, so its scratch upload can be used again.
+                unsafe {
+                    assert!(d.rec.begin());
+                    d.rec.piece = (WORDS, 0);
+                    let start = cycles();
+                    match case {
+                        "table+words" => {
+                            d.rec.views_base = Some(d.records as u64);
+                            for j in 0..N {
+                                let n = (j & 1) as usize;
+                                d.rec.tables[n][0].dirty = true;
+                                d.rec.table(if n == 0 { Pipe::Graphics } else { Pipe::Compute }, n, 0, &roots);
+                                std::hint::black_box(d.rec.words(n, 0, TABLE_A, j & 2 != 0, &plan, &[]));
+                            }
+                            d.rec.views_base = None;
+                        }
+                        "draw" => for _ in 0..N {
+                            d.raise(engine::table_bits(0));
+                            d.rec.draw(work);
+                        },
+                        _ => for _ in 0..N {
+                            d.raise(engine::table_bits(0));
+                            d.rec.dispatch([1; 3], None);
+                        },
+                    }
+                    let elapsed = cycles() - start;
+                    if round > 0 {
+                        samples[usize::from(opt)].push(elapsed);
+                    }
+                    let t = &d.rec.tally;
+                    assert_eq!(t.table_words, N * 8);
+                    assert_eq!(t.draws, if case == "draw" { N } else { 0 });
+                    assert_eq!(t.dispatches, if case == "dispatch" { N } else { 0 });
+                    d.rec.worked = false;
+                    d.rec.end();
+                }
+            }
+        }
+        let [off, on] = samples.map(|mut s| {
+            s.sort_unstable();
+            let mid = s.len() / 2;
+            (s[mid - 1] + s[mid]) as f64 / (2 * N) as f64
+        });
+        println!("{case}: median cycles/call off={off:.1} on={on:.1} saving={:.2}%", (1.0 - on / off) * 100.0);
+    }
+    assert!(d.ran.lock().unwrap().tokens.is_empty());
+    d.quiet();
 }
 
 #[test]

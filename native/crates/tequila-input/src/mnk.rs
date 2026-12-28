@@ -2773,6 +2773,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let b = b.as_ref();
     let mut m = mouse();
     let Some(hwnd) = window else {
+        LAST_UI_MODE.store(0, Relaxed);
         crate::mouselook::set_captured(std::ptr::null_mut(), false);
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);
@@ -2789,6 +2790,14 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     // buttons and wheel are not the bindings'. Back in the world, a button
     // still held from a menu's click does nothing until let go.
     let ui = crate::mouselook::ui_mode();
+    let cur_ui = match ui {
+        UiMode::None => 0,
+        UiMode::Menu => 1,
+        UiMode::Map => 2,
+    };
+    if LAST_UI_MODE.swap(cur_ui, Relaxed) != cur_ui {
+        refresh_cursor();
+    }
     let was_ui = UI_WAS_ON.swap(ui != UiMode::None, Relaxed);
     if ui != UiMode::None && !was_ui {
         keys::forget(keys::MOUSE);
@@ -3179,9 +3188,17 @@ fn focus_click(message: u32, wparam: usize, lparam: isize) -> bool {
 }
 
 static PAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static LAST_UI_MODE: AtomicU8 = AtomicU8::new(0);
 
 fn pad_cursor_hidden(was_hidden: bool, pad: bool, keyboard: bool, free: bool) -> bool {
     !free && !keyboard && (pad || was_hidden)
+}
+
+/// On the map, hide the Windows arrow while the game's own map cursor is hooked
+/// so only one cursor shows, unless a panel holds input, F6 unlocked the cursor,
+/// or another window is in front.
+fn map_cursor_hidden(ui: UiMode, map_cursor_hooked: bool, held_out: bool, unlocked: bool, foreground: bool) -> bool {
+    ui == UiMode::Map && map_cursor_hooked && !held_out && !unlocked && foreground
 }
 
 /// With `LARP_MNK=0` the mouse does nothing in the game: no arrow over it, except for a panel of ours (`free`) and while another program
@@ -3370,13 +3387,26 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
     {
         crate::pad::note_input(crate::pad::LastInput::KeyboardMouse);
     }
-    // The title's menus and map: the cursor shows and is theirs.
+    // The title's menus and map: the cursor shows on menus; on the map, hide the Windows arrow when the game's map cursor is hooked.
     let ui = crate::mouselook::ui_mode();
     if ui != UiMode::None {
         match message {
             wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
-                // SAFETY: plain Win32 calls on the window's thread; a system cursor.
-                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                // SAFETY: plain Win32 calls on the window's thread; hide or show the system arrow.
+                let foreground = unsafe { wm::GetForegroundWindow() } == hwnd;
+                let hide = map_cursor_hidden(
+                    ui,
+                    crate::mouselook::map_cursor_hooked(),
+                    crate::held_out(),
+                    user_unlocked(),
+                    foreground,
+                );
+                let cursor = if hide {
+                    std::ptr::null_mut()
+                } else {
+                    unsafe { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) }
+                };
+                unsafe { wm::SetCursor(cursor) };
                 return Some(1);
             }
             _ => {
@@ -5844,6 +5874,17 @@ mod tests {
         assert!(!pad_cursor_hidden(true, false, true, false));
         assert!(!pad_cursor_hidden(true, true, false, true));
         assert!(!pad_cursor_hidden(false, false, false, false));
+    }
+
+    #[test]
+    fn map_cursor_hides_windows_arrow_only_when_hooked_and_active() {
+        assert!(map_cursor_hidden(UiMode::Map, true, false, false, true));
+        assert!(!map_cursor_hidden(UiMode::Menu, true, false, false, true));
+        assert!(!map_cursor_hidden(UiMode::None, true, false, false, true));
+        assert!(!map_cursor_hidden(UiMode::Map, false, false, false, true));
+        assert!(!map_cursor_hidden(UiMode::Map, true, true, false, true));
+        assert!(!map_cursor_hidden(UiMode::Map, true, false, true, true));
+        assert!(!map_cursor_hidden(UiMode::Map, true, false, false, false));
     }
 
     #[test]

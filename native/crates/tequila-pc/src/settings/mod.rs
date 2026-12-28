@@ -632,7 +632,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         }
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
-        Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::AudioCores => {}
+        Ours::CameraNotice | Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::AudioCores => {}
     }
 }
 
@@ -835,6 +835,12 @@ fn dlss_state(opts: &[Opt]) -> String {
     ["ray_reconstruction", "rr_preset", "dlss_preset", "beer_rr"].map(of).join(", ")
 }
 
+fn camera_notice(on: bool) {
+    if wanted(Target::Ours(Ours::CameraNotice)) != Some(0.0) {
+        crate::panels::brief(if on { "First person" } else { "Third person" });
+    }
+}
+
 /// LMB v0.9.0 settings/store.rs (GPL-3.0-or-later). The shortcut is saved
 /// separately. A camera change from it must never rewrite the startup view.
 pub(crate) fn first_person_session() {
@@ -850,7 +856,7 @@ pub(crate) fn first_person_session() {
         tell(o);
         on
     };
-    crate::panels::brief(if on { "First person" } else { "Third person" });
+    camera_notice(on);
 }
 
 fn f7_pick(o: &mut Opt, on: bool) -> Result<(), &'static str> {
@@ -875,7 +881,7 @@ pub fn change_first_person() {
         tell(o);
         (s.path.clone(), o.def, on)
     };
-    crate::panels::brief(if on { "First person" } else { "Third person" });
+    camera_notice(on);
     keep_later(path, def, on);
 }
 
