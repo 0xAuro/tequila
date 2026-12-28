@@ -37,7 +37,7 @@ mod reverb;
 mod scheduling;
 mod xma;
 
-pub use choice::{Latency, Output, Speakers, set_latency, set_mute_in_background, set_output, set_realtime, set_speakers, set_volume};
+pub use choice::{Latency, Output, Speakers, optimized, set_latency, set_mute_in_background, set_output, set_realtime, set_speakers, set_volume};
 pub use imports::{imports, enqueue_address};
 pub use opus::observe_opus;
 pub use level::loudness;
@@ -244,6 +244,9 @@ mod tests {
             block[0] = echo[5].clamp(-1.0, 1.0);
         });
         say("a block of a reverb of five seconds", one, 467.0);
+        // SAFETY: a processor as the game needs it.
+        let mute = each(|| assert_eq!(unsafe { convolver.block(&block, [0.0; 2]) }[5], 0.0));
+        println!("(the same block with the echo turned off: {:.1} us)", mute.as_secs_f64() * 1e6);
         println!("in all: {sum:.0} % of one processor");
     }
 
