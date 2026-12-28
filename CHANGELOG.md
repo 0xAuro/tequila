@@ -14,6 +14,7 @@
 - **Debug tab** in the launcher's settings: the game's `LARP_*` variables can be set there, one to a line, instead of in a command window. A list of about 1,660 of them can be searched.
 - **Ray Tracing** can be turned off in the launcher (Settings › Graphics, Native): the same switch as in the game's F10 menu.
 - **Crash with "Frame gen paused in cutscenes" fixed** in Native: with frame generation on, the game could crash at the start or while a save loaded.
+- **New keyboard and mouse pictures** in Native and Classic, for every key that can be bound, the mouse buttons and the wheel (icon set by Kole and AeroWeak).
 
 ## v0.8.2-rc4 (2026-12-28)
 
