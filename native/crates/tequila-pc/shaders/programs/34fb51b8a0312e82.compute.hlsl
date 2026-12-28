@@ -1320,9 +1320,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     contact = contact_light(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), linearZ,
                                             cam8.xy, surfaceClass, expCur.x, contactLimits, plane);
                 }
+                // One bright frame does not say that a shadow went: the grain is alike over a whole probe's patch, so the pixels around show no
+                // spread and agree with it, and beside somebody who only breathes every such frame threw a whole history away. So it is counted
+                // like the other changes: twice where the light has come up by HOLD_RATIO, which gives the history up with the second frame.
+                // Beside something that does move by itself the history is short already (HOLD_BESIDE, HOLD_SLOWLY) and one frame is enough.
                 if (contact)
                 {
-                    way = 1;
+                    way = select(way > 0, 2, 1);
                 }
                 // Fidelity 07afc49: keep stable diffuse GI when only glossy or translucent history resets.
                 bool secondaryOnly = way == 0;
@@ -1359,6 +1363,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 run = select(fails, run + way, run - sign(run));
                 bool  whole = holdTop >= HOLD_WHOLE;
                 bool  opened = whole & fails & ((run >= HOLD_UP) | (run <= -HOLD_DOWN));
+                contact = contact & (opened | (!whole & beside));
 
                 // The history's own length, whatever the title's rule made of it (at rest its cuts are the grain's).
                 int left = select(level.y > HOLD_GONE * level.x, 1, HOLD_OPEN);
