@@ -148,6 +148,7 @@ pub(super) struct File {
     path: Box<[u16]>,
     /// As the engine spells it, in small letters.
     pub(super) name: Box<str>,
+    pub(super) storage_view: OnceLock<Option<usize>>,
     pub(super) bytes: u64,
     /// When it was last written.
     pub(super) time: u64,
@@ -174,6 +175,7 @@ impl File {
             ahead: Default::default(),
             path: path.into(),
             name: name.to_lowercase().into(),
+            storage_view: OnceLock::new(),
             bytes,
             time,
         })
