@@ -710,20 +710,59 @@ pub(crate) struct Views {
 
 const SHARDS: usize = 64;
 
+/// The complete identity of a decoded buffer SRV. Format zero denotes raw.
+/// For a typed SRV decode::buffer derives the texel size from the format.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ReadKey {
+    address: u64,
+    count: u32,
+    stride: u32,
+    shift: u32,
+    format: u32,
+}
+
+impl ReadKey {
+    #[inline]
+    fn of(v: &BufferView) -> Self {
+        let format = match v.form {
+            Form::Raw => 0,
+            Form::Typed { format, .. } => format,
+        };
+        Self { address: v.address, count: v.count, stride: v.stride, shift: v.shift, format }
+    }
+
+    // Adapted from VK v0.9.2 FedTableSrvCache (GPL-3.0-or-later). Different
+    // lengths at one base would otherwise compete for the same two slots.
+    #[inline]
+    fn index(&self, spread: bool) -> usize {
+        // Mix after hashing so equal-length reads retain exactly the old
+        // collision pattern, even for regularly spaced aligned addresses.
+        let base = (self.address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+        if spread { base ^ (self.count.wrapping_mul(0x9e37_79b9) >> 26) as usize } else { base }
+    }
+}
+
+/// Both ways fit in a single cache line. A decoded view always has a
+/// nonzero count, so a default key cannot match, even after begin().
+#[repr(align(64))]
+#[derive(Clone, Copy, Default)]
+struct ReadSet([(ReadKey, u32); 2]);
+const _: () = assert!(size_of::<ReadSet>() == 64);
+
 /// A recorder owns its blocks. Within a list an ordinary buffer SRV in one of them
 /// is immutable in both heaps. A slot used for a patch or a copy is never inserted.
 pub(super) struct DrawViews {
     block: u64,
     used: u32,
     valid: u64,
-    recent: Box<[[Option<(BufferView, u32)>; 2]]>,
+    recent: Box<[ReadSet]>,
     written: u64,
     reused: u64,
 }
 
 impl DrawViews {
     pub(super) fn new() -> Self {
-        Self { block: 0, used: BLOCK, valid: 0, recent: vec![[None; 2]; 64].into_boxed_slice(), written: 0, reused: 0 }
+        Self { block: 0, used: BLOCK, valid: 0, recent: vec![ReadSet::default(); 64].into_boxed_slice(), written: 0, reused: 0 }
     }
 
     pub(super) fn begin(&mut self, new_frame: bool) {
@@ -2070,14 +2109,14 @@ impl Views {
             // mappings. UAVs must register their write range even on a repeat.
             let cache = !v.unordered && !matches!(v.form, Form::Typed { texel: 12, .. });
             let bytes = v.own_bytes();
-            let index = (v.address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+            let key = ReadKey::of(&v);
+            let index = key.index(self.options.optimize && self.options.opt2);
             let bit = 1 << index;
             // Aligned raw views with different shifts, lengths or strides
             // often alternate at the same address. Probe the displaced SRV
             // only on a miss. Both ways belong exclusively to this list.
             if cache && ring.valid & bit != 0
-                && let Some(&(_, slot)) = ring.recent[index][0].as_ref().filter(|p| p.0 == v)
-                    .or_else(|| ring.recent[index][1].as_ref().filter(|p| p.0 == v))
+                && let Some(&(_, slot)) = ring.recent[index].0.iter().find(|p| p.0 == key)
                 && self.same_buffer(slot, &v, bytes)
             {
                 ring.reused += 1;
@@ -2092,9 +2131,9 @@ impl Views {
                 self.stand_draw(v.address, bytes);
             }
             if self.buffer_range(slot, &v, bytes) && cache {
-                let bucket = &mut ring.recent[index];
-                bucket[1] = if self.options.opt2 && ring.valid & bit != 0 { bucket[0] } else { None };
-                bucket[0] = Some((v, slot));
+                let bucket = &mut ring.recent[index].0;
+                bucket[1] = if self.options.opt2 && ring.valid & bit != 0 { bucket[0] } else { Default::default() };
+                bucket[0] = (key, slot);
                 ring.valid |= bit;
             }
             return slot;
@@ -3105,6 +3144,85 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "parallel CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn parallel_draw_view_cost() {
+        use std::hint::black_box;
+        use std::sync::Barrier;
+
+        const THREADS: usize = 4;
+        const LISTS: usize = 512;
+        const WIDTH: usize = 32;
+        const PASSES: usize = 2;
+        const CALLS: usize = THREADS * LISTS * WIDTH * PASSES;
+        let gpu = Gpu::get().expect("D3D12 device");
+        let mut v = lighting_views(&gpu);
+        v.options.opt2 = true;
+        let address = 9u64 << 30;
+        v.space.hold(address, 65536).unwrap();
+        // Each group of four reads either uses four distinct bases or four
+        // lengths at one base. Keep both the workload and list boundaries
+        // identical. Call draw_slot directly in both modes to isolate the
+        // index change from the recorder's pre-existing uncached rollback.
+        for (label, groups, lengths) in [("equal lengths", 0, 1), ("distinct bases", 0, 4), ("mixed", 2, 4), ("shared bases", 8, 4)] {
+            let reads = [256, 512, 1024, 2048].map(|spacing| {
+                std::array::from_fn::<_, WIDTH, _>(|i| {
+                    let base = if i / 4 < groups { i & !3 } else { i };
+                    placed_read(&v, address + base as u64 * spacing, 0, 32 + (i % lengths) as u32, 39, 0)
+                })
+            });
+            let mut samples = [Vec::new(), Vec::new()];
+            let mut writes = [0; 2];
+            for round in 0..14 {
+                for mode in [round % 2, 1 - round % 2] {
+                    v.options.optimize = mode != 0;
+                    // No commands are submitted. All recorders have retired
+                    // before the next sample starts using these slots again.
+                    v.blocks = Blocks::new(v.blocks.count);
+                    let barrier = Barrier::new(THREADS);
+                    let (v, reads, barrier) = (&v, &reads, &barrier);
+                    let mut elapsed = Duration::ZERO;
+                    let mut written = 0;
+                    std::thread::scope(|scope| {
+                        let workers: Vec<_> = (0..THREADS).map(|_| scope.spawn(move || {
+                            let mut ring = DrawViews::new();
+                            barrier.wait();
+                            let start = Instant::now();
+                            for list in 0..LISTS {
+                                ring.begin(false);
+                                for _ in 0..PASSES {
+                                    for w in &reads[list % reads.len()] {
+                                        // SAFETY: immutable records live until all workers finish.
+                                        black_box(unsafe { v.draw_slot(&mut ring, black_box(w.as_ptr() as u64)) });
+                                    }
+                                }
+                            }
+                            (start.elapsed(), ring.written, ring.reused)
+                        })).collect();
+                        for worker in workers {
+                            let (time, made, reused) = worker.join().unwrap();
+                            assert_eq!(made + reused, (CALLS / THREADS) as u64);
+                            elapsed = elapsed.max(time);
+                            written += made;
+                        }
+                    });
+                    assert_eq!(v.blocks.over.load(Relaxed), 0);
+                    writes[mode] = written;
+                    if round >= 2 {
+                        samples[mode].push(elapsed.as_nanos() as f64 / CALLS as f64);
+                    }
+                }
+            }
+            for (mode, mut times) in samples.into_iter().enumerate() {
+                times.sort_by(f64::total_cmp);
+                let mid = times.len() / 2;
+                let median = (times[mid - 1] + times[mid]) / 2.0;
+                eprintln!("{THREADS} threads, {label}, spread={mode}: median {median:.2} ns/call, {} writes/{CALLS}", writes[mode]);
+            }
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
     fn view_deferral_defaults_to_wine_and_accepts_explicit_overrides() {
         for wine in [true, false] {
             assert_eq!(defer_views(None, || wine), wine);
@@ -3567,6 +3685,30 @@ mod tests {
     }
 
     #[test]
+    fn compact_read_keys_distinguish_every_decoded_buffer_format() {
+        let mut reads = Vec::new();
+        for format in 0..=255 {
+            let mut words = whole_buffer(128, false);
+            words[0] = format;
+            words[8] = 0;
+            if let Ok(v) = decode::buffer(&words, false, 65536) {
+                reads.push(v);
+            }
+        }
+        for (first, count, stride) in [(0, 32, 4), (1, 31, 4), (2, 30, 4), (3, 29, 4), (0, 16, 8), (0, 32, 65535)] {
+            let words = [0, decode::BUFFER, 0, 0, first, 0, count, stride, 0, 0];
+            reads.push(decode::buffer(&words, false, 65536).unwrap());
+        }
+        for a in &reads {
+            let key = ReadKey::of(a);
+            assert!(key != ReadKey::default());
+            for b in &reads {
+                assert_eq!(key == ReadKey::of(b), a == b, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
     fn draw_slots_only_share_identical_read_views_within_one_list() {
         let Some(gpu) = Gpu::get() else { return };
         if std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1") {
@@ -3604,7 +3746,8 @@ mod tests {
         let last = draw(&mut ring, false, 1, 16, 4);
         ring.begin(false);
         assert_ne!(draw(&mut ring, false, 1, 16, 4), last);
-        let writes = if v.options.opt2 { 9 } else { 10 };
+        // With range hashing the 18-dword reads no longer evict the first 17-dword read.
+        let writes = if !v.options.opt2 { 10 } else if v.optimize() { 8 } else { 9 };
         assert_eq!(ring.used, writes);
         ring.report(&v);
         ring.report(&v);
