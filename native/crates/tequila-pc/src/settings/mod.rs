@@ -9,6 +9,7 @@
 //! wins over it.
 mod controller;
 mod file;
+mod foreign;
 mod held;
 mod late;
 mod shape;
@@ -286,6 +287,12 @@ fn environment(of: &Setting) -> Option<f64> {
 
 /// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
+    options_with(path, file, foreign::count())
+}
+
+/// `legacy`: other programs' keys may count as ours ([`foreign`]).
+fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
+    let mut brought = Vec::new();
     let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, running: None, env: environment(def), own: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
@@ -298,6 +305,16 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             if anothers_key(e.key) {
                 tracing::debug!("settings: {at}: {} is another program's, and stays as it is", e.key);
+            } else if let Some(line) = foreign::line(e.key, e.value) {
+                match line {
+                    foreign::Line::Ours(key, value) if legacy && !file.entries().any(|e| e.key == key) => {
+                        tracing::info!("settings: {at}: {} = {} counts as {key} = {value} (LARP_LEGACY_SETTINGS=0: not)", e.key, e.value);
+                        if let Some(o) = opts.iter_mut().find(|o| o.def.key == key) {
+                            o.pick = choice(o.def, value).flatten();
+                        }
+                    }
+                    _ => brought.push(e.key),
+                }
             } else {
                 tracing::warn!("settings: {at}: nobody knows `{}`", e.key);
             }
@@ -321,6 +338,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             None => tracing::warn!("settings: {at}: {} is one of {}, not `{}`", e.key, file::values(o.def), e.value),
         }
+    }
+    if !brought.is_empty() {
+        tracing::info!("settings: {}: another program's, and they do nothing here: {}", path.display(), brought.join(", "));
     }
     let last = |key| file.entries().filter(|e| e.key == key).last().map(|e| e.value);
     if let (Some(o), Some(id), Some(name)) = (opts.iter().find(|o| sound::is(o.def)), last(sound::DEVICE), last(sound::NAME)) {
