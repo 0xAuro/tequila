@@ -131,6 +131,7 @@ pub(crate) mod space;
 mod sides;
 mod start;
 mod stock;
+pub(crate) mod strayed;
 pub(crate) mod streamline;
 pub(crate) mod submit;
 pub(crate) mod targets;
