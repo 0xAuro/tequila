@@ -219,10 +219,11 @@ pub(super) fn no_room_active() -> bool {
     NO_ROOM.load(Relaxed)
 }
 
-/// Whether it is to make the pictures.
+/// Whether it is to make the pictures: never while another than DLSS makes them, whatever the player said of it. (Then the engine's surfaces are
+/// not kept for it, nothing runs beside the next frame for it, and its shadows and reflections stay the engine's.)
 #[inline]
 pub(super) fn on() -> bool {
-    enabled() && !no_room_active() && !backing_off()
+    super::upscaler::may_be_dlss() && enabled() && !no_room_active() && !backing_off()
 }
 
 /// The card has too little memory for it just now.
@@ -1071,6 +1072,8 @@ mod tests;
 
 #[test]
 fn refusals_retry_after_a_pause_or_immediately_on_request() {
+    // (A test before this one may have left the engine with another upscaler.)
+    super::upscaler::dlss_stands_in();
     let was = asked();
     let there = THERE.swap(true, Relaxed);
     let used = USED.load(Relaxed);

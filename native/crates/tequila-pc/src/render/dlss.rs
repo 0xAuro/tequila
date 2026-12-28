@@ -522,6 +522,8 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         if asked.other.is_none() {
             DLSS_CONTEXTS.fetch_add(1, Release);
             if there() {
+                // (Also where FSR or XeSS was chosen and could not be made.)
+                upscaler::dlss_stands_in();
                 make_ahead(&asked, [field(desc, 0x1C), field(desc, 0x20)]);
             }
         }
@@ -667,7 +669,7 @@ fn evaluation_result(said: u32, accepted: u32, rays: bool) -> Result<(), String>
 
 pub(super) fn log_state(reason: &str) {
     let rr_backoff = rr::paused();
-    let rr_on = rr::enabled() && !rr::no_room_active() && !rr_backoff;
+    let rr_on = upscaler::may_be_dlss() && rr::enabled() && !rr::no_room_active() && !rr_backoff;
     if !rr_on {
         raw::without_rr(reason);
     }
