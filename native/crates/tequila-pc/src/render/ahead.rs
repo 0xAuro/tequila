@@ -42,33 +42,66 @@ type Set<T> = HashSet<T, BuildHasherDefault<Sum>>;
 /// GPL-3.0-or-later; the names are our own.)
 pub(super) const OFTEN: &[u8] = include_bytes!("../often.bin");
 
-/// The pipelines of `all` that `names` has, in its order, without those in `drawn`.
+/// Slow first draws on drives in 0.8.1. These are in the engine's catalog, outside met.bin.
+/// Reports identify programs, not render states. Match whole descriptions from this pack only.
+fn driving(of: &Pipeline) -> bool {
+    matches!(of.compute, Some(
+        0x2208774ed8919ab6 | 0xea2754446fe2e1d0 | 0x5b9f648fb54238f9 | 0x48ecc7b4d0968151 |
+        0xd3c2bcd69864ab66 | 0x2c6eff2fd3d967c3 | 0x310a75ecf7e2c0e6 | 0x110e0d0bac2f89a9 | 0xc45fe32380ec2ef4
+    )) || matches!(of.mesh.zip(of.pixel), Some(
+        (0x7cee7c6ff5849172, 0x498ee7c94137af1e) | (0x7ce179c7fdc9c5a5, 0xde9dbcece5957319) |
+        (0x45e0cbf518dc5c63, 0x00ae82eaf8b736cf) | (0xa91e3dccac9371e3, 0x4bd8c059e1821fb5) |
+        (0xd204ccad31297203, 0x0bbd357348957443) | (0xd8b0f451c35fe20b, 0x13ed382199e29416) |
+        (0x8c93dda029c6155f, 0xf2ea31ff7b7531ab) | (0xc401ba101cb3d828, 0xe4ef8816a8256620) |
+        (0xc5d4530b9f0131c8, 0xb7b8a8b5d708beba)
+    ))
+}
+
+/// Behind this PC's own draws, put known stalls and late-created states before the general
+/// frequency list. Only use descriptions present in `all` (including prepare's pack-filtered met).
 pub(super) fn often<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted]) -> Vec<Wanted> {
+    frequent(names, all, drawn, super::preload::paced())
+}
+
+fn frequent<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted], pace: bool) -> Vec<Wanted> {
     let names = names.as_chunks::<16>().0;
     let mut place = Map::with_capacity_and_hasher(names.len(), Default::default());
-    place.extend(names.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)));
+    let met = if pace { created::met() } else { &[] };
+    place.extend(names.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), met.len() + i)));
+    place.extend(met.iter().enumerate().map(|(i, of)| (name_of(of, false), i)));
     // The scan visits both forms of tens of thousands of descriptions. Only matches need owned storage.
     let mut bytes = Vec::with_capacity(1024);
     let mut lookup = |of: &Pipeline, quad| {
         key_into(of, quad, &mut bytes);
         name(NAMELESS, &bytes)
     };
-    drawn.iter().for_each(|(of, quad)| _ = place.remove(&lookup(of, *quad)));
+    let mut drives = Set::default();
+    for (of, quad) in drawn {
+        let key = lookup(of, *quad);
+        place.remove(&key);
+        if pace && !quad && driving(of) {
+            drives.insert(key);
+        }
+    }
     let mut found = Vec::with_capacity(place.len());
     for of in all {
-        if place.is_empty() {
+        if !pace && place.is_empty() {
             break;
         }
         for quad in [false, true] {
-            // (A compute program has one form.)
-            if (!quad || of.compute.is_none())
-                && let Some(i) = place.remove(&lookup(of, quad))
-            {
-                found.push((i, (of.clone(), quad)));
+            if quad && of.compute.is_some() {
+                continue;
+            }
+            let key = lookup(of, quad);
+            let listed = place.remove(&key);
+            if pace && !quad && driving(of) && drives.insert(key) {
+                found.push((0, (of.clone(), quad)));
+            } else if let Some(i) = listed {
+                found.push((i + 1, (of.clone(), quad)));
             }
         }
     }
-    found.sort_unstable_by_key(|(i, _)| *i);
+    found.sort_by_key(|(i, _)| *i);
     found.into_iter().map(|(_, of)| of).collect()
 }
 
@@ -769,6 +802,38 @@ mod tests {
         kinds.sort_by_key(|(_, n)| std::cmp::Reverse((n[4], n[0])));
         println!("(mesh, pixel, targets, depth): listed, with a program for the mask, of four samples, drawn whole, drawn with the mask");
         kinds.iter().for_each(|(k, n)| println!("{k:?}: {n:?}"));
+    }
+
+    #[test]
+    fn driving_and_met_states_precede_speculation_without_displacing_local_draws() {
+        let met = &created::met()[0];
+        let generic = Pipeline::compute(1, 0);
+        let compute = Pipeline::compute(0x310a75ecf7e2c0e6, 0);
+        let mesh = Pipeline {
+            compute: None, mesh: Some(0x7cee7c6ff5849172), pixel: Some(0x498ee7c94137af1e),
+            graphics: Some(created::plain()), ..Pipeline::compute(0, 0)
+        };
+        let other = Pipeline { pixel: Some(1), ..mesh.clone() };
+        let names = name_of(&generic, false).to_le_bytes();
+        let all = [&generic, met, &other, &compute, &mesh, met, &compute];
+        let keys = |pace, own: &[Wanted]| frequent(&names, all, own, pace).iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        assert_eq!(keys(true, &[]), [&compute, &mesh, met, &generic].map(|p| name_of(p, false)));
+        assert_eq!(keys(true, &[(compute.clone(), false), (met.clone(), false)]), [&mesh, &generic].map(|p| name_of(p, false)));
+        assert_eq!(keys(false, &[]), [name_of(&generic, false)]);
+        assert!(frequent(&[], [&other], &[], true).is_empty(), "no missing met descriptions or partial pairs");
+    }
+
+    #[test]
+    #[ignore = "needs the engine catalog (TEQUILA_TEST_LIST)"]
+    fn reported_driving_stalls_fit_even_the_shorter_frequent_list() {
+        let all = created::pipelines(&created::real()).unwrap();
+        let wanted = frequent(OFTEN, all.iter().chain(created::met()), &[], true);
+        let first: HashSet<_> = wanted.iter().take(688).map(|(p, q)| name_of(p, *q)).collect();
+        let reported: HashSet<_> = all.iter().filter(|p| driving(p)).map(|p| name_of(p, false)).collect();
+        let late: HashSet<_> = created::met().iter().map(|p| name_of(p, false)).collect();
+        println!("{} driving states, {} late-created states", reported.len(), late.len());
+        assert!(reported.len() >= 18 && reported.is_subset(&first) && late.is_subset(&first));
+        assert_eq!(wanted.iter().map(|(p, q)| name_of(p, *q)).collect::<HashSet<_>>().len(), wanted.len());
     }
 
     #[test]

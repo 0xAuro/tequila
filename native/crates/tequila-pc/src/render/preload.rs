@@ -45,6 +45,21 @@ const STANDS: Duration = Duration::from_secs(30);
 /// Still to be asked for, for the bar of the start.
 static COMING: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn paced() -> bool {
+    super::dlss_inputs::says("LARP_PC_PRELOAD_PACE")
+}
+
+/// Only the startup producer may wait for space. Recorders also call prepare (for the quad mask).
+/// The earlier-run and frequent lists arrive before fill and used to bypass its batch limit entirely.
+pub(super) fn pace_startup(pending: impl Fn() -> u64) {
+    if pending() < BATCH as u64 || std::thread::current().name() != Some("pc-ahead") {
+        return;
+    }
+    while pending() > (BATCH / 2) as u64 {
+        std::thread::sleep(LOOK);
+    }
+}
+
 /// How many are not in the renderer's own queue yet, while nobody plays.
 pub(super) fn coming() -> u64 {
     if frames::world_drawn() { 0 } else { COMING.load(Relaxed) }
@@ -110,7 +125,7 @@ impl Preload {
         let wait = how != How::Names && super::screen::on("LARP_PC_PRELOAD_WAIT");
         let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
         let [ram, commit] = free.map_or([0.0; 2], |f| [gib(f.ram), gib(f.commit)]);
-        tracing::info!(?how, limit, wait, "PC renderer: pipelines made while the game loads: {ram:.1} of {:.1} GiB of memory are free, {commit:.1} with the page file", gib(total));
+        tracing::info!(?how, limit, wait, paced = paced(), "PC renderer: pipelines made while the game loads: {ram:.1} of {:.1} GiB of memory are free, {commit:.1} with the page file", gib(total));
         Preload { how, limit, wait }
     }
 
@@ -129,6 +144,7 @@ impl Preload {
         // SAFETY: this thread's own priority.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let (began, all) = (Instant::now(), wanted.len());
+        let pace = paced();
         COMING.store(all as u64, Relaxed);
         let (mut low, mut played) = (false, false);
         let came = feed(
@@ -138,15 +154,15 @@ impl Preload {
                 COMING.store((all - some.end) as u64, Relaxed);
             },
             || {
-                let plays = frames::world_drawn() && !tequila_input::on_loading_screen() && !tequila_input::paused();
+                let plays = frames::world_drawn() && (pace || !tequila_input::on_loading_screen()) && !tequila_input::paused();
                 if plays && !std::mem::replace(&mut played, true) {
-                    tracing::info!("PC renderer: somebody plays: what is left of the pipelines made ahead waits for the next loading screen or pause");
+                    tracing::info!("PC renderer: somebody plays: slowing pipeline preload");
                 }
                 let short = !Headroom::now().is_some_and(|free| free.ram >= LEAST.ram && free.commit >= LEAST.commit);
                 if short && !std::mem::replace(&mut low, true) {
                     tracing::info!("PC renderer: too little memory is left for more pipelines made ahead");
                 }
-                next(plays, short, matches!(self.how, How::Most(_)), self.wait, programs.waiting() as usize)
+                next(plays, short, matches!(self.how, How::Most(_)), self.wait, programs.waiting() as usize, pace)
             },
         );
         COMING.store(0, Relaxed);
@@ -200,15 +216,17 @@ enum Next {
 }
 
 /// `short`: there is too little memory. `asked`: the player gave a number. `waits`: the start waits for it. `queued`: so many are not made yet.
-fn next(plays: bool, short: bool, asked: bool, waits: bool, queued: usize) -> Next {
+fn next(plays: bool, short: bool, asked: bool, waits: bool, queued: usize, pace: bool) -> Next {
+    // Recheck play and headroom between refills instead of blocking midway through a batch.
+    let batch = if pace { BATCH / 2 } else { BATCH };
     match (short, plays) {
         // (Memory may be there again when the game has loaded; but nobody waits for that.)
         (true, _) if waits && !plays => Next::Never,
         (true, _) | (_, true) if short || !asked => Next::Later(LOOK_IN_PLAY),
         (_, true) if queued > 0 => Next::Later(PAUSE),
         (_, true) => Next::Some(1, PAUSE),
-        _ if queued > BATCH => Next::Later(LOOK),
-        _ => Next::Some(BATCH, Duration::ZERO),
+        _ if queued > batch => Next::Later(LOOK),
+        _ => Next::Some(batch, Duration::ZERO),
     }
 }
 
@@ -291,15 +309,35 @@ mod tests {
     }
 
     #[test]
+    fn only_the_startup_producer_waits_for_a_batch_to_drain() {
+        use std::cell::Cell;
+        let check = || {
+            let left = Cell::new(BATCH);
+            pace_startup(|| {
+                let n = left.get();
+                left.set(n.saturating_sub(BATCH / 4));
+                n as u64
+            });
+            left.get()
+        };
+        assert_eq!(check(), BATCH * 3 / 4);
+        assert_eq!(std::thread::Builder::new().name("pc-ahead".into()).spawn(check).unwrap().join().unwrap(), BATCH / 4);
+    }
+
+    #[test]
     fn nothing_goes_on_in_play_unless_somebody_wants_it() {
-        assert_eq!(next(true, false, false, false, 0), Next::Later(LOOK_IN_PLAY));
-        assert_eq!([0, 3].map(|queued| next(true, false, true, false, queued)), [Next::Some(1, PAUSE), Next::Later(PAUSE)]);
-        assert_eq!([0, BATCH, BATCH + 1].map(|queued| next(false, false, false, false, queued)), [Next::Some(BATCH, Duration::ZERO), Next::Some(BATCH, Duration::ZERO), Next::Later(LOOK)]);
-        // Too little memory: later, but nobody waits for it.
-        for (plays, asked) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert_eq!(next(plays, true, asked, false, 0), Next::Later(LOOK_IN_PLAY));
+        for pace in [false, true] {
+            assert_eq!(next(true, false, false, false, 0, pace), Next::Later(LOOK_IN_PLAY));
+            assert_eq!([0, 3].map(|queued| next(true, false, true, false, queued, pace)), [Next::Some(1, PAUSE), Next::Later(PAUSE)]);
+            let batch = if pace { BATCH / 2 } else { BATCH };
+            let more = Next::Some(batch, Duration::ZERO);
+            assert_eq!([0, batch, batch + 1].map(|queued| next(false, false, false, false, queued, pace)), [more, more, Next::Later(LOOK)]);
+            // Too little memory: later, but nobody waits for it.
+            for (plays, asked) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert_eq!(next(plays, true, asked, false, 0, pace), Next::Later(LOOK_IN_PLAY));
+            }
+            assert_eq!(next(false, true, true, true, 0, pace), Next::Never);
         }
-        assert_eq!(next(false, true, true, true, 0), Next::Never);
     }
 
     #[test]
