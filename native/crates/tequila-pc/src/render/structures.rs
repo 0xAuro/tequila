@@ -156,6 +156,11 @@ impl Bench {
     /// Bytes at a title address, taken to the bench. Where they are then.
     fn take(&mut self, batch: &mut Batch, from: u64, len: u64) -> u64 {
         let to = self.reserve(len);
+        // Keep the original scratch layout and batch boundaries. Both copies would
+        // resolve the same title range in finish(), before any consumer can run.
+        if rays::rt_opt() && let Some(t) = batch.taken.iter().rev().take(2).find(|t| t.from == from && t.len == len) {
+            return t.to;
+        }
         batch.taken.push(Taken { from, to, len });
         to
     }
@@ -253,6 +258,38 @@ struct Run {
     groups: u32,
 }
 
+/// After VK v0.9.2 (#20, GPL-3.0-or-later). All refreshes precede dispatch, and
+/// decoded ranges stay read-only through both the position pass and the builds.
+/// Keep only indices into the current unpacking list, never GPU addresses across
+/// flushes. Even on a refit the same address can contain different bytes next time.
+#[derive(Default)]
+struct Decodes {
+    slots: [[usize; 32]; 2],
+}
+
+impl Decodes {
+    fn output(&mut self, runs: &mut Vec<Run>, step: Step, from: u64, words: [u32; 5], to: u64, opt: bool) -> u64 {
+        debug_assert!(matches!(step, Step::Triangles | Step::Corners));
+        if opt {
+            // A collision or an old slot is harmless. Only an exact match against
+            // a live producer in this batch can supply the output.
+            let index = (from.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize;
+            let slot = &mut self.slots[usize::from(step == Step::Corners)][index];
+            if let Some(run) = runs.get(*slot)
+                && run.step == step && run.from[0] == from && *run.words == words
+            {
+                return run.to;
+            }
+            *slot = runs.len();
+        }
+        let per_group = if step == Step::Triangles { THREADS * TRIANGLES_A_THREAD } else { THREADS };
+        let groups = words[0].div_ceil(per_group);
+        let words = RunWords::new(words, rays::cpu_opt());
+        runs.push(Run { step, words, from: [from; 2], to, beside: 0, groups });
+        to
+    }
+}
+
 /// Runs of a phase write to places of their own, with no barrier between them. So they can go program by program, each program's in their order, and
 /// not change it for every geometry. `kind`: the program's number, below 8.
 fn by_program(runs: &[Run], grouped: bool, kind: impl Fn(&Run) -> u32 + Copy) -> impl Iterator<Item = (u32, &Run)> {
@@ -267,6 +304,8 @@ fn by_program(runs: &[Run], grouped: bool, kind: impl Fn(&Run) -> u32 + Copy) ->
 /// # Safety
 /// An open list; buffers that live as long as it runs, and whose outputs do not overlap.
 unsafe fn dispatch(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, runs: &[Run], wide: Option<&ID3D12PipelineState>, opt: bool) {
+    let bind_changes = rays::rt_opt();
+    let mut inputs = [None; 2];
     let kind = |run: &Run| (run.step as u32) << 1 | u32::from(wide.is_some() && run.step == Step::Corners && four_corners(&run.words));
     let (mut last, mut outputs) = (None, [0; 2]);
     for (kind, run) in by_program(runs, opt, kind) {
@@ -278,8 +317,13 @@ unsafe fn dispatch(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, runs: &
                 list.SetPipelineState(wide.unwrap_or_else(|| rays.program(run.step)));
             }
             list.SetComputeRoot32BitConstants(0, run.words.len() as u32, run.words.as_ptr().cast(), 0);
-            list.SetComputeRootShaderResourceView(1, run.from[0]);
-            list.SetComputeRootShaderResourceView(2, run.from[1]);
+            // All PSOs here share the bound root signature. Start afresh for each phase.
+            for (i, from) in run.from.into_iter().enumerate() {
+                if !bind_changes || inputs[i] != Some(from) {
+                    inputs[i] = Some(from);
+                    list.SetComputeRootShaderResourceView(1 + i as u32, from);
+                }
+            }
             for (i, to) in [run.to, if run.beside != 0 { run.beside } else { run.to }].into_iter().enumerate() {
                 if !opt || outputs[i] != to {
                     outputs[i] = to;
@@ -307,6 +351,7 @@ pub(super) struct Batch {
     places: Vec<[u64; 2]>,
     taken: Vec<Taken>,
     unpacking: Vec<Run>,
+    indices_reused: [u64; 2],
     /// What reads the same as the builds.
     beside: Vec<Run>,
     builds: Vec<Build>,
@@ -337,6 +382,7 @@ impl Build {
 #[derive(Default)]
 pub(super) struct Spare {
     pub(super) opt2: Opt2,
+    decodes: Decodes,
     sizes: SizeCache,
     corners: std::sync::OnceLock<Option<ID3D12PipelineState>>,
     descriptions: Vec<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>>,
@@ -730,7 +776,8 @@ impl Recorder {
     fn on_card(&mut self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
-        if address != 0 && (!space.backed(address, len) || space.any_copied(address, len)) && !space.any_shown(address, len) && pieces::around(address as usize).is_none() {
+        let backed = address != 0 && space.backed(address, len);
+        if address != 0 && (!backed || space.any_copied(address, len)) && !space.any_shown(address, len) && pieces::around(address as usize).is_none() {
             // Streamed memory whose buffer is gone: copy it instead of opening the page in place for good.
             match space.copy_for_now(address, len) {
                 Ok(true) => {}
@@ -740,8 +787,16 @@ impl Recorder {
                     return 0;
                 }
             }
-        } else {
+        } else if !backed || !rays::rt_opt() {
             self.reach("a ray structure's input", address, len);
+        }
+        if rays::rt_opt() {
+            // Record exactly the same VA that the command will use.
+            let va = space.va(address);
+            if let Some(touch) = self.touch().filter(|_| address != 0) {
+                touch.bytes(va, len, false);
+            }
+            return va;
         }
         self.reads_at(address, len);
         space.va(address)
@@ -765,6 +820,7 @@ impl Recorder {
         let (room, before) = all.at(job.to).ok_or("a structure without memory of ours")?;
         let top = job.of.kind == TOP;
         let reuse = rays::cpu_opt();
+        let opt = rays::rt_opt();
         // SAFETY: the caller's: geometry the engine has described.
         unsafe { job.of.geometries_into(geometries) };
         let geometries = &geometries[..];
@@ -785,8 +841,18 @@ impl Recorder {
         }
         batch.places.clear();
         batch.places.reserve(geometries.len());
+        let mut triangles = 0u32;
+        let mut scratch = 0u64;
         for g in geometries {
             let [numbers, corners] = g.bytes();
+            if opt {
+                // Size decoded outputs and deferred snapshots while their source
+                // lengths are in hand, without three more walks of the geometry.
+                triangles += g.triangles();
+                let [indices, vertices] = g.unpacked();
+                scratch += if batch.apart && indices == 0 { numbers.next_multiple_of(256) } else { indices };
+                scratch += if batch.apart && vertices == 0 { corners.next_multiple_of(256) } else { vertices };
+            }
             let numbers_at = if g.counts().0 != 0 { self.on_card(g.numbers_at(), numbers) } else { 0 };
             // (What says how to read small corners lies in front of them.)
             let head = if g.small() { SMALL_HEAD } else { 0 };
@@ -809,8 +875,12 @@ impl Recorder {
         // writes the next corners there.)
         let apart = batch.apart;
         let taken = |g: &Geometry, i: usize| if apart && g.unpacked()[i] == 0 { g.bytes()[i].next_multiple_of(256) } else { 0 };
-        let taken_bytes: u64 = geometries.iter().map(|g| taken(g, 0) + taken(g, 1)).sum();
-        let needs = notes + 512 + descriptions + taken_bytes + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        if !opt {
+            let taken_bytes: u64 = geometries.iter().map(|g| taken(g, 0) + taken(g, 1)).sum();
+            scratch = taken_bytes + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+            triangles = geometries.iter().map(Geometry::triangles).sum();
+        }
+        let needs = notes + 512 + descriptions + scratch;
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         let bench = build_scratch(&mut self.bench)?;
@@ -819,10 +889,10 @@ impl Recorder {
         }
         let descriptors = if reuse { self.spare.descriptions(geometries.len()) } else { Vec::with_capacity(geometries.len()) };
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: descriptors, notes: 0, size: None };
-        let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
-        let place = if reuse && again && !top { all.updated(job.to, is, kept) } else { all.built(job.to, is, kept, top) };
+        let same = before == Some(is);
+        let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
 
         let mut first = 0;
         for (i, g) in geometries.iter().enumerate() {
@@ -832,9 +902,9 @@ impl Recorder {
                 let to = bench.reserve(numbers);
                 let (from, at) = split(numbers_at);
                 let end = Self::end_of(&r.space, g.numbers_at(), at);
-                let words = RunWords::new([g.triangles(), at, end, g.counts().1, u32::from(g.turned())], reuse);
-                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
-                numbers_at = to;
+                let words = [g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                numbers_at = self.spare.decodes.output(&mut batch.unpacking, Step::Triangles, from, words, to, opt);
+                batch.indices_reused[usize::from(again)] += u64::from(numbers_at != to);
             } else {
                 if g.turned() {
                     r.why("a geometry whose triangles are turned and not packed");
@@ -847,9 +917,8 @@ impl Recorder {
                 let to = bench.reserve(corners);
                 let (from, at) = split(corners_at - SMALL_HEAD);
                 let end = Self::end_of(&r.space, g.corners_at() - SMALL_HEAD, at);
-                let words = RunWords::new([g.counts().1, at, end, g.stride() as u32, 0], reuse);
-                batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) });
-                corners_at = to;
+                let words = [g.counts().1, at, end, g.stride() as u32, 0];
+                corners_at = self.spare.decodes.output(&mut batch.unpacking, Step::Corners, from, words, to, opt);
             } else if corners_at != 0 && taken(g, 1) != 0 {
                 corners_at = bench.take(batch, g.corners_at(), g.bytes()[1]);
             }
@@ -896,7 +965,7 @@ impl Recorder {
             build.size = Some((bench.reserve(8), job.size_to));
         }
         batch.builds.push(build);
-        if rays::cpu_opt2() {
+        if rays::cpu_opt2() && !opt {
             self.spare.targets.insert(job.to, ());
         }
         if !reuse {
@@ -909,8 +978,15 @@ impl Recorder {
             c.instances.fetch_add(job.of.count.into(), Relaxed);
         } else {
             if again { &c.updated } else { &c.built }.fetch_add(1, Relaxed);
-            c.anew.fetch_add(u64::from(job.again && !again), Relaxed);
-            c.of_files.fetch_add(u64::from(job.of_file), Relaxed);
+            if !opt || job.again && !again {
+                c.anew.fetch_add(u64::from(job.again && !again), Relaxed);
+            }
+            if !opt || job.of_file {
+                c.of_files.fetch_add(u64::from(job.of_file), Relaxed);
+                if job.of_file && same {
+                    c.repeated_files.fetch_add(1, Relaxed);
+                }
+            }
             c.triangles.fetch_add(triangles.into(), Relaxed);
         }
         Ok(())
@@ -953,8 +1029,11 @@ impl Recorder {
     unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
         let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
         let scan = || batch.builds.iter().chain(self.apart.iter().flatten()).any(|b| b.to == to);
+        // With room already on the bench there is no fallible preparation left.
+        // Register the target in the same probe that tests for a duplicate.
+        let register = rays::cpu_opt2() && rays::rt_opt();
         let twice = if rays::cpu_opt2() {
-            let known = self.spare.targets.contains_key(&to);
+            let known = if register && !full { self.spare.targets.insert(to, ()).is_some() } else { self.spare.targets.contains_key(&to) };
             debug_assert_eq!(known, scan());
             known
         } else {
@@ -973,6 +1052,10 @@ impl Recorder {
             if let Some(old) = self.bench.replace(bench) {
                 r.rays.no_longer(old.buffer);
             }
+        }
+        if register && (full || twice) {
+            // build_here cleared the previous group. Publish only after allocation succeeded.
+            self.spare.targets.insert(to, ());
         }
         Ok(())
     }
@@ -1083,6 +1166,8 @@ impl Recorder {
         }
         let r = self.shared();
         let Some(list) = self.list() else { return };
+        let inline = !batch.apart && rays::cpu_opt() && self.apart.is_empty();
+        let reuse_list = inline && rays::rt_opt();
         if !batch.unpacking.is_empty() || !batch.beside.is_empty() || !batch.taken.is_empty() {
             self.mark(clock::UNPACKING, || "structures for rays: unpacking".into());
         }
@@ -1127,13 +1212,29 @@ impl Recorder {
                     }
                 }
             }
-            run(&batch.unpacking);
             let (dispatch, copy) = (!batch.unpacking.is_empty(), !batch.taken.is_empty());
-            if dispatch || copy {
-                rays::build_barrier(&list, Edge::Unpacked { dispatch, copy }, self.compute_queue);
-                r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
+            if dispatch {
+                run(&batch.unpacking);
             }
-            run(&batch.beside);
+            if dispatch || copy {
+                // With no position pass (notably TLAS), BeforeBuild on this very
+                // list covers all of Unpacked. Deferred builds still need both.
+                if !reuse_list || !batch.beside.is_empty() {
+                    rays::build_barrier(&list, Edge::Unpacked { dispatch, copy }, self.compute_queue);
+                }
+                let unpacked = batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64;
+                if unpacked != 0 || !reuse_list {
+                    r.rays.counts.unpacked.fetch_add(unpacked, Relaxed);
+                }
+                for (counter, hits) in r.rays.counts.indices_reused.iter().zip(std::mem::take(&mut batch.indices_reused)) {
+                    if hits != 0 {
+                        counter.fetch_add(hits, Relaxed);
+                    }
+                }
+            }
+            if !batch.beside.is_empty() {
+                run(&batch.beside);
+            }
             // Darner 667a533 (GPL-3.0-or-later). Finish the side dispatches even when
             // the following builds are deferred to another list.
             if r.rays.at_once().is_some() && !batch.beside.is_empty() {
@@ -1145,10 +1246,18 @@ impl Recorder {
         batch.taken.clear();
         batch.unpacking.clear();
         batch.beside.clear();
-        if !batch.apart && rays::cpu_opt() && self.apart.is_empty() {
+        if inline {
             // Synchronous builds can lend their storage directly. Queued builds must
             // retain ownership of every geometry until builds() records the group.
-            unsafe { self.builds(std::slice::from_ref(&batch.builds), self.compute_queue) };
+            // SAFETY: the same open list and live inputs as above. Reuse its COM reference.
+            unsafe {
+                if reuse_list {
+                    rays::build_barrier(&list, Edge::BeforeBuild, self.compute_queue);
+                    self.group(&list, &batch.builds, self.compute_queue);
+                } else {
+                    self.builds(std::slice::from_ref(&batch.builds), self.compute_queue);
+                }
+            }
             self.tracker.memory();
             r.rays.counts.in_line.fetch_add(1, Relaxed);
             reset_build_scratch(&mut self.bench);
@@ -1182,16 +1291,26 @@ impl Recorder {
         // SAFETY: the caller's list; buffers that live as long as it runs.
         unsafe {
             let at_once = r.rays.at_once();
+            // The clock already coalesces adjacent marks of one kind. Keep every
+            // individual marker when either diagnostic stream is active.
+            let detailed = !rays::rt_opt() || crash::on() || trail::on();
+            let mut previous = None;
             for (i, b) in builds.iter().enumerate() {
                 if at_once.is_some_and(|most| i != 0 && i % most == 0) {
                     rays::build_barrier(list, Edge::Built, compute);
                 }
-                if b.of.kind == TOP {
-                    self.mark(clock::TOPS, || "structures for rays: of instances".into());
-                } else {
-                    self.mark(clock::STRUCTURES, || "structures for rays".into());
+                let top = b.of.kind == TOP;
+                if detailed || previous != Some(top) {
+                    if top {
+                        self.mark(clock::TOPS, || "structures for rays: of instances".into());
+                    } else {
+                        self.mark(clock::STRUCTURES, || "structures for rays".into());
+                    }
+                    previous = Some(top);
                 }
-                self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
+                if detailed {
+                    self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
+                }
                 let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
                 let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
                 let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -1282,6 +1401,34 @@ mod tests {
         // SAFETY: a plain query of the test buffer.
         let va = unsafe { buffer.GetGPUVirtualAddress() };
         Bench { buffer, va, bytes, used: 256 }
+    }
+
+    #[test]
+    fn decode_reuse_needs_a_live_producer_and_every_shader_input() {
+        let mut cache = Decodes::default();
+        let mut runs = Vec::new();
+        let words = [129, 4, 4096, 8, 0];
+        for step in [Step::Triangles, Step::Corners] {
+            runs.clear();
+            assert_eq!(cache.output(&mut runs, step, 16, words, 256, true), 256);
+            assert_eq!(cache.output(&mut runs, step, 16, words, 512, true), 256);
+            assert_eq!(cache.output(&mut runs, step, 16, words, 768, false), 768);
+            assert_eq!(cache.output(&mut runs, step, 32, words, 1024, true), 1024);
+            for i in 0..5 {
+                let mut changed = words;
+                changed[i] ^= 1;
+                runs.clear();
+                cache.output(&mut runs, step, 16, words, 256, true);
+                assert_eq!(cache.output(&mut runs, step, 16, changed, 512, true), 512);
+                assert_eq!(runs.len(), 2);
+            }
+        }
+        runs.clear();
+        cache.output(&mut runs, Step::Triangles, 16, words, 256, true);
+        assert_eq!(cache.output(&mut runs, Step::Corners, 16, words, 512, true), 512);
+        runs.clear();
+        assert_eq!(cache.output(&mut runs, Step::Triangles, 16, words, 1024, true), 1024);
+        assert_eq!(runs.len(), 1);
     }
 
     #[test]

@@ -33,6 +33,12 @@ use crate::title::get;
 mod numbers;
 pub(super) mod room;
 
+/// Roll back batch-local input sharing, binding and build command optimizations together.
+pub(super) fn rt_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_OPT"))
+}
+
 pub(super) fn cpu_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RAYS_CPU_OPT"))
@@ -371,6 +377,9 @@ pub(crate) struct Counts {
     /// Those the engine wanted brought up to date, but there was nothing the same to start from.
     pub(super) anew: AtomicU64,
     pub(super) of_files: AtomicU64,
+    /// Matching metadata alone cannot prove that the source bytes stayed the same.
+    pub(super) repeated_files: AtomicU64,
+    pub(super) indices_reused: [AtomicU64; 2],
     pub(super) of_instances: AtomicU64,
     pub(super) instances: AtomicU64,
     pub(super) made_small: AtomicU64,
@@ -937,21 +946,22 @@ impl Rays {
         self.inspect(|taken| Some((taken.get(&from.checked_sub(base)?)?.built?, taken.get(&to.checked_sub(base)?)?.len)))
     }
 
-    /// An in-place BLAS update with unchanged metadata needs neither a new allocation
-    /// nor a write to the mapped offset table. Check both under the same guard.
-    pub(super) fn updated(&self, address: u64, built: Built, beside: u64) -> u32 {
+    /// A rebuild or refit with unchanged metadata needs neither a new allocation nor a
+    /// write to the mapped offset table. Recheck the kind and size under the same guard.
+    /// This only reuses storage. The GPU still builds and writes the new contents.
+    pub(super) fn updated(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let place = self.inspect(|taken| {
             let t = taken.get(&at)?;
             let (place, bytes) = t.beside?;
-            (t.geometry && t.built == Some(built) && serves(bytes, beside)).then_some(place as u32)
+            (t.geometry != top && t.built == Some(built) && serves(bytes, beside)).then_some(place as u32)
         });
         if let Some(place) = place {
             self.notes("built", at, built.flags.into());
             return place;
         }
         // Re-lookup under the writer lock, including on a previous allocation failure.
-        self.built(address, built, beside, false)
+        self.built(address, built, beside, top)
     }
 
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more, for it is one of
@@ -1087,7 +1097,8 @@ impl Rays {
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
-             build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}",
+             build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}; \
+             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1117,6 +1128,9 @@ impl Rays {
             n(&c.no_queue),
             n(&c.eligible),
             c.corners.line(),
+            n(&c.repeated_files),
+            n(&c.indices_reused[0]),
+            n(&c.indices_reused[1]),
         )
     }
 }
@@ -1139,7 +1153,7 @@ fn recording_workers_share_the_same_built_structure_and_compaction_room() {
         for _ in 0..8 {
             scope.spawn(|| {
                 for _ in 0..256 {
-                    assert_eq!(r.updated(a, built, 1024), beside);
+                    assert_eq!(r.updated(a, built, 1024, false), beside);
                     assert_eq!(r.compaction(a, b), Some((built, 2048)));
                     assert_eq!(r.beside(a), Some(u64::from(beside)));
                 }
@@ -1147,9 +1161,21 @@ fn recording_workers_share_the_same_built_structure_and_compaction_room() {
         }
     });
     let changed = Built { sum: 43, ..built };
-    assert_eq!(r.updated(a, changed, 512), beside);
+    assert_eq!(r.updated(a, changed, 512, false), beside);
     assert_eq!(r.at(a), Some((4096, Some(changed))));
-    assert_ne!(r.updated(a, changed, 8192), beside);
+    assert_ne!(r.updated(a, changed, 8192, false), beside);
+    // A TLAS needs a private instance table, but must never publish it as geometry.
+    let instances = r.updated(a, changed, 8192, true);
+    let offset = ((a - r.structures.va) / ALIGN * 4) as usize;
+    // SAFETY: the test owns this mapping and all recording workers have joined.
+    let entry = || unsafe { ((r.places.cpu + offset) as *const u32).read() };
+    assert_eq!(entry(), NOWHERE);
+    assert_eq!(r.updated(a, changed, 8188, true), instances);
+    let larger = r.updated(a, changed, 16384, true);
+    assert_ne!(larger, instances);
+    assert_eq!(entry(), NOWHERE);
+    assert_eq!(r.updated(a, changed, 16384, false), larger);
+    assert_eq!(entry(), larger);
     assert!(r.given_back(a, "test"));
     assert!(r.compaction(a, b).is_none());
     assert!(r.given_back(b, "test"));
@@ -1341,6 +1367,25 @@ mod vector_tests {
             for entries in [0, table.len() as u32] {
                 instances(&input, &table, &[145, 12, answers, base as u32, (base >> 32) as u32, entries], 145, 4 + 145, 16 * 145);
             }
+        }
+    }
+}
+
+#[test]
+fn before_build_covers_inline_unpacking_without_a_position_pass() {
+    for compute in [false, true] {
+        let b = scoped(Edge::BeforeBuild, compute);
+        // ALL_SHADING on a direct list includes compute, but has its own bit.
+        let mut before = b.SyncBefore;
+        if before & D3D12_BARRIER_SYNC_ALL_SHADING == D3D12_BARRIER_SYNC_ALL_SHADING {
+            before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        }
+        for (dispatch, copy) in [(true, false), (false, true), (true, true)] {
+            let u = scoped(Edge::Unpacked { dispatch, copy }, compute);
+            assert_eq!(before & u.SyncBefore, u.SyncBefore);
+            assert_eq!(b.SyncAfter & u.SyncAfter, u.SyncAfter);
+            assert_eq!(b.AccessBefore & u.AccessBefore, u.AccessBefore);
+            assert_eq!(b.AccessAfter & u.AccessAfter, u.AccessAfter);
         }
     }
 }

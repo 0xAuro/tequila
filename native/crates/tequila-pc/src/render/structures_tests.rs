@@ -269,6 +269,46 @@ fn a_structure_asked_for_twice_is_built_in_order() {
     s.d.quiet();
 }
 
+#[test]
+fn shared_packed_inputs_follow_refits_and_same_address_rebuilds() {
+    let Some(mut s) = Scene::new("rays-shared-packed") else { return };
+    let (plain, packed) = (HIGH + 0x100, HIGH + 0x404);
+    let g = s.geometry([53, 6], [3, 6], 0, packed, plain, 12);
+    let [(a, left), (b, right)] = std::array::from_fn(|_| s.record(ALLOW_UPDATE | 4, &[g], 0));
+    for frame in 0..4 {
+        // Refit moving vertices, then rebuild from different indices at the same
+        // address and refit again. Both the ray hit and the pool must follow.
+        let z = 3.0 + frame as f32;
+        let vertices = [corners(0.0, z), corners(0.0, z + 8.0)].concat();
+        s.d.write(plain, &vertices.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        let first = if frame < 2 { 0 } else { 3 };
+        s.d.write(packed, &[1, 1, 0, 0, 0, 0, 0, 1 << 7 | 2 << 14, first | (first + 1) << 16, first + 2]);
+        // SAFETY: two distinct destinations, sharing the test's input ranges.
+        unsafe {
+            if frame % 2 == 0 {
+                s.d.rec.unpack(&[left, right], &[a, b]);
+            } else {
+                s.d.rec.build(&[a, b], &[left, right], &[1, 1]);
+            }
+        }
+        s.top(&[(0.0, 1, left), (2.0, 2, right)]);
+        let expected = if frame < 2 { z } else { z + 8.0 };
+        assert_eq!(s.hits()[..3], [hit(10000, expected, 1, 0.0), hit(20000, expected, 1, 0.0), MISS]);
+        s.d.rec.end();
+    }
+    let c = &s.d.r.rays.counts;
+    let sharing = crate::render::rays::rt_opt();
+    assert_eq!(c.unpacked.load(Relaxed), if sharing { 4 } else { 8 });
+    assert_eq!(c.indices_reused.each_ref().map(|n| n.load(Relaxed)), if sharing { [2, 2] } else { [0, 0] });
+    assert_eq!(c.repeated_files.load(Relaxed), 2);
+    assert_eq!(c.updated.load(Relaxed), 4);
+    if crate::render::recorder::structures::beside_on() {
+        assert_eq!(c.copied.load(Relaxed), 72 * if sharing { 4 } else { 8 });
+    }
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
 /// A burst: hundreds of structures in a call, some brought up to date and some new, with room for all of them kept from the frame before.
 #[test]
 fn a_burst_of_builds_is_what_was_asked_for_every_frame() {
