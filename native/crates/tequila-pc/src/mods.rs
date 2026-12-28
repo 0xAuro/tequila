@@ -818,6 +818,12 @@ fn stage_fmp_adapter(runtime: &Path) -> std::io::Result<PathBuf> {
 
 #[cfg(windows)]
 fn prepare_fmp_adapter(dir: &Path) -> std::io::Result<()> {
+    // (A restart from the menu hands on what the run before set here. Whatever stops the adapter below, the host gets its own client.)
+    // SAFETY: Windows process only, before loading either library.
+    unsafe {
+        std::env::remove_var("TEQUILA_FMP_V7_WORLD");
+        std::env::set_var("SIXM_CLIENT_DLL", dir.join("sixm.dll"));
+    }
     // The host scans sixm-mods relative to its client. Leave non-standard
     // setups and other ABI versions on the normal loader.
     if dir.join("sixm-mods").exists() || dir.join("larp_freemode.dll").is_file()
@@ -1290,6 +1296,75 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"other file");
         assert_eq!(std::fs::read(&host).unwrap(), b"original host");
         assert_eq!(std::fs::read(&client).unwrap(), b"original client");
+    }
+
+    /// A restart from the menu inherits what the run before set for the adapter: a start without it must not go on with that.
+    #[cfg(windows)]
+    #[test]
+    fn fastermp_v7_restart_without_the_adapter_forgets_the_run_before() {
+        let temp = Temp::new("fmp-v7-restart");
+        let client = temp.write("mods/sixm.dll", "original client");
+        let dir = client.parent().unwrap();
+        let again = || {
+            // SAFETY: Windows only; no other test uses these two.
+            unsafe {
+                std::env::set_var("TEQUILA_FMP_V7_WORLD", "drawn");
+                std::env::set_var("SIXM_CLIENT_DLL", "stale adapter");
+            }
+            let prepared = super::prepare_fmp_adapter(dir);
+            assert!(std::env::var_os("TEQUILA_FMP_V7_WORLD").is_none());
+            assert_eq!(std::env::var_os("SIXM_CLIENT_DLL").map(PathBuf::from).as_ref(), Some(&client));
+            prepared
+        };
+        // The host cannot be read; it is another one; the layout is not the usual one.
+        assert!(again().is_err());
+        temp.write("mods/sixm_host.dll", "other host");
+        again().unwrap();
+        temp.write("mods/larp_freemode.dll", "");
+        again().unwrap();
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("SIXM_CLIENT_DLL") };
+    }
+
+    /// The adapter as it is built and staged, loaded by Windows: it takes a table of version 4 and no other.
+    #[cfg(windows)]
+    #[test]
+    fn fastermp_v7_adapter_loads_and_takes_only_the_table_it_knows() {
+        use std::ffi::{CStr, c_char};
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::Mutex;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        extern "C" fn log(_: *const c_char, text: *const c_char) {
+            // SAFETY: the adapter's own text, which ends in a zero.
+            SAID.lock().unwrap().push(unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned());
+        }
+        // (Its size and version, then the log; the adapter reads no other entry before it has the client.)
+        let table = |size: u64, version: u64| {
+            let mut table = [log as *const () as u64; 23];
+            table[0] = size | version << 32;
+            table
+        };
+        assert!(std::env::var_os("TEQUILA_FMP_PAIR").is_none(), "the test is for a start without the pair's folder");
+        let temp = Temp::new("fmp-v7-table");
+        let path = super::stage_fmp_adapter(&temp.0).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a library of ours, whose two functions have these signatures; the tables outlive the calls.
+        unsafe {
+            let module = LoadLibraryW(wide.as_ptr());
+            assert!(!module.is_null(), "{}", std::io::Error::last_os_error());
+            let main: unsafe extern "C" fn(*const u64) = std::mem::transmute(GetProcAddress(module, c"larp_mod_main".as_ptr().cast()).expect("exported"));
+            let can_unload: extern "C" fn() -> bool = std::mem::transmute(GetProcAddress(module, c"larp_mod_can_unload".as_ptr().cast()).expect("exported"));
+            main(std::ptr::null());
+            main(table(184, 3).as_ptr());
+            main(table(176, 4).as_ptr());
+            assert!(SAID.lock().unwrap().is_empty());
+            main(table(184, 4).as_ptr());
+            assert_eq!(*SAID.lock().unwrap(), ["missing Tequila client directory"]);
+            assert!(can_unload());
+            FreeLibrary(module);
+        }
     }
 
     #[test]
