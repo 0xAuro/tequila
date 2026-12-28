@@ -285,18 +285,23 @@ fn settle_metering(dir: &Path, off: bool) -> Result<()> {
 pub fn settle(dirs: &[PathBuf], unlocker: &Path, xess: Option<&Path>, times: Option<u32>) -> bool {
     let said = || std::env::var_os("RTX_MFG_CONFIG_PATH");
     let done = |what: Result<()>| what.map_err(|error| eprintln!("XeMFG standalone: {error:#}")).is_ok();
+    let meter = |dir: &Path, off: bool| {
+        if let Err(error) = settle_metering(dir, off) {
+            eprintln!("MFG Unlocker's {UI}: {error:#}");
+        }
+    };
     if let Some(xess) = xess
         && done(copy_pair(unlocker, xess))
         && dirs.iter().all(|dir| done(switch_on(dir, said(), times)))
     {
+        // (DLSS makes no pictures then: what an earlier start with 3x or more set for it goes again.)
+        dirs.iter().for_each(|dir| meter(dir, false));
         return true;
     }
     let distinct = needs_distinct(times, std::env::var("LARP_MFG_RTX30_DISTINCT").ok().as_deref());
     for dir in dirs {
         done(switch_off(dir, said()));
-        if let Err(error) = settle_metering(dir, distinct) {
-            eprintln!("MFG Unlocker's {UI}: {error:#}");
-        }
+        meter(dir, distinct);
     }
     done(remove_pair(unlocker));
     false
@@ -508,6 +513,26 @@ mod tests {
         assert!(!place.temp.path().join(UI).exists());
         place.settle(false, Some(2));
         assert_eq!(fs::read_to_string(&own).unwrap(), before);
+    }
+
+    #[test]
+    fn xemfg_takes_back_what_was_set_for_dlss() {
+        let place = Place::new();
+        let own = place.temp.path().join(FOLDER).join(UI);
+        fs::create_dir_all(own.parent().unwrap()).unwrap();
+        let before = "[Compatibility]\r\nGpuNameOverride=1\r\n";
+        fs::write(&own, before).unwrap();
+        assert!(!place.settle(false, Some(4)));
+        assert!(fs::read_to_string(&own).unwrap().contains(METERING_MARK));
+        assert!(place.settle(true, Some(4)));
+        assert_eq!(fs::read_to_string(&own).unwrap(), before);
+        // Back with DLSS it is set again, and the player's own value stays with XeMFG as well.
+        assert!(!place.settle(false, Some(4)));
+        assert!(fs::read_to_string(&own).unwrap().contains(METERING_OFF));
+        let theirs = "[Compatibility]\r\nRtx30FlipMetering=0\r\n";
+        fs::write(&own, theirs).unwrap();
+        assert!(place.settle(true, Some(4)));
+        assert_eq!(fs::read_to_string(&own).unwrap(), theirs);
     }
 
     #[test]
