@@ -479,6 +479,13 @@ impl Renderer {
                 }
             })
         }));
+        let rays = Rays::new(device, space.mapper())?;
+        let of = Arc::downgrade(&views);
+        rays.on_change(Box::new(move |change| {
+            if let Some(views) = of.upgrade() {
+                views.structure_changed(change);
+            }
+        }));
         let fast_lookup = super::dlss_inputs::says("LARP_PC_REC_FAST_LOOKUP");
         let inline = std::env::var("LARP_PC_REC_INLINE_RUN").or_else(|_| std::env::var("LARP_PC_RECORDER_INLINE_RUNS"));
         Ok(Renderer {
@@ -492,7 +499,7 @@ impl Renderer {
             nothing: Mapped::new(device, NOTHING)?,
             kept: Kept::new(space.clone()),
             buffers: Arc::new(super::hooks::buffers(space.clone())),
-            rays: Rays::new(device, space.mapper())?,
+            rays,
             estimate: Estimate::default(),
             parts: Parts::new(device)?,
             shelf: Default::default(),

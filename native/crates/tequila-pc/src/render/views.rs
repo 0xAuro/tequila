@@ -37,6 +37,7 @@ use super::places::Places;
 use super::records::{self, SHAPES, Says, Shapes, Words};
 use super::resources::{self, Hears, Name, What};
 use super::samplers::{self, Samplers};
+use super::scenes::{self, Change, Scenes};
 use super::slow::{self, On};
 use super::space::{Space, Wants};
 use super::textures::{Shape, Tex, Textures, as_desc};
@@ -699,6 +700,8 @@ pub(crate) struct Views {
     /// Buffer views of memory nothing stood behind when they were written: the slot, its turn, and what the record says.
     bare: Mutex<Vec<(Instant, u32, u32, Says)>>,
     any_bare: AtomicBool,
+    /// Slots whose record names a structure for rays.
+    scenes: Scenes,
     /// Views of the title's own memory where that may be another soon ([`Space::may_go`]): the bytes, the slot, its turn, and what the record says.
     loose: Mutex<Vec<([u64; 2], u32, u32, Says)>>,
     pub(crate) counts: Counts,
@@ -830,6 +833,7 @@ impl Views {
             files,
             bare: Mutex::new(Vec::new()),
             any_bare: AtomicBool::new(false),
+            scenes: Scenes::new(TITLE),
             loose: Mutex::new(Vec::new()),
             counts: Counts::default(),
             nulls: Mutex::new(HashMap::new()),
@@ -1017,7 +1021,7 @@ impl Views {
     fn says_all(&self, slot: u32, va: u64, size: u32, short: u32, shift: u32, stride: u32) {
         let at = slot as usize;
         // The writer owns its ring block or holds making(slot). The shadow survives descriptor copies, just like
-        // the mappings: only says_all writes either list. A raw view's shift is 0, 4, 8 or 12 bytes.
+        // the mappings: only says_all writes either list. A raw view's shift is 0, 4, 8 or 12 bytes, and a structure has its mark.
         if let Some(strides) = &self.stride_of {
             if u32::from(self.shift_of[at].load(Relaxed)) * 4 != shift {
                 self.shifts.put(slot, shift);
@@ -1093,16 +1097,16 @@ impl Views {
         }
     }
 
-    /// How many dwords behind a multiple of 16 bytes the bytes of a slot's raw view begin.
+    /// How many dwords behind a multiple of 16 bytes the bytes of a slot's raw view begin. (The mark of a structure is no shift.)
     #[inline]
     pub(crate) fn shift(&self, slot: u32) -> u32 {
-        u32::from(self.shift_of[slot as usize].load(Acquire))
+        u32::from(self.shift_of[slot as usize].load(Acquire)) & 3
     }
 
     /// The word that names the slot itself; `packed`: the program takes a raw view's shift from it.
     #[inline]
     pub(crate) fn slot_word(&self, slot: u32, packed: bool) -> u32 {
-        if packed { slot | u32::from(self.shift_of[slot as usize].load(Acquire)) << 28 } else { slot }
+        if packed { slot | self.shift(slot) << 28 } else { slot }
     }
     /// The word a table has for the slot: a short address where its constants have one.
     #[inline]
@@ -1539,9 +1543,11 @@ impl Views {
         // SAFETY: the caller's.
         let w = unsafe { get::<Words>(record as usize) };
         let sum = (place < TITLE && self.options.tables).then(|| records::sum(&w));
+        // A structure's view is asked for by the place's own number, so it stands there and is never borrowed.
+        let structure = scenes::on() && records::structure_of(&w).is_some();
         // A self-originating record cannot borrow. Go straight to the normal
         // record path, which takes making(place) when rebuilding its own view.
-        if place < TITLE && let Some(lender) = records::origin(&w) && (!self.options.opt3 || lender != place) {
+        if place < TITLE && !structure && let Some(lender) = records::origin(&w) && (!self.options.opt3 || lender != place) {
             let sum = sum.unwrap_or_else(|| records::sum(&w));
             // As a rule the place borrows from there already. Then nothing is written, and nobody need be kept out.
             // Never mutate `places` without holding `making(place)`: only a pure read-only check may skip the lock.
@@ -1795,6 +1801,7 @@ impl Views {
             match says {
                 Some(r) => self.describe(place, &r),
                 None => {
+                    self.scenes.forget(place);
                     self.turn(place, None);
                     self.null(place, 4);
                 }
@@ -1809,6 +1816,12 @@ impl Views {
     }
 
     fn describe_with(&self, slot: u32, r: &Says, last: bool) {
+        if slot < TITLE {
+            if scenes::on() && let Some(at) = structure_in(r) {
+                return self.structure(slot, at);
+            }
+            self.scenes.forget(slot);
+        }
         match r {
             Says::Constant { address, size } => {
                 self.counts.constants.fetch_add(1, Relaxed);
@@ -1880,6 +1893,56 @@ impl Views {
                         _ => self.in_memory(slot, address, resource, Some(words)),
                     }
                 }
+            }
+        }
+    }
+
+    /// The record of a slot names the structure for rays at `at`, for programs that pick it by the slot's number ([`scenes`]). (The caller holds
+    /// [`Places::making`] of the slot, as for any write.)
+    fn structure(&self, slot: u32, at: u64) {
+        self.turn(slot, None);
+        if at != 0 && self.scenes.names(slot, at) {
+            self.show_structure(slot, at);
+        } else {
+            self.nothing(slot, false, 10);
+        }
+    }
+
+    fn show_structure(&self, slot: u32, at: u64) {
+        self.says(slot, 0, 0, scenes::MARK, 0);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: at } },
+        };
+        // SAFETY: a structure that is built, in memory that outlasts the view, and a slot of our own heaps.
+        self.write(slot, |h| unsafe { self.device.CreateShaderResourceView(None, Some(&desc), h) });
+        if let Some(g) = &self.guards {
+            g.replace(slot, None);
+        }
+        self.scenes.shown.fetch_add(1, Relaxed);
+    }
+
+    /// A structure of instances is built, or its memory is given back. The slots that name it show it from the one on, and until shortly before that
+    /// memory goes.
+    pub(super) fn structure_changed(&self, change: Change) {
+        for slot in self.scenes.after(change, self.frame.load(Relaxed)) {
+            let _making = self.places.making(slot);
+            // (It may have another record by now.)
+            match self.scenes.of(slot) {
+                Some((at, true)) => self.show_structure(slot, at),
+                Some((_, false)) => self.nothing(slot, false, 10),
+                None => {}
+            }
+        }
+    }
+
+    fn structures_over(&self, now: u64) {
+        for slot in self.scenes.over(now) {
+            let _making = self.places.making(slot);
+            if let Some((_, false)) = self.scenes.of(slot) {
+                self.nothing(slot, false, 10);
             }
         }
     }
@@ -2558,6 +2621,7 @@ impl Views {
         self.samplers_anew();
         self.places.frame();
         self.vacate(now);
+        self.structures_over(now);
         self.look_through(now);
         self.blocks.frame();
         if let Some(c) = self.copies.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -2633,8 +2697,9 @@ impl Views {
         n.truncate(12);
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         let (entries, same) = c.entries();
+        let [named, tops] = self.scenes.counts();
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many, {} buffer SRVs reused; showing nothing: {n:?}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many, {} buffer SRVs reused; structures of instances: {} built, named by {} slots, shown {} times; showing nothing: {n:?}",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -2669,6 +2734,9 @@ impl Views {
             self.blocks.count,
             self.blocks.over.load(Relaxed),
             c.reused.load(Relaxed),
+            tops,
+            named,
+            self.scenes.shown.load(Relaxed),
         )
     }
 }
@@ -2898,6 +2966,16 @@ fn placed_srv(w: &Words) -> bool {
 #[inline]
 fn raw_range(v: BufferView) -> Option<(u64, u64)> {
     (v.form == Form::Raw).then(|| (v.address + u64::from(v.shift), v.bytes() - u64::from(v.shift)))
+}
+
+/// The address of the structure for rays a record says a view is of.
+fn structure_in(r: &Says) -> Option<u64> {
+    let d = match r {
+        Says::Shader { desc: Some(desc), .. } => desc,
+        Says::Placed { unordered: false, desc, .. } => placed_view(desc).0,
+        _ => return None,
+    };
+    (d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32).then(|| u64::from(d[4]) | u64::from(d[5]) << 32)
 }
 
 /// A whole buffer as raw bytes, in a view's words.
@@ -3319,6 +3397,164 @@ mod tests {
         assert_eq!(next, (va + 256, short_word(memory.short + 256)));
         let (window, offset) = space.place(memory.short).unwrap();
         assert_eq!(gpu.read_buffer(window, offset, 512), bytes.repeat(2));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// As the programs of the lamps' shadows do it: the slot's number out of memory, the mark, and a ray through what is in the heap there.
+    #[test]
+    fn a_program_that_picks_a_structure_by_its_slot_hits_what_is_in_it() {
+        const TRACE: &str = r#"cbuffer c : register(b0) { uint slot; uint at; }
+            ByteAddressBuffer shifts : register(t0); RWByteAddressBuffer o : register(u0);
+            [RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants = 2, b0), SRV(t0), UAV(u0)")]
+            [numthreads(1,1,1)] void main() {
+                uint hit = 2;
+                if (shifts.Load(slot * 4) == 0x80u) {
+                    RaytracingAccelerationStructure s = ResourceDescriptorHeap[slot];
+                    RayDesc ray; ray.Origin = 0; ray.Direction = float3(0, 0, 1); ray.TMin = 0; ray.TMax = 10;
+                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+                    q.TraceRayInline(s, 0, 0xff, ray);
+                    q.Proceed();
+                    hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1 : 0;
+                }
+                o.Store(at * 4, hit);
+            }"#;
+        const UNMARKED: u32 = 2;
+        const HIT: u32 = 1;
+        let (Some(gpu), Some(code)) = (Gpu::get(), crate::render::pipelines::tests::compiled("cs_6_6", TRACE)) else { return };
+        let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
+        let rays = crate::render::rays::Rays::new(&gpu.device, &mapper).unwrap();
+        if !rays.on() || !scenes::on() {
+            return;
+        }
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).unwrap());
+        let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).unwrap()).unwrap();
+        let of = Arc::downgrade(&v);
+        rays.on_change(Box::new(move |change| of.upgrade().unwrap().structure_changed(change)));
+
+        // A triangle across the ray, and one instance of it.
+        let input = Mapped::new(&gpu.device, 512).unwrap();
+        // SAFETY: inside the mapping, which nothing reads yet.
+        unsafe { (input.cpu as *mut [[f32; 3]; 3]).write([[-10.0, -10.0, 2.0], [10.0, -10.0, 2.0], [0.0, 10.0, 2.0]]) };
+        let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    VertexCount: 3,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: input.va, StrideInBytes: 12 },
+                    ..Default::default()
+                },
+            },
+        };
+        let bottom = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            NumDescs: 1,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
+            ..Default::default()
+        };
+        let top = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            NumDescs: 1,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: input.va + 256 },
+            ..Default::default()
+        };
+        let [blas, tlas] = [0; 2].map(|_| rays.take(64 << 10).unwrap());
+        // SAFETY: as above.
+        unsafe {
+            ((input.cpu + 256) as *mut D3D12_RAYTRACING_INSTANCE_DESC).write(D3D12_RAYTRACING_INSTANCE_DESC {
+                Transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
+                _bitfield1: 0xff00_0000,
+                _bitfield2: 0,
+                AccelerationStructure: blas,
+            });
+        }
+        let notes = crate::render::rays::own_buffer(&gpu.device, 64 << 10).unwrap();
+        let build = |to: u64, what: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS| {
+            // SAFETY: inputs, notes and the structure's memory are there until the list is through.
+            gpu.run(|list| unsafe {
+                let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: to,
+                    Inputs: *what,
+                    ScratchAccelerationStructureData: notes.GetGPUVirtualAddress(),
+                    ..Default::default()
+                };
+                list.BuildRaytracingAccelerationStructure(&desc, None);
+            });
+        };
+
+        // SAFETY: our own program with its root signature in it.
+        let (root, state): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &code).unwrap();
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let state = gpu.device.CreateComputePipelineState(&desc).unwrap();
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            (root, state)
+        };
+        let out = crate::render::rays::own_buffer(&gpu.device, 256).unwrap();
+        let trace = |slots: &[u32]| {
+            // SAFETY: the views' heaps and buffers live through the run.
+            gpu.run(|list| unsafe {
+                list.SetDescriptorHeaps(&v.heaps());
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&state);
+                list.SetComputeRootShaderResourceView(1, v.shifts.va);
+                list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                for (i, slot) in slots.iter().enumerate() {
+                    list.SetComputeRoot32BitConstants(0, 2, [*slot, i as u32].as_ptr().cast(), 0);
+                    list.Dispatch(1, 1, 1);
+                }
+            });
+            gpu.read_buffer(&out, 0, 4 * slots.len() as u64).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect::<Vec<_>>()
+        };
+        let record = |at: u64, origin: u32| {
+            let desc = [0, 11, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, at as u32, (at >> 32) as u32, 0, 0, 0, 0];
+            records::of_object(false, Name::of(0), Some(&desc), origin).unwrap()
+        };
+        // (The records of a heap of the engine's lie in a row; these stand alone, and nothing asks for their neighbours.)
+        let write = |slot: u32, at: u64| {
+            let w = record(at, slot);
+            // SAFETY: the record is there for the call.
+            unsafe { v.record(slot, w.as_ptr() as u64) };
+        };
+
+        // The record comes before the build, as a rule. Nothing may be traced until then.
+        write(100, tlas);
+        assert_eq!(trace(&[100, 101]), [UNMARKED; 2]);
+        build(blas, &bottom);
+        build(tlas, &top);
+        let built = crate::render::rays::Built { flags: 0, sum: 1, small: false };
+        rays.built(blas, built, 0, false);
+        write(102, blas);
+        assert_eq!(trace(&[100, 102]), [UNMARKED; 2], "nobody said that it is built, and one of geometry is nothing to begin in");
+        rays.built(tlas, built, 0, true);
+        // One written later, and a copy of a record in a ready table: a program asks for either by its own number.
+        write(101, tlas);
+        let copied = record(tlas, 100);
+        // SAFETY: as above.
+        unsafe { v.entry(103, copied.as_ptr() as u64) };
+        assert_eq!(v.of(103), 103);
+        assert_eq!(trace(&[100, 101, 102, 103]), [HIT, HIT, UNMARKED, HIT]);
+        // The mark is no shift of a raw view.
+        assert_eq!((v.shift(100), v.slot_word(100, true), v.slot_word(100, false)), (0, 100, 100));
+        // Another record in the place of one.
+        // SAFETY: as above.
+        unsafe { v.record(101, [0u32; 8].as_ptr() as u64) };
+        assert_eq!(trace(&[100, 101]), [HIT, UNMARKED]);
+        // Lists on their way still read it when its memory is given back; it is shown no longer than that is there.
+        assert!(rays.given_back(tlas, "test"));
+        assert_eq!(trace(&[100]), [HIT]);
+        for _ in 1..super::super::field::FRAMES {
+            v.frame();
+            rays.frame();
+        }
+        assert_eq!(trace(&[100, 103]), [UNMARKED; 2]);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

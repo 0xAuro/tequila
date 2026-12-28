@@ -27,6 +27,7 @@ use super::fast::{Map, Sum};
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
 use super::reaper::Reaper;
+use super::scenes::Change;
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
@@ -487,6 +488,7 @@ pub(crate) struct Rays {
     drops: Option<Drops<ID3D12Resource>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
+    tell: std::sync::OnceLock<Box<dyn Fn(Change) + Send + Sync>>,
     pub(super) counts: Counts,
 }
 
@@ -712,6 +714,7 @@ impl Rays {
             drops: if async_drop && reaper.is_none() { Drops::new() } else { None },
             reaper,
             past: Mutex::default(),
+            tell: Default::default(),
             counts: Counts::default(),
         })
     }
@@ -903,8 +906,23 @@ impl Rays {
         text
     }
 
+    /// Who wants to hear of structures of instances.
+    pub(super) fn on_change(&self, tell: Box<dyn Fn(Change) + Send + Sync>) {
+        let _ = self.tell.set(tell);
+    }
+
+    fn tells(&self, change: Change) {
+        if let Some(tell) = self.tell.get() {
+            tell(change);
+        }
+    }
+
+    /// (Never called with `taken` locked.)
     fn leaves(&self, at: u64, t: &Taken, now: u64) {
         self.counts.given_back.fetch_add(1, Relaxed);
+        if t.built.is_some() && !t.geometry {
+            self.tells(Change::Left(self.structures.va + at));
+        }
         // (From here on no structure of instances is built with it.)
         self.places.put((at / ALIGN) as u32, NOWHERE);
         if let Some((place, bytes)) = t.beside {
@@ -1005,12 +1023,20 @@ impl Rays {
         if let Some((place, bytes)) = fresh.flatten() {
             self.pool.leave(place, bytes, now);
         }
+        let was_top = t.built.is_some() && !t.geometry;
         t.built = Some(built);
         t.geometry = !varies;
         let place = t.beside.map(|(place, _)| place as u32);
         // (One of instances may lie where one of geometry was that an old instance still names. To such a list it is no structure: a builder that was
         // given it, or the very one it builds, has every ray miss everything.)
         self.places.put((at / ALIGN) as u32, if varies { NOWHERE } else { place.unwrap_or(UNKEPT) });
+        // (Whoever hears of it writes views, and takes locks of its own.)
+        drop(taken);
+        if varies {
+            self.tells(Change::Built(address));
+        } else if was_top {
+            self.tells(Change::Replaced(address));
+        }
         place.unwrap_or(NOWHERE)
     }
 
@@ -1034,6 +1060,10 @@ impl Rays {
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
         }
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
+        drop(taken);
+        if source.built.is_some() && !source.geometry {
+            self.tells(Change::Built(self.structures.va + to));
+        }
     }
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.

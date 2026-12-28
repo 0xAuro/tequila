@@ -127,6 +127,7 @@ mod renewed;
 pub(crate) mod resources;
 mod sampler_places;
 pub(crate) mod samplers;
+mod scenes;
 mod sizes;
 pub(crate) mod slow;
 pub(crate) mod smooth;
