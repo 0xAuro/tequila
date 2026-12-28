@@ -55,6 +55,7 @@ pub mod shapes;
 mod small;
 mod spins;
 mod split;
+mod steady_reflections;
 mod tables;
 mod textures;
 pub mod threads;
@@ -148,6 +149,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
         ray_scene::install(crate::title::BUILD, base);
         far_objects::install(crate::title::BUILD, base);
+        steady_reflections::install(crate::title::BUILD, base);
         phone_exposure::install(crate::title::BUILD, base)?;
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
