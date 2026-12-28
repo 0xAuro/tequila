@@ -1,21 +1,35 @@
 # Changelog — Tequila
 
-## v0.8.2-rc4 — experimental build `rc4-exp` (2026-12-28)
+## v0.8.2-rc5 (2026-12-28)
 
-- **A manual experimental build on top of v0.8.2-rc4**, with further pull requests that are still being tested. It reports itself as 0.8.2-rc4 and is not offered as an update. Some shader programs are made again at the first start.
+- **A test build on top of v0.8.2-rc4**, promoting all validated changes from `rc4-exp` plus new fixes and launcher features. `render.pack` stays compatible; some shader programs are rebuilt on first start.
 
-### Lights & Visuals
-- **Dark square blocks in the sky, clouds and fog on RTX 50 cards** fixed: the cloud shadow is read only inside its map, as the title's own shader does (Ememas07/tequila #9, by jorjanion). Tested by its author on one RTX 5060 Ti.
-## Unreleased
+### Lights, Reflections & Visuals
+- **RTX 50 dark sky/cloud/fog blocks fixed:** bounds-checks the cloud shadow sample in `gather_classified` (Ememas07/tequila #9, by jorjanion).
+- **Full-detail reflections upscale fix (#139):** full-detail reflections below Ultra are no longer enlarged as if they were half size (Native and Classic).
+- **Sun shadows & Sharp Shadows (#45):** keeps sun shadows at full resolution and Sharp Shadows no coarser than stock.
+- **Max Ray Tracing reflections:** leaves rough and small surfaces to the engine's own reflections (`LARP_RR_RAW_ROUGH`, `LARP_RR_RAW_ALIKE`).
+- **Path Tracing activation & GI stability (#70):** logs clear activation blockers and settles indirect GI / contact rays sooner.
+- **Ultrawide Safe Zone:** the game's Safe Zone goes in as far as 16:9 on wider aspect ratios.
 
-- **New PlayStation button pictures** in Native and Classic: every button, stick direction and the direction pad (drawn by Kole, the triangle by AeroWeak).
-- **Steady Indirect Light** now says in its description that it can make trees flicker, and to turn it off then.
-- **Total FPS Cap** in the launcher (Native and Classic): a cap on all frames shown, generated ones included (asked for by raduagc). Off by default.
-- **Debug tab** in the launcher's settings: the game's `LARP_*` variables can be set there, one to a line, instead of in a command window. A list of about 1,660 of them can be searched.
-- **Ray Tracing** can be turned off in the launcher (Settings › Graphics, Native): the same switch as in the game's F10 menu.
-- **Crash with "Frame gen paused in cutscenes" fixed** in Native: with frame generation on, the game could crash at the start or while a save loaded.
-- **New keyboard and mouse pictures** in Native and Classic, for every key that can be bound, the mouse buttons and the wheel (icon set by Kole and AeroWeak).
-- **VISE one-click switch (off by default).** The VISE runner 1.2.0 (by letilav0) now appears as an off-by-default switch under **Mods → Installed** in the launcher; turning it on downloads the SHA-256-verified archive and installs it automatically into the right Classic and Native folders. While it is off, nothing of it is downloaded, installed, or loaded.
+### Stability, Performance & VRAM
+- **Faster Startup (#136):** integrates Faster Startup for the first world load in Native with a launcher toggle (by Zlizz3R, MIT).
+- **Map & pause menu frame rate (#137):** the map and pause menu now follow the player's frame rate cap instead of staying held at the engine's 30 fps request in Native.
+- **Cutscene-pause crash fix (#145):** fixes a crash at startup or while loading a save when "Frame gen paused in cutscenes" is on in Native.
+- **Hitch diagnostics log (#138):** Native's log now notes whether a hitch came from the GPU, the engine, or driver sleep.
+- **Native GPU, RT, PT, RR & CPU/streaming optimizations (#78, #79, #118, #121, #122, #125, #129, #130, #133, #135):** batched DLSS/RR/RT/PT barriers and in-place PT lit output, precomputed reflected hit displacement, shared BLAS barriers, packed texture transitions and deferred UAV restores, trimmed sparse SIMD uploads and empty buffer walks, reduced tile-copy lock contention, intact streaming submissions with urgent reader reservation, third swap-chain back buffer on Streamline windows when FG is off, releasing unused large interface targets, keeping 5 auto workers with async compute below 24 threads, opt-in SDR UI recomposition on Streamline DLSS-G, and opt-in validated `drawn-pipelines.txt` import.
+
+### Prompts, Controllers, Launcher & Mods
+- **New PlayStation button pictures (#140):** redrawn prompts in Native and Classic for every button, stick direction, and the D-pad (drawn by Kole, triangle by AeroWeak).
+- **New keyboard and mouse pictures (#146):** redrawn prompts in Native and Classic for every bindable key, mouse buttons, and wheel (icon set by Kole and AeroWeak).
+- **DualSense feel:** opt-in USB haptics chain, boosts, touchpad map, and background pads (from GIN TONIC AMERICA).
+- **Total FPS Cap (#142):** caps total displayed frames including generated frames in Native and Classic (requested by raduagc). Off by default.
+- **Debug tab (#143):** set `LARP_*` / `TEQUILA_*` variables right in Launcher Settings without a command window, with a searchable list of ~1,680 variables.
+- **Ray Tracing toggle (#144):** turn Ray Tracing on or off in Launcher Settings › Graphics (Native), matching the F10 menu switch.
+- **Configurable performance overlay hotkey (#72):** customize the performance overlay key and persist Off/Simple/Full mode.
+- **Steady Indirect Light warning (#141):** warns across all languages that the toggle can make trees flicker.
+- **VISE one-click switch (#147):** the pinned VISE 1.2.0 runner (by letilav0) appears as an off-by-default switch under **Mods → Installed**; turning it on downloads the SHA-256-verified archive and installs it automatically into the right Classic and Native folders. Nothing is downloaded, installed, or loaded while it is off.
+- **Mod sources pagination & thumbnails (#102):** crawls all pages of user-added mod sources and eagerly resolves card thumbnails.
 
 ## v0.8.2-rc4 (2026-12-28)
 
