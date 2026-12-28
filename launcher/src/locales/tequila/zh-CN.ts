@@ -1387,4 +1387,12 @@ export default {
   "The shader cache is already empty.": "着色器缓存已经是空的。",
   "TEQUILA is still running. Close it before clearing the shader cache.": "TEQUILA 仍在运行。请先关闭它，再清除着色器缓存。",
   "Stop TEQUILA before clearing the shader cache": "请先停止 TEQUILA，再清除着色器缓存",
+  "Mini": "迷你",
+  "Simple": "精简",
+  "Performance overlay mode": "性能叠加层模式",
+  "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.": "性能叠加层的大小。按快捷键也会更改，下次启动时会记住。“自动”跟随“性能叠加层”开关。",
+  "Performance overlay key": "性能面板快捷键",
+  "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "在关闭、迷你、精简和完整之间循环切换。该按键在游戏中不再有其他作用。关闭：不使用按键。",
+  "First-person key": "第一人称按键",
+  "Choose Off to free F7 for another action.": "选择关闭，即可将 F7 用于其他操作。",
 } satisfies Record<string, string>

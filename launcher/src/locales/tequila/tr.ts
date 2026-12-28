@@ -684,4 +684,12 @@ export default {
   "The shader cache is already empty.": "Shader önbelleği zaten boş.",
   "TEQUILA is still running. Close it before clearing the shader cache.": "TEQUILA hâlâ çalışıyor. Shader önbelleğini temizlemeden önce kapatın.",
   "Stop TEQUILA before clearing the shader cache": "Shader önbelleğini temizlemeden önce TEQUILA'yı durdurun",
+  "Mini": "Mini",
+  "Simple": "Basit",
+  "Performance overlay mode": "Performans katmanı modu",
+  "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.": "Performans katmanının boyutu. Tuşu da bunu değiştirir ve sonraki başlatma bunu hatırlar. Otomatik, Performans Katmanı anahtarını izler.",
+  "Performance overlay key": "Performans göstergesi tuşu",
+  "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Kapalı, Mini, Basit ve Tam arasında geçiş yapar. Tuş oyunda artık başka bir şey yapmaz. Kapalı: tuş yok.",
+  "First-person key": "Birinci şahıs tuşu",
+  "Choose Off to free F7 for another action.": "F7 tuşunu başka bir eyleme ayırmak için Kapalı seçeneğini seçin.",
 } satisfies Record<string, string>

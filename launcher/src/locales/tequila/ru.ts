@@ -684,4 +684,12 @@ export default {
   "The shader cache is already empty.": "Кэш шейдеров уже пуст.",
   "TEQUILA is still running. Close it before clearing the shader cache.": "TEQUILA ещё запущена. Закройте её перед очисткой кэша шейдеров.",
   "Stop TEQUILA before clearing the shader cache": "Остановите TEQUILA перед очисткой кэша шейдеров",
+  "Mini": "Мини",
+  "Simple": "Краткая",
+  "Performance overlay mode": "Режим оверлея производительности",
+  "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.": "Размер оверлея производительности. Его меняет и клавиша оверлея, а следующий запуск его помнит. «Авто» следует переключателю «Оверлей производительности».",
+  "Performance overlay key": "Клавиша панели производительности",
+  "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Переключает: Выкл, Мини, Краткая и Полная. Больше эта клавиша в игре ничего не делает. Выкл: без клавиши.",
+  "First-person key": "Клавиша вида от первого лица",
+  "Choose Off to free F7 for another action.": "Выберите «Выкл.», чтобы освободить F7 для другого действия.",
 } satisfies Record<string, string>

@@ -244,6 +244,17 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             (_, [letter @ b'a'..=b'o']) => Some(f64::from(letter - b'a' + 1)),
             _ => None,
         },
+        // (As the overlay itself reads it: what is no other word is all of it.)
+        Target::OverlayMode => match word.as_str() {
+            "off" | "false" | "no" => Some(0.0),
+            "mini" => Some(1.0),
+            "small" | "simple" => Some(2.0),
+            _ => Some(3.0),
+        },
+        Target::OverlayKey | Target::FirstPersonKey => match word.as_str() {
+            "0" | "none" => Some(0.0),
+            _ => choice(of, text).flatten().map(|i| of.choices[i].value),
+        },
         Target::DisplayMode => match word.as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => Some(1.0),
@@ -277,6 +288,10 @@ fn environment(of: &Setting) -> Option<f64> {
     let text = std::env::var(name).ok()?;
     if of.target == Target::PathTracing {
         return Some(crate::render::pt::boot_profile_mode() as u8 as f64);
+    }
+    // (The launcher's switch, which it always says: only what the overlay starts with until the player has chosen something in the game.)
+    if of.target == Target::OverlayMode && matches!(text.trim(), "" | "0" | "1") {
+        return None;
     }
     let value = meant(of, &text);
     if value.is_none() {
@@ -588,7 +603,7 @@ fn tell(o: &Opt) {
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Ours(what) => tell_ours(what, value),
-        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
+        of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts | Target::OverlayMode | Target::OverlayKey | Target::FirstPersonKey) => crate::panels::tequila::settings_are(of, value),
         Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
         // Fields of the engine's settings go to it with them ([`applying`], [`changing`]); so does how far things are drawn. The figures have one side.
         // (Full-detail reflections are asked for once, before the engine runs: `engine::ultra`.)
@@ -882,7 +897,7 @@ pub fn change_first_person() {
         (s.path.clone(), o.def, on)
     };
     camera_notice(on);
-    keep_later(path, def, on);
+    keep_later(path, def, if on { "on" } else { "off" });
 }
 
 /// Applies `key = value` immediately in memory and persists it on a background thread via [`keep_later_value`].
@@ -892,9 +907,26 @@ pub(crate) fn choose_later(key: &str, value: &'static str) -> Result<Option<std:
     Ok(keep_later_value(path, def, value))
 }
 
-/// The file keeps what a key turned on or off. (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
-fn keep_later(path: PathBuf, def: &'static Setting, on: bool) {
-    let _ = keep_later_value(path, def, if on { "on" } else { "off" });
+/// The overlay's key was pressed, and this is how much of the overlay there is now: the next start begins with it. (After VK v0.9.1's
+/// `cycle_overlay`, GPL-3.0-or-later.) Where the environment says how much there is, a press counts until the game ends.
+pub(crate) fn keep_overlay_mode(size: u32) {
+    let (path, def, text) = {
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else { return };
+        let Some(o) = s.opts.iter_mut().find(|o| o.def.target == Target::OverlayMode) else { return };
+        let Some(pick) = o.def.choices.iter().position(|c| c.value == f64::from(size)) else { return };
+        if o.env.is_some() || o.pick == Some(pick) {
+            return;
+        }
+        o.select(Some(pick));
+        (s.path.clone(), o.def, o.def.choices[pick].text)
+    };
+    keep_later(path, def, text);
+}
+
+/// The file keeps what a key changed. (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
+fn keep_later(path: PathBuf, def: &'static Setting, said: &'static str) {
+    let _ = keep_later_value(path, def, said);
 }
 
 fn keep_later_value(path: PathBuf, def: &'static Setting, value: &'static str) -> Option<std::thread::JoinHandle<()>> {
@@ -916,7 +948,7 @@ fn change_neural_rendering() {
     match named(KEY, if on { "on" } else { "off" }).and_then(|pick| take(KEY, pick)) {
         Ok((path, def)) => {
             crate::panels::brief(if on { "Neural Rendering on" } else { "Neural Rendering off" });
-            keep_later(path, def, on);
+            keep_later(path, def, if on { "on" } else { "off" });
         }
         Err(why) => crate::panels::brief(&format!("Neural Rendering: {why}")),
     }
@@ -951,6 +983,7 @@ fn look_at_keys() {
         let front = unsafe { GetForegroundWindow() } as usize;
         crate::system::window::handle() == Some(front)
             && !crate::panels::f1::has_f3()
+            && !crate::panels::is_overlay_key(VK_F3.into())
             && !crate::panels::open()
             && !tequila_input::mnk::capturing_rebind()
             && !down(VK_MENU)
@@ -1720,6 +1753,16 @@ mod tests {
             ("panel_scale", "1.2", Some(1.2)),
             ("panel_scale", "60%", None),
             ("panel_opacity", "20%", Some(0.2)),
+            ("overlay_mode", "off", Some(0.0)),
+            ("overlay_mode", "MINI", Some(1.0)),
+            ("overlay_mode", "small", Some(2.0)),
+            ("overlay_mode", "full", Some(3.0)),
+            ("overlay_mode", "on", Some(3.0)),
+            ("overlay_key", "F8", Some(119.0)),
+            ("overlay_key", "none", Some(0.0)),
+            ("overlay_key", "off", Some(0.0)),
+            ("overlay_key", "F10", None),
+            ("first_person_key", "off", Some(0.0)),
             ("hdr_paper_white", "203", Some(203.0)),
             ("hdr_paper_white", "9000", Some(500.0)),
             ("upscaler_mode", "0.5", Some(0.5)),
@@ -2206,6 +2249,24 @@ mod tests {
         assert_eq!(start(), (None, Some(1.0)));
         assert!(std::fs::read_to_string(&path).unwrap().contains("vignette = on"));
         std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_press_of_the_overlays_key_is_not_kept_where_the_environment_says_the_mode() {
+        let _alone = alone();
+        let folder = std::env::temp_dir().join(format!("tequila-overlay-env-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        let text = "[picture]\noverlay_mode = simple\n";
+        std::fs::write(&path, text).unwrap();
+        let mut all = opts(text);
+        opt(&mut all, "overlay_mode").env = Some(3.0);
+        *state() = Some(State { path: path.clone(), unread: None, turned_off: None, opts: all, output: None, changed: Vec::new() });
+        keep_overlay_mode(0);
+        assert_eq!(opt(&mut state().as_mut().unwrap().opts, "overlay_mode").pick, Some(2));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        *state() = None;
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

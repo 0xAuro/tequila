@@ -65,15 +65,40 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
+    let _ = TOGGLES.compare_exchange(UNREAD, start(), Ordering::AcqRel, Ordering::Acquire);
+    TOGGLES.load(Ordering::Acquire)
+}
+
+/// What the environment says of the start, as presses of F9.
+fn start() -> u32 {
     let has_mini = super::minibar::wanted() && !super::legacy_menu_forced();
-    let start: u32 = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+    match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => 0,
         "mini" => 1,
         "small" | "simple" => if has_mini { 2 } else { 1 },
         _ => if has_mini { 3 } else { 2 },
-    };
-    let _ = TOGGLES.compare_exchange(UNREAD, start, Ordering::AcqRel, Ordering::Acquire);
-    TOGGLES.load(Ordering::Acquire)
+    }
+}
+
+/// How large the panel is now.
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+/// Shows the panel at `size`, or hides it, as so many presses of F9 would. (Without the strip the small card stands in for it.)
+pub fn set_size(size: Size) {
+    let size = if size == Size::Mini && !(0..4).any(|n| Size::of(n) == size) { Size::Simple } else { size };
+    let now = toggles();
+    if let Some(presses @ 1..) = (0..4).find(|&n| Size::of(now.wrapping_add(n)) == size) {
+        press(presses);
+    }
+}
+
+/// Back to the size the environment says the panel starts at. Before it was ever asked for that is what happens anyway.
+pub fn reset_size() {
+    if TOGGLES.load(Ordering::Acquire) != UNREAD {
+        set_size(Size::of(start()));
+    }
 }
 
 /// Whether what shows at `size` is the thin strip.
@@ -98,11 +123,15 @@ pub(super) fn names(d: &super::advisor::Diagnosis) -> bool {
 
 /// Cycles the performance overlay: Off -> mini bar -> small card -> Full -> Off.
 pub fn toggle() {
+    press(1);
+}
+
+fn press(times: u32) {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let mut held = sampler::lock();
-    let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let next = TOGGLES.fetch_add(times, Ordering::AcqRel).wrapping_add(times);
     match Size::of(next) {
         Size::Off => {
             *held = None;

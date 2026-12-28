@@ -316,6 +316,9 @@ impl Menu {
                 Ok(path) => format!("Cleared {} (saved {}).", control.label, file(&path)),
                 Err(e) => format!("Cleared {}, could not save ({e}).", control.label),
             },
+            _ if crate::panels::is_overlay_key(vk.into()) => {
+                format!("{} is the performance overlay's key (HDR & FX page).", mnk::vk_name(vk))
+            }
             _ => {
                 let name = mnk::vk_name(vk);
                 match mnk::set_binding(control.key, Some(vk)) {

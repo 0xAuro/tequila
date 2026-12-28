@@ -684,4 +684,12 @@ export default {
   "The shader cache is already empty.": "Pamięć podręczna shaderów jest już pusta.",
   "TEQUILA is still running. Close it before clearing the shader cache.": "TEQUILA nadal działa. Zamknij ją przed wyczyszczeniem pamięci podręcznej shaderów.",
   "Stop TEQUILA before clearing the shader cache": "Zatrzymaj TEQUILA przed wyczyszczeniem pamięci podręcznej shaderów",
+  "Mini": "Mini",
+  "Simple": "Prosta",
+  "Performance overlay mode": "Tryb nakładki wydajności",
+  "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.": "Rozmiar nakładki wydajności. Zmienia go też jej klawisz, a następne uruchomienie go pamięta. Automatycznie: według przełącznika Nakładka wydajności.",
+  "Performance overlay key": "Klawisz nakładki wydajności",
+  "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Przełącza kolejno: Wył., Mini, Prosta i Pełna. Klawisz nie robi wtedy w grze nic innego. Wył.: brak klawisza.",
+  "First-person key": "Klawisz widoku FPP",
+  "Choose Off to free F7 for another action.": "Wybierz Wył., aby zwolnić F7 dla innej czynności.",
 } satisfies Record<string, string>

@@ -98,7 +98,7 @@ export const nativeNotes: Record<string, string> = {
 }
 
 /** Options only the native engine reads: greyed out while the classic one is chosen. */
-export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix']
+export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix', 'overlay_mode', 'overlay_key', 'first_person_key']
 
 export const launchFields: LaunchFieldMeta[] = [
   {
@@ -653,6 +653,9 @@ export const graphicsTabFields: string[] = [
   'rtFarObjects',
   'gamma',
   'perfOverlay',
+  'overlay_mode',
+  'overlay_key',
+  'first_person_key',
   'hidePipelineBanner',
 ]
 
@@ -939,6 +942,13 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '0', label: 'Off (0)' },
     { value: '1', label: '1' },
     { value: '2', label: '2' },
+  ],
+  overlay_mode: [
+    { value: 'default', label: 'Auto' },
+    { value: 'off', label: 'Off' },
+    { value: 'mini', label: 'Mini' },
+    { value: 'simple', label: 'Simple' },
+    { value: 'full', label: 'Full' },
   ],
   audio_mute_background: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },

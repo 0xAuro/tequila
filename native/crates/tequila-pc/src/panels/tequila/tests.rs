@@ -233,6 +233,8 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
     }
     // Turn off just the message and reload the file before using both shortcuts.
     press(&mut menu, menu::DOWN);
+    assert_eq!(menu.rows()[menu.cursor[menu.page]], "first_person_key");
+    press(&mut menu, menu::DOWN);
     assert_eq!(menu.rows()[menu.cursor[menu.page]], "camera_notice");
     press(&mut menu, menu::CONFIRM);
     press(&mut menu, menu::RIGHT);
@@ -614,6 +616,92 @@ fn f9_shows_a_strip_then_a_little_then_all_then_nothing() {
     full(9 * GB);
     run(6000);
     assert_eq!(seen("alert-gone", output).len(), off);
+}
+
+/// The file once the thread that writes it is done.
+fn saved(file: &std::path::Path, line: &str) -> String {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        if text.lines().any(|l| l == line) {
+            return text;
+        }
+        assert!(Instant::now() < until, "no `{line}` in {text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_overlays_mode_is_the_same_at_the_next_start() {
+    use perf::Size::{Full, Mini, Off, Simple};
+    let _one = settings::alone();
+    let folder = folder("overlay-mode");
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "; mine\n[picture]\noverlay_mode = simple\nsomebodys_own = 7\n").unwrap();
+    settings::load(file.clone());
+    assert_eq!(perf::size(), Simple);
+    let mut own = Tequila { size: [1920, 1080], ..Tequila::default() };
+    for (mode, word) in [(Full, "full"), (Off, "off"), (Mini, "mini"), (Simple, "simple")] {
+        TOGGLES.fetch_add(1, Relaxed);
+        own.refresh(Instant::now(), false);
+        assert_eq!(perf::size(), mode);
+        let text = saved(&file, &format!("overlay_mode = {word}"));
+        assert!(text.starts_with("; mine\n") && text.contains("somebodys_own = 7"), "{text}");
+        // Another start, whatever was there before it.
+        perf::set_size(if mode == Off { Full } else { Off });
+        settings::load(file.clone());
+        assert_eq!(perf::size(), mode, "{word}");
+    }
+    // The menu's row says the same, and changes it at once.
+    assert_eq!(pick("overlay_mode"), settings::named("overlay_mode", "simple").unwrap());
+    settings::choose("overlay_mode", settings::named("overlay_mode", "full").unwrap()).unwrap();
+    assert_eq!(perf::size(), Full);
+    settings::choose("overlay_mode", None).unwrap();
+    assert_eq!(perf::size(), Off, "as the launcher says");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn f10_gives_the_overlay_another_key_and_passes_over_those_that_are_taken() {
+    let _one = settings::alone();
+    let folder = folder("overlay-key");
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "[picture]\noverlay_key = f6\n").unwrap();
+    settings::load(file.clone());
+    let is = crate::panels::is_overlay_key;
+    assert!(is(0x75) && !is(0x78));
+    let mut m = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut m, f1::TOGGLE);
+    m.page = menu::HDR_FX_PAGE;
+    let next = |m: &mut menu::Menu, key: &str| {
+        m.cursor[m.page] = m.rows().iter().position(|&k| k == key).unwrap();
+        m.scroll();
+        for what in [menu::CONFIRM, menu::RIGHT, menu::CONFIRM] {
+            press(m, what);
+        }
+    };
+    // F7 has the camera.
+    next(&mut m, "overlay_key");
+    assert!(is(0x77) && std::fs::read_to_string(&file).unwrap().contains("overlay_key = f8"));
+    // Freed (default, F7, Off), it is to be had, and the camera's no more.
+    next(&mut m, "first_person_key");
+    next(&mut m, "first_person_key");
+    assert!(!crate::panels::first_person_key());
+    settings::choose("overlay_key", settings::named("overlay_key", "f6").unwrap()).unwrap();
+    next(&mut m, "overlay_key");
+    assert!(is(0x76));
+    // Every row says its key as people do.
+    let panel = m.panel("");
+    assert!(panel.rows.iter().flat_map(|r| &r.spans).any(|s| s.text == "F7"));
+    press(&mut m, f1::TOGGLE);
+    std::fs::write(&file, "[picture]\n").unwrap();
+    settings::load(file);
+    assert!(is(0x78) && crate::panels::first_person_key());
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
