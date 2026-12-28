@@ -151,7 +151,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 161d | RenoDX HDR hook | not needed | Has no effect in v0.6.0: `larp-shader/src/emit/hdr_join.rs` has `HOST_WIRED = false`, nothing calls `hdr_join::set`, and no shader reads what it would give. See "Switches without an effect". |
 | 161e | Offline achievements | there | `achievements.rs`, `LARP_ACHIEVEMENTS=1` (header read). |
 | 164 | Known issue: cloud/sky rectangles | same code | Same shaders, so I expect the same. I found no native-only fix by name. |
-| 165 | ASI mods turn off job-system hooks | there | `mods.rs` `JOB_HOOKS`, `quiet_job_hooks`, same switches. `LARP_PHASE_AWARE_SPIN` does not exist natively. |
+| 165 | ASI mods turn off job-system hooks | there | `mods.rs` `JOB_HOOKS`, `quiet_job_hooks`, same switches, but only for a mod that has to do with that code (`mods/job_code.rs`). `LARP_PHASE_AWARE_SPIN` does not exist natively. |
 
 ## v0.4.0 to v0.4.3
 
