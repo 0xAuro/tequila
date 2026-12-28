@@ -342,7 +342,12 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
             return Some(0);
         }
         Some(Wish::Change) => {
-            change(window, !WHOLE.load(Acquire));
+            let whole = !WHOLE.load(Acquire);
+            change(window, whole);
+            // (`LARP_ALT_ENTER_KEEP=0`: it counts until the game ends, and the menus do not hear of it.)
+            if super::reads::enabled("LARP_ALT_ENTER_KEEP") {
+                crate::panels::f1::alt_enter_switched(whole);
+            }
             return Some(0);
         }
         Some(Wish::Nothing) => return Some(0),

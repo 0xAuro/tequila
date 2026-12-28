@@ -833,15 +833,28 @@ pub fn change_first_person() {
     keep_later(path, def, on);
 }
 
+/// Applies `key = value` immediately in memory and persists it on a background thread via [`keep_later_value`].
+/// Matches F7/F3 so rapid toggles never re-apply stale values on the worker thread.
+pub(crate) fn choose_later(key: &str, value: &'static str) -> Result<Option<std::thread::JoinHandle<()>>, String> {
+    let (path, def) = take(key, named(key, value)?)?;
+    Ok(keep_later_value(path, def, value))
+}
+
 /// The file keeps what a key turned on or off. (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
 fn keep_later(path: PathBuf, def: &'static Setting, on: bool) {
+    let _ = keep_later_value(path, def, if on { "on" } else { "off" });
+}
+
+fn keep_later_value(path: PathBuf, def: &'static Setting, value: &'static str) -> Option<std::thread::JoinHandle<()>> {
     let written = move || match keep_chosen(&path, def) {
-        Ok(()) => tracing::info!("settings: {} = {}", def.key, if on { "on" } else { "off" }),
-        Err(why) => tracing::warn!("settings: {} = {}: {why}", def.key, if on { "on" } else { "off" }),
+        Ok(()) => tracing::info!("settings: {} = {value}", def.key),
+        Err(why) => tracing::warn!("settings: {} = {value}: {why}", def.key),
     };
-    if let Err(e) = std::thread::Builder::new().name("pc-settings".into()).spawn(written) {
-        tracing::warn!("settings: what was changed is not kept: {e}");
-    }
+    std::thread::Builder::new()
+        .name("pc-settings".into())
+        .spawn(written)
+        .inspect_err(|e| tracing::warn!("settings: what was changed is not kept: {e}"))
+        .ok()
 }
 
 /// F3: neural rendering on or off, at once; the file keeps it, as the menu's row does.
