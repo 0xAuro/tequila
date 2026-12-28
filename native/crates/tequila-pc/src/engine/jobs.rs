@@ -46,9 +46,9 @@ type Take = unsafe extern "system" fn(*const Pool) -> usize;
 /// A pool of the engine's workers.
 #[repr(C)]
 struct Pool {
-    _workers: usize,
+    workers: usize,
     queues: *const Queue,
-    _number: u32,
+    number: u32,
     count: u32,
     /// The last queue's number, which is also the one it takes from first.
     last: i32,
@@ -73,6 +73,107 @@ struct Queue {
     _places: [AtomicU32; 0x1800],
 }
 const _: () = assert!(size_of::<Queue>() == 0x6008);
+
+// Shutdown clears runs, joins the workers, closes their events and frees
+// both arrays. Unlike a job, the watcher is not joined. A runs check alone
+// cannot protect its borrowed slots. Stop sampling before teardown starts.
+static WATCH_POOLS: Mutex<bool> = Mutex::new(false);
+
+unsafe extern "C" fn before_pool_shutdown(_: *mut larp_loader::callhook::Regs) {
+    *WATCH_POOLS.lock().unwrap_or_else(PoisonError::into_inner) = false;
+}
+
+/// # Safety
+/// The verified retail image at `base` is mapped and has not started yet.
+pub(super) unsafe fn enable_pool_watch(base: usize) {
+    const SHUTDOWN: usize = 0x221_C3F0;
+    // push rsi, rdi, rbx; sub rsp, 20h; mov dword ptr [rcx+20h], 0
+    const ENTRY: [u8; 14] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xC7, 0x41, 0x20, 0, 0, 0, 0];
+    // SAFETY: whole position-independent instructions at the function entry.
+    match unsafe { larp_loader::callhook::hook_entry(base + SHUTDOWN, &ENTRY, before_pool_shutdown) } {
+        Ok(()) => *WATCH_POOLS.lock().unwrap_or_else(PoisonError::into_inner) = true,
+        Err(error) => tracing::warn!(%error, "SysDependency: cannot guard pool lifetime, stall recovery disabled"),
+    }
+}
+
+/// The two checks a second apart must see the same *published* ring
+/// position. A reserved slot or a moving queue is no reason to wake anyone.
+type Head = (usize, u32);
+
+#[derive(Default)]
+pub(super) struct FrameWatch {
+    last: Option<(u64, u64)>,
+    still: u32,
+    heads: [Option<Head>; 2],
+}
+
+impl FrameWatch {
+    /// Called once a second by the node watcher. The heartbeat still
+    /// advances during long compiles and paging. Never write it here.
+    pub(super) fn check(&mut self, frame: u64, heartbeat: Option<u64>) -> bool {
+        let now = heartbeat.filter(|&beat| frame != 0 && beat != 0).map(|beat| (frame, beat));
+        if now.is_none() || self.last != now {
+            *self = Self { last: now, ..Self::default() };
+            return false;
+        }
+        self.still = self.still.saturating_add(1);
+        if let Some(state) = STATE.get() {
+            self.check_pools(state, frame);
+        }
+        // Before the 30-second watchdog trap, even if no motion node is held.
+        self.still == 15
+    }
+
+    fn check_pools(&mut self, state: &State, frame: u64) {
+        let wait = super::futex::WaitKind::installed(state.base);
+        let mut attempts = [None; 2];
+        let Ok(enabled) = WATCH_POOLS.try_lock() else { return };
+        if !*enabled {
+            return;
+        }
+        // SAFETY: world startup has finished and the shutdown hook
+        // waits for this guard before freeing either pool's arrays.
+        let pools = unsafe { &*((state.base + POOLS) as *const [Pool; 2]) };
+        self.sample(pools, |i, pool| {
+            // SAFETY: sample checked the pool and its running flag.
+            attempts[i] = Some(wait.map_or(0, |kind| unsafe { kind.wake_stalled(pool.workers, pool.count) }));
+        });
+        drop(enabled);
+        for (i, attempt) in attempts.into_iter().enumerate() {
+            if let Some(woken) = attempt && (self.still.is_power_of_two() || woken > 0) {
+                tracing::warn!(frame, pool = i, ?wait, woken, "SysDependency: published work has not moved");
+            }
+        }
+    }
+
+    fn sample(&mut self, pools: &[Pool; 2], mut wake: impl FnMut(usize, &Pool)) {
+        let live = |i: usize| {
+            let p = &pools[i];
+            p.runs.load(Acquire) != 0 && p.number as usize == i && p.workers != 0
+                && (1..=64).contains(&p.count) && (0..16).contains(&p.last)
+        };
+        let stuck: [bool; 2] = std::array::from_fn(|i| {
+            let head = if live(i) {
+                pools[i].queues().iter().rev().find_map(|q| {
+                    let at = std::ptr::from_ref(q) as usize;
+                    // SAFETY: a queue belonging to a live frame pool.
+                    unsafe { super::futex::published_head(at) }.map(|pos| (at, pos))
+                })
+            } else {
+                None
+            };
+            let before = std::mem::replace(&mut self.heads[i], head);
+            head.is_some() && head == before
+        });
+        for (i, pool) in pools.iter().enumerate() {
+            // A saturated pool may need the other pool's helpers. Only
+            // wake them if they actually take from the stranded queue.
+            if live(i) && (stuck[i] || (stuck[1 - i] && std::ptr::eq(pool.second, &pools[1 - i]))) {
+                wake(i, pool);
+            }
+        }
+    }
+}
 
 impl Pool {
     fn queues(&self) -> &[Queue] {
@@ -590,12 +691,16 @@ mod tests {
 
     /// Two pools as the engine has them, each the other's second.
     fn pools(counts: [u32; 2]) -> &'static [Pool; 2] {
+        pools_with_slots(counts, [0, 0])
+    }
+
+    fn pools_with_slots(counts: [u32; 2], workers: [usize; 2]) -> &'static [Pool; 2] {
         let queues = || -> &'static [Queue] { Vec::leak((0..7).map(|_| Queue { put: AtomicU32::new(0), taken: AtomicU32::new(0), _places: [const { AtomicU32::new(0) }; 0x1800] }).collect()) };
-        let all: &'static mut [Pool; 2] = Box::leak(Box::new(counts.map(|count| Pool {
-            _workers: 0,
+        let all: &'static mut [Pool; 2] = Box::leak(Box::new(std::array::from_fn(|i| Pool {
+            workers: workers[i],
             queues: queues().as_ptr(),
-            _number: 0,
-            count,
+            number: i as u32,
+            count: counts[i],
             last: 6,
             _left: AtomicU32::new(0),
             runs: AtomicU32::new(1),
@@ -608,6 +713,67 @@ mod tests {
         all[0].second = &raw const all[1];
         all[1].second = first;
         all
+    }
+
+    #[test]
+    #[ignore = "requires TEQUILA_TEST_PROGRAM, the shipped title executable"]
+    fn retail_event_wait_and_shutdown_guard_match_the_program() {
+        use super::super::futex::WaitKind;
+        let laid = super::super::program_tests::lay_out();
+        assert!(matches!(WaitKind::installed(laid.base), Some(WaitKind::Event)));
+        // SAFETY: the test's mapped image, not running.
+        unsafe { enable_pool_watch(laid.base) };
+        let guard = WATCH_POOLS.lock().unwrap();
+        assert!(*guard);
+        let shutdown = std::thread::spawn(|| unsafe { before_pool_shutdown(std::ptr::null_mut()) });
+        drop(guard);
+        shutdown.join().unwrap();
+        assert!(!*WATCH_POOLS.lock().unwrap());
+    }
+
+    #[test]
+    fn stalled_head_requires_publication_and_no_progress_in_either_clock() {
+        let mut watch = FrameWatch::default();
+        let pools = pools_with_slots([1, 1], [1, 2]);
+        let q = &pools[0].queues()[3];
+        let sample = |watch: &mut FrameWatch| {
+            let mut called = Vec::new();
+            watch.sample(pools, |i, _| called.push(i));
+            called
+        };
+        assert!(!watch.check(17, Some(1)));
+        q.put.store(1, Release);
+        for _ in 0..3 {
+            assert!(sample(&mut watch).is_empty(), "reservation only");
+        }
+        q._places[0].store(1, Release);
+        assert!(sample(&mut watch).is_empty());
+        assert!(!watch.check(17, Some(2)));
+        assert!(sample(&mut watch).is_empty(), "heartbeat moved");
+        assert!(!watch.check(18, Some(2)));
+        assert!(sample(&mut watch).is_empty(), "frame moved");
+        q.taken.store(1, Release);
+        q.put.store(2, Release);
+        q._places[1].store(2, Release);
+        assert!(sample(&mut watch).is_empty(), "consumer moved");
+        assert_eq!(sample(&mut watch), [0, 1], "own and linked helpers");
+        pools[1].runs.store(0, Release);
+        assert_eq!(sample(&mut watch), [0]);
+        q.taken.store(2, Release);
+        assert!(sample(&mut watch).is_empty());
+    }
+
+    #[test]
+    fn stack_capture_is_once_per_stall_and_never_during_startup() {
+        let mut watch = FrameWatch::default();
+        for (frame, beat) in [(0, Some(5)), (1, Some(0)), (2, None)] {
+            assert!((0..40).all(|_| !watch.check(frame, beat)));
+        }
+        for frame in [3, 4] {
+            for seconds in 0..40 {
+                assert_eq!(watch.check(frame, Some(12)), seconds == 15);
+            }
+        }
     }
 
     /// As the engine's, but a job is the number of its queue and how many there were before it.
