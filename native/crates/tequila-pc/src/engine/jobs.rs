@@ -14,6 +14,9 @@
 //!
 //! How many look on is only counted when something asks for it, a limit of workers or adaptive polling. All of them write that count, and without
 //! either nobody reads it. `LARP_PC_JOBS_OPT2=0` counts them always, as before.
+//!
+//! With the default look and futex, after 15 us with no queue progress one worker per pool keeps looking for the full 30 us.
+//! Explicit polling settings take precedence. `LARP_PC_JOB_OPT=0` restores the original polls and wake scan.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -184,10 +187,48 @@ impl Pool {
         unsafe { std::slice::from_raw_parts(self.queues, self.last as usize + 1) }
     }
 
-    /// (Only a look: the lines are everybody's until somebody puts something in.)
-    fn has_some(&self) -> bool {
-        self.queues().iter().any(|q| q.put.load(Relaxed) != q.taken.load(Relaxed))
+    /// The frame pools are adjacent 0x40-byte objects. Select a separate
+    /// cache line for each without changing the engine's pool layout.
+    fn tail<'a>(&self, state: &'a State) -> &'a AtomicU32 {
+        &state.tails[(std::ptr::from_ref(self) as usize / size_of::<Pool>()) % 2].0
     }
+
+    /// (Only a look: the lines are everybody's until somebody puts something in.)
+    fn has_some(&self, optimized: bool) -> bool {
+        if !optimized {
+            return self.queues().iter().any(|q| q.put.load(Relaxed) != q.taken.load(Relaxed));
+        }
+        // A producer can reserve a slot long before it publishes it. Check the
+        // sequence only on a cursor mismatch, in the order the engine will pop.
+        self.queues().iter().rev().any(|q| {
+            let put = q.put.load(Relaxed);
+            let pos = q.taken.load(Relaxed);
+            put != pos && q._places[(pos & 0x7ff) as usize].load(Acquire) == pos.wrapping_add(1)
+        })
+    }
+}
+
+/// Taken positions only advance. Between two empty samples their sum changes
+/// even if another worker took every job before we saw it. A reservation or
+/// a raced sample conservatively keeps the full budget.
+fn quiet_position(pool: &Pool, second: Option<&Pool>) -> Option<u32> {
+    let mut total = 0u32;
+    for from in [Some(pool), second].into_iter().flatten() {
+        for q in from.queues() {
+            let put = q.put.load(Relaxed);
+            let taken = q.taken.load(Relaxed);
+            if put != taken {
+                return None;
+            }
+            total = total.wrapping_add(taken);
+        }
+    }
+    Some(total)
+}
+
+pub(super) fn job_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::enabled("LARP_PC_JOB_OPT"))
 }
 
 /// How long a worker looks on, and how many may at the same time.
@@ -313,6 +354,11 @@ struct State {
     always_counted: bool,
     /// How many look on just now, of those that are counted ([`State::counts_lookers`]).
     looking: Alone,
+    optimized: bool,
+    share_tail: bool,
+    /// Only written after a quiet half-budget. The usual successful poll
+    /// never has to update a shared count.
+    tails: [Alone; 2],
 }
 
 /// (On a line of its own: all of the workers write it.)
@@ -364,6 +410,9 @@ impl State {
             since: Mutex::new((at, Vec::new())),
             always_counted: false,
             looking: Alone(AtomicU32::new(0)),
+            optimized: false,
+            share_tail: false,
+            tails: [const { Alone(AtomicU32::new(0)) }; 2],
         }
     }
 
@@ -448,7 +497,7 @@ impl State {
                 micros(of(What::Waking), of(What::Woke)),
                 micros(of(What::Waking), 1000 * frames),
             );
-            if self.full.is_some() && turn != LOADING {
+            if (self.full.is_some() || self.share_tail) && turn != LOADING {
                 line.push_str(&format!(", {:.0} looks cut short at {SHORT_US} us", each(of(What::Short))));
             }
             line
@@ -514,11 +563,22 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
         let full = u64::from(look.micros) * state.ticks;
-        let mut most = u64::from(state.budget(look.micros, ahead)) * state.ticks;
+        // A zero first deadline samples progress only after the first miss.
+        // In particular, an immediately available steal never pays for it.
+        let mut most = if state.share_tail && state.now.load(Relaxed) != LOADING {
+            0
+        } else {
+            u64::from(state.budget(look.micros, ahead)) * state.ticks
+        };
         let begun = ticks();
+        let mut quiet = None;
+        let mut held = None;
+        // next just tried every local priority. Give a ready steal its
+        // first probe now, then restore local-first order for every retry.
+        let mut local = (most != 0 || second.is_none()).then_some(pool);
         let gone = loop {
-            for from in [Some(pool), second].into_iter().flatten() {
-                if from.has_some() {
+            for from in [local, second].into_iter().flatten() {
+                if from.has_some(state.optimized) {
                     // SAFETY: by contract. (Somebody else may have been quicker.)
                     found = unsafe { take(from) };
                     if found != 0 {
@@ -526,6 +586,7 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
                     }
                 }
             }
+            local = Some(pool);
             let gone = ticks().saturating_sub(begun);
             if found != 0 || pool.runs.load(Relaxed) == 0 {
                 break gone;
@@ -534,18 +595,41 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
                 if gone >= full {
                     break gone;
                 }
-                // Check once more at the short deadline. The others may have found work in the meantime.
-                let others = state.looking.0.load(Relaxed).saturating_sub(1);
-                if state.budget(look.micros, others) < look.micros {
-                    count(What::Short, 1);
-                    break gone;
+                if most == 0 {
+                    quiet = quiet_position(pool, second);
+                    most = if quiet.is_some() { u64::from(SHORT_US) * state.ticks } else { full };
+                    if quiet.is_none() {
+                        continue; // A cursor moved. Check for a published job before pausing.
+                    }
+                } else if let Some(before) = quiet {
+                    if quiet_position(pool, second) == Some(before) {
+                        // A loser returns to the engine's normal recheck before
+                        // sleep. Never change the worker's awake word here.
+                        let tail = pool.tail(state);
+                        if tail.load(Relaxed) != 0 || tail.compare_exchange(0, 1, Relaxed, Relaxed).is_err() {
+                            count(What::Short, 1);
+                            break gone;
+                        }
+                        held = Some(tail);
+                    }
+                    most = full;
+                } else {
+                    // Check once more at the adaptive deadline. Others may have found work.
+                    let others = state.looking.0.load(Relaxed).saturating_sub(1);
+                    if state.budget(look.micros, others) < look.micros {
+                        count(What::Short, 1);
+                        break gone;
+                    }
+                    most = full;
                 }
-                most = full;
             }
             for _ in 0..PAUSES {
                 _mm_pause();
             }
         };
+        if let Some(tail) = held {
+            tail.store(0, Relaxed);
+        }
         count(if found != 0 { What::Found } else { What::Nothing }, 1);
         count(What::Looked, gone);
     }
@@ -610,6 +694,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
     let mut state = State::new(base, looks);
+    state.optimized = job_opt_enabled();
     state.always_counted = !super::enabled("LARP_PC_JOBS_OPT2");
     if state.looks.iter().any(|l| l.micros > SHORT_US)
         && std::env::var("LARP_PC_JOB_ADAPTIVE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
@@ -618,9 +703,11 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         state.full = Some(full);
         tracing::info!("the engine: adaptive polling, {full} workers keep the full budget, others up to {SHORT_US} us while idle");
     }
-    let _ = STATE.set(state);
     // (Or they sleep at a word of ours, and are woken there: then these two calls are not theirs any more.)
     let at_a_word = super::futex::install(crate::title::BUILD, base);
+    state.share_tail = state.optimized && at_a_word && asked.is_none() && std::env::var_os("LARP_PC_JOB_ADAPTIVE").is_none();
+    tracing::info!(optimized = state.optimized, share_tail = state.share_tail, "the engine: job polling and wakes (LARP_PC_JOB_OPT)");
+    let _ = STATE.set(state);
     // (With a mod: it may change these places itself.)
     if asked.is_some_and(|v| v.trim() == "0") {
         return Ok(());
@@ -794,6 +881,94 @@ mod tests {
     }
 
     #[test]
+    fn poll_skips_reservations_and_steals_only_published_heads() {
+        let mut state = State::new(0, vec![USUAL]);
+        state.optimized = true;
+        state.share_tail = true;
+        state.now.store(0, Relaxed);
+        let pair = pools([8, 5]);
+        let local = &pair[0].queues()[6];
+        let linked = &pair[1].queues()[3];
+        local.put.store(1, Relaxed);
+        assert!(pair[0].has_some(false));
+        assert!(!pair[0].has_some(true));
+        linked.put.store(1, Relaxed);
+        linked._places[0].store(1, Release);
+        assert_eq!(look_for(&state, USUAL, &pair[0]).0, 4000);
+        assert_eq!(local.taken.load(Relaxed), 0);
+        local._places[0].store(1, Release);
+        assert_eq!(look_for(&state, Look { micros: 2_000_000, ..USUAL }, &pair[0]).0, 7000);
+
+        // The last queue slot and the u32 sequence both wrap.
+        local.taken.store(u32::MAX, Relaxed);
+        local.put.store(0, Relaxed);
+        local._places[2047].store(u32::MAX, Relaxed);
+        assert!(!pair[0].has_some(true));
+        local._places[2047].store(0, Release);
+        assert!(pair[0].has_some(true));
+    }
+
+    #[test]
+    fn quiet_samples_notice_progress_in_either_pool_and_reservations() {
+        let pair = pools([8, 5]);
+        let position = || quiet_position(&pair[0], Some(&pair[1]));
+        assert_eq!(position(), Some(0));
+        for (i, pool) in pair.iter().enumerate() {
+            let q = &pool.queues()[i];
+            q.put.store(1, Relaxed);
+            assert_eq!(position(), None);
+            q.taken.store(1, Relaxed);
+            assert_eq!(position(), Some(i as u32 + 1));
+        }
+    }
+
+    #[test]
+    fn quiet_tails_are_separate_and_only_shared_in_play() {
+        let mut state = State::new(0, vec![USUAL]);
+        state.optimized = true;
+        state.share_tail = true;
+        let pair = pools([8, 5]);
+        let tail = pair[0].tail(&state);
+        assert!(tail.as_ptr().addr().abs_diff(pair[1].tail(&state).as_ptr().addr()) >= 128);
+        tail.store(1, Relaxed);
+        let short = |pool: &Pool, look| look_for(&state, look, pool).1[What::Short as usize];
+        assert_eq!(short(&pair[0], USUAL), 0, "loading");
+        state.now.store(0, Relaxed);
+        // A generous full budget keeps preemption from hiding the early exit.
+        assert_eq!(short(&pair[0], Look { micros: 2_000_000, ..USUAL }), 1);
+        assert_eq!(tail.load(Relaxed), 1, "another worker owns the tail");
+        assert_eq!(short(&pair[1], USUAL), 0);
+        assert_eq!(pair[1].tail(&state).load(Relaxed), 0, "released on timeout");
+        assert_eq!(state.looking.0.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_tail_worker_can_take_late_work_and_releases_its_place() {
+        let mut state = State::new(0, vec![USUAL]);
+        state.optimized = true;
+        state.share_tail = true;
+        state.now.store(0, Relaxed);
+        for from in [0, 1] {
+            let pair = pools([8, 5]);
+            let tail = pair[0].tail(&state);
+            let (job, _) = std::thread::scope(|s| {
+                let (state, at) = (&state, std::ptr::from_ref(&pair[0]) as usize);
+                // SAFETY: static pools and atomic queue words, as in look_for below.
+                let worker = s.spawn(move || look_for(state, Look { micros: 2_000_000, ..USUAL }, unsafe { &*(at as *const Pool) }));
+                while tail.load(Relaxed) == 0 && !worker.is_finished() {
+                    std::thread::yield_now();
+                }
+                let q = &pair[from].queues()[5];
+                q.put.store(1, Relaxed);
+                q._places[0].store(1, Release);
+                worker.join().unwrap()
+            });
+            assert_eq!(job, 6000);
+            assert_eq!(tail.load(Relaxed), 0);
+        }
+    }
+
+    #[test]
     fn what_comes_while_it_looks_is_found_in_either_pool() {
         let state = State::new(0, vec![USUAL]);
         let long = Look { micros: 2_000_000, at_once: 1 };
@@ -862,6 +1037,64 @@ mod tests {
             assert!(counts[What::Looked as usize] >= u64::from(USUAL.micros) * state.ticks);
             assert_eq!(state.looking.0.load(Relaxed), 0);
         }
+    }
+
+    #[test]
+    #[ignore = "measurement: run in an optimized test build with --nocapture"]
+    fn job_poll_cost() {
+        use std::hint::black_box;
+        let pair = pools([8, 5]);
+        let pool = &pair[0];
+        let mut state = State::new(0, vec![USUAL]);
+        state.now.store(0, Relaxed);
+        state.optimized = job_opt_enabled();
+        state.share_tail = state.optimized;
+        let run = |workers: usize| {
+            let start = std::sync::Barrier::new(workers);
+            let at = std::ptr::from_ref(pool) as usize;
+            let worker = || {
+                // SAFETY: both pools are static, with only atomic cursors accessed concurrently.
+                let pool = unsafe { &*(at as *const Pool) };
+                start.wait();
+                let mut times = Vec::with_capacity(3000);
+                let mut short = 0;
+                for _ in 0..3000 {
+                    let (job, counts) = look_for(&state, USUAL, pool);
+                    assert_eq!(job, 0);
+                    times.push(counts[What::Looked as usize]);
+                    short += counts[What::Short as usize];
+                }
+                (times, short)
+            };
+            let mut all = Vec::new();
+            let mut short = 0;
+            std::thread::scope(|s| {
+                let threads: Vec<_> = (0..workers).map(|_| s.spawn(worker)).collect();
+                for t in threads {
+                    let (times, n) = t.join().unwrap();
+                    all.extend(times);
+                    short += n;
+                }
+            });
+            all.sort_unstable();
+            println!("empty workers={workers} median={} ns, short={short}/{}", all[all.len() / 2] * 1000 / state.ticks, all.len());
+        };
+        run(1);
+        run(6);
+        let q = &pair[1].queues()[6];
+        let mut samples = [0; 9];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                q.taken.store(0, Relaxed);
+                q.put.store(1, Relaxed);
+                q._places[0].store(1, Release);
+                assert_eq!(look_for(black_box(&state), USUAL, black_box(pool)).0, 7000);
+            }
+            *sample = start.elapsed().as_nanos();
+        }
+        samples.sort_unstable();
+        println!("opt={} linked steal including publish/reset {:.2} ns", state.optimized, samples[4] as f64 / 100_000.0);
     }
 
     #[test]

@@ -119,6 +119,48 @@ fn note_linked_recheck_hit() -> u64 {
     hits
 }
 
+/// Record the sleepers in one register for the whole request. There is no
+/// queue mutex here (unlike subrender). Signal each claimed word immediately:
+/// a deferred signal would leave a parked worker looking awake to other
+/// producers and to stall recovery. Never combine different workers' words.
+fn wake_mask<'a>(
+    n: usize,
+    ask: i32,
+    slot: impl Fn(usize) -> &'a AtomicU32,
+    mut wake: impl FnMut(usize),
+) -> u32 {
+    debug_assert!(n <= u64::BITS as usize);
+    let mut need = ask.min(n as i32);
+    if need <= 0 {
+        return 0;
+    }
+    // Pair publication with the worker's last check after clearing awake.
+    fence(Ordering::SeqCst);
+    let mut sleepers = 0u64;
+    for i in 0..n {
+        if slot(i).load(Ordering::SeqCst) == 0 {
+            sleepers |= 1 << i;
+        } else {
+            need -= 1;
+            if need == 0 {
+                return 0;
+            }
+        }
+    }
+    let mut woken = 0;
+    while need > 0 && sleepers != 0 {
+        let i = sleepers.trailing_zeros() as usize;
+        sleepers &= sleepers - 1;
+        if slot(i).compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            wake(i);
+            woken += 1;
+        }
+        // A concurrent claim also covers one worker of the request.
+        need -= 1;
+    }
+    woken
+}
+
 /// `opt`: stops looking once enough are awake.
 fn wake_exact<'a>(
     n: usize,
@@ -292,7 +334,8 @@ unsafe fn wake_workers(pool: usize, mut count: i32, opt: bool) {
             return;
         }
         if exact_wake_enabled() {
-            if !opt && count == 1 {
+            let optimized = opt && n <= MAX_EXACT_SLOTS && super::jobs::job_opt_enabled();
+            if (!opt || optimized) && count == 1 {
                 // Same publication fence and first-sleeper order as wake_exact.
                 // One awake worker satisfies the request. If none is awake,
                 // a lost CAS on slot zero also means demand was covered.
@@ -306,6 +349,10 @@ unsafe fn wake_workers(pool: usize, mut count: i32, opt: bool) {
                 if first.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
                     wake_one(first, opt);
                 }
+                return;
+            }
+            if optimized {
+                wake_mask(n, count, |i| sysdep_awake(slots, i), |i| wake_one(sysdep_awake(slots, i), opt));
                 return;
             }
             if wake_exact(
@@ -1007,6 +1054,30 @@ mod tests {
     }
 
     #[test]
+    fn mask_matches_exact_wake_including_the_last_slot_and_racing_claims() {
+        for bits in 0u32..256 {
+            let awake: Vec<u32> = (0..8).map(|i| bits >> i & 1).collect();
+            for ask in -1..=9 {
+                let s = slots(&awake);
+                let mut hit = Vec::new();
+                let woken = wake_mask(s.len(), ask, |i| &s[i], |i| hit.push(i));
+                let after = s.iter().map(|a| a.load(Ordering::SeqCst)).collect();
+                assert_eq!((Some(woken), hit, after), woken_by(&awake, ask));
+            }
+        }
+        let s = slots(&[0; 64]);
+        let mut hit = Vec::new();
+        let woken = wake_mask(64, 64, |i| &s[i], |i| {
+            hit.push(i);
+            if i == 0 {
+                s[1].store(1, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(woken, 63);
+        assert_eq!(hit, (0..64).filter(|&i| i != 1).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn the_counts_of_the_parked_have_lines_of_their_own() {
         assert_eq!((size_of_val(&PARKED[0]), align_of_val(&PARKED[0])), (128, 128));
         // Neighbours in the engine's array do not share one.
@@ -1212,6 +1283,29 @@ mod tests {
             crew.wake(1, opt);
             let awake = [0, 1].map(|i| crew.awake(i).load(Ordering::SeqCst));
             assert_eq!(awake, [0, 1]);
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement: run in an optimized test build with --nocapture"]
+    fn job_wake_scan_cost() {
+        let crew = Crew::new(8);
+        for ask in [1, 4, 8] {
+            let mut samples = [0; 9];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..100_000 {
+                    // Two already awake. The others have not entered the OS.
+                    for i in 2..8 {
+                        crew.awake(i).store(0, Ordering::Relaxed);
+                    }
+                    crew.wake(std::hint::black_box(ask), true);
+                }
+                *sample = start.elapsed().as_nanos();
+            }
+            samples.sort_unstable();
+            assert_eq!((0..8).map(|i| crew.awake(i).load(Ordering::Relaxed)).sum::<u32>(), ask.max(2) as u32);
+            println!("wake ask={ask} including reset {:.2} ns", samples[4] as f64 / 100_000.0);
         }
     }
 
