@@ -13,6 +13,7 @@
 - **Total FPS Cap** in the launcher (Native and Classic): a cap on all frames shown, generated ones included (asked for by raduagc). Off by default.
 - **Debug tab** in the launcher's settings: the game's `LARP_*` variables can be set there, one to a line, instead of in a command window. A list of about 1,660 of them can be searched.
 - **Ray Tracing** can be turned off in the launcher (Settings › Graphics, Native): the same switch as in the game's F10 menu.
+- **Crash with "Frame gen paused in cutscenes" fixed** in Native: with frame generation on, the game could crash at the start or while a save loaded.
 
 ## v0.8.2-rc4 (2026-12-28)
 
