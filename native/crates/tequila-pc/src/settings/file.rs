@@ -49,8 +49,7 @@ const OBSOLETE: &[&str] = &[
     "panel_key",
     // Always so here, unless LARP_ANISO_ALL=0.
     "anisotropic_all",
-    // (What these chose there is not known well enough to choose it here.)
-    "full_reflections",
+    // (What it chose there is not known well enough to choose it here.)
     "raw_reflections",
     // `menu_style.ini` has the one of that name.
     "perf_overlay",
@@ -365,7 +364,7 @@ rr_mode = quality
 
     #[test]
     fn keys_that_do_nothing_here_are_left_out_and_stay_in_the_file() {
-        let text = "[picture]\nrr_mode = quality\npanel_key = f1\nfull_reflections = on\nanisotropic_all = on\nsomething_new = 7\n";
+        let text = "[picture]\nrr_mode = quality\npanel_key = f1\nraw_reflections = on\nanisotropic_all = on\nsomething_new = 7\n";
         assert_eq!(one(text), ("something_new".into(), "7".into()));
         assert_eq!(File::parse(text).text(), text);
     }
