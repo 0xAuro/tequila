@@ -636,6 +636,7 @@ export const graphicsTabFields: string[] = [
   'frame_rate',
   'texture_detail',
   'sharper_textures',
+  'full_reflections',
   'steadyLight',
   'rtFarObjects',
   'gamma',
@@ -793,6 +794,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
+  full_reflections: 'Reflections in water and glass look sharper. Costs some FPS.',
   motion_blur: 'Camera and object motion blur.',
   depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
   vignette: 'Experimental. Off removes corner darkening; uses translated composite shader on next launch.',
@@ -913,6 +915,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Full', matches: ['default', 'full'] },
     { value: '1 level down', label: '−1 Level' },
     { value: '2 levels down', label: '−2 Levels' },
+  ],
+  full_reflections: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
   ],
   taa: [
     { value: 'default', label: 'Auto' },

@@ -667,4 +667,6 @@ export default {
   "Turn on Built-in MFG-Unlocker above to use XeMFG.": "XeMFG'yi kullanmak için yukarıdaki yerleşik MFG-Unlocker'ı açın.",
   "Allow dev updates": "Geliştirme güncellemelerine izin ver",
   "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "Varsayılan olarak açık. Ememas07/tequila kaynağındaki ön sürüm ve sürüm adayı test derlemelerini de sunar; bunlar daha az kararlı olabilir. recompdev/tequila resmî sürümleri her zaman önce gelir.",
+  "Full-detail reflections": "Tam ayrıntılı yansımalar",
+  "Reflections in water and glass look sharper. Costs some FPS.": "Su ve cam üzerindeki yansımalar daha keskin görünür. Biraz FPS düşürür.",
 } satisfies Record<string, string>

@@ -667,4 +667,6 @@ export default {
   "Turn on Built-in MFG-Unlocker above to use XeMFG.": "Activa el MFG-Unlocker integrado más arriba para usar XeMFG.",
   "Allow dev updates": "Permitir actualizaciones de desarrollo",
   "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "Activado de forma predeterminada. También ofrece versiones preliminares y candidatas de prueba de Ememas07/tequila, que pueden ser menos estables. Las versiones oficiales de recompdev/tequila siempre van primero.",
+  "Full-detail reflections": "Reflejos a todo detalle",
+  "Reflections in water and glass look sharper. Costs some FPS.": "Los reflejos en el agua y el cristal se ven más nítidos. Cuesta algunos FPS.",
 } satisfies Record<string, string>

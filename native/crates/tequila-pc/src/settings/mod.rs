@@ -571,7 +571,8 @@ fn tell(o: &Opt) {
         of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
         Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
         // Fields of the engine's settings go to it with them ([`applying`], [`changing`]); so does how far things are drawn. The figures have one side.
-        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::PanelSide => {}
+        // (Full-detail reflections are asked for once, before the engine runs: `engine::ultra`.)
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::PanelSide | Target::FullReflections => {}
     }
 }
 
@@ -1464,6 +1465,23 @@ mod tests {
         assert_eq!(opt(&mut reloaded, key).value(), Some(2.0));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn full_reflections_are_off_until_the_file_or_the_variable_says_on() {
+        let mut none = opts("");
+        assert_eq!(opt(&mut none, "full_reflections").value(), None);
+        for (text, value) in [("on", 1.0), ("off", 0.0)] {
+            let mut all = opts(&format!("full_reflections = {text}\n"));
+            assert_eq!(opt(&mut all, "full_reflections").value(), Some(value));
+        }
+        // (The words Classic takes in `LARP_FULL_REFLECTIONS`.)
+        let of = |s| meant(setting("full_reflections"), s);
+        for (words, value) in [(["1", " ON ", "true", "yes"], Some(1.0)), (["0", "Off", "FALSE", "no"], Some(0.0)), (["", "2", "full", "?"], None)] {
+            for word in words {
+                assert_eq!(of(word), value, "{word:?}");
+            }
+        }
     }
 
     #[test]

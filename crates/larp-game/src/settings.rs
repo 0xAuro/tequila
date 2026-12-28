@@ -69,6 +69,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Reflections traced on the full grid at every quality level (three switches in the title's
+    /// own table): 0 as the title has it, 1 on.
+    FullReflections,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -132,6 +135,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::FullReflections => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -165,6 +169,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1044,6 +1049,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_TEXTURE_DETAIL"),
     },
     Setting {
+        key: "full_reflections",
+        page: Page::Picture,
+        label: "Full-detail reflections",
+        about: "Traces ray-traced reflections at full detail at every quality level, as the title's Ultra does. Costs GPU time.",
+        target: Target::FullReflections,
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Start("the title's quality table is changed at the start"),
+        env: Some("LARP_FULL_REFLECTIONS"),
+    },
+    Setting {
         key: "depth_of_field",
         page: Page::Picture,
         label: "Depth of field",
@@ -1756,6 +1771,20 @@ mod tests {
         assert!(def.choices.iter().any(|c| c.text == "100%" && c.value == 1.0));
         assert!(def.choices.iter().any(|c| c.text == "125%" && c.value == 1.25));
         assert!(def.choices.iter().any(|c| c.text == "150%" && c.value == 1.50));
+    }
+
+    #[test]
+    fn full_reflections_is_an_off_by_default_option_beside_texture_detail() {
+        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        assert_eq!(at("full_reflections"), at("texture_detail") + 1);
+        let s = &SETTINGS[at("full_reflections")];
+        assert_eq!((s.page, s.target), (Page::Picture, Target::FullReflections));
+        assert_eq!(s.target.layer_default(), Some("off"));
+        assert_eq!(s.choices.all(), SWITCH);
+        assert!(matches!(s.when, When::Start(_)));
+        assert_eq!(s.env, Some("LARP_FULL_REFLECTIONS"));
+        assert!(!s.target.in_block() && !s.at_launch() && !s.ini_only());
+        assert!(s.label.len() < 32 && lines(s.about, 74) <= 2, "{}", s.about);
     }
 
     #[test]

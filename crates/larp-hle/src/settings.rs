@@ -233,6 +233,14 @@ pub fn first_person_fov() -> Option<f32> {
     (degrees != 0).then_some(f32::from(degrees))
 }
 
+/// Read once by `apps/larp`, before the title starts.
+static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+
+/// Whether reflections are asked for at full detail at every quality level.
+pub fn full_reflections() -> bool {
+    FULL_REFLECTIONS.load(Ordering::Relaxed)
+}
+
 // The menu writes only the choice. The weather thread owns all game memory changes.
 static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
 static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
@@ -375,7 +383,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         // Off, HDR10 or RenoDX HDR, by the words `larp_gpu::hdr` reads too.
         Target::Hdr => larp_gpu::hdr::parse_mode(text).map(|mode| f64::from(mode as u8)),
         Target::RayReconstruction if matches!(text.trim().to_ascii_lowercase().as_str(), "2" | "force" | "force on") => Some(2.0),
-        Target::RayReconstruction | Target::ScreenEffect(_) => {
+        Target::RayReconstruction | Target::ScreenEffect(_) | Target::FullReflections => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -467,6 +475,7 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32));
         }
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -539,6 +548,7 @@ fn ours_status(def: &Setting) -> String {
         Target::FirstPerson
         | Target::FirstPersonFov
         | Target::ScreenEffect(_)
+        | Target::FullReflections
         | Target::DrawScale
         | Target::PanelScale
         | Target::PanelOpacity
@@ -1018,6 +1028,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1066,6 +1077,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)

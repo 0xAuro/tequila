@@ -159,6 +159,13 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
         for f in [w.clear_weather_persist, w.update_dynamic, w.update_overtime, w.weather_clock_load] {
             assert_ne!(at(laid.base, f.rva), at(own.base, f.rva), "the weather at +{:#x}", f.rva);
         }
+        // Full-detail reflections, and raw ones over them.
+        for _ in 0..2 {
+            super::ultra::trace_whole_grid(own.base);
+            for rva in [0x06B4_D780, 0x06B4_D880, 0x06B4_D980] {
+                assert_eq!(at(own.base, rva), [0; 10], "the grid at +{rva:#x}");
+            }
+        }
         // Last, as nothing calls it yet; and once more over what is there.
         for _ in 0..2 {
             super::raw_reflections::arm(own.base).unwrap();

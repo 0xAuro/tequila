@@ -1310,6 +1310,12 @@ and in `LARP_LATEWARP_PATH`. If it is missing or fails, and always in the first 
 camera behind a person moves as it turns), `INPUT_DELAY_MS`, `TRACE=1` (every turn in the log). The log says `Frame Warp: turns the pictures now` at the
 first one, and with the figures how many there were and how it stands. Nobody has yet seen the game run with it.
 
+## Full-detail reflections
+
+The engine traces reflections in water, on glass and on solid things on half the grid, except at Ultra. `full_reflections` (or `LARP_FULL_REFLECTIONS=1`;
+off by default) takes the three switches for it from the qualities low, medium and high, before the engine runs (`engine/ultra.rs`), so it counts from the
+next start. Nothing else of Ultra comes with it and no program changes. With Max Ray Tracing the whole grid is there already.
+
 ## Raw rays for Ray Reconstruction
 
 Max Ray Tracing (`beer_rr`, or `LARP_RR_RAW_TITLE=beer`, which goes before it; off by default) counts from the next start, for the engine is changed for it

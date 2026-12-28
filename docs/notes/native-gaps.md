@@ -60,6 +60,7 @@ settings: `larp-game` has a test that compares the two tables. Native has more b
 | `reflex`, `frame_warp`, `frame_warp_reach` | same | `render/reflex.rs`, `warp.rs` |
 | `depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, `heat_haze` | same, and at once: the classic version needs a new start for four of them | `engine/effects.rs` |
 | `texture_detail`, `draw_scale`, `crowd_density`, `traffic_density`, `yellow_filter` | same | `engine/mod.rs`, `draw_distance.rs`, `crowds.rs`, `color_filter.rs` |
+| `full_reflections` | same: three switches in the engine's table of reflection qualities, from the next start | `engine/ultra.rs` |
 | `first_person`, `first_person_fov`, `rain_fix` | same | `engine/first_person.rs`, `view_angle.rs`, `rain.rs` |
 | `panel_scale`, `panel_opacity`, `perf_alerts` | same | `panels/` |
 
