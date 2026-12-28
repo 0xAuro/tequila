@@ -337,7 +337,8 @@ impl Reader {
         first_look: impl FnOnce(bool, bool) -> Look,
     ) -> Look {
         let raw = given.confirms();
-        let (now, new) = self.confirms.step(games, raw, cursor, in_menu);
+        // (A pad's own A goes by what is selected, not by the cursor: a mouse that moves a little meanwhile does not hold it up.)
+        let (now, new) = self.confirms.step(games, raw, cursor, || all.buttons & A == 0 && in_menu());
         let look = first_look(new, raw != 0 || all.buttons & A != 0 || !down.is_empty());
         match look {
             Look::Games => given.confirm_with(now),
@@ -745,6 +746,15 @@ mod tests {
         assert_eq!(c.step(true, TYPED_A, there, || true), (0, false));
         assert_eq!(c.step(false, 0, there, || true), (0, false));
         assert_eq!(c.step(true, 0, there, || true), (0, false));
+    }
+
+    #[test]
+    fn a_pads_confirm_does_not_wait_for_the_cursor() {
+        let mut r = Reader::new(None);
+        let press = Given { pad: PadState { buttons: A, ..PadState::REST }, ..nothing() };
+        assert_eq!(looked(&mut r, press, Keys::default(), [0.2, 0.7], Look::Games), (press, (true, true)));
+        assert_eq!(looked(&mut r, press, Keys::default(), [0.3, 0.7], Look::Games), (press, (false, true)), "one press");
+        assert_eq!(looked(&mut r, nothing(), Keys::default(), [0.4, 0.7], Look::Games), (nothing(), (false, false)));
     }
 
     #[test]
