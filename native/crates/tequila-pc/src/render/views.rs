@@ -68,6 +68,23 @@ const ADDRESS: u32 = 48;
 pub(crate) const SAMPLERS: u32 = 128;
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
 const SAMPLER_SLOTS: u32 = 2048;
+
+/// What a sampler slot has before the engine writes one there: linear, and past the engine's own slots, which nobody ever writes, clamped. A program
+/// that works out such a number (VK names decals) would otherwise mix in the texture's opposite edge. Adapted from VK v0.9.2 #1272 (GPL-3.0-or-later).
+/// `clamp`: rollback `LARP_PC_SAMPLER_CLAMP=0`, all of them wrap.
+fn fallback_sampler(slot: u32, clamp: bool) -> D3D12_SAMPLER_DESC {
+    let past = if clamp && slot >= SAMPLERS { D3D12_TEXTURE_ADDRESS_MODE_CLAMP } else { D3D12_TEXTURE_ADDRESS_MODE_WRAP };
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: past,
+        AddressV: past,
+        AddressW: past,
+        MaxAnisotropy: 1,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    }
+}
+
 /// Frames after which no list reads a view that was written over, or a place that was given back.
 pub(super) const FRAMES: u64 = 6;
 /// The same for a block of the ring. (The engine lets the card fall two frames behind at most: it has its ready tables twice.)
@@ -588,6 +605,8 @@ struct Options {
     ring: bool,
     retire: bool,
     metadata: bool,
+    /// See [`fallback_sampler`].
+    clamp: bool,
 }
 
 impl Options {
@@ -603,6 +622,7 @@ impl Options {
             ring: on("LARP_PC_VIEWS_RING"),
             retire: on("LARP_PC_VIEWS_RETIRE"),
             metadata: on("LARP_PC_VIEWS_METADATA"),
+            clamp: on("LARP_PC_SAMPLER_CLAMP"),
         }
     }
 }
@@ -821,7 +841,7 @@ impl Views {
             tracing::info!("PC renderer: deferring descriptor reuse for {FRAMES} frames (LARP_PC_DEFER_VIEWS=0 disables it)");
         }
         for s in 0..SAMPLER_SLOTS {
-            v.sampler(s, &as_desc::<D3D12_SAMPLER_DESC, 13>(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]));
+            v.sampler(s, &fallback_sampler(s, v.options.clamp));
         }
         let v = Arc::new(v);
         let me: Weak<Self> = Arc::downgrade(&v);
@@ -2868,6 +2888,85 @@ mod tests {
             assert_eq!(read(&reused), [0; 4]);
             assert_eq!(read(&second), [22; 4]);
             assert_eq!(gpu.complaints(), Vec::<String>::new());
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_slots_the_engine_never_writes_are_clamped() {
+        for slot in [0, 1, SAMPLERS - 1, SAMPLERS, SAMPLERS + 1, SAMPLER_SLOTS - 1] {
+            for clamp in [false, true] {
+                let d = fallback_sampler(slot, clamp);
+                let past = if clamp && slot >= SAMPLERS { D3D12_TEXTURE_ADDRESS_MODE_CLAMP } else { D3D12_TEXTURE_ADDRESS_MODE_WRAP };
+                assert_eq!([d.AddressU, d.AddressV, d.AddressW], [past; 3], "{slot}");
+                assert_eq!((d.Filter, d.MipLODBias, d.MinLOD, d.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 0.0, 0.0, f32::MAX));
+            }
+        }
+    }
+
+    /// Reads a texture of the columns 0 and 1 at its left edge and in its middle, through both kinds of slots, in every heap of the rotation.
+    #[test]
+    fn unwritten_sampler_slots_stay_linear_and_clamped_in_every_heap() {
+        const READ: &str = r#"Texture2D<float> t : register(t0); SamplerState s : register(s0); RWByteAddressBuffer o : register(u0);
+            [RootSignature("DescriptorTable(SRV(t0)), DescriptorTable(Sampler(s0)), UAV(u0)")]
+            [numthreads(1,1,1)] void main() {
+                o.Store(0, asuint(t.SampleLevel(s, float2(0, 0.5), 0))); o.Store(4, asuint(t.SampleLevel(s, float2(0.5, 0.5), 0))); }"#;
+        let (Some(gpu), Some(code)) = (Gpu::get(), crate::render::pipelines::tests::compiled("cs_6_0", READ)) else { return };
+        let d = &gpu.device;
+        // SAFETY: our own shader with its root signature; plain creations.
+        let (root, state, texture, shown) = unsafe {
+            let root: ID3D12RootSignature = d.CreateRootSignature(0, &code).unwrap();
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let state: ID3D12PipelineState = d.CreateComputePipelineState(&desc).unwrap();
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            let plane = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 2,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture: Option<ID3D12Resource> = None;
+            d.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &plane, D3D12_RESOURCE_STATE_COMMON, None, &mut texture).unwrap();
+            let texture = texture.unwrap();
+            let shown = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true).unwrap();
+            d.CreateShaderResourceView(&texture, None, shown.at(0));
+            (root, state, texture, shown)
+        };
+        let rows = super::super::testgpu::committed(d, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        gpu.write_buffer(&rows, 0, &[0f32, 1.0].map(f32::to_le_bytes).concat());
+        gpu.copy_rows(&texture, &rows, DXGI_FORMAT_R32_FLOAT, [2, 1], 256, true);
+        let out = super::super::testgpu::committed(d, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let space = Arc::new(Space::new(d).unwrap());
+        for (defer, clamp) in [(false, true), (true, true), (false, false)] {
+            let tables = Arc::new(Mapped::new(d, WORDS + 65536).unwrap());
+            let options = Options { defer, clamp, ..Options::new() };
+            let v = Views::with(d, space.clone(), Arc::new(Textures::new(d).unwrap()), tables, Files::new(d).unwrap(), options).unwrap();
+            for frame in 0..=FRAMES {
+                for (slot, edge) in [(0, 0.5), (SAMPLERS - 1, 0.5), (SAMPLERS, if clamp { 0.0 } else { 0.5 }), (SAMPLER_SLOTS - 1, if clamp { 0.0 } else { 0.5 })] {
+                    // SAFETY: heaps and memory that live until the list has run.
+                    gpu.run(|l| unsafe {
+                        l.SetDescriptorHeaps(&[Some(shown.heap.clone()), v.heaps()[1].clone()]);
+                        l.SetComputeRootSignature(&root);
+                        l.SetPipelineState(&state);
+                        l.SetComputeRootDescriptorTable(0, shown.card(0));
+                        l.SetComputeRootDescriptorTable(1, v.sampler_card(slot));
+                        l.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                        l.Dispatch(1, 1, 1);
+                    });
+                    let read: Vec<f32> = gpu.read_buffer(&out, 0, 8).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                    assert_eq!(read, [edge, 0.5], "slot {slot}, frame {frame}, defer {defer}, clamp {clamp}");
+                }
+                v.frame();
+            }
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
