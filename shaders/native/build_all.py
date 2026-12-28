@@ -45,8 +45,8 @@ STAGES = {"Compute": "compute", "Pixel": "pixel", "Quad": "quad-mask-pixel", "Me
 PROFILES = {"compute": "cs_6_6", "pixel": "ps_6_6", "quad-mask-pixel": "ps_6_6", "mesh": "ms_6_6"}
 
 # Programs changed since BASE outside native_overrides and pt (all of those are new).
-CHANGED = {"clean_pair", "fog_even", "guides", "neural", "plain", "programs/0e90505eff274aa4", "programs/117143a278e9a631", "programs/34fb51b8a0312e82",
-           "programs/rays_corners4", "raw_energy",
+CHANGED = {"clean_pair", "fog_even", "guides", "neural", "plain", "programs/0e90505eff274aa4", "programs/117143a278e9a631",
+           "programs/34fb51b8a0312e82", "programs/7c649c422f6208e4.pixel", "programs/rays_corners4", "raw_energy",
            "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector",
            "screen_corner", "screen_pane", "screen_texel"}
 
@@ -181,6 +181,24 @@ def others():
                             "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug".split(),
                             pre=(("float side = facing > 0 ? 1 : (facing < 0 ? -1 : 0);",
                                   "float side = float(facing > 0) - float(facing < 0);"),)))
+    # As programs/build_night_shadows.py makes it, from the source of the classic version.
+    night_gain = (
+        "\n// Exposure is a proxy for lighting conditions. Preserve black and leave\n"
+        "// post-exposure linear luma >= 0.08 alone. Fade out at either end of the range.\n"
+        "float nightGain(float y, float a)\n"
+        "{\n"
+        "    float fade = saturate(1.0f - a / 0.60f);\n"
+        "    float w = smoothstep(0.015f, 0.055f, a) * fade * fade * fade;\n"
+        "    float t = saturate(1.0f - y * 12.5f);\n"
+        "    float t2 = t*t;\n"
+        "    return 1.0f + (3.0f * w) * t2 * t2 * t;\n"
+        "}\n\n"
+    )
+    night_anchor = "color = finite_hdr(max(color * inp.tc0.z, 0.0f));"
+    programs.append(Program(f"{SHADERS}/programs/7c649c422f6208e4.pixel.dxil", "shaders/replace/7c649c422f6208e4.pixel.hlsl",
+                            "-T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug".split(),
+                            pre=(("struct PSInput", night_gain + "struct PSInput"),
+                                 (night_anchor, night_anchor + "\n        color *= nightGain(dot(color,float3(.2125f,.7154f,.0721f)),inp.tc0.z);"))))
     add("programs/rays_corners4", "-T cs_6_6 -E corners4", "programs/rays")
 
     # pt/compile_shaders.sh has the same list.
@@ -279,6 +297,10 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 works out the side a surface faces. `programs/build_bent_cones.py` makes it; the command in the table alone gives the
 program without that change. `--verify-compile` rewrites the line in a temporary copy first. The tracked program
 came from `dxcompiler.dll` 1.9.2602.17: 1.8 gives the same instructions and other bytes.
+
+`programs/7c649c422f6208e4.pixel.dxil` is `shaders/replace/7c649c422f6208e4.pixel.hlsl` with `nightGain` inserted and
+applied to dark colors before the optional power curve. `programs/build_night_shadows.py` makes it; `--verify-compile`
+applies the same edits in a temporary copy before running Windows SDK 10.0.26100.0 `dxc`.
 
 ## Concrete road normals
 
