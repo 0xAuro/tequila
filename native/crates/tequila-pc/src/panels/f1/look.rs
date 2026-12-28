@@ -257,7 +257,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_scale"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
-            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+path_tracing", "+standalone_rtao", "+rr_preset", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+path_tracing", "+standalone_rtao", "+rr_preset", "reflection_quality", "full_reflections", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
     ),
     (
@@ -1193,7 +1193,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     Item::Opt(o)=>matches!(s.opts[o].def.key,
                         "resolution"|"frame_rate"|"frame_generation"|"reflex"|"upscaler"|"upscaler_mode"|
                         "upscaler_sharpening"|"texture_detail"|"sharper_textures"|"motion_blur"|"exposure"|"color_temperature"|
-                        "nr_passes"|"nr_color_tone"|"gamma"|"reflection_quality"|"scaling_mode")
+                        "nr_passes"|"nr_color_tone"|"gamma"|"reflection_quality"|"full_reflections"|"scaling_mode")
                         && !unused(s,&s.opts[o]),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
                         "picture_preset"|"graphics_preset"|"aspect_ratio"|"ray_tracing"|"ray_reconstruction"|"path_tracing"|"standalone_rtao"|"sharpener"|"shadow_lift"
@@ -3626,7 +3626,7 @@ fn view(s: &State) -> View {
         if let Item::Opt(o)=item {
             let impact=match s.opts[o].def.key {
                 "resolution"|"upscaler_mode"|"scaling_mode"|"reflection_quality"=>Some("High"),
-                "texture_detail"|"sharper_textures"|"motion_blur"|"frame_generation"=>Some("Medium"),
+                "texture_detail"|"sharper_textures"|"motion_blur"|"frame_generation"|"full_reflections"=>Some("Medium"),
                 "exposure"|"color_temperature"|"gamma"|"upscaler_sharpening"=>Some("Low"),
                 _=>None,
             };

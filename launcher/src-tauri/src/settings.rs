@@ -531,6 +531,7 @@ const PICTURE_QUALITY: &[&str] = &[
     "neural_rendering_scale",
     "texture_detail",
     "sharper_textures",
+    "full_reflections",
     "scaling_mode",
     "taa",
 ];

@@ -535,6 +535,59 @@ pub(super) fn install(base: usize) {
     }
 }
 
+/// A level's three switches for the half grid, one for each kind of surface: from VK v0.9.2 (`apps/larp/src/gi_ultra.rs`, GPL-3.0-or-later), found by
+/// Beer. Only the finest quality has none of them.
+const HALF_GRID: usize = 0x20;
+const HALF: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+const WHOLE: [u8; 12] = [0; 12];
+
+/// The places in the table of qualities to write [`WHOLE`] over [`HALF`]: the levels below the finest that have the half grid. None if a level is
+/// neither as it was nor as Max Ray Tracing (`render::raw_title`) leaves it.
+fn half_grids(table: &[u8]) -> Option<Vec<usize>> {
+    let grid = |level: usize| table.get(level * GI_ROW + HALF_GRID..)?.get(..HALF.len());
+    if grid(3)? != WHOLE {
+        return None;
+    }
+    let mut places = Vec::new();
+    for level in 0..3 {
+        match grid(level)? {
+            has if has == HALF => places.push(level * GI_ROW + HALF_GRID),
+            has if has == WHOLE => {}
+            _ => return None,
+        }
+    }
+    Some(places)
+}
+
+/// Reflections are traced on the whole grid at every quality, if the player asks (`full_reflections`, `LARP_FULL_REFLECTIONS`).
+///
+/// # Safety
+/// The program of this build is mapped at `base` and nothing of it runs yet; the settings are loaded.
+pub(super) unsafe fn full_reflections(base: usize) {
+    if crate::settings::wanted(larp_game::settings::Target::FullReflections) == Some(1.0) {
+        // SAFETY: by contract.
+        unsafe { trace_whole_grid(base) };
+    }
+}
+
+/// # Safety
+/// As [`full_reflections`].
+pub(super) unsafe fn trace_whole_grid(base: usize) {
+    let start = base + GI_ROWS;
+    // SAFETY: the engine's own table, which nobody reads or writes yet.
+    let places = half_grids(unsafe { std::slice::from_raw_parts(start as *const u8, 4 * GI_ROW) });
+    let Some(places) = places else {
+        tracing::warn!("reflections: unrecognized quality table, left as it is");
+        return;
+    };
+    // (One level alone may change: each is whole by itself.)
+    // SAFETY: as above; the bytes are compared.
+    match places.iter().try_for_each(|at| unsafe { larp_loader::patch(start + at, &HALF, &WHOLE) }) {
+        Ok(()) => tracing::info!("reflections: full detail at every quality level"),
+        Err(e) => tracing::warn!("reflections: full detail not set at every level: {e}"),
+    }
+}
+
 fn tune_for_mode(m: u32) -> (u32, Tune) {
     match m {
         2 => (2, MAX),
@@ -788,6 +841,31 @@ mod tests {
         for on in [Some("1"), Some("on"), Some("ON"), Some("true"), Some(" 1 ")] {
             assert!(parse_probe_atlas_32(on), "{on:?}");
         }
+    }
+
+    #[test]
+    fn full_detail_changes_only_the_half_grids_below_the_finest() {
+        let mut table = [0xa5; 4 * GI_ROW];
+        assert_eq!(half_grids(&table), None, "not as it was");
+        let at = |level: usize| level * GI_ROW + HALF_GRID;
+        for level in 0..4 {
+            table[at(level)..at(level) + 12].copy_from_slice(if level < 3 { &HALF } else { &WHOLE });
+        }
+        assert_eq!(half_grids(&table), Some(vec![0x20, 0x120, 0x220]));
+        // They are those Max Ray Tracing changes, and none of the numbers of the experimental ray tracing.
+        assert_eq!([GI_ROWS + at(0), GI_ROWS + at(1), GI_ROWS + at(2)], [0x06B4_D780, 0x06B4_D880, 0x06B4_D980]);
+        assert!(Q3_CAPS.iter().all(|&cap| cap >= GI_ROWS + at(3) + HALF.len()));
+        assert_eq!(half_grids(&table[..3 * GI_ROW]), None);
+        for level in 0..4 {
+            let mut other = table;
+            other[at(level) + 4] ^= 1;
+            assert_eq!(half_grids(&other), None, "level {level}");
+        }
+        // Behind Max Ray Tracing there is nothing left to do.
+        table[at(1)..at(1) + 12].copy_from_slice(&WHOLE);
+        assert_eq!(half_grids(&table), Some(vec![0x20, 0x220]));
+        (0..3).for_each(|level| table[at(level)..at(level) + 12].copy_from_slice(&WHOLE));
+        assert_eq!(half_grids(&table), Some(vec![]));
     }
 
     #[test]
