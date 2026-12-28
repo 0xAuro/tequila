@@ -21,8 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use super::pack::{NATIVE, Pack, TITLES};
 
 /// They average the edge of the sun's shadow over two or four angles in each picture. The title takes one, and its edge flickers under a car that moves.
-const EDGES: [u64; 4] = [0x191e_caed_66ee_a3b1, 0x922e_1d0e_e1e1_9a85, SHADOW, 0xbe6c_e5d8_49d5_1127];
-const SHADOW: u64 = 0xab54_55fc_6abb_804f;
+const EDGES: [u64; 4] = [SHADOW, 0x922e_1d0e_e1e1_9a85, SHADOW_ALPHA, 0xbe6c_e5d8_49d5_1127];
+const SHADOW: u64 = 0x191e_caed_66ee_a3b1;
+const SHADOW_ALPHA: u64 = 0xab54_55fc_6abb_804f;
+const BLACKWELL_SHADOWS: [u64; 2] = [SHADOW, SHADOW_ALPHA];
 
 static SHADOW_FAILS: AtomicBool = AtomicBool::new(false);
 /// Those of [`EDGES`] the driver's compiler crashes on, a bit for each.
@@ -72,7 +74,7 @@ fn asked() -> &'static Asked {
 
 /// Whether the title's own program is to run in the place of ours.
 pub(super) fn wanted(hash: u64) -> bool {
-    asked().wants(hash) || hash == SHADOW && SHADOW_FAILS.load(Relaxed) || among(CRASHED.load(Relaxed), hash)
+    wanted_with(hash, asked(), SHADOW_FAILS.load(Relaxed)) || among(CRASHED.load(Relaxed), hash)
 }
 
 /// Whether `hash` is one of the [`EDGES`] whose bits are in `crashed`.
@@ -95,6 +97,10 @@ pub(super) fn crashed_on(broken: &super::broken::Broken) {
     let on = falls_back(std::env::var("LARP_SHADOW_CRASH_FALLBACK").ok().as_deref());
     let programs = if on { broken.programs() } else { Vec::new() };
     CRASHED.store(edges_in(programs.iter().map(String::as_str)), Relaxed);
+}
+
+fn wanted_with(hash: u64, asked: &Asked, shadow_fails: bool) -> bool {
+    asked.wants(hash) || shadow_fails && BLACKWELL_SHADOWS.contains(&hash)
 }
 
 /// Whether ours of `shaders/native` runs in the place of the title's own.
@@ -130,9 +136,10 @@ pub(super) fn says(pack: &Pack) {
         let run = native.iter().filter(|&&hash| instead(hash)).count();
         tracing::info!("PC renderer: {run} of {} mesh programs written for this version run in the place of the title's own", native.len());
     }
-    if SHADOW_FAILS.load(Relaxed) && !asked.wants(SHADOW) {
-        let which = if there.iter().any(|&(hash, _)| hash == SHADOW) { "the title's own runs" } else { "the pack has no other, and shadows may be wrong" };
-        tracing::warn!("PC renderer: this driver makes Tequila's program for the sun's shadow wrong on this card: {which}");
+    if SHADOW_FAILS.load(Relaxed) && BLACKWELL_SHADOWS.iter().any(|&hash| !asked.wants(hash)) {
+        let missing = BLACKWELL_SHADOWS.iter().any(|&hash| !there.iter().any(|&(h, _)| h == hash));
+        let which = if !missing { "the title's own runs" } else { "the pack has no other, and shadows may be wrong" };
+        tracing::warn!("PC renderer: this driver makes Tequila's programs for the sun's shadow wrong on this card: {which}");
     }
     for hash in crashed() {
         let which = if there.iter().any(|&(h, _)| h == hash) { "the title's own runs (LARP_SHADOW_CRASH_FALLBACK=0: none)" } else { "the pack has no other, and shadows may stand in blocks" };
@@ -202,5 +209,16 @@ mod tests {
         assert!(!fails(0x10de, "RTX 5090", 0) && !fails(0x10de, "RTX 5090", 15 << 16 | 9144) && !fails(0x1002, "RTX 5090", version(1692)));
         assert!(["RTX 4090", "Quadro RTX 5000", "RTX 5000 Ada Generation", "RTX 500", "RTX 50000"].iter().all(|name| !fails(0x10de, name, version(1692))));
         assert!(["RTX 5060 Ti", "RTX 5070TI", "RTX 5090 Laptop GPU", "RTX PRO 6000 Blackwell"].iter().all(|name| fails(0x10de, name, version(1692))));
+    }
+
+    #[test]
+    fn blackwell_shadow_fallback_covers_both_flat_and_alpha_shaders() {
+        let default = Asked::default();
+        for hash in BLACKWELL_SHADOWS {
+            assert!(!wanted_with(hash, &default, false));
+            assert!(wanted_with(hash, &default, true));
+        }
+        assert!(!wanted_with(0x922e_1d0e_e1e1_9a85, &default, true));
+        assert!(!wanted_with(0xbe6c_e5d8_49d5_1127, &default, true));
     }
 }
