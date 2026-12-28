@@ -514,18 +514,15 @@ fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, pending: &mut vicehoo
     };
     for (order, mut files) in folders {
         larp_modman::apply_order(&order, &mut files);
-        let host = files
-            .iter()
-            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
-            .cloned();
+        // Claim names in search order before planning either loading phase.
+        files.retain(|p| lower(p).is_some_and(|n| seen.insert(n)));
+        let host = files.iter().find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()))).cloned();
+        if host.is_none() {
+            pending.plan_folder(&mut files);
+        }
         let mut waiting: Vec<PathBuf> = Vec::new();
         let mut host_loaded = false;
         for path in files {
-            let Some(name) = lower(&path) else { continue };
-            if !seen.insert(name) {
-                continue;
-            }
-            if host.is_none() && pending.defer(&path) { continue; }
             if host.is_some() && has_ext(&path, "asi") {
                 waiting.push(path);
             } else if host.as_ref() == Some(&path) {

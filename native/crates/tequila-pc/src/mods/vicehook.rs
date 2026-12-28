@@ -82,12 +82,44 @@ fn wait_for_api(mut probe: impl FnMut() -> bool, timeout: Duration) -> bool {
     }
 }
 
+// The legacy LARP proxy scans the mods directory on its own. If it sees
+// the clients first, Windows will not run their process attach again.
+// Limit detection to the mods-side scanner, never the VISE bootstrap proxy.
+fn legacy_scanner(path: &Path) -> bool {
+    if !path
+        .file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case("xinput1_4.dll"))
+    {
+        return false;
+    }
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if f.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() > 4 * 1024 * 1024
+        || !bytes.starts_with(b"MZ")
+    {
+        return false;
+    }
+    let marker: Vec<u8> = "LARP_MODS_DISABLE"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let has = |s: &[u8]| memchr::memmem::find(&bytes, s).is_some();
+    has(&marker)
+        && has(b"FindFirstFileW\0")
+        && has(b"LoadLibraryW\0")
+        && !has(b"vise_core_bootstrap\0")
+}
+
 #[derive(Default)]
 pub(crate) struct Pending {
     enabled: bool,
     root_exe: Option<PathBuf>,
     program: Option<PathBuf>,
     files: Vec<PathBuf>,
+    scanners: Vec<PathBuf>,
 }
 
 impl Pending {
@@ -108,16 +140,34 @@ impl Pending {
             root_exe: root.filter(|_| compat_path).map(|p| p.join("tequila.exe")),
             program: program.map(Path::to_owned),
             files: Vec::new(),
+            scanners: Vec::new(),
         }
     }
     // Called after duplicate filtering and same-folder host selection.
-    pub(super) fn defer(&mut self, path: &Path) -> bool {
-        if !self.enabled || !candidate(path) {
-            return false;
+    pub(super) fn plan_folder(&mut self, files: &mut Vec<PathBuf>) {
+        if !self.enabled {
+            return;
         }
-        tracing::info!(path=%path.display(),"mods: waiting for ViceHook script API");
-        self.files.push(path.to_owned());
-        true
+        let count = self.files.len();
+        files.retain(|path| {
+            if !candidate(path) {
+                return true;
+            }
+            tracing::info!(path=%path.display(),"mods: waiting for ViceHook script API");
+            self.files.push(path.clone());
+            false
+        });
+        if self.files.len() == count {
+            return;
+        }
+        // Check the whole folder regardless of the user-specified file order.
+        // Leave the scanner active, but run it once after the queued clients.
+        files.retain(|path| {
+            if !legacy_scanner(path) { return true; }
+            tracing::info!(path=%path.display(),"mods: deferring legacy folder scanner until after ViceHook clients");
+            self.scanners.push(path.clone());
+            false
+        });
     }
 
     fn flush(
@@ -145,7 +195,7 @@ impl Pending {
                 "mods: ViceHook script API unavailable; trying classic loading once"
             );
         }
-        for path in self.files {
+        for path in self.files.into_iter().chain(self.scanners) {
             let _guard = if self
                 .program
                 .as_deref()
@@ -172,7 +222,13 @@ impl Pending {
         self.flush(
             ready,
             WAIT,
-            |p| super::load_library_ex(p, true),
+            |p| {
+                if super::has_ext(p, "asi") {
+                    let already_loaded=p.file_name().and_then(|n|n.to_str()).is_some_and(super::module_loaded);
+                    tracing::info!(path=%p.display(),already_loaded,"mods: ViceHook client before explicit load");
+                }
+                super::load_library_ex(p,true)
+            },
             |e| {
                 if let ModEvent::Loaded(p) = &e {
                     if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
@@ -293,6 +349,98 @@ mod tests {
         }
         .flush(|| false, Duration::ZERO, |_| Err(126), |e| events.push(e));
         assert_eq!(events, vec![ModEvent::Failed(path, 126)]);
+    }
+    #[test]
+    fn legacy_scanner_follows_clients_even_when_ordered_first() {
+        let dir = std::env::temp_dir().join(format!("tequila-vh-scan-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let proxy = dir.join("xinput1_4.dll");
+        let a = dir.join("NewMap.asi");
+        let b = dir.join("Other.ASI");
+        let plain = dir.join("Plain.asi");
+        let mut scanner = b"MZ\0FindFirstFileW\0LoadLibraryW\0".to_vec();
+        scanner.extend(
+            "LARP_MODS_DISABLE\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        fs::write(&proxy, &scanner).unwrap();
+        for p in [&a, &b] {
+            fs::write(p, DEMO).unwrap();
+        }
+        fs::write(&plain, b"MZ").unwrap();
+        for order in [vec![], vec!["xinput1_4.dll".into()]] {
+            let mut queue = Pending {
+                enabled: true,
+                ..Default::default()
+            };
+            let mut actual = Vec::new();
+            super::super::load_folders(
+                vec![
+                    (
+                        order,
+                        vec![proxy.clone(), plain.clone(), a.clone(), b.clone()],
+                    ),
+                    (vec![], vec![a.clone(), proxy.clone()]),
+                ],
+                &mut queue,
+                |p| {
+                    actual.push(p.to_owned());
+                    Ok(())
+                },
+                |_| {},
+            );
+            assert_eq!(actual, vec![plain.clone()]);
+            queue.flush(
+                || true,
+                Duration::ZERO,
+                |p| {
+                    actual.push(p.to_owned());
+                    Ok(())
+                },
+                |_| {},
+            );
+            assert_eq!(
+                actual,
+                vec![plain.clone(), a.clone(), b.clone(), proxy.clone()]
+            );
+        }
+        let mut q = Pending {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut no_clients = vec![proxy.clone(), plain.clone()];
+        q.plan_folder(&mut no_clients);
+        assert_eq!(no_clients, vec![proxy.clone(), plain.clone()]);
+        let mut disabled = vec![proxy.clone(), a.clone()];
+        Pending::default().plan_folder(&mut disabled);
+        assert_eq!(disabled, vec![proxy.clone(), a.clone()]);
+        scanner.extend(b"vise_core_bootstrap\0");
+        fs::write(&proxy, &scanner).unwrap();
+        assert!(!legacy_scanner(&proxy));
+        for path in [&a, &b, &plain, &proxy] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn installed_scanner_if_supplied() {
+        let Some(root) = std::env::var_os("TQ_TEST_LEGACY_LAYOUT").map(PathBuf::from) else {
+            return;
+        };
+        let scanner = root.join("mods/xinput1_4.dll");
+        let mut files = vec![
+            scanner.clone(),
+            root.join("mods/LeonidaMap.asi"),
+            root.join("mods/LeonidaPins.asi"),
+        ];
+        let mut q = Pending::new(true, Some(&root.join("native")), Some(&root), false);
+        q.plan_folder(&mut files);
+        assert!(files.is_empty());
+        assert_eq!(q.files.len(), 2);
+        assert_eq!(q.scanners, vec![scanner]);
+        assert!(!legacy_scanner(&root.join("native/xinput1_4.dll")));
+        assert!(!legacy_scanner(&root.join("xinput1_4.dll")));
     }
     #[test]
     fn installed_asis_if_supplied() {
