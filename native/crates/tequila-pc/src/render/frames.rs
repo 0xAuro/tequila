@@ -81,6 +81,9 @@ mod caps {
             })
         }))?;
         let refresh = (asked == Shown::Auto).then(|| {
+            if super::super::pace::opt2() {
+                return crate::system::window::handle().and_then(super::super::vblanks::cap_refresh);
+            }
             // (Windows is asked once a second: the window may be on another screen.)
             let mut known = REFRESH.lock().unwrap_or_else(PoisonError::into_inner);
             if known.is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(1)) {

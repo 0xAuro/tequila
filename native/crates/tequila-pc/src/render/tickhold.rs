@@ -210,6 +210,8 @@ struct Hold {
     pauses: u32,
     kept: u32,
     each: u32,
+    /// Engine frame interval before V-Sync alignment, in microseconds.
+    interval: u32,
     margin: i64,
     /// `LARP_TICK_HOLD_TURN`: how long before the render thread takes it a
     /// frame is to be ready, in microseconds; `None`: [`Hold::turn`] is not
@@ -399,6 +401,7 @@ impl Hold {
             lend,
             kept,
             each,
+            interval: self.interval,
             strays,
             ..Self::default()
         };
@@ -591,6 +594,17 @@ impl Hold {
         if std::mem::replace(&mut self.each, each) != each {
             (self.pause, self.pauses, self.lend) = (0, PAUSES[0], Lend::default());
         }
+    }
+
+    /// A film can change both the engine's rate and how many pictures are generated.
+    /// The old render-thread room and card work must not postpone the first tick at the new rate.
+    fn cadence(&mut self, each: u32, interval: u32) {
+        // The engine and the cap can round the same interval to adjacent microseconds.
+        if self.each != each || self.interval != 0 && interval != 0 && self.interval.abs_diff(interval) > 1 {
+            self.forget();
+        }
+        self.interval = interval;
+        self.generated(each);
     }
 
     /// How long the tick of `frame` could have been held had it been ready
@@ -924,32 +938,39 @@ pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
             tracing::info!("tick hold: what presents did on the loading screen says nothing of the world; the ticks are held again");
         }
     }
+    static TRANSITIONS: OnceLock<bool> = OnceLock::new();
+    let transitions = *TRANSITIONS.get_or_init(|| by_default("LARP_PC_TICKHOLD_TRANSITIONS"));
+    let each = super::generate::wanted().unwrap_or(0);
+    let mut state = hold();
+    if transitions {
+        state.cadence(each, super::vblanks::frame_us());
+    } else {
+        state.generated(each);
+    }
     let at = if keep {
-        let mut hold = hold();
-        if hold.stuck() {
+        if state.stuck() {
             give_up();
         }
-        hold.plan(frame, before)
+        state.plan(frame, before)
     } else {
         None
     };
     if let Some(at) = at {
+        drop(state);
         // (From when it was ready: what the plan took, or the wait for the hold's lock, is not held on top.)
         let from = if super::pace::opt2() { ready } else { Instant::now() };
         super::pace::hold_to(from + Duration::from_micros((at - before) as u64));
+        state = hold();
     }
     let now = us(Instant::now());
     let held = if at.is_some() { now - before } else { 0 };
-    let each = super::generate::wanted().unwrap_or(0);
-    let mut hold = hold();
-    hold.generated(each);
-    let look = if keep { held } else { hold.would(frame, before - slept as i64) };
-    USEFUL.store(hold.useful(look), Relaxed);
-    LENDS.store(hold.lend.tick(look), Relaxed);
-    hold.began(frame, now, held);
+    let look = if keep { held } else { state.would(frame, before - slept as i64) };
+    USEFUL.store(state.useful(look), Relaxed);
+    LENDS.store(state.lend.tick(look), Relaxed);
+    state.began(frame, now, held);
     let refresh = REFRESH_US.load(Relaxed);
     if refresh != 0 {
-        let room = hold.roomy(i64::from(refresh), i64::from(each) + 1);
+        let room = state.roomy(i64::from(refresh), i64::from(each) + 1);
         ROOMY.store(room, Relaxed);
     }
     held as u64
@@ -1025,8 +1046,13 @@ fn numbered(queue: &ID3D12CommandQueue, at: Instant) -> u64 {
         return 0;
     }
     s.0 = number;
+    let wake = s.1.is_empty();
     s.1.push_back((number, us(at)));
-    f.more.notify_one();
+    drop(s);
+    // The single follower only waits on the condition variable when the queue is empty.
+    if wake {
+        f.more.notify_one();
+    }
     number
 }
 
@@ -1633,6 +1659,30 @@ mod tests {
         assert!(!run(&mut hold, 0, 1));
         hold.generated(1);
         assert!(!run(&mut hold, 7_000, PAUSES[0]));
+    }
+
+    #[test]
+    fn a_change_of_film_rate_or_generation_does_not_sleep_on_the_old_prediction() {
+        for (before, after) in [((1, 16_666), (0, 16_666)), ((0, 33_333), (0, 16_667)), ((0, 16_667), (1, 33_333))] {
+            let mut title = Title::new(MARGIN_US);
+            title.hold.cadence(before.0, before.1);
+            for _ in 0..80 {
+                title.frame(6_000, 6_000, 20_000, true);
+            }
+            let frame = title.begun.len() as u64 + 1;
+            let now = title.free[0];
+            let h = &mut title.hold;
+            h.cadence(before.0, before.1 + 1);
+            assert!(h.plan(frame, now).is_some(), "rounding kept the prediction");
+            h.cadence(after.0, after.1);
+            assert_eq!(h.plan(frame, now), None);
+            assert_eq!(h.would(frame, now), 0);
+            assert_eq!(h.counts.ticks, 80);
+            for _ in 0..80 {
+                title.frame(6_000, 6_000, 20_000, true);
+            }
+            assert!(title.hold.plan(frame + 80, title.free[0]).is_some());
+        }
     }
 
     #[test]
