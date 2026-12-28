@@ -19,6 +19,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **larp-weather-fix** (`sov87`, GPL-3.0-or-later, via larp-more-better): the weather cycle fix.
 - **lmb-sun-shadow-fix** by **Peacerabbit** (`Peacerabbit/lmb-sun-shadow-fix`, v0.8.1-shadowfix-3, GPL-3.0-or-later): opt-in `csm_tuning` sun (CSM) and nighttime local-light shadow sharpness and bubble-radius fixes (`LARP_SHADOW_FIX=1`), in the classic and the native version.
 - **zadyma** (adapting **mati** Classic, GPL-3.0-or-later): Classic AMD RX 6000 (RDNA 2) foliage outline fix launcher switch (`LARP_KILLS_GO_ON=all`).
+- **Darner** by TrustNo1 (`git.gtahub.st/TrustNo1/Darner`, GPL-3.0-or-later): every weather in turn (`LARP_WEATHER=varied`), now in the classic version too (`apps/larp/src/weather.rs`).
 - **Beer** (`readmet3xt-lab/Beer-by-Foxhound`), **Darner** (`tyr0nsur/Darner`) and **DarlingLucia** (GPL-3.0-or-later): smaller fixes adapted in earlier releases.
 
 ## Libraries & Community Contributions
