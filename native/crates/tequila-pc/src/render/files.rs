@@ -463,6 +463,21 @@ struct Plain {
     alone: Option<u64>,
 }
 
+/// CPU-supplied flat color images. Streamed resources are excluded at the
+/// call site; render targets, depth, UAVs, arrays and mip chains use other paths.
+fn dynamic_picture(key: &Key) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    key[0] == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32
+        && key[7] == (1 << 16 | 1)
+        && key[9] <= 1
+        && key[12] & 7 == 0
+        && matches!(
+            DXGI_FORMAT(key[8] as i32),
+            DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                | DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        )
+}
+
 /// A slot, its turn, and the words of its view (`None`: all of the texture).
 type Ask = (u32, u32, Option<[u32; 10]>);
 
@@ -715,6 +730,7 @@ struct Counts {
     same: AtomicU64,
     written: AtomicU64,
     unsaid: AtomicU64,
+    rebound: AtomicU64,
     alone: AtomicU64,
 }
 
@@ -1466,7 +1482,19 @@ impl Files {
             }
             r.look_at = (2 * r.slots.len()).max(64);
         }
-        r.slots.insert(slot, (turn, words.copied()));
+        let previous = r.slots.insert(slot, (turn, words.copied()));
+        // A producer can recycle an address and publish another view after the
+        // creation notification, without a separate unlock. A previous frame
+        // may already have been copied by then. Recheck on publication only,
+        // never on draws or when the upload worker notifies existing slots.
+        // read_again coalesces queued work; load_plain skips identical bytes.
+        if r.own.as_ref().is_some_and(|p| !p.again && (r.flying == 0 || p.begun))
+            && previous.is_none_or(|(old, _)| old != turn)
+            && dynamic_picture(&r.key)
+        {
+            self.counts.rebound.fetch_add(1, Relaxed);
+            self.read_again(handle, r);
+        }
         if stream_opt() {
             return Self::snapshot(books, handle, words);
         }
@@ -1592,7 +1620,7 @@ impl Files {
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
              {} reads with {} MiB ({} failed), {} answered from the card ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
              {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
-             forgotten; {}; cache totals in MiB: {} charged after upload, {} trimmed under pressure{}",
+             forgotten; {} dynamic picture rechecks; {}; cache totals in MiB: {} charged after upload, {} trimmed under pressure{}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -1622,6 +1650,7 @@ impl Files {
             n(&c.plain),
             n(&c.same),
             n(&c.alone),
+            n(&c.rebound),
             self.card.line(),
             n(&c.charged_late) >> 20,
             n(&c.pressure_trimmed) >> 20,
