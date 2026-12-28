@@ -9,6 +9,7 @@
 ## Unreleased
 
 - **New PlayStation button pictures** in Native and Classic: every button, stick direction and the direction pad (drawn by Kole, the triangle by AeroWeak).
+- **Steady Indirect Light** now says in its description that it can make trees flicker, and to turn it off then.
 
 ## v0.8.2-rc4 (2026-12-28)
 
