@@ -666,5 +666,5 @@ export default {
   "Turn off FSR or XeSS Frame Generation to use XeMFG.": "أوقف توليد الإطارات عبر FSR أو XeSS لاستخدام XeMFG.",
   "Turn on Built-in MFG-Unlocker above to use XeMFG.": "فعّل MFG-Unlocker المدمج أعلاه لاستخدام XeMFG.",
   "Allow dev updates": "السماح بتحديثات التطوير",
-  "Off by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "متوقف افتراضيًا. يعرض أيضًا الإصدارات التجريبية وإصدارات الاختبار المرشحة للإصدار من Ememas07/tequila، وقد تكون أقل استقرارًا. الإصدارات الرسمية من recompdev/tequila لها الأولوية دائمًا.",
+  "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "مفعّل افتراضيًا. يعرض أيضًا الإصدارات التجريبية وإصدارات الاختبار المرشحة للإصدار من Ememas07/tequila، وقد تكون أقل استقرارًا. الإصدارات الرسمية من recompdev/tequila لها الأولوية دائمًا.",
 } satisfies Record<string, string>

@@ -83,7 +83,7 @@ export interface LaunchOptions {
   xemfgStandalone: boolean
   /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
   fgCamera: string
-  /** Updates may also be the pre-release builds of Ememas07/tequila. */
+  /** Updates may also be the pre-release builds of Ememas07/tequila. On by default. */
   allowDevUpdates: boolean
 }
 

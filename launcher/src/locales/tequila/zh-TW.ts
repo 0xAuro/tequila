@@ -666,5 +666,5 @@ export default {
   "Turn off FSR or XeSS Frame Generation to use XeMFG.": "關閉 FSR 或 XeSS 影格生成後，即可使用 XeMFG。",
   "Turn on Built-in MFG-Unlocker above to use XeMFG.": "開啟上方的內建 MFG-Unlocker 後，即可使用 XeMFG。",
   "Allow dev updates": "允許開發版更新",
-  "Off by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "預設為關閉。也會提供來自 Ememas07/tequila 的預先發行版與候選發行測試版，穩定性可能較低。recompdev/tequila 的官方版本一律優先。",
+  "On by default. Also offers pre-release and release-candidate test builds from Ememas07/tequila, which can be less stable. Official releases from recompdev/tequila always come first.": "預設為開啟。也會提供來自 Ememas07/tequila 的預先發行版與候選發行測試版，穩定性可能較低。recompdev/tequila 的官方版本一律優先。",
 } satisfies Record<string, string>
