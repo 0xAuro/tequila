@@ -11,6 +11,8 @@ import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setL
 import { initPicker } from './picker/picker'
 import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
+import { hasReleaseNotes } from './release-notes'
+import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
 import { recommendedPresetFor } from './preset'
 import { playSignatureSplash } from './splash'
 import {
@@ -5604,6 +5606,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'check-update':
       await checkForUpdates(true)
       break
+    case 'show-release-notes':
+      if (!updateChecking && !updateInstalling && updateInfo && hasReleaseNotes(updateInfo)) {
+        openReleaseNotes(updateInfo, triggerBtn)
+      }
+      break
     case 'install-update':
       await installUpdate()
       break
@@ -5638,8 +5645,21 @@ function drawUpdateUi(): void {
   }
 
   const banner = el('update-banner')
-  if (!banner) return
   const show = updateInstalling || (Boolean(updateInfo?.updateAvailable) && !updateDismissed)
+  const canShowNotes = !updateInstalling && hasReleaseNotes(updateInfo)
+
+  const notesBtn = el<HTMLButtonElement>('rail-notes-btn')
+  if (notesBtn) {
+    const hideNotes = !canShowNotes || show
+    notesBtn.disabled = updateChecking || updateInstalling
+    if (notesBtn.hidden !== hideNotes) {
+      notesBtn.hidden = hideNotes
+      headerFitted = ''
+      fitHeader()
+    }
+  }
+
+  if (!banner) return
   banner.hidden = !show
   if (!show) return
 
@@ -5677,6 +5697,7 @@ function drawUpdateUi(): void {
           <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
         </div>
         <div class="update-banner-actions">
+          ${canShowNotes ? `<button type="button" class="btn sm ghost" data-action="show-release-notes"${updateChecking ? ' disabled' : ''}>Patch notes</button>` : ''}
           <button type="button" class="btn sm ghost" data-action="dismiss-update">Later</button>
           <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
             <span>Update &amp; Restart</span>
@@ -5721,6 +5742,7 @@ async function installUpdate(): Promise<void> {
     setNotice('Wait for runtime installation to finish before updating.', true)
     return
   }
+  closeReleaseNotes()
   updateInstalling = true
   updateDismissed = false
   updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
@@ -6032,6 +6054,7 @@ function wireEvents(): void {
   document.addEventListener(
     'keydown',
     event => {
+      if ((event.target as Element | null)?.closest('.release-notes-dialog')) return
       if (capturingBind) {
         event.preventDefault()
         event.stopPropagation()
@@ -6295,6 +6318,9 @@ function mountShell(): void {
           </button>
           <button type="button" class="top-bmc-btn" data-action="open-link" data-link="bmc" title="Buy Me a Coffee — buymeacoffee.com/recompdev">
             ${icons.kofi}<span>Buy me a coffee</span>
+          </button>
+          <button type="button" class="top-notes-btn" id="rail-notes-btn" data-action="show-release-notes" title="View release patch notes" hidden>
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg><span>Patch notes</span>
           </button>
           <button type="button" class="top-ver-btn" id="rail-update-btn" data-action="check-update" title="Check for TEQUILA updates">
             <span class="rail-update-ver">v${esc(boot?.appVersion || packageVersion)}</span>
