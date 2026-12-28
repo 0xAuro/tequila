@@ -1305,6 +1305,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 {
                     hold_beside(mvTex, depthTex, gbufMatTex, s0, int2(pix), int2(maxCoord), screenParams, mvScale,
                                 viewStep, linearZ, metre, holdRests, view, ownStep, true, nearbyMotion);
+                    // Motion only the inner ring found: the plane is still 0 here, and every offset would count as on it.
+                    [branch]
+                    if (nearbyMotion)
+                    {
+                        plane = float3(dot(float3(cam8.z, cam24.y, cam40.x), N) * (2.0f * screenParams.z),
+                                       dot(float3(cam8.w, cam24.z, cam40.y), N) * (-2.0f * screenParams.w), dot(rayDir, N));
+                    }
                 }
                 contact = contact & nearbyMotion;
                 [branch]
