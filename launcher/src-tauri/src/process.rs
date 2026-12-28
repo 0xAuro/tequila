@@ -637,6 +637,26 @@ fn software_preparation() -> bool {
     std::env::var_os("LARP_WARP").is_some_and(|v| v == "1")
 }
 
+/// Leaves out, for this start, a stream budget that a card of less than 10 GiB has no room for: the
+/// engine takes the number as it is, in the place of its own limit for such cards, and the pool of the
+/// world's textures then crowds out what the picture is drawn with. An imported VODKA
+/// profile brings such a number along, chosen for another card or program. More than two thirds of
+/// the card is too much, which is the most that limit gives. A card with less than 3.5 GiB of its
+/// own may share the PC's memory, and is left alone. The text is for the log.
+fn fit_stream_budget(launch: &mut config::LaunchOptions, vram: u64, keep: bool) -> Option<String> {
+    const GIB: u64 = 1 << 30;
+    // (Windows gives a card of 4 GB a little less than 4 GiB.)
+    if keep || !(7 * GIB / 2..10 * GIB).contains(&vram) {
+        return None;
+    }
+    let mib = vram >> 20;
+    let asked = launch.stream_budget.filter(|&budget| budget > mib * 2 / 3)?;
+    launch.stream_budget = None;
+    Some(format!(
+        "The stream budget of {asked} MB in launcher-config.json does not fit a card with {mib} MB. This start uses the automatic one (LARP_STREAM_BUDGET_FIT=0 keeps yours)."
+    ))
+}
+
 /// Applies the Classic AMD RX 6000 foliage outline fix (`LARP_KILLS_GO_ON=all`).
 /// Adapted from zadyma / mati Classic (GPL-3.0-or-later).
 /// When off, `LARP_KILLS_GO_ON` is left unset (not `"0"`) so non-RX-6000 AMD cards keep
@@ -1393,7 +1413,7 @@ impl Runner {
         &self,
         app: AppHandle,
         base: &Path,
-        config: Config,
+        mut config: Config,
         kind: Kind,
         changes: Values,
         benchmark: bool,
@@ -1403,6 +1423,12 @@ impl Runner {
         ensure!(!native::running(), native::RUNNING);
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
+        let keep_budget = std::env::var("LARP_STREAM_BUDGET_FIT").is_ok_and(|v| v.trim() == "0");
+        let budget_note = if kind == Kind::Play && config.launch.stream_budget.is_some() {
+            fit_stream_budget(&mut config.launch, settings::detected_vram(), keep_budget)
+        } else {
+            None
+        };
         let mut first = prepare_command(&config, &root, kind)?;
         if benchmark {
             ensure!(kind == Kind::Play, "Only a start of the game can be a benchmark");
@@ -1500,6 +1526,9 @@ impl Runner {
             output.note(format!("Launcher {} ({}) {}", env!("CARGO_PKG_VERSION"), env!("TEQUILA_BUILD_ID"), sessions::stamp_now()));
             if details {
                 output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
+            }
+            if let Some(note) = budget_note {
+                output.note(note);
             }
             if no_xemfg {
                 output.note("XeMFG is on but not used in this start. It needs the MFG-Unlocker and Intel XeSS runtimes, DLSS INT8 off, and FSR or XeSS Frame Generation off.");
