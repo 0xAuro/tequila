@@ -190,7 +190,13 @@ mod tests {
         let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
         for (hash, forms) in RENEWED {
             let program = pack.program(hash, Stage::Compute).unwrap();
-            assert!(forms.iter().any(|f| **f == program.code[..]), "{hash:016x}");
+            let code = &program.code[..];
+            // With steady light off, check that the pack still accepts the contact fix when enabled.
+            let replacement = of_with(hash, Stage::Compute, code, false).unwrap();
+            assert!(forms.contains(&replacement), "{hash:016x}");
+            if hash != LIGHT || !light_stays() {
+                assert!(code == replacement, "{hash:016x}");
+            }
         }
     }
 }
