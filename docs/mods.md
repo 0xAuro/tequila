@@ -46,6 +46,14 @@ when a change starts; a link created while it runs is not seen. Mod file names t
 reserves for devices (`CON`, `NUL`, `COM1`, `LPT1` and so on) or that end in a dot or a space
 are refused.
 
+## VISE
+
+The VISE runner appears under **Mods > Installed** in the launcher as a switch that is **off** by
+default. Until you turn it on, nothing of it is downloaded, installed, or loaded, and it costs nothing.
+Turning it on downloads the pinned, SHA-256-verified VISE release archive and installs its files
+automatically beside `tequila.exe` and in `native`; the same switch takes its loader and plugins out
+again. While it is on, the job-system CPU hooks are off, as described above.
+
 ## Turning mods off
 
 | How | What it does |

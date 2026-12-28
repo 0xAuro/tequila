@@ -1,5 +1,9 @@
 # Changelog — Tequila
 
+## Unreleased
+
+- **VISE one-click switch (off by default).** The VISE runner 1.2.0 (by letilav0) now appears as an off-by-default switch under **Mods → Installed** in the launcher; turning it on downloads the SHA-256-verified archive and installs it automatically into the right Classic and Native folders. While it is off, nothing of it is downloaded, installed, or loaded.
+
 ## v0.8.2-rc4 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc3.** `render.pack` stays compatible.
