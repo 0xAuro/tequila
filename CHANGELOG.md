@@ -21,6 +21,7 @@
 - **VISE 1.2.0:** its Story save functions work (by Marc Mas).
 - **TrueKeys V2** works from the `mods` folder, and the keyboard stays usable on the start screens (by Marc Mas).
 - **Harmless mods no longer slow the game down:** a mod that leaves the engine's job system alone, such as most mods for the controls, keeps Native's CPU job optimizations on. They still go off for mods that change that code or load others (ViceHook, VISE, proxy DLLs), and the log says why. `LARP_MODS_KEEP_JOB_HOOKS` and `LARP_MODS_DISABLE_JOB_HOOKS` work as before, and `LARP_MODS_KEEP_JOB_HOOKS=0` turns them off with any mod (by thefrizzynero).
+- **Fluid Smoke Dynamics** v4.1.7 works in Native as it is: mods that draw along with DLSS find its functions while the game loads, and see the game's original size as long as they are active. `LARP_MOD_PE_COMPAT=0` turns the latter off. It needs DLSS.
 - **Opus audio bridge** for mods, and **Enhanced Gore's** shader overlay is supported (by Marc Mas).
 - **Pictures of the interface** that change while the game runs are looked at again, so reused memory no longer shows an old one (by Marc Mas).
 

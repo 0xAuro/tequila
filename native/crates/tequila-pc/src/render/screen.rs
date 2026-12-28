@@ -205,6 +205,7 @@ impl Screen {
         let mut s = lock(&self.0);
         let began = Instant::now();
         slow::spent(On::Window, began - asked);
+        super::dlss::sync_frame_client();
         if s.lost || count == 0 || first.is_null() {
             return;
         }
