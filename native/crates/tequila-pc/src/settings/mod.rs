@@ -1003,8 +1003,13 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
 
 /// The engine keeps the distance of its objects' detail a second time, where these settings do not reach ([`engine::draw_distance`]).
 fn tell_distance(opts: &[Opt], scale: Option<f64>) {
-    let o = opts.iter().find(|o| o.def.key == "lod_scale");
-    engine::draw_distance::set(o.and_then(|o| o.value().or_else(|| at_distance(o.def.key, o.own?, scale?))));
+    engine::draw_distance::set(distance(opts, scale));
+}
+
+/// The distance of its objects' detail that the player's settings come to; none: the engine's own.
+fn distance(opts: &[Opt], scale: Option<f64>) -> Option<f64> {
+    let o = opts.iter().find(|o| o.def.key == "lod_scale")?;
+    o.value().or_else(|| at_distance(o.def.key, o.own?, scale?))
 }
 
 /// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
@@ -1926,6 +1931,31 @@ mod tests {
         if std::env::var_os("LARP_LENS_FLARES_ABOVE_RETAIL").is_none() {
             // (2560x1440 and above is held at 3 with and without an upscaler of ours, 4 only for 2160 lines with one.)
             assert_eq!(applied("upscaler = off\n", None).1, 3.0);
+        }
+    }
+
+    /// The engine's first settings are enough: nothing has to be opened or picked for a saved distance to count.
+    #[test]
+    fn a_saved_distance_counts_with_the_engines_first_settings() {
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        let Target::Field { at, kind } = setting("lod_scale").target else { panic!() };
+        // (Whatever the environment of the test says.)
+        for (scale, own_lod, wanted) in [(Some(0.7), None, Some(0.7)), (Some(1.5), None, Some(1.5)), (Some(0.7), Some(2.0), Some(2.0)), (Some(1.0), None, None), (None, None, None)] {
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new() };
+            opt(&mut s.opts, "draw_scale").env = scale;
+            opt(&mut s.opts, "lod_scale").env = own_lod;
+            assert_eq!(distance(&s.opts, scale), own_lod, "the engine's own is not known yet");
+            // SAFETY: a block of this test's.
+            let has = unsafe {
+                block.put(at, kind, 1.0);
+                applying(&mut s, block);
+                block.get(at, kind)
+            };
+            let got = distance(&s.opts, scale);
+            assert_eq!(got.map(|v| v as f32), wanted.map(|v: f64| v as f32));
+            // The world's scale is what the engine copies out of its settings by itself.
+            assert_eq!(has as f32, wanted.unwrap_or(1.0) as f32);
         }
     }
 

@@ -122,6 +122,7 @@ const CHANGED: &[(usize, &str)] = &[
     (0x0358_D170, "the reflections' end"),
     (0x000A_8AE7, "how small an object the reflections keep"),
     (0x000A_8B7C, "how small an object the reflections keep, through an opening"),
+    (0x01DF_5040, "the start of the levels of detail"),
 ];
 
 #[test]
