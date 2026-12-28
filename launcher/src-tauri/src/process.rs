@@ -336,6 +336,26 @@ fn streamline_dir(root: &Path, game_dir: &Path) -> Option<PathBuf> {
     resolve_runtime_dir(root, game_dir, "streamline", "sl.interposer.dll")
 }
 
+/// The names the DLSS INT8 package comes with where a player installs it by hand, as its own guide says: Windows then
+/// loads it with the program in that folder.
+const INT8_PROXIES: [&str; 6] = ["version.dll", "winmm.dll", "dinput8.dll", "dbghelp.dll", "dxgi.dll", "d3d12.dll"];
+
+/// Such a one in `dirs`, if its settings have it make the frames (they do unless they say `Enabled=0`). It and the MFG
+/// Unlocker do not bear each other in one process: the game ends at its start.
+fn own_int8(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let is_one = |file: &PathBuf| {
+        file.is_file() && fs::read(file).is_ok_and(|bytes| bytes.windows(16).any(|at| at == b"DlssgProxy_Name\0"))
+    };
+    let makes = |file: &PathBuf| {
+        let ini = fs::read(file.with_file_name("dlssg_sm86.ini")).unwrap_or_default();
+        !String::from_utf8_lossy(&ini)
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .any(|(key, value)| key.trim().eq_ignore_ascii_case("enabled") && value.trim().starts_with('0'))
+    };
+    dirs.iter().flat_map(|dir| INT8_PROXIES.map(|name| dir.join(name))).find(|file| is_one(file) && makes(file))
+}
+
 /// The player's own unlocker, or the one the Runtimes page installs, if there is one.
 fn find_mfg_unlocker(root: &Path, game_dir: &Path, launch: &config::LaunchOptions) -> Result<Option<PathBuf>> {
     if !launch.mfg_unlocker.as_os_str().is_empty() {
@@ -811,11 +831,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     } else {
         None
     };
+    // (Native looks for itself, also among what its mods brought: `render/unlock.rs`.)
+    let own_int8 = !native::chosen(config) && own_int8(&[root.to_owned(), root.join("mods")]).is_some();
     if let Some(mult) = xess_fg_mult {
         if kind == Kind::Play {
             child.env("LARP_XESS_FG", mult);
         }
-    } else {
+    } else if !own_int8 {
         // (XeMFG does without Streamline: an AMD or Intel card has no use for it.)
         let xemfg_parts = xemfg_parts(root, &paths.game_dir, launch, &saved_settings);
         match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some() || xemfg_parts.is_some()) {
@@ -847,7 +869,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.rr_preset != DEFAULT {
         child.env("LARP_DLSS_RR_PRESET", &launch.rr_preset).env("LARP_RR_PRESET", &launch.rr_preset);
     }
-    if launch.dlss_int8 != "off" {
+    if launch.dlss_int8 != "off" && !own_int8 {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
             .unwrap_or_else(|| root.join("dlss-int8"));
         child
@@ -1465,6 +1487,12 @@ impl Runner {
             }
         }
         let no_xemfg = kind == Kind::Play && config.launch.xemfg_standalone && !first.get_envs().any(|(key, _)| key == "LARP_XEMFG");
+        let own_int8 = (kind == Kind::Play)
+            .then(|| {
+                let native = native::folder(&config.paths.larp_exe).filter(|_| native::chosen(&config));
+                own_int8(&native.into_iter().chain([root.clone(), root.join("mods")]).collect::<Vec<_>>())
+            })
+            .flatten();
         if kind == Kind::Play {
             *self.last_env.lock().unwrap() = first
                 .get_envs()
@@ -1526,6 +1554,9 @@ impl Runner {
             output.note(format!("Launcher {} ({}) {}", env!("CARGO_PKG_VERSION"), env!("TEQUILA_BUILD_ID"), sessions::stamp_now()));
             if details {
                 output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
+            }
+            if let Some(file) = &own_int8 {
+                output.note(format!("DLSS INT8 (sm86) was installed by hand: {}. It makes the frames, and MFG-Unlocker stays out of this start: the two crash together. To use the launcher's own instead, delete that file and turn on DLSS INT8 in Settings.", file.display()));
             }
             if let Some(note) = budget_note {
                 output.note(note);
@@ -2642,6 +2673,59 @@ mod tests {
                     assert_eq!(value(key), (preset != DEFAULT).then_some(preset), "{engine} {key}");
                 }
             }
+        }
+    }
+
+    fn int8_fixture(runtime: &Path) {
+        let backend = runtime.join("dlssg_sm86").join("backend");
+        fs::create_dir_all(&backend).unwrap();
+        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
+        fs::write(backend.join("sm86_backend.dll"), b"marker").unwrap();
+    }
+
+    #[test]
+    fn a_dlss_int8_installed_by_hand_keeps_the_mfg_unlocker_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        for (folder, name) in [("mfg", "MFGUnlocker.dll"), ("streamline", "sl.interposer.dll")] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join(name), name).unwrap();
+        }
+        int8_fixture(&root.join("dlss-int8"));
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.engine = config::ENGINE_CLASSIC.into();
+        config.launch.dlss_int8 = "m-int8".into();
+        let keys = || {
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            ["LARP_MFG_UNLOCKER", "LARP_DLSS_INT8"].map(|name| child.get_envs().any(|(key, value)| key == name && value.is_some()))
+        };
+        // Another mod's file by that name is none.
+        fs::write(root.join("version.dll"), b"MZ another mod").unwrap();
+        assert_eq!(keys(), [true; 2]);
+        for (dir, name) in [(root.clone(), "version.dll"), (root.clone(), "winmm.dll"), (root.join("mods"), "dxgi.dll")] {
+            fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(name);
+            fs::write(&file, b"MZ DlssgProxy_Name\0").unwrap();
+            assert_eq!(own_int8(&[root.clone(), root.join("mods")]), Some(file.clone()));
+            assert_eq!(keys(), [false; 2], "{name}");
+            // It leaves the frames to others.
+            let ini = dir.join("dlssg_sm86.ini");
+            fs::write(&ini, "[General]\r\nEnabled=0\r\n").unwrap();
+            assert_eq!(keys(), [true; 2], "{name}");
+            fs::remove_file(ini).unwrap();
+            fs::remove_file(file).unwrap();
         }
     }
 
