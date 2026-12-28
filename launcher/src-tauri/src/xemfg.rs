@@ -9,6 +9,8 @@
 //!
 //! What this module puts there it marks, and takes back when the option is off again. What a player set up without it,
 //! in the unlocker's own menu or by hand, has no mark and stays.
+//!
+//! With XeMFG off it also keeps DLSS's own 3x and 4x on an RTX 20 or 30 ([`settle_metering`]).
 
 use std::{
     ffi::OsString,
@@ -218,6 +220,66 @@ fn switch_off(dir: &Path, said: Option<OsString>) -> Result<()> {
     remove(&mark)
 }
 
+/// The unlocker's other settings, and what they say of an RTX 20 or 30. No other card reads the key.
+const UI: &str = "RTX40MFG-UI.ini";
+const UI_SECTION: &str = "[Compatibility]";
+const METERING_KEY: &str = "Rtx30FlipMetering";
+const METERING_OFF: &str = "Rtx30FlipMetering=0";
+const METERING_MARK: &str = "; TEQUILA: 3x and 4x on an RTX 20 or 30. Goes again at 2x.";
+
+/// `text` (an `RTX40MFG-UI.ini`) without the driver's flip metering for an RTX 20 or 30 (`off`), or as it was before.
+/// None: it says so already, or the player chose.
+fn metering(text: &str, off: bool) -> Option<String> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let mark = lines.iter().position(|line| line.trim() == METERING_MARK);
+    if !off {
+        let at = mark?;
+        lines.remove(at);
+        // (Another value there is the player's.)
+        if lines.get(at).is_some_and(|line| line.trim() == METERING_OFF) {
+            lines.remove(at);
+        }
+    } else {
+        let (mut inside, mut section) = (false, None);
+        for (i, line) in lines.iter().enumerate() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                inside = line.eq_ignore_ascii_case(UI_SECTION);
+                // (Windows reads the first section of a name.)
+                if inside && section.is_none() {
+                    section = Some(i + 1);
+                }
+            } else if inside && line.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(METERING_KEY)) {
+                return None;
+            }
+        }
+        let at = section.unwrap_or_else(|| {
+            lines.push(UI_SECTION);
+            lines.len()
+        });
+        lines.splice(at..at, [METERING_MARK, METERING_OFF]);
+    }
+    Some(lines.join("\r\n") + "\r\n")
+}
+
+/// Whether DLSS is asked for more than one picture to a frame. `LARP_MFG_RTX30_DISTINCT=0`: the unlocker's own default.
+fn needs_distinct(times: Option<u32>, said: Option<&str>) -> bool {
+    times.is_some_and(|times| times > 2) && said.map(str::trim) != Some("0")
+}
+
+/// With the driver's flip metering Streamline makes all pictures of a frame in one texture. Since 1.8 the unlocker takes
+/// that only where its own layer saw each of them presented in turn, and else holds an RTX 20 or 30 at 2x for as long as
+/// that DLSS lives. Without it each picture has a texture of its own, and there is nothing to prove. So a start with 3x
+/// or more goes without; at 2x there is only one picture, and the metering stays.
+fn settle_metering(dir: &Path, off: bool) -> Result<()> {
+    let own = dir.join(FOLDER).join(UI);
+    let path = if own.is_file() { own } else { dir.join(UI) };
+    if let Some(new) = metering(&read(&path)?.unwrap_or_default(), off) {
+        put(&path, new.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Before a start of the programs in `dirs` with `unlocker`: with the folder of Intel's files the option is on, without
 /// it off. Whether XeMFG is on then. A start never fails for it.
 pub fn settle(dirs: &[PathBuf], unlocker: &Path, xess: Option<&Path>, times: Option<u32>) -> bool {
@@ -229,8 +291,12 @@ pub fn settle(dirs: &[PathBuf], unlocker: &Path, xess: Option<&Path>, times: Opt
     {
         return true;
     }
+    let distinct = needs_distinct(times, std::env::var("LARP_MFG_RTX30_DISTINCT").ok().as_deref());
     for dir in dirs {
         done(switch_off(dir, said()));
+        if let Err(error) = settle_metering(dir, distinct) {
+            eprintln!("MFG Unlocker's {UI}: {error:#}");
+        }
     }
     done(remove_pair(unlocker));
     false
@@ -292,7 +358,7 @@ mod tests {
     fn switched_off_nothing_is_touched() {
         let place = Place::new();
         let before = files(place.temp.path());
-        assert!(!place.settle(false, Some(4)));
+        assert!(!place.settle(false, Some(2)));
         assert_eq!(files(place.temp.path()), before);
         assert!(!place.pair().exists() && !place.json().parent().unwrap().exists());
 
@@ -417,6 +483,44 @@ mod tests {
         // An older version's are moved over its own at the next start.
         fs::write(dir.join("RTXMFG-Universal.json"), "{}").unwrap();
         assert_eq!(control(dir, None), dir.join("RTXMFG-Universal.json"));
+    }
+
+    #[test]
+    fn an_rtx_3060_with_the_unlocker_starts_3x_and_4x_without_flip_metering() {
+        for (choice, off) in [("off", false), ("2x", false), ("3x", true), ("4x", true)] {
+            let place = Place::new();
+            let times = multiplier(&values(&[("frame_generation", choice)]));
+            assert!(!place.settle(false, times));
+            let ini = fs::read_to_string(place.temp.path().join(UI)).unwrap_or_default();
+            assert_eq!(ini.contains("[Compatibility]\r\n; TEQUILA") && ini.contains(METERING_OFF), off, "{choice}: {ini}");
+        }
+        // Where 1.8 keeps its settings; back at 2x they are the player's again.
+        let place = Place::new();
+        let own = place.temp.path().join(FOLDER).join(UI);
+        fs::create_dir_all(own.parent().unwrap()).unwrap();
+        let before = "[Compatibility]\r\nGpuNameOverride=1\r\n[Overlay]\r\nFirstLaunchMenuShown=1\r\n";
+        fs::write(&own, before).unwrap();
+        place.settle(false, Some(3));
+        let three = fs::read_to_string(&own).unwrap();
+        assert!(three.starts_with(&format!("[Compatibility]\r\n{METERING_MARK}\r\n{METERING_OFF}\r\nGpuNameOverride=1")), "{three}");
+        place.settle(false, Some(4));
+        assert_eq!(fs::read_to_string(&own).unwrap(), three, "a second start has nothing to do");
+        assert!(!place.temp.path().join(UI).exists());
+        place.settle(false, Some(2));
+        assert_eq!(fs::read_to_string(&own).unwrap(), before);
+    }
+
+    #[test]
+    fn a_players_own_flip_metering_stays() {
+        for own in ["[compatibility]\nrtx30flipmetering = 1\n", "[Compatibility]\r\nRtx30FlipMetering=0\r\n"] {
+            assert_eq!((metering(own, true), metering(own, false)), (None, None));
+        }
+        // Changed by the player below our mark: only the mark goes.
+        let changed = format!("[Compatibility]\r\n{METERING_MARK}\r\nRtx30FlipMetering=1\r\n");
+        assert_eq!(metering(&changed, true), None);
+        assert_eq!(metering(&changed, false).unwrap(), "[Compatibility]\r\nRtx30FlipMetering=1\r\n");
+        assert!(needs_distinct(Some(3), None) && needs_distinct(Some(4), Some("1")));
+        assert!(!needs_distinct(Some(3), Some(" 0 ")) && !needs_distinct(Some(2), None) && !needs_distinct(None, None));
     }
 
     #[test]
