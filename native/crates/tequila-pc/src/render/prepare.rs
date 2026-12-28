@@ -63,6 +63,8 @@ const SHARED: &str = "TEQUILA_SHARED";
 /// particular, the game can be compiling beside play with the same environment.
 const FAST: &str = "LARP_PC_PREPARE_FAST";
 const LPT: &str = "LARP_PC_PREPARE_LPT";
+/// `0`: one marker for each path of the program, as before: every change of the player's choices looks for what is missing again ([`Ready::choices`]).
+const WARM: &str = "LARP_PC_WARM_OPT";
 
 pub(super) fn fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -138,6 +140,8 @@ struct Ready {
     /// One for each path the program is started from ([`Place`]).
     file: PathBuf,
     of: Name,
+    /// What the list of what is kept has to begin with; none where nobody says.
+    card: Option<[u8; compiled::HEAD]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,19 +164,45 @@ impl Ready {
             let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
             compiled::name(compiled::name(of, &is.map_or(u64::MAX, |m| m.len()).to_le_bytes()), &time.to_le_bytes())
         });
-        Ready { folder: folder.to_owned(), file: folder.join(format!("ready-{:016x}.bin", program as u64)), of }
+        Ready { folder: folder.to_owned(), file: folder.join(format!("ready-{:016x}.bin", program as u64)), of, card: None }
     }
 
-    /// How long the list of what is kept is now.
+    /// The marker of these choices of the player's ([`seconds`]) alone. Else whoever changes one and changes it back has another process look through
+    /// 114,000 pipelines at both starts, on all of the processor, to find that nothing is missing.
+    ///
+    /// Such a marker may be older than the files beside it, which another card or driver may have begun anew meanwhile. So the list has to be of `card`
+    /// too. (Without `LARP_PC_WARM_OPT` there is one marker, and the last start's is the only one.)
+    fn choices(self, seconds: &str, card: [u8; compiled::HEAD]) -> Ready {
+        let stem = self.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let choices = compiled::name(NAMELESS, seconds.as_bytes()) as u64;
+        Ready { file: self.folder.join(format!("{stem}-{choices:016x}.bin")), card: Some(card), ..self }
+    }
+
+    /// How long the list of what is kept is now. Nought: it is of another card or driver.
     fn kept(&self) -> u64 {
-        std::fs::metadata(self.folder.join(compiled::LIST)).map_or(0, |m| m.len())
+        let list = self.folder.join(compiled::LIST);
+        if let Some(card) = &self.card {
+            let mut head = [0; compiled::HEAD];
+            let read = std::fs::File::open(&list).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
+            if read.is_err() || head != *card {
+                return 0;
+            }
+        }
+        std::fs::metadata(list).map_or(0, |m| m.len())
     }
 
     /// (Somebody may have deleted what is kept: then the list is shorter than it was, or Windows' file is another one.)
     fn check(&self) -> ReadyState {
         let have = std::fs::read(&self.file).unwrap_or_default();
-        let have = have.strip_prefix(Self::TAG).and_then(|have| have.strip_prefix(&self.of.to_le_bytes()));
-        let Some((numbers, name)) = have.and_then(|have| have.split_first_chunk::<24>()) else { return ReadyState::Missing };
+        match have.strip_prefix(Self::TAG).and_then(|have| have.strip_prefix(&self.of.to_le_bytes())) {
+            Some(have) => self.holds(have),
+            None => ReadyState::Missing,
+        }
+    }
+
+    /// Whether what a marker says of the files is so still. `have`: what stands behind its name.
+    fn holds(&self, have: &[u8]) -> ReadyState {
+        let Some((numbers, name)) = have.split_first_chunk::<24>() else { return ReadyState::Missing };
         let [len, made, bytes] = numbers.as_chunks::<8>().0 else { return ReadyState::Missing };
         let [len, made, bytes] = [*len, *made, *bytes].map(u64::from_le_bytes);
         let name = String::from_utf8_lossy(name).into_owned();
@@ -195,8 +225,22 @@ impl Ready {
         std::fs::write(&self.file, [&Self::TAG[..], &self.of.to_le_bytes(), &numbers, name.as_bytes()].concat())
     }
 
+    /// (Those of other choices go too if what they say of the files is not so any more: what is compiled now makes the list as long as it was, but has
+    /// only what these choices want. The one marker without `LARP_PC_WARM_OPT` as well, for whoever goes back to that.)
     fn no_longer(&self) {
         let _ = std::fs::remove_file(&self.file);
+        if self.card.is_none() {
+            return;
+        }
+        let stem = self.file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let Some((program, _)) = stem.rsplit_once('-') else { return };
+        for file in std::fs::read_dir(&self.folder).into_iter().flatten().flatten() {
+            let ours = file.file_name().to_str().is_some_and(|name| name.strip_prefix(program).is_some_and(|rest| rest == ".bin" || rest.starts_with('-') && rest.ends_with(".bin")));
+            let holds = |have: Vec<u8>| have.get(Self::TAG.len() + size_of::<Name>()..).is_some_and(|have| self.holds(have) != ReadyState::Missing);
+            if ours && !std::fs::read(file.path()).is_ok_and(holds) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
     }
 }
 
@@ -423,7 +467,10 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     let Ok(head) = compiled::card(device) else { return (Came::Unknown, false) };
     let Ok(program) = std::env::current_exe() else { return (Came::Unknown, false) };
     let seconds = seconds();
-    let ready = Ready::new(&folder, &program, &goes_by(&head, &seconds), &depends(places));
+    let mut ready = Ready::new(&folder, &program, &goes_by(&head, &seconds), &depends(places));
+    if super::dlss_inputs::says(WARM) {
+        ready = ready.choices(&seconds, head);
+    }
     let state = ready.check();
     if std::env::var(LOOKS).is_ok_and(|v| v.trim() == "0") {
         return (Came::Unknown, state == ReadyState::WithWindowsCache);

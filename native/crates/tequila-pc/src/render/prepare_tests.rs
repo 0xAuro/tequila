@@ -78,6 +78,56 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
 }
 
 #[test]
+fn each_choice_of_the_players_has_a_marker_of_its_own() {
+    use ReadyState::{Missing, WithoutWindowsCache};
+    let folder = test_folder("ready-choices");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (card, other) = ([7; compiled::HEAD], [8; compiled::HEAD]);
+    let list = |card: [u8; compiled::HEAD], entries: usize| std::fs::write(folder.join(compiled::LIST), [&card[..], &vec![1; 48 * entries]].concat()).unwrap();
+    let plain = |program: &str, card: &[u8], seconds: &str| Ready::new(&folder, Path::new(program), &goes_by(card, seconds), &[]);
+    let of = |card: [u8; compiled::HEAD], seconds: &str| plain("game.exe", &card, seconds).choices(seconds, card);
+    let start = |ready: &Ready| {
+        let state = ready.check();
+        if state == Missing {
+            ready.no_longer();
+            ready.say(None).unwrap();
+        }
+        state
+    };
+    list(card, 5);
+    // There and back: each is looked at once.
+    let states = ["", "0123:80", "", "0123:80", ""].map(|seconds| start(&of(card, seconds)));
+    assert_eq!(states, [Missing, Missing, WithoutWindowsCache, WithoutWindowsCache, WithoutWindowsCache]);
+    // As it was before, with one marker, every change is.
+    assert_eq!(["", "0123:80", "", "0123:80"].map(|seconds| start(&plain("game.exe", &card, seconds))), [Missing; 4]);
+    // Some of what is kept was lost: what one choice compiles anew does not speak for the other, however long the list is then.
+    list(card, 3);
+    assert_eq!(start(&of(card, "")), Missing);
+    list(card, 9);
+    assert_eq!((start(&of(card, "")), of(card, "0123:80").check()), (WithoutWindowsCache, Missing));
+    // Another driver's start takes away what the first one's say, the one marker of before too: the files are begun anew behind it.
+    let before = plain("game.exe", &card, "0123:80");
+    start(&before);
+    assert_eq!((before.check(), of(card, "").check()), (WithoutWindowsCache, WithoutWindowsCache));
+    of(other, "").no_longer();
+    assert_eq!((before.check(), of(card, "").check()), (Missing, Missing));
+    assert_eq!(start(&of(card, "")), Missing);
+    // Another driver began the files anew, and no start said so. Back with the first one nothing of it is there, though the list is longer.
+    assert_eq!(start(&of(card, "0123:80")), Missing);
+    list(other, 20);
+    assert_eq!(of(card, "").check(), Missing);
+    assert_eq!((start(&of(other, "")), start(&of(other, ""))), (Missing, WithoutWindowsCache));
+    // The same choices of a program at another path, whose marker stays when this one's go.
+    let elsewhere = plain("other.exe", &other, "").choices("", other);
+    assert_eq!(start(&elsewhere), Missing);
+    of(other, "").no_longer();
+    assert_eq!((of(other, "").check(), elsewhere.check()), (Missing, WithoutWindowsCache));
+    assert!(gone_from(&folder, false).unwrap() >= 2);
+    assert_eq!(elsewhere.check(), Missing, "a player who wants it looked at again gets that for all choices");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn ready_requires_the_windows_cache_it_recorded() {
     const CHILD: &str = "TEQUILA_TEST_READY_CACHE";
     const FILE: &str = r"D3DSCache\abc\card_VEN_10DE.dxcache";
