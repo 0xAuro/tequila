@@ -120,6 +120,8 @@ const CHANGED: &[(usize, &str)] = &[
     (0x0646_D1E0, "a tree's distances"),
     (0x01EE_A9E0, "the reflections' reset"),
     (0x0358_D170, "the reflections' end"),
+    (0x000A_8AE7, "how small an object the reflections keep"),
+    (0x000A_8B7C, "how small an object the reflections keep, through an opening"),
 ];
 
 #[test]
