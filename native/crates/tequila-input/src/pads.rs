@@ -147,15 +147,25 @@ pub(crate) fn clear_host_rumble(place: usize) {
 
 /// Turns the motors of the pad in a place. This can take a while.
 pub(crate) fn rumble(place: usize, motors: Motors) {
-    if impulse::grip(place, motors) {
-        // (It turns all four motors of this pad.)
+    tell(motors, || impulse::grip(place, motors), |motors| {
+        if sdl::active() {
+            sdl::rumble(place, motors);
+        } else {
+            // (The others have none that we know how to turn, and are not in Windows' places.)
+            xinput::rumble(place, motors);
+        }
+    });
+}
+
+/// `host` turns the motors unless they are `taken` by [`impulse`], which turns all four of its pad. Taken while the host was being told, it has to let go
+/// again: SDL repeats a level until it hears of another, and it would hear of none.
+fn tell(motors: Motors, taken: impl Fn() -> bool, mut host: impl FnMut(Motors)) {
+    if taken() {
         return;
     }
-    if sdl::active() {
-        sdl::rumble(place, motors);
-    } else {
-        // (The others have none that we know how to turn, and are not in Windows' places.)
-        xinput::rumble(place, motors);
+    host(motors);
+    if motors != Motors::NONE && taken() {
+        host(Motors::NONE);
     }
 }
 
@@ -172,6 +182,19 @@ mod tests {
         assert_eq!(places, [Some(pad(B)), Some(pad(A)), Some(pad(X)), None]);
         fill(&mut places, vec![pad(Y), pad(Y)]);
         assert_eq!(places[3], Some(pad(Y)));
+    }
+
+    #[test]
+    fn motors_taken_while_the_host_is_told_are_let_go_again() {
+        let motors = crate::feedback::Feedback::FIRST.motors(1, 2);
+        let told = |answers: [bool; 2]| {
+            let (asked, mut told) = (std::cell::Cell::new(0), Vec::new());
+            tell(motors, || answers[asked.replace(asked.get() + 1)], |motors| told.push(motors));
+            told
+        };
+        assert_eq!(told([true, true]), []);
+        assert_eq!(told([false, false]), [motors]);
+        assert_eq!(told([false, true]), [motors, Motors::NONE]);
     }
 
     #[test]
