@@ -42,7 +42,7 @@ and compensate for up to two levels of negative sampler bias on the four normal 
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
-## Programs new or changed since `207a096c` (161)
+## Programs new or changed since `207a096c` (162)
 
 | DXIL | HLSL source | Profile | Entry | Defines | After dxc | Command |
 |---|---|---|---|---|---|---|
@@ -173,6 +173,7 @@ and compensate for up to two levels of negative sampler bias on the four normal 
 | `fog_even.dxil` | `native/crates/tequila-pc/shaders/fog_even.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo fog_even.dxil native/crates/tequila-pc/shaders/fog_even.hlsl` |
 | `guides.dxil` | `native/crates/tequila-pc/shaders/guides.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo guides.dxil native/crates/tequila-pc/shaders/guides.hlsl` |
 | `neural.dxil` | `native/crates/tequila-pc/shaders/neural.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -Fo neural.dxil native/crates/tequila-pc/shaders/neural.hlsl` |
+| `plain.dxil` | `native/crates/tequila-pc/shaders/plain.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo plain.dxil native/crates/tequila-pc/shaders/plain.hlsl` |
 | `programs/0e90505eff274aa4.dxil` | `native/crates/tequila-pc/shaders/programs/0e90505eff274aa4.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Fo 0e90505eff274aa4.dxil native/crates/tequila-pc/shaders/programs/0e90505eff274aa4.compute.hlsl` |
 | `programs/34fb51b8a0312e82.dxil` | `native/crates/tequila-pc/shaders/programs/34fb51b8a0312e82.compute.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -Fo 34fb51b8a0312e82.dxil native/crates/tequila-pc/shaders/programs/34fb51b8a0312e82.compute.hlsl` |
 | `programs/rays_corners4.dxil` | `native/crates/tequila-pc/shaders/programs/rays.hlsl` | `cs_6_6` | `corners4` | - | - | `dxc -T cs_6_6 -E corners4 -Fo rays_corners4.dxil native/crates/tequila-pc/shaders/programs/rays.hlsl` |
@@ -232,7 +233,6 @@ and compensate for up to two levels of negative sampler bias on the four normal 
 | `nis.dxil` | `native/crates/tequila-pc/shaders/nis.hlsl` | `cs_6_0` | `main` | `NIS_HDR_MODE=0`, `NIS_CLAMP_OUTPUT=1` | - | `dxc -HV 2018 -T cs_6_0 -E main -D NIS_HDR_MODE=0 -D NIS_CLAMP_OUTPUT=1 -Fo nis.dxil native/crates/tequila-pc/shaders/nis.hlsl` |
 | `nis_hdr.dxil` | `native/crates/tequila-pc/shaders/nis.hlsl` | `cs_6_0` | `main` | `NIS_HDR_MODE=1`, `NIS_CLAMP_OUTPUT=0` | - | `dxc -HV 2018 -T cs_6_0 -E main -D NIS_HDR_MODE=1 -D NIS_CLAMP_OUTPUT=0 -Fo nis_hdr.dxil native/crates/tequila-pc/shaders/nis.hlsl` |
 | `parts.dxil` | `native/crates/tequila-pc/shaders/parts.hlsl` | `cs_6_6` | `main` | - | - | `dxc -T cs_6_6 -E main -Qstrip_reflect -Fo parts.dxil native/crates/tequila-pc/shaders/parts.hlsl` |
-| `plain.dxil` | `native/crates/tequila-pc/shaders/plain.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo plain.dxil native/crates/tequila-pc/shaders/plain.hlsl` |
 | `quad_mask.dxil` | `native/crates/tequila-pc/shaders/quad_mask.hlsl` | `ps_6_0` | `main` | - | - | `dxc -T ps_6_0 -E main -Fo quad_mask.dxil native/crates/tequila-pc/shaders/quad_mask.hlsl` |
 | `raw_distance.dxil` | `native/crates/tequila-pc/shaders/raw_distance.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo raw_distance.dxil native/crates/tequila-pc/shaders/raw_distance.hlsl` |
 | `raw_layers.dxil` | `native/crates/tequila-pc/shaders/raw_layers.hlsl` | `cs_6_0` | `main` | - | - | `dxc -T cs_6_0 -E main -Fo raw_layers.dxil native/crates/tequila-pc/shaders/raw_layers.hlsl` |
