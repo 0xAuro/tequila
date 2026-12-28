@@ -147,6 +147,12 @@ pub struct Made {
 /// Windows has ([`windows_has`]). `name`: what this version is called (nothing: it has no name). What is new in a version is in our library, but
 /// launchers tell programs apart by their files, so the name is in this one.
 pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &ImportSymbol) -> bool) -> Result<Made, String> {
+    make_with_mod_tls(original, hash, name, has, false)
+}
+
+/// The standalone FasterMP host discovers TLS via the Larp loader's getter.
+/// Add it to the generated Native program only when the pair is enabled.
+pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &ImportSymbol) -> bool, mod_tls: bool) -> Result<Made, String> {
     let info = ImageInfo::parse(original).map_err(|e| e.to_string())?;
     if info.is_dll() || info.entry_rva == 0 || !info.delay_imports.is_empty() {
         return Err("not a program of the kind expected (a library, no beginning, or libraries asked for late)".to_owned());
@@ -217,6 +223,10 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     {
         exports.push((name.to_owned(), at));
     }
+    const TLS_GETTER: &str = "TequilaNativeTlsSlot";
+    if mod_tls {
+        exports.push((TLS_GETTER.to_owned(), 0));
+    }
     exports.sort();
     // (Readers look for the directory's tables and names in its own range; what is exported stands before it, as an address inside that range
     // is read as the name of another library's export.)
@@ -240,6 +250,11 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     let mut code = Block { rva: data.at().next_multiple_of(section_align), bytes: Vec::new() };
     code.put(1, &[0xFF, 0x25]);
     code.put(1, &slot.wrapping_sub(code.rva + 6).to_le_bytes());
+    if mod_tls {
+        let getter = code.put(16, &larp_loader::native_tls_slot_getter());
+        let i = exports.iter().position(|(name, _)| name == TLS_GETTER).unwrap();
+        data.set(functions + 4 * i as u32, &getter.to_le_bytes());
+    }
 
     let mut out = original.to_vec();
     let set = |out: &mut Vec<u8>, at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
@@ -309,6 +324,22 @@ pub struct Own {
     pub hash: [u8; 32],
     /// What this version is called, if it has a name.
     pub name: String,
+}
+
+/// Check the Native program's own getter before starting a mod. The exported
+/// function returns a thread-specific slot address, never cache it across threads.
+#[cfg(windows)]
+pub(crate) fn mod_tls_ready() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // SAFETY: this is the current Tequila program, already verified by start.
+    unsafe {
+        let exe = GetModuleHandleW(std::ptr::null());
+        if exe.is_null() { return false; }
+        let Some(get) = GetProcAddress(exe, c"TequilaNativeTlsSlot".as_ptr().cast()) else { return false };
+        let slot: unsafe extern "system" fn() -> *const usize = std::mem::transmute(get);
+        let p = slot();
+        !p.is_null() && p.is_aligned() && p.read() != 0
+    }
 }
 
 /// The program this process was started as, if [`make`] wrote it.

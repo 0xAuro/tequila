@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    shader_fixture(root);
     fs::write(root.join(GAME_EXE), b"exe").unwrap();
     let mut cfg = Config::default();
     cfg.paths.game_dir = root.into();

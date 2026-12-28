@@ -135,7 +135,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     // What was prepared is gone if it had to be thrown away just now.
     let prepared = came == prepare::Came::Whole && !anew;
     let opened = Instant::now();
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
+    crate::mods::profiles::start();
+    let pack = Arc::new(Pack::open(&places.programs)?
+        .with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into))
+        .with_enhanced_gore(&places.programs)
+        .with_profiles(&places.programs));
     let mapped = Instant::now();
     super::theirs::says(&pack);
     // SAFETY: the caller's.

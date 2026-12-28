@@ -613,6 +613,12 @@ fn configure_amd_foliage(child: &mut Command, enabled: bool) {
     }
 }
 
+#[cfg(test)]
+fn shader_fixture(root: &Path) {
+    fs::create_dir_all(root.join("shader-replace")).unwrap();
+    fs::write(root.join("shader-replace/0123456789abcdef.compute.dxil"), b"x").unwrap();
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
@@ -635,6 +641,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
     }
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    if kind == Kind::Play {crate::mods::library::prepare(&mut child,root)?;}
     if kind == Kind::Profile {
         return Ok(child);
     }
@@ -1419,6 +1426,9 @@ impl Runner {
             output.note(format!("Ended {}{}", sessions::stamp_now(), code.map(|code| format!(" with {:#010x}", code as u32)).unwrap_or_default()));
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
+            if kind==Kind::Play && !benchmark && !active.cancelled {
+                if let Err(e)=crate::mods::library::session(&root,result.as_ref().is_ok_and(|r| r.exit.success() && !r.lost)){output.note(format!("Mod Manager: {e}"))}
+            }
             let message = if active.cancelled {
                 if kind == Kind::Play {
                     "Game stopped".into()
@@ -2313,6 +2323,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        shader_fixture(root);
         let mut cfg = Config::default();
         cfg.paths.game_dir = root.into();
         cfg.paths.larp_exe = root.join("tequila.exe");
@@ -2356,6 +2367,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        shader_fixture(root);
         let mut config = Config {
             paths: config::Paths {
                 game_dir: root.to_owned(),
@@ -2385,6 +2397,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        shader_fixture(root);
         let mut config = Config {
             paths: config::Paths {
                 game_dir: root.to_owned(),
@@ -2421,6 +2434,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        shader_fixture(root);
         let mut config = Config {
             paths: config::Paths {
                 game_dir: root.into(),
@@ -2451,6 +2465,7 @@ mod tests {
     fn play_sets_dlss_int8_environment_only_when_enabled() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
+        shader_fixture(&root);
         let game = temp.path().join("game");
         let runtime = game.join("bin").join("dlss-int8");
         fs::create_dir_all(&runtime).unwrap();
@@ -2489,6 +2504,7 @@ mod tests {
     fn play_sets_weather_fix_environment_both_ways() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
+        shader_fixture(&root);
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -2819,6 +2835,7 @@ mod tests {
         // And what a launch with every optional key turned on really sets.
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
+        shader_fixture(&root);
         let game = temp.path().join("game");
         let runtime = game.join("bin").join("dlss-int8");
         fs::create_dir_all(&runtime).unwrap();
@@ -2909,6 +2926,7 @@ mod tests {
     fn ds_speaker_sets_explicit_env_on_launch() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
+        shader_fixture(&root);
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -2944,6 +2962,7 @@ mod tests {
     fn fog_filter_reaches_native_once_switched() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
+        shader_fixture(&root);
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -2979,6 +2998,7 @@ mod tests {
     fn the_sound_reaches_native_in_its_settings_file_and_by_no_variable() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
+        shader_fixture(&root);
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3008,6 +3028,7 @@ mod tests {
     fn rr_force_sets_env_only_when_enabled_and_manages_alias() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
+        shader_fixture(&root);
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();

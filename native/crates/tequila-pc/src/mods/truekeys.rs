@@ -73,7 +73,7 @@ fn after_truekeys_lookup(_rcx: usize, _cookie: usize) {
 /// before any game threads run) so that when TrueKeys finishes patching the pad call sites
 /// on its first lookup call, [`tequila_input::refresh_truekeys_pad_calls`] snapshots them
 /// safely on the same thread.
-fn hook_lookup_after(base: usize) {
+pub(super) fn hook_lookup_after(base: usize) {
     if !lookup_turned(base) {
         return;
     }

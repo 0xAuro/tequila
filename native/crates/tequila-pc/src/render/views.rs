@@ -2660,7 +2660,26 @@ impl Writer {
 
     /// A view of the object at `resource` (0: of nothing).
     pub(super) fn of_object(&self, record: u64, unordered: bool, resource: usize, desc: Option<&[u32; 10]>) {
-        self.write(record, |origin| records::of_object(unordered, Name::of(resource), desc, origin));
+        let mut direct = None;
+        self.write(record, |origin| {
+            let (name, desktop) = Name::for_view(resource);
+            let words = records::of_object(unordered, name, desc, origin)?;
+            if desktop && !unordered && origin < TITLE {
+                // SAFETY: same engine variable as in write. Only exact heap entries qualify.
+                let first = unsafe { get::<u64>(self.first) };
+                if record.wrapping_sub(first) == u64::from(origin) * 32 {
+                    direct = Some(origin);
+                }
+            }
+            Some(words)
+        });
+        // A desktop mod calls CreateShaderResourceView directly, bypassing hooks::view.
+        // Replace the previous buffer descriptor in the persistent GPU heap as well.
+        if let Some(slot) = direct {
+            // SAFETY: write just filled this persistent 32-byte record, owned by the caller.
+            unsafe { self.views.record(slot, record) };
+            tracing::info!("PC renderer: published desktop COPY texture SRV in slot {slot}");
+        }
     }
 
     /// A view of memory without an object: `resource` describes what lies there, its address stands behind the ten words of `desc`.
@@ -3638,6 +3657,29 @@ mod tests {
             ours.join().expect("he goes on")
         });
         assert_eq!((ours, reads(55)), (1, row(2)), "the other slot that showed it, and not this one");
+
+        // A direct desktop SRV call has no engine callback. The same record must
+        // still point at an actual BC1 texture on the GPU after the COPY finishes.
+        let shape = [3, 0, 0, 0, 256, 0, 256, 1 | (1 << 16), 72, 1, 0, 0, 0, 0];
+        let layout = tiles::layout(&shape).unwrap();
+        let mut pixels = vec![0u8; layout.bytes_from(0) as usize];
+        let red = [0x00, 0xf8, 0, 0, 0, 0, 0, 0].repeat(64 * 64);
+        layout.tile(&mut pixels, 0, 0, &red, 512, red.len()).unwrap();
+        let texture = resources::tests::plain(shape, pixels.as_ptr() as u64);
+        let mut records = vec![0u64; 4 * 64];
+        let heap = records.as_mut_ptr() as u64;
+        let writer = Writer::new(v.clone(), (&raw const heap) as usize);
+        let slot = 56;
+        let dst = heap + 32 * u64::from(slot);
+        let srv = [72, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+        writer.of_object(dst, false, texture, Some(&srv));
+        files.settle();
+        assert_eq!(reads(slot), vec![0; 16], "ordinary writes wait for the engine callback");
+        resources::publish(texture);
+        writer.of_object(dst, false, texture, Some(&srv));
+        files.settle();
+        assert_eq!(reads(slot), [255, 0, 0, 255].repeat(4), "the shader sees the replacement SRV");
+        assert_eq!(crate::render::objects::tests::call!(texture, 0x10), 0);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
