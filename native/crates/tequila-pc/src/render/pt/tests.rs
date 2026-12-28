@@ -651,3 +651,12 @@ fn no_profile_does_not_install_or_record_tracing() {
     assert!(!super::sun::needed());
     assert!(super::guide_scene(0).is_none());
 }
+
+#[test]
+fn only_a_zero_turns_the_pass_recording_optimizations_off() {
+    use super::switches::gpu_opt_asked;
+    assert!(!gpu_opt_asked(Some("0")) && !gpu_opt_asked(Some(" 0 ")));
+    for on in [None, Some(""), Some("1")] {
+        assert!(gpu_opt_asked(on), "{on:?}");
+    }
+}

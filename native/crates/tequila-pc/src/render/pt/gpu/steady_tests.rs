@@ -181,7 +181,8 @@ fn indirect_rays_of_successive_frames_add_up() {
     let out = passes::texture(device, SIZE, format).unwrap();
     let read = committed(device, D3D12_HEAP_TYPE_READBACK, 8192, D3D12_RESOURCE_FLAG_NONE);
     let mut slot = Slot::new(device, Lane::Indirect, SIZE).unwrap();
-    write_views(device, reads, (&slot.scratch, format), cpu);
+    let target = slot.target(device, &reads, &out).unwrap();
+    write_views(device, reads, (&target, format), cpu);
     let mut frames = |shader: usize, extra: u32| -> Vec<Vec<f32>> {
         slot.programs = vec![Arc::new(make_pass(device, LIVE_SHADERS[shader].1).unwrap())];
         let mut params = Params::default();
@@ -222,10 +223,11 @@ fn indirect_rays_of_successive_frames_add_up() {
                     unsafe { list.SetDescriptorHeaps(&[Some(heap.clone())]) };
                     let read = reads.map(|r| r.0).into_iter().chain([&atlas]);
                     read.clone().for_each(|t| turn(list, t, Is::Home, Is::Read));
-                    turn(list, &slot.scratch, Is::Home, Is::Written);
+                    turn(list, &target, Is::Home, Is::Written);
                     prepared.encode(list, &slot, scene, [0, 1, 2, 3].map(card));
                     read.for_each(|t| turn(list, t, Is::Read, Is::Home));
-                    slot.finish(list, &out);
+                    turn(list, &target, Is::Written, Is::Home);
+                    slot.finish(list, &target, &out);
                 });
                 gpu.copy_rows(&out, &read, format, SIZE, 256, false);
                 let mut p = std::ptr::null_mut();

@@ -329,10 +329,12 @@ fn record(command: usize, request: LightFallback, input: Option<&Light>) -> Resu
             // SAFETY: isolated list with all title surfaces visited in their home layout.
             unsafe {
                 rec.aside(&used, |list| {
-                    use super::passes::{Is, turn};
-                    for t in &used[4..] {
-                        turn(list, &t.resource, Is::Home, Is::Read);
-                    }
+                    use super::passes::Is;
+                    let extra = |from, to| {
+                        let all: Vec<_> = used[4..].iter().map(|t| (&t.resource, from, to)).collect();
+                        gpu::turn_all(list, gpu_opt_enabled(), &all);
+                    };
+                    extra(Is::Home, Is::Read);
                     result = gpu::record(
                         &r,
                         list,
@@ -345,9 +347,7 @@ fn record(command: usize, request: LightFallback, input: Option<&Light>) -> Resu
                         exposure,
                         live,
                     );
-                    for t in &used[4..] {
-                        turn(list, &t.resource, Is::Read, Is::Home);
-                    }
+                    extra(Is::Read, Is::Home);
                 })
             };
             result?;
