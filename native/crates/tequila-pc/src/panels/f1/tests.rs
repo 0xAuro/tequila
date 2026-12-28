@@ -189,6 +189,18 @@ fn every_shared_setting_offers_the_same_choices() {
     assert!(rate.choices.windows(2).any(|pair| [pair[0].text, pair[1].text] == ["25", "30"]));
 }
 
+#[test]
+fn lighting_that_breaks_when_changed_during_play_waits_for_the_next_start() {
+    use super::base::game::settings::DARNERS;
+    for key in ["rt_local_shadows", "global_illumination_quality"] {
+        let shown = SETTINGS.iter().find(|s| s.key == key).unwrap();
+        let table = DARNERS.iter().find(|s| s.key == key).unwrap();
+        assert!(matches!(shown.when, When::Start(_)), "{key}");
+        assert_eq!(shown.when, table.when, "{key}");
+        assert!(super::file::when(shown.when).starts_with("Takes effect at the next start ("), "{key}");
+    }
+}
+
 /// Darner's own table as v0.7.2 has it, with what only Darner's program can do.
 #[test]
 fn darners_table_keeps_all_of_its_choices() {

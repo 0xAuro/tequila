@@ -1491,6 +1491,26 @@ mod tests {
     }
 
     #[test]
+    fn local_shadows_keep_their_level_during_play_in_both_directions() {
+        // (The engine makes the scene they are traced in once: another level under it can crash the game. VK v0.9.2, GPL-3.0-or-later.)
+        let _alone = alone();
+        let key = "rt_local_shadows";
+        for (from, to) in [("low", "high"), ("high", "low")] {
+            let state_now = State {
+                path: PathBuf::new(), unread: None, turned_off: None, opts: opts(&format!("{key} = {from}\n")), output: Some((1920, 1080)), changed: Vec::new(),
+            };
+            let before = state().replace(state_now);
+            let went = try_out(key, to);
+            let mut current = std::mem::replace(&mut *state(), before).unwrap();
+            assert_eq!(went, Ok(()));
+            assert!(current.changed.is_empty(), "the engine hears nothing of {from} to {to}");
+            let o = opt(&mut current.opts, key);
+            assert!(matches!(when_of(o.def), When::Start(_)));
+            assert_eq!((o.pick, o.running), (named(key, to).unwrap(), named(key, from).unwrap()));
+        }
+    }
+
+    #[test]
     fn a_saved_restart_choice_survives_a_failed_save_and_only_runs_after_reload() {
         let _alone = alone();
         let folder = std::env::temp_dir().join(format!("tequila-restart-{}", std::process::id()));
