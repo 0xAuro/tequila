@@ -80,7 +80,7 @@ fn scheduled(frame: Duration, loading: Duration, pace: impl FnOnce(Duration) -> 
 }
 
 /// A switch that is on unless it says otherwise.
-fn on(name: &str) -> bool {
+pub(super) fn on(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.trim().eq_ignore_ascii_case(o)))
 }
 
@@ -288,7 +288,13 @@ impl Pace {
 
     /// The engine wants frames of so many microseconds (0: as it likes).
     pub(super) fn set(&self, microseconds: u32) {
+        self.set_unless(microseconds, super::frames::stale);
+    }
+
+    /// [`Pace::set`]; `stale`: whether a length is only that of the player's limit of before, in whose place the one of now counts.
+    fn set_unless(&self, microseconds: u32, stale: impl FnOnce(Duration) -> bool) {
         let asked = if microseconds == 0 { SIXTIETH } else { Duration::from_micros(microseconds.into()) };
+        let asked = if stale(asked) { SIXTIETH } else { asked };
         let every = length(asked, (self.cap)()).max(loading_cap());
         {
             let mut c = self.clock();
@@ -716,6 +722,20 @@ mod tests {
             sleep(us(3000), 1);
             assert!(began.elapsed() >= us(3000));
         }
+    }
+
+    #[test]
+    fn a_stale_request_does_not_keep_the_old_limit() {
+        // The player goes from 30 to 40 and the engine asks for 30 once more, then for nothing.
+        let every = |stale: bool| {
+            let p = Pace::new(|| Some(40), |_| 0);
+            p.set_unless(33_333, |_| stale);
+            let c = p.clock();
+            (c.asked, c.every)
+        };
+        assert_eq!(every(true), (SIXTIETH, 25 * MS));
+        // A film of 30, or `LARP_PC_MAP_FPS_FIX=0`.
+        assert_eq!(every(false), (Duration::from_micros(33_333), Duration::from_micros(33_333)));
     }
 
     #[test]

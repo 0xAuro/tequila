@@ -98,6 +98,11 @@ which stops as soon as the engine draws again: the graphics queue waits until su
 frame, the one between two shots too, and the frame behind it stood for 39.5 ms (`LARP_CARD_AWAKE=boost`: no pieces at all). `LARP_FRAME_CAP` (`off`, `auto`, a rate) limits what is shown, generated pictures counted, `LARP_UNFOCUSED_FPS` the
 engine's frames while another program is in front; both are off by themselves.
 
+After the player raises the frame rate the engine asks for the old length once more and then for nothing, so a game that went from 30 to 60 stayed at 30
+until something else made it ask (the map and the menus too). A request for the old limit's length within eight frames of the change is left out
+(`frames.rs`, `Changed`), as in Tequila; a film's 30 pictures a second are not. `LARP_FRAME_CAP` counts generated pictures only while some are shown: with 2x
+and a cap of 60 the map, which has none, was held to 30. `LARP_PC_MAP_FPS_FIX=0`: both as before.
+
 ## Memory
 
 `space.rs`. The engine has one address for processor and card, does arithmetic on it and stores it in views. So the card has the same space:
