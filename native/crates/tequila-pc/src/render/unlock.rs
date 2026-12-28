@@ -2,7 +2,7 @@
 //! GPL-3.0-or-later). None of it comes with this program.
 //!
 //! - `LARP_MFG_UNLOCKER`, the path of a library (the launcher's option): loaded before anything of NVIDIA's. DLSS then makes up to three pictures to a
-//!   frame whatever it says of the card, unless `LARP_MFG_STREAMLINE_MOST=1`.
+//!   frame whatever it says of the card, unless `LARP_MFG_STREAMLINE_MOST=1`. So it does with the package below, where that makes the pictures.
 //! - `LARP_XEMFG=1`: that library makes its pictures with Intel's XeSS ("XeMFG standalone"), which it does on cards of any maker.
 //! - `LARP_DLSS_INT8`, `LARP_DLSS_INT8_DIR`, `LARP_DLSS_INT8_FG`: the package with models in whole numbers for an RTX 20 or 30.
 //!   `LARP_DLSS_INT8_FG_ENGINE=xess`: it makes the pictures between two with Intel's model, not with DLSS's.
@@ -143,14 +143,15 @@ pub(super) fn before_the_device() {
     }
 }
 
-/// The player's library is there, and may do all it can (`LARP_MFG_STREAMLINE_MOST=1`: no more than the card is offered).
-pub(super) fn makes_most() -> bool {
-    UNLOCKER.load(Relaxed) && var("LARP_MFG_STREAMLINE_MOST").as_deref() != Some("1")
+/// How many pictures there are to a frame at the most, where the library says `most`. The player's library and the package both make as many as we ask
+/// for: an RTX 30 by itself says one, and NVIDIA's libraries are asked again only once a picture was shown. (`LARP_MFG_STREAMLINE_MOST=1`: no more than
+/// the card is offered.)
+pub(super) fn most(most: u32) -> u32 {
+    most_with(UNLOCKER.load(Relaxed) || INT8_MAKES.load(Relaxed), var("LARP_MFG_STREAMLINE_MOST").as_deref(), most)
 }
 
-/// How many pictures there are to a frame at the most, where the library says `most`.
-pub(super) fn most(most: u32) -> u32 {
-    if makes_most() { MOST } else { most }
+fn most_with(helped: bool, said: Option<&str>, most: u32) -> u32 {
+    if helped && said != Some("1") { MOST } else { most }
 }
 
 /// Whether pictures beyond what the card is offered, or all of them, are somebody else's work: `each` to a frame.
@@ -228,6 +229,15 @@ mod tests {
             "; Written by TEQUILA from LARP_DLSS_INT8\n[General]\nEnabled=1\n\n[SuperResolution]\nMode=M-INT8\n\n[RayReconstruction]\nMode=Mixed\n\n\
              [Logging]\nLevel=2\nDirectory=dlssg_sm86\\logs\n"
         );
+    }
+
+    #[test]
+    fn an_rtx_3060_makes_4x_with_the_unlocker_or_the_package() {
+        // It offers one picture to a frame by itself; three are 4x.
+        assert_eq!((most_with(true, None, 1), most_with(true, Some("0"), 1)), (3, 3));
+        assert_eq!((most_with(false, None, 1), most_with(true, Some("1"), 1)), (1, 1));
+        // An RTX 50 has them without either.
+        assert_eq!((most_with(false, None, 3), most_with(true, Some("1"), 3)), (3, 3));
     }
 
     #[test]
