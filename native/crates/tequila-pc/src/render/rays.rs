@@ -1418,7 +1418,7 @@ mod vector_tests {
 }
 
 #[test]
-fn before_build_covers_inline_unpacking_without_a_position_pass() {
+fn inline_build_barriers_cover_unpacking_and_the_position_pass() {
     for compute in [false, true] {
         let b = scoped(Edge::BeforeBuild, compute);
         // ALL_SHADING on a direct list includes compute, but has its own bit.
@@ -1433,6 +1433,16 @@ fn before_build_covers_inline_unpacking_without_a_position_pass() {
             assert_eq!(b.AccessBefore & u.AccessBefore, u.AccessBefore);
             assert_eq!(b.AccessAfter & u.AccessAfter, u.AccessAfter);
         }
+        // Positions reads the same SRVs as the BLAS and writes a separate UAV.
+        // Both must finish before the next scratch use or a shader reading the pool.
+        let done = scoped(Edge::Built, compute);
+        let stages = D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+        let access = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+        assert_eq!(done.SyncBefore & stages, stages);
+        assert_eq!(done.AccessBefore & access, access);
+        let readers = if compute { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
+        assert_eq!(done.SyncAfter & readers, readers);
+        assert_eq!(done.AccessAfter & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
     }
 }
 
