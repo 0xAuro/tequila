@@ -11,6 +11,7 @@
 - **New PlayStation button pictures** in Native and Classic: every button, stick direction and the direction pad (drawn by Kole, the triangle by AeroWeak).
 - **Steady Indirect Light** now says in its description that it can make trees flicker, and to turn it off then.
 - **Total FPS Cap** in the launcher (Native and Classic): a cap on all frames shown, generated ones included (asked for by raduagc). Off by default.
+- **Debug tab** in the launcher's settings: the game's `LARP_*` variables can be set there, one to a line, instead of in a command window. A list of about 1,660 of them can be searched.
 
 ## v0.8.2-rc4 (2026-12-28)
 

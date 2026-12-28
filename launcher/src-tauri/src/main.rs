@@ -6,6 +6,7 @@ mod bindings;
 mod budget;
 mod config;
 mod cpu_profile;
+mod debug_vars;
 mod devmode;
 mod discord_rpc;
 mod foreground;
@@ -138,6 +139,12 @@ fn hardware_info(state: State<'_, Launcher>) -> hardware::Hardware {
 #[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(validate_path(&key, &path))
+}
+
+/// What the Debug tab's text comes to: the variables a start sets, and the lines it cannot take.
+#[tauri::command]
+fn read_debug_vars(text: String) -> debug_vars::Read {
+    process::debug_vars(&text)
 }
 
 #[tauri::command(async)]
@@ -1039,6 +1046,7 @@ fn main() {
             hardware_info,
             audio::audio_outputs,
             check_path,
+            read_debug_vars,
             save_config,
             load_settings,
             save_settings,

@@ -188,6 +188,8 @@ pub struct LaunchOptions {
     pub fg_camera: String,
     /// One of [`FRAME_CAPS`]. Missing in files from before 0.8.2-rc5: off.
     pub frame_cap: String,
+    /// The Debug tab's text ([`crate::debug_vars`]), one variable to a line.
+    pub debug_vars: String,
     /// Updates may also be the dev and release-candidate builds of [`crate::updater::DEV_REPO`]. On by default,
     /// also for files from before the option. Off: that repository is not asked at all.
     pub allow_dev_updates: bool,
@@ -323,6 +325,7 @@ impl Default for LaunchOptions {
             xemfg_standalone: false,
             fg_camera: FG_CAMERA_REAL.into(),
             frame_cap: FRAME_CAP_OFF.into(),
+            debug_vars: String::new(),
             allow_dev_updates: true,
         }
     }
