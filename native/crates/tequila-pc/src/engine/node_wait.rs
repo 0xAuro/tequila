@@ -184,15 +184,34 @@ fn look(
     found
 }
 
-/// Try only the lock state that stood still. The title can reject the
-/// snapshot without changing it. Retrying under SLEEPERS would block
-/// every new sleeper and every thread trying to leave the list.
-fn give(lock: &AtomicU64, mut seen: u64, wake: OnLock) -> bool {
-    if permits(seen) >= 0 || lock.load(Ordering::Acquire) != seen {
+/// How often [`give`] asks the title at the most.
+const TRIES: u32 = 4;
+
+/// Gives the lock that stood still to one of its sleepers. The title rejects
+/// a wake if one more thread went to sleep meanwhile, so that is tried again
+/// at once: the next look that would is `patience` seconds away. Any other
+/// change is a holder's, and the lock is not lost. Only [`TRIES`] times, for
+/// this runs under SLEEPERS, which every new sleeper and every thread trying
+/// to leave the list waits for.
+fn give(lock: &AtomicU64, still: u64, wake: OnLock) -> bool {
+    if permits(still) >= 0 || lock.load(Ordering::Acquire) != still {
         return false;
     }
-    // SAFETY: the title's own compare-and-wake, as used by a holder.
-    unsafe { wake(lock, 1, &mut seen) != 0 }
+    let mut last = still;
+    for _ in 0..TRIES {
+        let mut seen = last;
+        // SAFETY: the title's own compare-and-wake, as used by a holder.
+        if unsafe { wake(lock, 1, &mut seen) } != 0 {
+            return true;
+        }
+        let now = lock.load(Ordering::Acquire);
+        if now as u32 != last as u32 || permits(now) > permits(last) {
+            return false;
+        }
+        last = now;
+        std::hint::spin_loop();
+    }
+    false
 }
 
 fn watch(title: &Title, patience: u32) {
@@ -359,17 +378,63 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_or_stale_wake_cannot_loop_under_the_sleeper_list_lock() {
+    fn a_rejected_wake_is_tried_again_at_once_but_not_for_ever() {
         static CALLS: AtomicU64 = AtomicU64::new(0);
         unsafe extern "system" fn reject(_: *const AtomicU64, _: u32, _: *mut u64) -> u8 {
-            // The old loop would try again and grant the stale permit.
-            u8::from(CALLS.fetch_add(1, Ordering::Relaxed) != 0)
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            0
         }
         let lock = AtomicU64::new(HELD_BY_NOBODY);
         assert!(!give(&lock, HELD_BY_NOBODY, reject));
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), u64::from(TRIES));
+        assert_eq!(lock.load(Ordering::Relaxed), HELD_BY_NOBODY);
+        // Not the state that stood still: not tried at all.
         lock.fetch_sub(1 << 32, Ordering::Release);
         assert!(!give(&lock, HELD_BY_NOBODY, reject));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_thread_that_goes_to_sleep_during_the_wake_does_not_keep_the_lock_lost() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        /// The title's compare-and-wake, with one more sleeper right before each of the first three.
+        unsafe extern "system" fn wake(lock: *const AtomicU64, count: u32, seen: *mut u64) -> u8 {
+            // SAFETY: the test's own lock and copy.
+            let (lock, seen) = unsafe { (&*lock, &mut *seen) };
+            if CALLS.fetch_add(1, Ordering::Relaxed) < u64::from(TRIES) - 1 {
+                lock.fetch_sub(1 << 32, Ordering::AcqRel);
+            }
+            let next = seen.wrapping_add(u64::from(count) << 32);
+            match lock.compare_exchange(*seen, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => 1,
+                Err(now) => {
+                    *seen = now;
+                    0
+                }
+            }
+        }
+        let lock = AtomicU64::new(HELD_BY_NOBODY);
+        assert!(give(&lock, HELD_BY_NOBODY, wake));
+        assert_eq!(CALLS.load(Ordering::Relaxed), u64::from(TRIES));
+        // Three more went to sleep, and one of the four has the lock.
+        assert_eq!(permits(lock.load(Ordering::Relaxed)), -3);
+    }
+
+    #[test]
+    fn a_lock_its_holder_gave_back_during_the_wake_is_not_given_twice() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        /// The holder comes back first.
+        unsafe extern "system" fn wake(lock: *const AtomicU64, _: u32, _: *mut u64) -> u8 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the test's own lock.
+            unsafe { &*lock }.fetch_add(1 << 32, Ordering::AcqRel);
+            0
+        }
+        let two_asleep = HELD_BY_NOBODY - (1 << 32);
+        let lock = AtomicU64::new(two_asleep);
+        assert!(!give(&lock, two_asleep, wake));
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(permits(lock.load(Ordering::Relaxed)), -1);
     }
 
     #[test]
