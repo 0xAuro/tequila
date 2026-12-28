@@ -26,6 +26,12 @@ pub(super) fn active_file(rel: &str) -> bool {
     recognized(rel.strip_prefix("native/").unwrap_or(rel))
 }
 
+/// Players copied the files beside the Native executable themselves while the
+/// launcher did not. One that is the package's own, byte for byte, is taken over.
+pub(super) fn copied_by_hand(rel: &str, wanted: &str, actual: &str) -> bool {
+    wanted == actual && rel.strip_prefix("native/").is_some_and(recognized)
+}
+
 pub(super) fn mirror(root: &Path, lib: &mut Library) -> Result<bool> {
     if !root.join("native/vise_core.dll").is_file()
         && !lib
@@ -132,6 +138,41 @@ mod tests {
         assert_eq!(fs::read(root.join("native").join(MODEL))?, b"one");
         prepare(&mut cmd, root)?;
         assert_eq!(fs::read(root.join(STATE))?, migrated);
+        Ok(())
+    }
+
+    #[test]
+    fn files_copied_by_hand_are_taken_over() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        add(root, &[pack(root)?], false, None)?;
+        let id = read(root)?.last;
+        put(root, "native/vise_core.dll", b"installed")?;
+        for rel in [MODEL, TYPE, TEX] {
+            put(&root.join("native"), rel, b"one")?;
+        }
+        prepare(&mut std::process::Command::new("unused"), root)?;
+        action(root, "toggle", &id, "")?;
+        assert!(!root.join("native").join(TEX).exists());
+        action(root, "toggle", &id, "")?;
+        assert_eq!(fs::read(root.join("native").join(TEX))?, b"one");
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_file_of_a_disabled_package_is_left_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        add(root, &[pack(root)?], false, None)?;
+        let mut old = read(root)?;
+        let id = old.last.clone();
+        old.packages.get_mut(&id).unwrap().enabled = false;
+        save(root, STATE, &old)?;
+        put(root, TEX, b"mine")?;
+        put(root, "native/vise_core.dll", b"installed")?;
+        prepare(&mut std::process::Command::new("unused"), root)?;
+        assert_eq!(fs::read(root.join(TEX))?, b"mine");
+        assert!(!root.join(MODEL).exists());
         Ok(())
     }
 

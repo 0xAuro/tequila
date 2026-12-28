@@ -365,6 +365,8 @@ fn apply(root: &Path, old: &Library, new: &mut Library) -> Result<()> {
             if assets::recognized(rel)
                 && !p.files.contains_key(&format!("native/{rel}"))
                 && check(root, rel)?.is_file()
+                // Someone else's by now: it stays where it is.
+                && digest(&check(root, rel)?)? == *hash
             {
                 ensure!(
                     before
@@ -412,7 +414,7 @@ fn apply(root: &Path, old: &Library, new: &mut Library) -> Result<()> {
             if actual.is_empty() && h.is_empty() {
                 bail!("Manual file missing: {rel}")
             }
-        } else if !actual.is_empty() {
+        } else if !actual.is_empty() && !b.is_some_and(|(_, h)| assets::copied_by_hand(rel, h, &actual)) {
             bail!("Existing file {rel} belongs to another installation. Kept in place.")
         }
         let mut wanted = b.map(|(_, h)| h.clone()).unwrap_or_default();
