@@ -17,7 +17,7 @@
 //! Foxhound's beer (GPL-3.0-or-later). (That the engine frees two of its lists twice when nothing is made larger, see `engine/ultra.rs`, and that water
 //! turns to squares if the size changes in play, which it never does here, LarpSandwich Native by MochaMishu has found too.)
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -451,7 +451,7 @@ fn make_passes(device: &ID3D12Device) -> Result<(), String> {
     let mut passes = held(&PASSES);
     if passes.is_none() {
         *passes = Some(Passes {
-            energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 5, 4, 2, 3)?,
+            energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 6, 4, 2, 3)?,
             layers: Pass::with_buffers(device, include_bytes!("../../shaders/raw_layers.dxil"), 4, 2, 2, 1)?,
             distance: Pass::shared(device, include_bytes!("../../shaders/raw_distance.dxil"), 18, 4, 1)?,
         });
@@ -469,8 +469,9 @@ fn written(list: &ID3D12GraphicsCommandList7, [a, b]: [&ID3D12Resource; 2], f: i
 
 /// What [`energy`] is made of, all at home.
 struct Energy<'a> {
-    /// The samples of the rays; which ray each pixel has; how surfaces face and how smooth they are; how bright the picture is.
-    reads: [Seen<'a>; 4],
+    /// Samples, ray ownership, and surface normals and roughness.
+    reads: [Seen<'a>; 3],
+    exposure: Option<Seen<'a>>,
     writes: [Seen<'a>; 2],
     /// The card's addresses of two of the engine's constants, and of the numbers of groups of its dispatch, if the card counted them.
     scales: u64,
@@ -478,15 +479,25 @@ struct Energy<'a> {
     counted: Option<u64>,
     size: [u32; 2],
     half: bool,
+    /// [`finite_only`].
+    finite: bool,
+}
+
+/// `LARP_RR_RAW_FINITE=0`: a pixel in a place without traced rays keeps an endless sample, as before. It is packed as the brightest there is: a white dot.
+fn finite_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_RR_RAW_FINITE"))
 }
 
 fn energy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) -> Result<(), String> {
     let mut passes = held(&PASSES);
     let pass = &mut passes.as_mut().ok_or("no programs of ours")?.energy;
     let [first, second] = e.writes;
-    let words = [e.size[0], e.size[1], e.half.into(), (first.0 != second.0).into(), e.counted.is_some().into()];
+    let words = [e.size[0], e.size[1], e.half.into(), (first.0 != second.0).into(), e.counted.is_some().into(), e.finite.into()];
     let buffers = [e.scales, e.frame, e.counted.unwrap_or(e.scales)];
-    written(list, [first.0, second.0], || pass.run_with(device, &Batch::new(list), &words, &e.reads.map(Some), &e.writes, &buffers, e.size.map(|n| n.div_ceil(16))));
+    let [samples, rays, surfaces] = e.reads;
+    let reads = [Some(samples), Some(rays), Some(surfaces), e.exposure];
+    written(list, [first.0, second.0], || pass.run_with(device, &Batch::new(list), &words, &reads, &e.writes, &buffers, e.size.map(|n| n.div_ceil(16))));
     Ok(())
 }
 
@@ -623,6 +634,24 @@ struct Shown {
     format: DXGI_FORMAT,
 }
 
+/// Entry 86 is a texture SRV, distinct from the scales buffer at entry 22.
+/// A plain uploaded texture lives with its view and needs no render-target transitions.
+enum Exposure {
+    Target(Shown),
+    Uploaded(ID3D12Resource, DXGI_FORMAT),
+    Null,
+}
+
+impl Exposure {
+    fn seen(&self) -> Option<Seen<'_>> {
+        match self {
+            Self::Target(t) => Some(t.seen()),
+            Self::Uploaded(resource, format) => Some((resource, *format)),
+            Self::Null => None,
+        }
+    }
+}
+
 impl Shown {
     fn size(&self) -> [u32; 2] {
         [self.tex.title.width as u32, self.tex.title.height]
@@ -649,9 +678,12 @@ impl Recorder {
 
     /// As above, distinguishing an absent input from an invalid view.
     unsafe fn shown_if_present(&mut self, pipe: Pipe, (slot, entry): Place, what: &str) -> Result<Option<Shown>, String> {
-        const FLAT: u32 = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
         // SAFETY: the caller's.
         let says = unsafe { self.says(pipe, slot, entry) };
+        self.shown_record(says, what)
+    }
+
+    fn shown_record(&self, says: Option<Says>, what: &str) -> Result<Option<Shown>, String> {
         let textures = &self.shared().textures;
         let (object, words, unordered) = match says {
             Some(Says::Shader { resource, desc }) => (Some(resource.object), desc, false),
@@ -663,7 +695,12 @@ impl Recorder {
             _ => (None, None, false),
         };
         let Some(tex) = object.and_then(|object| textures.get(object)) else { return Ok(None) };
-        let (words, part) = tex.view(words.as_ref(), unordered).ok_or_else(|| format!("{what} is a view that the card cannot have"))?;
+        Self::flat_view(tex, words.as_ref(), unordered, what).map(Some)
+    }
+
+    fn flat_view(tex: Arc<Tex>, words: Option<&[u32; 10]>, unordered: bool, what: &str) -> Result<Shown, String> {
+        const FLAT: u32 = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+        let (words, part) = tex.view(words, unordered).ok_or_else(|| format!("{what} is a view that the card cannot have"))?;
         // (`D3D12_UAV_DIMENSION_TEXTURE2D` is the same number. Another order of the colours is a view our programs do not know.)
         let colours = match words[0] {
             2 | 10 | 24 | 28 | 29 => 0xfff,
@@ -675,7 +712,71 @@ impl Recorder {
         if !plain || tex.title.samples > 1 {
             return Err(format!("{what} is not all of a flat texture ({words:x?})"));
         }
-        Ok(Some(Shown { tex, format: DXGI_FORMAT(words[0] as i32) }))
+        Ok(Shown { tex, format: DXGI_FORMAT(words[0] as i32) })
+    }
+
+    /// Resolve the current dispatch's view, never an exposure from a previous picture.
+    /// A persistent view can keep the texture after its object or address has left Textures.
+    /// None: there is no such texture (any more), which is no failure.
+    unsafe fn exposure(&mut self, pipe: Pipe) -> Result<Option<Exposure>, String> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| super::dlss_inputs::says("LARP_RR_RAW_EXPOSURE")) {
+            // SAFETY: as for raw_solid.
+            return Ok(unsafe { self.shown_if_present(pipe, EXPOSURE, "how bright the picture is") }?.map(Exposure::Target));
+        }
+        // SAFETY: the resolve's tables still belong to this recorder.
+        let (record, slot) = unsafe { self.bound_entry(pipe, EXPOSURE.0, EXPOSURE.1) }.ok_or("missing exposure table entry")?;
+        let views = &self.shared().views;
+        // SAFETY: a nonzero record from this dispatch is readable until the next engine call.
+        let says = if record == 0 { None } else { unsafe { views.read(record) } };
+        let desc = match &says {
+            // A null SRV reads zero. raw_energy's invalid-parameter path then preserves
+            // traced samples without applying a made-up exposure or reusing stale history.
+            None if record == 0 => return Ok(Some(Exposure::Null)),
+            Some(Says::Shader { resource, .. }) if resource.object == 0 => return Ok(Some(Exposure::Null)),
+            Some(Says::Shader { desc, .. }) => desc.as_ref(),
+            Some(Says::Placed { unordered: false, resource, desc }) if resource[0] == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 => {
+                if desc[10] == 0 && desc[11] == 0 {
+                    return Ok(Some(Exposure::Null));
+                }
+                desc[..10].try_into().ok()
+            }
+            _ => return Err("invalid exposure SRV at table 0 entry 86".into()),
+        };
+        if let Some((resource, words, tex)) = views.texture_shown(slot) {
+            if let Some(tex) = tex {
+                return Self::flat_view(tex, desc, false, "exposure").map(|t| Some(Exposure::Target(t)));
+            }
+            // Uploaded textures keep their actual (possibly remapped) view words.
+            if words[1] != D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 || words[2] & 7 != 0 || words[4] != 0 || words[6] != 0 {
+                return Err("invalid uploaded exposure view".into());
+            }
+            return Ok(Some(Exposure::Uploaded(resource, DXGI_FORMAT(words[0] as i32))));
+        }
+        // Views::own_with installs a null SRV until the first write creates a target.
+        // Only accept that state for a live, single-texel exposure target. A stale
+        // name must never resolve to a new object that happens to share its address.
+        if let Some(Says::Shader { resource, .. }) = &says {
+            let Some(super::resources::What::Texture { desc: shape, .. }) = resource.what() else {
+                return Err("exposure SRV no longer names a texture".into());
+            };
+            let shape = super::textures::Shape::of(&shape);
+            if slot < super::views::TITLE && views.texture_in(slot) == 0 && shape.drawn()
+                && (shape.dimension, shape.width, shape.height, shape.depth, shape.samples) == (3, 1, 1, 1, 1)
+                && desc.is_none_or(|d| d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32)
+                && self.shared().textures.id_of(resource.object).is_none()
+            {
+                return Ok(Some(Exposure::Null));
+            }
+        }
+        // Ring views have no persistent keeper. Decode their original record as usual.
+        Ok(self.shown_record(says, "exposure")?.map(Exposure::Target))
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn exposure_for_test(&mut self, pipe: Pipe) -> Result<Option<ID3D12Resource>, String> {
+        // SAFETY: the fixture owns the context and its records.
+        Ok(unsafe { self.exposure(pipe) }?.and_then(|e| e.seen().map(|(resource, _)| resource.clone())))
     }
 
     /// The card's address of at least so many bytes of constants. (The scales of light lie in a buffer: the engine has the card write them.)
@@ -774,7 +875,7 @@ impl Recorder {
             let surfaces = self.shown(pipe, SURFACES, "how surfaces face")?;
             // Some pictures have no exposure. Leave the engine's result in place
             // as before, without treating this as either a failure or a recovery.
-            let Some(exposure) = self.shown_if_present(pipe, EXPOSURE, "how bright the picture is")? else {
+            let Some(exposure) = self.exposure(pipe)? else {
                 fails(None, "how bright the picture is is not there");
                 return Ok(());
             };
@@ -800,19 +901,23 @@ impl Recorder {
                 return Err(format!("the rays are {grid:?} for a picture of {size:?}"));
             }
             let counted = self.groups_at(counted);
-            let read: Vec<_> = [&samples, &surfaces, &exposure].iter().map(|t| t.tex.clone()).chain(theirs).collect();
+            let target = match &exposure { Exposure::Target(t) => Some(t.tex.clone()), _ => None };
+            let read: Vec<_> = [samples.tex.clone(), surfaces.tex.clone()].into_iter().chain(target).chain(theirs).collect();
             let written = outputs.each_ref().map(|t| t.tex.clone());
             let what = Energy {
-                reads: [samples.seen(), (&rays, WORDS), surfaces.seen(), exposure.seen()],
+                reads: [samples.seen(), (&rays, WORDS), surfaces.seen()],
+                exposure: exposure.seen(),
                 writes: [outputs[0].seen(), outputs[1].seen()],
                 scales,
                 frame,
                 counted,
                 size,
                 half: grid != size,
+                finite: finite_only(),
             };
             let mut done = Err("no list to be had".to_owned());
-            self.aside_at(&read, &written, |list| done = energy(&r.device, list, &what));
+            let buffers = [(scales, 8), (frame, u64::from(FRAME_BYTES)), (counted.unwrap_or(0), 12)];
+            self.aside_reading(&read, &written, &buffers[..2 + usize::from(counted.is_some())], |list| done = energy(&r.device, list, &what));
             done.inspect(|()| {
                 if BACKOFF.reset(rr::recover().then_some(now)) {
                     tracing::info!("Max Ray Tracing: active again");
@@ -847,7 +952,8 @@ impl Recorder {
             let (counted, nothing) = (self.groups_at(counted), r.nothing.va);
             let (read, written) = ([samples.tex.clone(), owners.tex.clone()], outputs.map(|t| t.tex.clone()));
             let mut done = Err("no list to be had".to_owned());
-            self.aside_at(&read, &written, |list| done = layer(&r.device, list, [samples.seen(), owners.seen()], [outputs[0].seen(), outputs[1].seen()], size, counted, nothing));
+            let buffers = counted.map(|va| (va, 12));
+            self.aside_reading(&read, &written, buffers.as_slice(), |list| done = layer(&r.device, list, [samples.seen(), owners.seen()], [outputs[0].seen(), outputs[1].seen()], size, counted, nothing));
             done
         }
     }

@@ -488,6 +488,20 @@ struct Plain {
     left: bool,
     /// No slot has shown it since this frame.
     alone: Option<u64>,
+    /// The read on its way, and the one behind it, only make sure: nobody said that the title wrote. Until one of them finds other bytes what is
+    /// shown is right as far as anybody knows, so no list waits for them ([`Record::coming`]).
+    unasked: bool,
+    again_unasked: bool,
+    /// The frame in which a view of it was first written since another object may lie there. (`None`: in none yet.) What was read when that
+    /// object was made may be of the one before, so the views of that frame do wait.
+    viewed: Option<u64>,
+}
+
+impl Plain {
+    /// Whether what is on its way is known to be worth waiting for.
+    fn awaited(&self) -> bool {
+        !self.unasked || self.again && !self.again_unasked
+    }
 }
 
 /// CPU-supplied flat color images. Streamed resources are excluded at the
@@ -572,7 +586,7 @@ impl Record {
 
     /// Whether what a view with these words shows of `tex` is about to be replaced.
     fn coming(&self, words: Option<&[u32; 10]>, tex: &Tex) -> bool {
-        self.flying > 0 && (self.own.is_some() || finer(words, tex))
+        self.flying > 0 && self.own.as_ref().map_or_else(|| finer(words, tex), Plain::awaited)
     }
 
     fn mips(&self) -> u32 {
@@ -1173,7 +1187,7 @@ impl Files {
             Some(&handle) => handle,
             None => {
                 let mut r = Record::new(key, Some(layout), Kind::Whole);
-                r.own = Some(Plain { address, sum: None, seen: None, begun: false, again: false, left: true, alone: None });
+                r.own = Some(Plain { address, sum: None, seen: None, begun: false, again: false, left: true, alone: None, unasked: false, again_unasked: false, viewed: None });
                 let handle = books.insert(r)?;
                 books.plain.insert((address, key), handle);
                 handle
@@ -1183,7 +1197,7 @@ impl Files {
         let p = r.own.as_mut()?;
         p.alone = None;
         if std::mem::take(&mut p.left) {
-            self.read_again(handle, r);
+            self.read_again(handle, r, false);
         }
         Some(handle)
     }
@@ -1194,14 +1208,19 @@ impl Files {
     }
 
     /// What lies in the title's memory now is on its way to the card: at once, or behind the one that is. (One nobody has begun to read yet takes
-    /// it along: whoever waits for the last write waits for one less then.)
-    fn read_again(&self, handle: u64, r: &mut Record) {
+    /// it along: whoever waits for the last write waits for one less then.) `unasked`: only to make sure ([`Plain::unasked`]).
+    fn read_again(&self, handle: u64, r: &mut Record, unasked: bool) {
         let (Some(p), Some(layout)) = (&mut r.own, &r.layout) else { return };
-        p.again = r.flying > 0 && p.begun;
         if r.flying > 0 {
+            if p.begun {
+                p.again_unasked = unasked && (!p.again || p.again_unasked);
+                p.again = true;
+            } else {
+                p.unasked &= unasked;
+            }
             return;
         }
-        (r.flying, p.begun) = (1, false);
+        (r.flying, p.begun, p.again, p.unasked) = (1, false, false, unasked);
         let load = Load { handle, tex: Tex::new(&self.card, &r.key, layout, 0), layout: layout.clone(), bytes: Bytes::At(p.address) };
         lock(&self.loads.0).push_back(load);
         self.loads.1.notify_one();
@@ -1285,7 +1304,7 @@ impl Files {
             } else if p.seen.replace(sum) == Some(sum) {
                 self.counts.unsaid.fetch_add(1, Relaxed);
                 let what = format!("{address:#x}: {:?}", r.layout.as_ref().map(|l| l.desc));
-                self.read_again(handle, r);
+                self.read_again(handle, r, false);
                 drop(books);
                 self.odd("a texture in memory the title wrote without a word", || what);
             }
@@ -1381,8 +1400,14 @@ impl Files {
                 if tex.is_some() {
                     _before = std::mem::replace(&mut r.shown, tex.cloned());
                 }
-                if r.own.as_ref().is_some_and(|p| p.again) {
-                    self.read_again(handle, r);
+                // (A look that found what is shown already: no slot waits for it, and none has to be written anew.)
+                let nothing_new = tex.is_none() && failed.is_none() && r.shown.is_some() && r.own.as_ref().is_some_and(|p| !p.awaited());
+                if let Some(p) = r.own.as_ref().filter(|p| p.again) {
+                    let unasked = p.again_unasked;
+                    self.read_again(handle, r, unasked);
+                }
+                if nothing_new {
+                    return Vec::new();
                 }
                 // (A slot whose handle never had anything keeps what it showed before.)
                 if r.shown.is_some() || r.own.is_some() { r.asks() } else { Vec::new() }
@@ -1536,12 +1561,17 @@ impl Files {
         // may already have been copied by then. Recheck on publication only,
         // never on draws or when the upload worker notifies existing slots.
         // read_again coalesces queued work; load_plain skips identical bytes.
-        if r.own.as_ref().is_some_and(|p| !p.again && (r.flying == 0 || p.begun))
+        // Only the first frame of views since the memory changed hands makes
+        // lists wait for it. A menu that publishes its pictures every frame
+        // would otherwise hold up recording each time, up to BRING.
+        if let Some(p) = r.own.as_mut().filter(|p| !p.again && (r.flying == 0 || p.begun))
             && previous.is_none_or(|(old, _)| old != turn)
             && dynamic_picture(&r.key)
         {
+            let now = self.frame.load(Relaxed);
+            let unasked = *p.viewed.get_or_insert(now) != now;
             self.counts.rebound.fetch_add(1, Relaxed);
-            self.read_again(handle, r);
+            self.read_again(handle, r, unasked);
         }
         if stream_opt() {
             return Self::snapshot(books, handle, words);
@@ -1936,13 +1966,13 @@ impl Files {
                 let Some(p) = r.own.as_mut() else { continue };
                 self.counts.written.fetch_add(1, Relaxed);
                 p.left = false;
-                self.read_again(handle, r);
+                self.read_again(handle, r, false);
                 told.extend(r.slots.iter().map(|(&slot, &(turn, _))| (handle, slot, turn)));
             }
         }
         if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
             for (handle, slot, turn) in told {
-                who.awaited(slot, turn, &|| self.books().get(handle).is_some_and(|r| r.flying > 0));
+                who.awaited(slot, turn, &|| self.books().get(handle).is_some_and(|r| r.flying > 0 && r.own.as_ref().is_none_or(Plain::awaited)));
             }
         }
     }
@@ -1953,7 +1983,7 @@ impl Files {
         let all: Vec<u64> = books.plain.range((address, [0; 14])..=(address, [u32::MAX; 14])).map(|(_, &h)| h).collect();
         for handle in all {
             if let Some(p) = books.get(handle).and_then(|r| r.own.as_mut()) {
-                p.left = true;
+                (p.left, p.viewed) = (true, None);
             }
         }
     }

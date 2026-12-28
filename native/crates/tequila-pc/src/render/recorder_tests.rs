@@ -617,8 +617,8 @@ fn a_long_dispatch_runs_in_parts() {
         }";
     let Some(code) = compiled("cs_6_6", COUNTS) else { return };
     let data = Data { stage: COMPUTE, words: vec![[0, 0, 6 + 0x104, 0]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() };
-    // Give the test program the hash of a list whose length goes by its contents (parts::BY_CONTENT).
-    let hash = 0x559d_9f01_84e1_5fe3;
+    // Exercise the packed lamp trace's pre-cut barrier as well as its content-sized list.
+    let hash = 0x07c9_3bfb_77fe_cebb;
     let object = Object { programs: vec![(5, hash)], parts: vec![] };
     let Some(mut d) = Desk::new("parts", &[(hash, 3, 0, data.written(), code)], &[object]) else { return };
     let program = d.m.take(0x130);
@@ -1414,7 +1414,7 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         assert!(d.r.textures.get(other).is_none());
         println!("{}", d.r.views.line());
         d.rec.first_use(other, [0xffff; 3], true);
-        assert!(d.r.textures.get(other).is_some_and(|t| t.bytes >= 4 * 64));
+        assert!(d.r.textures.get(other).is_some_and(|t| t.bytes() >= 4 * 64));
         println!("{}\n{}", d.r.views.line(), d.r.textures.line());
         d.set(at::PROGRAM, compute[1]);
         d.bind(1, 2, d.record(32));
@@ -1427,6 +1427,89 @@ fn draws_of_every_kind_make_the_picture_they_should() {
     d.rec.segment();
     d.r.frame();
     d.quiet();
+}
+
+/// Compute programs write a depth texture through places the title filled at the start. What they write in its stead comes in the middle of a list
+/// that has copies of those places from before, goes after a while, and comes again with the texels of the time before. The same without any of that.
+#[test]
+fn depth_is_written_by_dispatches_whenever_what_they_write_came() {
+    const WRITES: &str = "
+        RWTexture2D<float> picture : register(u0, space2);
+        RWTexture2D<float> again : register(u1, space2);
+        [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { picture[p] = again[p] + (p.y * 8 + p.x + 1) / 256.0; }";
+    const READS: &str = "
+        Texture2D<float> picture : register(t0, space2);
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o.Store(4 * (p.y * 8 + p.x), uint(picture[p] * 256 + 0.5)); }";
+    let (Some(writes), Some(reads)) = (compiled("cs_6_0", WRITES), compiled("cs_6_0", READS)) else { return };
+    let a = u32::from(TABLE_A);
+    let programs = [
+        (0x54, 3, 0, Data { srvs: vec![[0, a, 0, 2]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written(), reads),
+        (0x55, 3, 0, Data { uavs: vec![[0, a, 1, 2], [1, a, 2, 2]], ..Data::of(COMPUTE) }.written(), writes),
+    ];
+    let objects = [0x54, 0x55].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    for lazy in [true, false] {
+        let make = |device: &ID3D12Device| Textures::thrifty(device, lazy, true);
+        let Some(mut d) = Desk::with_textures("late-twins", &programs, &objects, make) else { return };
+        let layout = d.layout(3, &[(6, 0)], &[(2, 1), (4, 2)], &[]);
+        let [reads, writes] = [1usize, 2].map(|object| {
+            let p = d.m.take(0x130);
+            put(p + 0xe8, layout);
+            put(p + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+            put(p + 0x112, [ROOT_UAV, 1]);
+            put(p + 0x120, object);
+            p
+        });
+        d.set(Pipe::Compute.values().3, RESULTS);
+        let shape = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 40, 1, 0, 0, DEPTH | UNORDERED, 0u32];
+        let depth = api::plain(shape, 0);
+        d.r.views.own(31, depth, &shape, None, false);
+        // (Not side by side: the list copies them to have them so.)
+        d.r.views.own(32, depth, &shape, None, true);
+        d.r.views.own(40, depth, &shape, None, true);
+        d.bind(0, 6, d.record(31));
+        d.bind(1, 2, d.record(32));
+        d.bind(1, 4, d.record(40));
+        let dispatch = |d: &mut Desk, program: usize| {
+            d.set(at::PROGRAM, program);
+            d.raise(engine::table_bits(0));
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch([1, 1, 1], None) };
+        };
+        let times = |n: u32| (1..=64).map(|i| n * i).collect::<Vec<_>>();
+        // Something else was done with it so far.
+        let tex = d.r.textures.of(depth, &shape).expect("a texture");
+        assert_eq!(tex.twins().is_none(), lazy);
+        // Nobody said that it is written: nothing comes of this, but the list has a copy of the place from here on.
+        dispatch(&mut d, writes);
+        assert_eq!(tex.twins().is_none(), lazy);
+        d.rec.tell();
+        assert_eq!(d.count(|c| &c.runs), 1);
+        let lists = d.ran.lock().unwrap().tokens.len();
+        d.rec.first_use(depth, [0xffff; 3], true);
+        assert!(tex.twins().is_some());
+        dispatch(&mut d, writes);
+        d.rec.first_use(depth, [0xffff; 3], false);
+        dispatch(&mut d, reads);
+        assert_eq!(d.ran.lock().unwrap().tokens.len(), lists, "all of it is in one list");
+        assert_eq!(d.results(64), times(1), "lazy: {lazy}");
+
+        // Long after that the card's memory is short.
+        d.rec.segment();
+        d.r.textures.starve(1 << 16);
+        assert!(tex.twins().is_none());
+        dispatch(&mut d, reads);
+        assert_eq!(d.results(64), times(1), "the depth texture has it");
+        d.rec.first_use(depth, [0xffff; 3], true);
+        dispatch(&mut d, writes);
+        d.rec.first_use(depth, [0xffff; 3], false);
+        dispatch(&mut d, reads);
+        assert_eq!(d.results(64), times(2), "it goes on from there");
+        assert_eq!(d.count(|c| &c.dispatches), 6);
+        d.rec.segment();
+        d.r.frame();
+        d.quiet();
+    }
 }
 
 /// The engine's objects of textures and buffers.
@@ -2182,4 +2265,112 @@ fn the_sums_of_the_exposure_wait_for_their_empty_histogram() {
     }
     let said = Wait::of(Wait::SUMS.sync, Wait::SUMS.access);
     assert_eq!(said, Some(Wait::SUMS), "Direct3D takes it as it is");
+}
+
+#[test]
+fn distant_windows_wait_for_both_arguments_and_visible_data() {
+    let pixel = Some(0xa09d_cf11_2c93_45a7);
+    assert!(window_fence(pixel, || true));
+    assert!(!window_fence(pixel, || false));
+    for other in [None, Some(0), Some(EXPOSURE_SUMS)] {
+        assert!(!window_fence(other, || unreachable!()));
+    }
+    assert_eq!(Wait::WINDOWS.sync, [
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+        (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_ALL_SHADING).0 as u32,
+    ]);
+    assert_eq!(Wait::WINDOWS.access, [
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+        (D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_SHADER_RESOURCE).0 as u32,
+    ]);
+}
+
+#[test]
+fn only_lamp_traces_need_the_culled_tiles_before_the_cut() {
+    for hash in [0x96cc_b14e_f981_fd85, 0x0e64_f14f_ae06_0d04, 0x002e_93a6_cc2a_a355, 0xdbdb_f362_9872_7135, 0x07c9_3bfb_77fe_cebb] {
+        assert!(raw_shadows::lamp_trace(hash));
+    }
+    for other in [0xffd9_788b_a9fe_c033, 0xb1eb_5db3_61c1_0621, 0xc078_2359_1d4c_66c0, WINDOWS, EXPOSURE_SUMS] {
+        assert!(!raw_shadows::lamp_trace(other));
+    }
+    // The title's ordinary UAV -> indirect edge already covers the compute read when present.
+    let title = Wait::of(
+        [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32],
+        [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32],
+    );
+    assert_eq!(title, Some(LAMP_TILES));
+    let mut waits = waits::Waits::default();
+    waits.add(title.unwrap());
+    waits.add(LAMP_TILES);
+    assert_eq!(waits.api().count(), 1);
+}
+
+#[test]
+fn split_lamp_dispatch_tracks_the_original_counts_across_queues() {
+    let Some(mut d) = Desk::new("lamp-counts", &[], &[]) else { return };
+    let address = HIGH + 0x40;
+    d.write(address, &[65536, 1, 1]);
+    let va = d.r.space.va(address);
+    // SAFETY: the test owns this context and the three live argument words.
+    unsafe {
+        assert!(d.rec.begin());
+        d.rec.open.as_mut().unwrap().touch = Some(Box::default());
+        assert!(d.rec.cut(None, address, false).is_some());
+    }
+    let touch = d.rec.open.as_ref().unwrap().touch.as_deref().unwrap();
+    assert_eq!(touch.bytes_read, [[va, va + 12, 0]]);
+    for (offset, conflict) in [(0, true), (8, true), (12, false)] {
+        let mut writer = Touch::default();
+        writer.bytes(va + offset, 4, true);
+        let mut end = overlap::End::default();
+        end.add(Some(&writer));
+        assert_eq!(!end.meets(Some(touch)).is_empty(), conflict);
+    }
+    d.rec.end();
+}
+
+#[test]
+fn raw_exposure_uses_the_bound_view_after_release_and_never_reuses_it_for_null() {
+    let Some(mut d) = Desk::new("raw-exposure", &[], &[]) else { return };
+    let layout = d.layout(130, &[(2, 86)], &[], &[]);
+    let program = d.m.take(0x130);
+    put(program + 0x108, [0u8, 0xff, 0xff, 0xff]);
+    put(program + 0xe8, layout);
+    d.set(at::PROGRAM, program);
+    let pipe = Pipe::Compute;
+    let shape = [3, 0, 0, 0, 1, 0, 1, 1 | 1 << 16, 41, 1, 0, 0, TARGET, 0];
+    let object = api::plain(shape, HIGH);
+    let slot = 42;
+    let resource = Name::of(object);
+    put(d.record(slot), records::of_object(false, resource, None, slot).unwrap());
+    d.bind(0, 2, d.record(slot));
+    // SAFETY: all root tables, resources and view records belong to this test.
+    unsafe {
+        d.r.views.record(slot, d.record(slot) as u64);
+        let roots = pipe.roots(d.ctx).unwrap();
+        d.rec.table(pipe, 1, 0, &roots);
+        assert!(d.rec.exposure_for_test(pipe).unwrap().is_none(), "before the first write");
+        let tex = d.r.textures.of(object, &shape).unwrap();
+        d.r.views.born(object);
+        assert_eq!(d.rec.exposure_for_test(pipe).unwrap().as_ref(), Some(&tex.resource));
+        d.r.textures.let_go(object, HIGH);
+        assert!(d.r.textures.get(object).is_none());
+        assert_eq!(d.rec.exposure_for_test(pipe).unwrap().as_ref(), Some(&tex.resource));
+        d.set(at::SHADER + 16, 0usize);
+        d.rec.tables[1][0].dirty = true;
+        d.rec.table(pipe, 1, 0, &roots);
+        assert!(d.rec.exposure_for_test(pipe).unwrap().is_none());
+        // The same view in a ready table borrows its original descriptor slot.
+        let ready = 100;
+        let copied = d.record(ready + 86);
+        put(copied, records::of_object(false, resource, None, slot).unwrap());
+        d.r.views.entry(ready + 86, copied as u64);
+        assert_eq!(d.r.views.of(ready + 86), slot);
+        d.set(pipe.values().0, d.record(ready) as u64 + 0x7000_0000_0000);
+        d.rec.table(pipe, 1, 0, &roots);
+        assert_eq!(d.rec.exposure_for_test(pipe).unwrap().as_ref(), Some(&tex.resource));
+        put(layout + 8, 86u16);
+        assert!(d.rec.exposure_for_test(pipe).is_err());
+        assert_eq!(super::super::objects::tests::call!(object, 0x10), 0);
+    }
 }

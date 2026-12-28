@@ -524,6 +524,9 @@ impl State {
             self.covered += u64::from(over.is_some());
             return Ok(true);
         }
+        if !self.air.beside.is_empty() && super::dlss_inputs::vram_trim() {
+            self.generated.trim_idle(super::card::short());
+        }
         let _its = lock(&turn);
         self.waits_for_what_it_shows()?;
         let whose = self.windows();
@@ -1006,6 +1009,20 @@ fn hold<T: Send + 'static>(place: &mut Option<T>, keeps: &mut warp::Keeps, what:
 }
 
 impl Flight {
+    fn clear_holds(&mut self) {
+        self.pictures.clear();
+        self.keeps.clear();
+        self.holds = Holds::default();
+    }
+
+    fn retire_completed(&mut self, done: &[u64; 4]) {
+        let completed = done[self.by as usize];
+        // Never count device removal or an unsubmitted list as completion.
+        if self.until != 0 && completed != u64::MAX && self.until <= completed {
+            self.clear_holds();
+        }
+    }
+
     fn new(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> Result<Flight, String> {
         // SAFETY: plain creations. (A new list is open; it is closed so that both kinds begin alike.)
         let (allocator, list) = unsafe {
@@ -1123,6 +1140,20 @@ impl Air {
     fn opened(&mut self, device: &ID3D12Device, beside: bool) -> Result<usize, String> {
         self.discard_recording(device)?;
         let done = [By::Engine, By::Window, By::Beside, By::End].map(|by| self.done(by));
+        if !beside && super::dlss_inputs::vram_trim() {
+            // A paused NR session stops submitting compute work. Waiting for
+            // allocator reuse would pin its model until there is room to resume.
+            for flight in &mut self.beside {
+                flight.retire_completed(&done);
+            }
+            // Drop old pictures promptly under pressure, using the fence
+            // snapshot already needed to open the next list.
+            if super::card::short() {
+                for flight in &mut self.all {
+                    flight.retire_completed(&done);
+                }
+            }
+        }
         let (all, kind) = if beside { (&mut self.beside, D3D12_COMMAND_LIST_TYPE_COMPUTE) } else { (&mut self.all, D3D12_COMMAND_LIST_TYPE_DIRECT) };
         let oldest = (0..all.len()).min_by_key(|&i| all[i].until);
         let i = match oldest {
@@ -1135,9 +1166,7 @@ impl Air {
         let (until, by) = (all[i].until, all[i].by);
         self.wait(until, by)?;
         let f = if beside { &mut self.beside[i] } else { &mut self.all[i] };
-        f.pictures.clear();
-        f.keeps.clear();
-        f.holds = Holds::default();
+        f.clear_holds();
         // SAFETY: the card is through with both.
         unsafe {
             f.allocator.Reset().map_err(err("the present's list again"))?;

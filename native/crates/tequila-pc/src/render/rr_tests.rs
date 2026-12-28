@@ -262,7 +262,7 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     });
     fill(&gpu, &facing, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |x, y| match (x, y) {
         (_, 0) => 0,
-        (16.., _) => (0x800 << 12 | 0xfff) << 8 | 0x40,
+        (16.., _) => (0x800 << 12 | 0xfff) << 8 | 0x20,
         _ => (0x800 << 12 | 0xfff) << 8 | 0xc0,
     });
     fill(&gpu, &head_on, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| if y == 0 { 0 } else { 0xff40_4080 });

@@ -176,7 +176,7 @@ pub(crate) fn reg_value(key: &str, name: &str) -> Option<String> {
     parse_reg_value(&text, name)
 }
 
-fn parse_reg_value(text: &str, name: &str) -> Option<String> {
+pub(crate) fn parse_reg_value(text: &str, name: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim();
         let rest = line.strip_prefix(name)?;

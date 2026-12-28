@@ -6,6 +6,7 @@ mod bindings;
 mod budget;
 mod config;
 mod cpu_profile;
+mod devmode;
 mod discord_rpc;
 mod foreground;
 mod game_state;
@@ -21,6 +22,7 @@ mod platform {
     pub(crate) mod windows;
     pub(crate) use windows::dll_search;
 }
+mod players;
 
 #[cfg(not(test))]
 mod process;
@@ -35,6 +37,7 @@ mod runtimes;
 mod saves;
 mod sessions;
 mod settings;
+mod shader_cache;
 mod share;
 mod support;
 mod trophies;
@@ -117,6 +120,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 #[tauri::command(async)]
 fn hardware_info(state: State<'_, Launcher>) -> hardware::Hardware {
     let mut hw = hardware::detect();
+    hw.developer_mode_tip = devmode::tip(hw.vendor_id);
     let _lock = state.settings_io.lock().unwrap();
     // Read a snapshot without running config migrations during hardware detection.
     let config = match fs::read(state.base.join("launcher-config.json")) {
@@ -510,6 +514,24 @@ async fn clean_native(state: State<'_, Launcher>, config: Config) -> Reply<u64> 
                 .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
             ensure!(!state.runner.busy(), "Stop TEQUILA before deleting its files");
             native::clean(&config)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Deletes the shaders and pipelines both versions of the game keep. Saves, settings and mods stay.
+#[tauri::command]
+async fn clear_shader_cache(state: State<'_, Launcher>, config: Config) -> Reply<shader_cache::Cleared> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
+            ensure!(!state.runner.busy(), "Stop TEQUILA before clearing the shader cache");
+            shader_cache::clear(&config)
         })())
     })
     .await
@@ -1046,11 +1068,14 @@ fn main() {
             open_link,
             discord_rpc_status,
             open_discord_regions,
+            devmode::developer_mode,
+            devmode::open_developer_settings,
             pc_checks,
             check_game_folder,
             pc_fix,
             native_state,
             clean_native,
+            clear_shader_cache,
             game_running,
             mfg_status,
             find_saves,

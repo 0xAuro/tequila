@@ -1094,7 +1094,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
                 "mods: CPU job hooks disabled for compatibility. Set LARP_MODS_KEEP_JOB_HOOKS=1 to keep them");
         } else if clashes.is_empty() {
             tracing::info!(mods = ?all, "mods: CPU job hooks kept, no mod has to do with that code. Set LARP_MODS_KEEP_JOB_HOOKS=0 to turn them off");
-        } else if keep.as_deref().is_some_and(|v| v.trim() == "1") {
+        } else if keep.as_deref().is_some_and(asks_on) {
             tracing::info!(mods = ?all, "mods: CPU job hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
         }
         for name in off {
@@ -1152,6 +1152,10 @@ fn asks_off(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
+fn asks_on(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
 /// Why [`JOB_HOOKS`] cannot stay with what was loaded; empty: they can. `paths`: the mods' files. `code`: the program as it was before them. `later`:
 /// what waits for ViceHook and loads once ours are in.
 fn job_clashes(proxies: &[String], vise: bool, code: Option<&job_code::Before>, paths: &[PathBuf], later: &[PathBuf]) -> Vec<String> {
@@ -1184,7 +1188,7 @@ fn job_hooks_off(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, onl
 /// Which of [`JOB_HOOKS`] are left out because of a mod: those the player did not set, unless all are kept (`keep`) or only some are to go
 /// (`only`). `value` reads a switch.
 fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>) -> Vec<&'static str> {
-    if keep.is_some_and(|v| v.trim() == "1") {
+    if keep.is_some_and(asks_on) {
         return Vec::new();
     }
     let given = |key: &str| value(key).filter(|v| !v.trim().is_empty());
@@ -1264,7 +1268,9 @@ mod tests {
     fn a_mod_leaves_out_what_clashes_with_mods_and_no_more() {
         let env = |set: &'static [(&str, &str)]| move |name: &str| set.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
         assert_eq!(quiet_job_hooks(env(&[]), None, None), JOB_HOOKS);
-        assert!(quiet_job_hooks(env(&[]), Some(" 1 "), None).is_empty());
+        for on in [" 1 ", "on", "True", "YES"] {
+            assert!(quiet_job_hooks(env(&[]), Some(on), None).is_empty(), "{on}");
+        }
         assert!(quiet_job_hooks(env(&[]), Some("1"), Some("all")).is_empty());
         assert!(quiet_job_hooks(env(&[]), Some("1"), Some("TTAS_SPINFIX")).is_empty());
         // One that the player set stays as it is set, and empty is not set.
@@ -1292,6 +1298,7 @@ mod tests {
         // One that clashes.
         assert_eq!(job_hooks_off(none, None, None, true), JOB_HOOKS);
         assert!(job_hooks_off(none, Some("1"), None, true).is_empty());
+        assert!(job_hooks_off(none, Some("on"), None, true).is_empty());
         // The player's word, whatever the mod.
         for clashes in [false, true] {
             assert_eq!(job_hooks_off(none, Some("0"), None, clashes), JOB_HOOKS);

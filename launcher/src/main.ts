@@ -11,7 +11,7 @@ import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setL
 import { initPicker } from './picker/picker'
 import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
-import { recommendedPresetFor } from './preset'
+import { allowsNative, recommendedPresetFor, upscalerModeChoices } from './preset'
 import { playSignatureSplash } from './splash'
 import {
   advancedEngineFields,
@@ -78,6 +78,7 @@ import type {
   LogLine,
   MfgStatus,
   NativeProgress,
+  ClearedShaders,
   NativeState,
   Package,
   PathCheckState,
@@ -179,6 +180,7 @@ let process: ProcessStatus | undefined
 let starting = false
 let stopping = false
 let runtimeBusy = false
+let clearingShaders = false
 let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
 let updateInfo: UpdateInfo | undefined
@@ -359,7 +361,7 @@ function larpRootDir(): string {
 }
 
 function isBusyProcess(): boolean {
-  return starting || !!process?.active
+  return starting || clearingShaders || !!process?.active
 }
 
 function settingValue(key: string): string {
@@ -701,6 +703,42 @@ function renderNotice(): void {
     <button type="button" class="notice-close" data-action="dismiss-notice" aria-label="Dismiss notice">${icons.close}</button>`
 }
 
+const DEV_MODE_TIP_KEY = 'tequila.devModeTipDismissed'
+/** Kept here too, for where nothing can be stored. */
+let devModeTipDismissed = false
+try {
+  devModeTipDismissed = localStorage.getItem(DEV_MODE_TIP_KEY) === '1'
+} catch {
+  // No storage: a dismissal lasts for this session only.
+}
+
+/** For NVIDIA cards with Windows' Developer Mode off, on the pages one starts from. */
+function renderDevModeTip(): void {
+  const host = el('devmode-tip')
+  if (!host) return
+  host.hidden = devModeTipDismissed || !hardware?.developerModeTip || (tab !== 'Play' && tab !== 'Setup')
+  if (host.hidden || host.firstChild) return
+  host.innerHTML = `<div class="notice-body"><strong>Reduce stutters on NVIDIA graphics</strong><span>Windows Developer Mode is off. Turning it on lets TEQUILA stop NVIDIA's background shader compiler from running while you play, which can reduce stutters. Restart the game afterwards.</span><div class="notice-actions"><button type="button" class="btn sm primary" data-action="open-developer-settings"><span>Open Developer Settings</span></button><button type="button" class="btn sm" data-action="dismiss-devmode-tip"><span>Dismiss</span></button></div></div>`
+}
+
+function dismissDevModeTip(): void {
+  devModeTipDismissed = true
+  try {
+    localStorage.setItem(DEV_MODE_TIP_KEY, '1')
+  } catch {
+    // No storage: see above.
+  }
+  renderDevModeTip()
+}
+
+/** The player may have switched it on while the launcher was not in front. */
+async function refreshDevModeTip(): Promise<void> {
+  if (devModeTipDismissed || !hardware?.developerModeTip) return
+  if ((await invoke<boolean | null>('developer_mode').catch(() => null)) !== true) return
+  hardware.developerModeTip = false
+  renderDevModeTip()
+}
+
 function flashSaved(label: string): void {
   saveFlashText = label
   window.clearTimeout(saveFlashTimer)
@@ -1000,6 +1038,7 @@ const NATIVE_STARTING = 'Starting the native version'
 const NATIVE_FELL_BACK = 'The native version did not start: playing the classic one'
 
 const PREPARE_SHADERS_HINT = 'Translate and cache the game\'s shaders ahead of play'
+const CLEAR_SHADERS_HINT = 'Delete the compiled shaders and pipelines of both engines. Saves, settings and mods are kept.'
 const PREPARE_NATIVE_SHADERS_HINT = 'Convert the game\'s shaders and build native pipelines ahead of play'
 
 function getPageTitleHtml(): string {
@@ -1156,6 +1195,9 @@ function updateChrome(): void {
     } else if (runtimeBusy) {
       statusDot.classList.add('live')
       statusText.textContent = 'Installing…'
+    } else if (clearingShaders) {
+      statusDot.classList.add('live')
+      statusText.textContent = 'Clearing…'
     } else if (outsideGame) {
       statusDot.classList.add('live')
       statusText.textContent = 'Game running'
@@ -1190,7 +1232,7 @@ function updateChrome(): void {
         : 'Play'
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${label}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    quickLaunch.disabled = stopping || starting || clearingShaders || runtimeBusy || updateInstalling || (!isRunning && !ready)
     quickLaunch.title = !isRunning && !ready ? 'Finish setup on the Play page first' : ''
   }
 
@@ -1205,6 +1247,9 @@ function updateChrome(): void {
     if (btn.dataset.process === 'shaders') {
       btn.title = config.launch.engine === 'native' ? PREPARE_NATIVE_SHADERS_HINT : PREPARE_SHADERS_HINT
     }
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="clear-shaders-ask"]')) {
+    btn.disabled = clearShadersDisabled()
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
@@ -1336,21 +1381,11 @@ function renderAspectRatioRow(): string {
     </div>`
 }
 
-/** The game asserts at a native render size on Series S, so Native / DLAA is Series X only. */
-function isSeriesS(): boolean {
-  return config.launch.console === 'series-s'
-}
-
-/** A setting's choices as this console can take them. */
+/** A setting's choices as this console and card can take them. The saved one is never changed for that: the game falls back by itself. */
 function choicesFor(key: string, choices: string[]): string[] {
-  return key === 'upscaler_mode' && isSeriesS() ? choices.filter(c => c !== 'native') : choices
-}
-
-/** On Series S a saved Native / DLAA becomes Quality. */
-function dropNativeOnSeriesS(): void {
-  if (isSeriesS() && settingValue('upscaler_mode') === 'native') {
-    saveTitleSetting('upscaler_mode', 'quality', 'Upscaler Mode (Native is Series X only)')
-  }
+  if (key !== 'upscaler_mode') return choices
+  const { console: profile, resolution, ultrawide } = config.launch
+  return upscalerModeChoices(choices, settingValue(key), allowsNative(profile, resolution, settingValue('upscaler'), isNvidiaGpu(), ultrawide))
 }
 
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
@@ -2685,7 +2720,7 @@ function renderKeybindsTab(): string {
     </div>
 
     <div class="adv-section">
-      <h3 class="adv-section-title">DualSense Controller</h3>
+      <h3 class="adv-section-title">Controllers</h3>
       <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
     </div>`
 
@@ -4128,6 +4163,51 @@ async function launchProcess(kind: ProcessKind, benchmark = false): Promise<void
   }
 }
 
+function clearShadersDisabled(): boolean {
+  return isBusyProcess() || gameRuns() || runtimeBusy || updateInstalling || !config.paths.cacheDir
+}
+
+/** They take long to make, so one stray click deletes nothing. */
+function askClearShaders(): void {
+  if (clearShadersDisabled()) return
+  setNotice(
+    'Clear the shader cache? The next start or Prepare Shaders builds it again, which can take half an hour or more. Saves, settings and mods are kept.',
+    false,
+    [
+      { label: 'Clear Shader Cache', action: 'clear-shaders', primary: true },
+      { label: 'Cancel', action: 'dismiss-notice' },
+    ],
+  )
+}
+
+async function clearShaders(): Promise<void> {
+  if (clearShadersDisabled()) return
+  clearingShaders = true
+  setNotice('Clearing the shader cache…')
+  updateChrome()
+  try {
+    await configQueue
+    const { removedFiles, freedBytes, failedFiles } = await invoke<ClearedShaders>('clear_shader_cache', { config })
+    const files = removedFiles.toLocaleString()
+    if (failedFiles) {
+      setNotice(`Shader cache partly cleared. Files removed: ${files}. Space freed: ${formatBytes(freedBytes)}. Files still in use: ${failedFiles.toLocaleString()}.`, true)
+    } else if (removedFiles) {
+      setNotice(`Shader cache cleared. Files removed: ${files}. Space freed: ${formatBytes(freedBytes)}.`)
+    } else {
+      setNotice('The shader cache is already empty.')
+    }
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    clearingShaders = false
+    updateChrome()
+  }
+  // The state of the folders, and the sizes PC Setup shows. (Not all its checks: a failure there would replace the notice.)
+  void refreshReady()
+  nativeState = await invoke<NativeState>('native_state', { config }).catch(() => nativeState)
+  if (tab === 'Setup') renderPane()
+}
+
 async function stopProcess(): Promise<void> {
   if (stopping || !process?.active) return
   stopping = true
@@ -4295,7 +4375,6 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
-  if (key === 'console') dropNativeOnSeriesS()
   // Each console has its preset: graphics quality back to the game's own for that
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
@@ -4706,7 +4785,6 @@ async function applySetupFix(id: string): Promise<boolean> {
           config.launch.console = preset.console
           await saveConfig('Console: Series S')
         }
-        dropNativeOnSeriesS()
         if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
           saveTitleSetting('texture_detail', preset.texture, 'Texture Detail')
           await flushSettingWrites('Recommended settings')
@@ -5181,6 +5259,7 @@ function selectTab(next: Tab, focus = false): void {
     tab = next
     if (notice && !notice.error) setNotice()
     renderPane()
+    renderDevModeTip()
     const canvas = el('canvas')
     if (canvas) canvas.scrollTop = 0
     if (tab === 'Settings' || tab === 'Play') void refreshSettings()
@@ -5212,6 +5291,22 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
   switch (name) {
     case 'dismiss-notice':
       setNotice()
+      break
+    case 'open-developer-settings':
+      try {
+        await invoke('open_developer_settings')
+      } catch (error) {
+        setNotice(error, true)
+      }
+      break
+    case 'dismiss-devmode-tip':
+      dismissDevModeTip()
+      break
+    case 'clear-shaders-ask':
+      askClearShaders()
+      break
+    case 'clear-shaders':
+      await clearShaders()
       break
     case 'notice-open-setup':
       selectTab('Setup')
@@ -5317,7 +5412,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       // PS5 Pro runs as Series X (its texture pool), as in VK and LMB.
       if (config.launch.console !== 'series-x') {
         config.launch.console = 'series-x'
-        dropNativeOnSeriesS()
         void saveConfig('Console: Series X').catch(() => undefined)
         refreshSettingsViewPreservingFocus()
       }
@@ -6181,6 +6275,7 @@ function wireEvents(): void {
   window.addEventListener('focus', () => {
     void refreshSettings()
     void refreshMfgStatus()
+    void refreshDevModeTip()
     void lookForGame()
     if (el('discord-rpc-status-line')) void refreshDiscordStatus()
   })
@@ -6401,12 +6496,16 @@ function mountShell(): void {
                   <button type="button" class="btn teq-shaders-btn" data-process="shaders" title="${PREPARE_SHADERS_HINT}">
                     ${icons.shaders}<span>Prepare Shaders</span>
                   </button>
+                  <button type="button" class="btn teq-shaders-btn" data-action="clear-shaders-ask" title="${CLEAR_SHADERS_HINT}">
+                    ${icons.clearShaders}<span>Clear Shader Cache</span>
+                  </button>
                 </div>
               </div>
             </section>
 
             <div class="update-banner" id="update-banner" role="region" aria-label="TEQUILA update" hidden></div>
             <div class="notice" id="notice" role="status" hidden></div>
+            <div class="notice" id="devmode-tip" role="status" hidden></div>
             <div id="pane" role="tabpanel"></div>
           </div>
         </main>
@@ -6443,6 +6542,7 @@ async function askHardware(): Promise<void> {
     setNotice(error, true)
     return
   }
+  renderDevModeTip()
   if (tab === 'Play') {
     updateFactsBar()
     updateQuickGraphics()

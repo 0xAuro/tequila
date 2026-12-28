@@ -232,6 +232,7 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::FrameGeneration | Target::FrameGenerator => crate::render::generate::status(),
+        Target::UpscalerScale => settings::drawn_status(),
         _ => String::new(),
     }
 }

@@ -234,17 +234,19 @@ fn even_light_stays_as_bright_as_the_scales_say() {
         let last = grid[0] - 1;
         let rays: Vec<[u8; 4]> = (0..grid[0] * grid[1]).map(|i| if i % grid[0] == last { FILLED } else if i % grid[0] == 0 { NONE } else { RAY }.to_le_bytes()).collect();
         let rays = tex(&gpu, grid, WORDS, &rays.iter().map(|w| &w[..]).collect::<Vec<_>>());
-        for (groups, two) in [(None, true), (Some([3, 2, 1]), false), (Some([0, 2, 1]), true)] {
+        for (groups, two, exposed) in [(None, true, true), (Some([3, 2, 1]), false, true), (Some([0, 2, 1]), true, true), (None, true, false)] {
             let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
             let counted = groups.map(|g| counts(&gpu, g));
             let what = Energy {
-                reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM), (&exposure, DXGI_FORMAT_R32_FLOAT)],
+                reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
+                exposure: exposed.then_some((&exposure, DXGI_FORMAT_R32_FLOAT)),
                 writes: [(&outputs[0], WORDS), (&outputs[usize::from(two)], WORDS)],
                 scales: va(&scales),
                 frame: va(&frame),
                 counted: counted.as_ref().map(va),
                 size,
                 half: grid != size,
+                finite: true,
             };
             gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
             let got = outputs.each_ref().map(|t| words(&gpu, t, size));
@@ -256,11 +258,79 @@ fn even_light_stays_as_bright_as_the_scales_say() {
             for (i, &word) in got[0].iter().enumerate() {
                 let x = i as u32 % size[0] / step;
                 // (Where no ray went the engine's sample stays as it was.)
-                let expected = if x == last { 0 } else if x == 0 { ONE } else { FOUR };
+                // An explicit null exposure preserves traced samples and still clears filled rays.
+                let expected = if x == last { 0 } else if x == 0 || !exposed { ONE } else { FOUR };
                 let close = |a: u32, b: u32| a >> 27 == b >> 27 && (0..3).all(|c| (a >> (9 * c) & 511).abs_diff(b >> (9 * c) & 511) <= 1);
                 assert!(if expected == 0 { word & 0x7ff_ffff == 0 } else { close(word, expected) }, "{grid:?} {i}: {word:08x}, not {expected:08x}");
             }
             assert!(if two { got[1] == got[0] } else { got[1].iter().all(|&w| w == UNTOUCHED) });
+        }
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// White dots: where nothing was traced, or how bright the picture is is not known, the samples go on unweighed. An endless one became the
+/// brightest light that can be packed.
+#[test]
+fn an_endless_sample_is_no_white_dot_on_any_way_out() {
+    let Some(gpu) = Gpu::get() else { return };
+    make_passes(&gpu.device).unwrap();
+    let size = [32, 16];
+    const ENDLESS: u32 = 0x7c0 | 0x7c0 << 11 | 0x3e0 << 22;
+    const NO_NUMBER: u32 = 0x7ff | 0x7ff << 11 | 0x3ff << 22;
+    /// The brightest that is a number, as the engine may have it: a sun.
+    const SUN: u32 = 0x7bf | 0x7bf << 11 | 0x3df << 22;
+    let of = |i: usize| match i % 8 {
+        2 => ENDLESS,
+        4 => NO_NUMBER,
+        6 => SUN,
+        _ => LIT,
+    };
+    let texels: Vec<[u8; 4]> = (0..(size[0] * size[1]) as usize).map(|i| of(i).to_le_bytes()).collect();
+    let samples = tex(&gpu, size, HDR, &texels.iter().map(|t| &t[..]).collect::<Vec<_>>());
+    let surfaces = all_of(&gpu, size, DXGI_FORMAT_R8G8B8A8_UNORM, &[0xff, 0x08, 0x80, 0xc0]);
+    let scales = buffer(&gpu, &[2f32, 2.0].map(f32::to_le_bytes).concat());
+    let mut frame = vec![0u8; 0x1a0];
+    for (at, v) in [(0x190, 1f32), (0x90, 1.0), (0x74, 8.0)] {
+        frame[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let frame = buffer(&gpu, &frame);
+    let run = |ray: &dyn Fn(usize) -> u32, bright: f32, finite: bool| {
+        let rays: Vec<[u8; 4]> = (0..texels.len()).map(|i| ray(i).to_le_bytes()).collect();
+        let rays = tex(&gpu, size, WORDS, &rays.iter().map(|w| &w[..]).collect::<Vec<_>>());
+        let exposure = all_of(&gpu, [1, 1], DXGI_FORMAT_R32_FLOAT, &bright.to_le_bytes());
+        let output = all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes());
+        let what = Energy {
+            reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
+            exposure: Some((&exposure, DXGI_FORMAT_R32_FLOAT)),
+            writes: [(&output, WORDS); 2],
+            scales: va(&scales),
+            frame: va(&frame),
+            counted: None,
+            size,
+            half: false,
+            finite,
+        };
+        gpu.run(|list| energy(&gpu.device, list, &what).unwrap());
+        words(&gpu, &output, size)
+    };
+    let dark = |word: u32| word & 0x7ff_ffff == 0;
+    // Nothing traced; no exposure; one traced pixel in a group of others; every one traced.
+    let one = |i: usize| if i.is_multiple_of(16) { RAY } else { NONE };
+    let ways: [(&dyn Fn(usize) -> u32, f32); 4] = [(&|_| NONE, 1.0), (&|_| RAY, 0.0), (&one, 1.0), (&|_| RAY, 1.0)];
+    for (way, (ray, bright)) in ways.into_iter().enumerate() {
+        let [before, now] = [false, true].map(|finite| run(ray, bright, finite));
+        for (i, (&before, &now)) in before.iter().zip(&now).enumerate() {
+            match of(i) {
+                ENDLESS => {
+                    assert!(dark(now), "way {way}, {i}: {now:08x}");
+                    // (What it was, with the switch off: the largest number of the format in all three colours. The last way has always been right.)
+                    assert_eq!(dark(before), way == 3, "way {way}, {i}: {before:08x}");
+                }
+                NO_NUMBER => assert!(dark(now) && dark(before), "way {way}, {i}"),
+                // All that is a number stays to the bit, the brightest too.
+                of => assert!(now == before && !dark(now), "way {way}, {i}, {of:08x}: {now:08x}, {before:08x}"),
+            }
         }
     }
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());

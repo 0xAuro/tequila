@@ -461,6 +461,18 @@ fn leave(feature: Option<Feature>) {
 /// The context lock excludes new recordings with a feature once leave takes it.
 pub(super) fn sweep(through: impl Fn(Instant) -> bool) {
     let Some(ngx) = NGX.get() else { return };
+    // A loading screen can stop dispatching altogether. Retire an idle fallback
+    // even then, without waiting for the recorder or touching an active SR.
+    if super::card::short() && dlss_inputs::vram_trim() && smart_sr() && keep_override() != Some(true)
+        && let Ok(mut contexts) = CONTEXTS.try_lock()
+        && let Some(all) = contexts.as_mut()
+    {
+        for asked in all.values_mut() {
+            if asked.idle_sr() {
+                leave(asked.feature.take());
+            }
+        }
+    }
     if held(&LEFT).is_empty() {
         return;
     }
@@ -895,6 +907,10 @@ impl Asked {
         reset || gap
     }
 
+    fn idle_sr(&self) -> bool {
+        self.feature.is_some() && self.steady >= STEADY && self.last != Some(false)
+    }
+
     fn reconstructed(&mut self) {
         if self.last != Some(true) {
             self.steady = 0;
@@ -996,7 +1012,8 @@ fn make_ahead(asked: &Asked, output: [u32; 2]) {
         if rays && !gone() && free() >= ROOM {
             made.rays = keep(feature_alone(&card.device, request, true));
         }
-        let prewarm = prewarm_sr(rays, smart_sr(), keep_override(), std::env::var("LARP_RR_PREWARM_SR").ok().as_deref());
+        let prewarm = prewarm_sr(rays, smart_sr(), keep_override(), std::env::var("LARP_RR_PREWARM_SR").ok().as_deref())
+            && !(rr::enabled() && !rays && menu_open());
         if !gone() && prewarm && if rays { made.rays.is_some() && keeps_both(0) && free() >= ROOM_FOR_BOTH } else { free() >= ROOM } {
             made.feature = keep(feature_alone(&card.device, request, false));
         }
@@ -1049,16 +1066,27 @@ pub(super) fn on_a_list_of_ours<T>(device: &ID3D12Device, record: impl FnOnce(&I
 
 /// `LARP_RR_BRIEF_MISS`: so many pictures in a row are only made large, evenly, when Ray Reconstruction's surfaces are missing and DLSS's own feature
 /// is not there: the first after the pause menu or a cut has none yet, and the next one has. To make that feature for them held the game for a third of
-/// a second. LARP_PC_RR_MENU_PLAIN defaults on and inherits LARP_RR_MENU_PLAIN
-/// when unset. A warm SR can still do the work without a new allocation.
+/// a second. LARP_RR_MENU_PLAIN=0 disables menu detection, including when
+/// the older PC-specific switch is set. A warm SR can still do the work.
 fn plain_ones() -> (u32, bool) {
     static SAID: OnceLock<(u32, bool)> = OnceLock::new();
     *SAID.get_or_init(|| {
         let brief = std::env::var("LARP_RR_BRIEF_MISS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(3).min(60);
-        let menus = std::env::var("LARP_PC_RR_MENU_PLAIN").map_or_else(|_| says("LARP_RR_MENU_PLAIN"), |v| dlss_inputs::unless_off(Some(&v)));
+        let menus = says("LARP_RR_MENU_PLAIN") && says("LARP_PC_RR_MENU_PLAIN");
         (brief, menus)
     })
 }
+
+fn menu_open() -> bool {
+    plain_ones().1 && (tequila_input::paused() || tequila_input::on_loading_screen())
+}
+
+// VK #4251. Even a busy map or a long load can outlive the stale-guide
+// heuristic. The title's own flags also work while RR is paused for memory.
+fn menu_fallback(menu: bool, warm: bool, short: bool, keep: Option<bool>) -> bool {
+    menu && (!warm || short && keep != Some(true))
+}
+
 /// A menu can reset the history, change depth targets and stay open indefinitely.
 /// Like cardawake, distinguish its few draws from a world with thousands.
 fn plain_miss((brief, menus): (u32, bool), missed: u32, since: Option<u64>, light: bool, alone: bool, smart: bool) -> bool {
@@ -1293,6 +1321,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let (hdr, vectors_at_output) = (asked.flags & HDR != 0, asked.flags & VECTORS_AT_OUTPUT != 0);
     let drawn = super::frames::drawn();
     let draws = drawn.saturating_sub(std::mem::replace(&mut asked.drawn, drawn));
+    let menu = asked.other.is_none() && rr::enabled() && menu_open();
+    let trim_sr = asked.idle_sr() && super::card::short() && dlss_inputs::vram_trim() && smart_sr();
+    let plain_menu = menu_fallback(menu, asked.feature.is_some(), trim_sr, keep_override());
     let looked = (rr::on() && asked.other.is_none()).then(|| rr::find(&renderer, &rr::Wanted { render, jitter, depth: &depth, vectors: &vectors, hdr, vectors_at_output }));
     let (found, menu_or_brief) = match looked {
         Some(Ok(found)) => {
@@ -1302,7 +1333,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         Some(Err(missing)) => {
             asked.missed = asked.missed.saturating_add(1);
             let alone = asked.rays.is_some() && asked.feature.is_none() && asked.steady > 0;
-            if alone && !reset && asked.rebuilt.is_some_and(|last| last.stays(Rebuilt::most(), asked.missed, out.id, super::frames::now())) {
+            if alone && !plain_menu && !reset && asked.rebuilt.is_some_and(|last| last.stays(Rebuilt::most(), asked.missed, out.id, super::frames::now())) {
                 static HELD: AtomicU64 = AtomicU64::new(0);
                 if HELD.fetch_add(1, Relaxed) < 5 {
                     tracing::info!("Ray Reconstruction: its last picture stays for one more ({})", missing.why());
@@ -1313,9 +1344,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             }
             let light = !super::frames::world_drawn() || (1..500).contains(&draws);
             let plain = asked.feature.is_none() && plain_miss(plain_ones(), asked.missed, missing.since, light, alone, smart_sr());
-            (None, plain)
+            (None, plain_menu || plain)
         }
-        None => (None, false),
+        None => (None, plain_menu),
     };
     // With no SR to return to, bridge only the cold creation interval. While
     // the worker owns ONE even a quick toggle back must not wait on that lock.
@@ -1553,13 +1584,16 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             asked.rebuilt = None;
-            if plainly || cold {
+            if plainly || cold || plain_menu {
                 let format = |f| super::passes::plain(DXGI_FORMAT(f as i32));
                 if dlss_inputs::large(&renderer.device, list, (source, format(color.format)), (target, format(out.format)), render, output) {
                     // (What comes next begins anew.)
                     asked.last = None;
                     raw_shadows::took(false, 0);
-                    if cold && !returning && !menu_or_brief {
+                    if plain_menu {
+                        leave(asked.feature.take());
+                    }
+                    if cold && !returning && !menu_or_brief && !menu {
                         raw::made(false);
                         if !asked.start_return(&renderer.device, request) {
                             asked.steady = 0;
@@ -1710,6 +1744,16 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_map_never_needs_a_cold_sr_even_during_a_budget_pause() {
+        for short in [false, true] {
+            assert!(menu_fallback(true, false, short, None));
+            assert!(!menu_fallback(false, false, short, None));
+            assert!(!menu_fallback(true, true, short, Some(true)));
+            assert_eq!(menu_fallback(true, true, short, None), short);
+        }
+    }
+
+    #[test]
     fn a_menu_needs_no_sr_even_after_an_extended_pause() {
         assert!(plain_miss((3, true), 10_000, Some(10_000), true, false, true));
         assert!(plain_miss((3, true), 4, None, true, false, true), "no world yet");
@@ -1769,6 +1813,12 @@ mod tests {
         asked.poll_return();
         assert!(asked.returning.is_none());
         assert_eq!(asked.steady, if dlss_inputs::vram_trim() { 0 } else { 599 });
+        asked.steady = STEADY - 1;
+        assert!(!asked.idle_sr());
+        asked.steady = STEADY;
+        assert!(asked.idle_sr());
+        asked.last = Some(false);
+        assert!(!asked.idle_sr(), "active SR must survive a short budget");
         assert_eq!(asked.feature.take().unwrap().handle, 42);
     }
 

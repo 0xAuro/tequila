@@ -15,7 +15,7 @@
 //! ([`super::vblanks`]), and the log's many lines are spread over as many frames ([`super::hooks`]).
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Threading::{
 
 /// What a wait of the engine's is for: that one counts its frames.
 const FRAME: u32 = 0;
+const FLIP: u32 = 2;
 /// The engine begins its frame although the wait's time was up.
 const BEGINS_ANYWAY: u32 = 2;
 /// The shortest frame the engine asks for.
@@ -79,7 +80,7 @@ fn scheduled(frame: Duration, loading: Duration, pace: impl FnOnce(Duration) -> 
 }
 
 /// A switch that is on unless it says otherwise.
-fn on(name: &str) -> bool {
+pub(super) fn on(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.trim().eq_ignore_ascii_case(o)))
 }
 
@@ -102,7 +103,45 @@ fn smooth() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SMOOTH_FRAME_PACING").is_ok_and(|v| v == "1"))
 }
 
+/// Reflex's tick hold estimates GPU headroom. It cannot see the queue of frames
+/// waiting for the engine's flip clock while the GPU is idle. Report sustained
+/// waits without changing the clock, the base FPS cap or the driver's limit.
+static CAPPED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn capped() -> bool {
+    CAPPED.load(Relaxed)
+}
+
+#[derive(Default)]
+struct FlipWaits {
+    every: Duration,
+    recent: u16,
+    capped: bool,
+}
+
+impl FlipWaits {
+    fn observe(&mut self, every: Duration, left: Duration, loading: bool) -> bool {
+        if self.every != every || loading {
+            *self = Self { every, ..Self::default() };
+        }
+        if !loading {
+            // Require substantial slack to hand off. Reflex may then use most
+            // of that slack before input, so stay with it while flips are on time.
+            // Require 12 of 16 samples in either direction to ignore isolated hitches.
+            let held = !left.is_zero() && (self.capped || left >= every / 4);
+            self.recent = (self.recent << 1) | u16::from(held);
+            match self.recent.count_ones() {
+                12.. => self.capped = true,
+                ..=4 => self.capped = false,
+                _ => {}
+            }
+        }
+        self.capped
+    }
+}
+
 struct Clock {
+    flips: FlipWaits,
     asked: Duration,
     /// The length of a frame now, and for each event since when it is counted, and the tick that was then.
     every: Duration,
@@ -133,7 +172,7 @@ struct Turn {
 
 impl Clock {
     fn new(now: Instant) -> Clock {
-        Clock { asked: SIXTIETH, every: SIXTIETH, since: [now; 3], first: [0; 3], last: [0; 3], soonest: None, lengths: 0 }
+        Clock { flips: FlipWaits::default(), asked: SIXTIETH, every: SIXTIETH, since: [now; 3], first: [0; 3], last: [0; 3], soonest: None, lengths: 0 }
     }
 
     /// A wait for `event` begins, with frames `every` long.
@@ -249,7 +288,13 @@ impl Pace {
 
     /// The engine wants frames of so many microseconds (0: as it likes).
     pub(super) fn set(&self, microseconds: u32) {
+        self.set_unless(microseconds, super::frames::stale);
+    }
+
+    /// [`Pace::set`]; `stale`: whether a length is only that of the player's limit of before, in whose place the one of now counts.
+    fn set_unless(&self, microseconds: u32, stale: impl FnOnce(Duration) -> bool) {
         let asked = if microseconds == 0 { SIXTIETH } else { Duration::from_micros(microseconds.into()) };
+        let asked = if stale(asked) { SIXTIETH } else { asked };
         let every = length(asked, (self.cap)()).max(loading_cap());
         {
             let mut c = self.clock();
@@ -276,7 +321,14 @@ impl Pace {
             let now = Instant::now();
             // (The player may have changed it.)
             let every = scheduled(length(c.asked, (self.cap)()), loading, super::vblanks::paced);
-            (c.begin(place, limit, every, now, rules), now, every)
+            let turn = c.begin(place, limit, every, now, rules);
+            if event == FLIP && limit >= every && turn.left <= limit {
+                let held = c.flips.observe(every, turn.left, !loading.is_zero());
+                if held != capped() {
+                    CAPPED.store(held, Relaxed);
+                }
+            }
+            (turn, now, every)
         };
         let left = turn.left;
         let came = left <= limit;
@@ -410,6 +462,33 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn sustained_flip_waits_distinguish_a_binding_cap_from_a_slow_gpu() {
+        let mut flips = FlipWaits::default();
+        let frame = length(Duration::from_micros(33_333), Some(30));
+        assert_eq!(frame, Duration::from_secs(1) / 30);
+        for _ in 0..16 {
+            assert!(!flips.observe(frame, 30 * MS, true), "loading");
+            assert!(!flips.observe(frame, MS, false), "small correction");
+        }
+        for _ in 0..16 {
+            flips.observe(frame, 30 * MS, false);
+        }
+        for _ in 0..16 {
+            assert!(flips.observe(frame, MS, false), "Reflex used most of the slack");
+        }
+        assert!(flips.observe(frame, Duration::ZERO, false), "one hitch");
+        for _ in 0..16 {
+            flips.observe(frame, Duration::ZERO, false);
+        }
+        assert!(!flips.capped, "the GPU now takes longer than the cap");
+        for _ in 0..16 {
+            flips.observe(frame, 20 * MS, false);
+        }
+        assert!(flips.capped);
+        assert!(!flips.observe(SIXTIETH, 10 * MS, false), "new rate");
+    }
 
     #[test]
     fn loading_screen_fps_defaults_to_sixty_and_accepts_zero_or_valid_overrides() {
@@ -643,6 +722,20 @@ mod tests {
             sleep(us(3000), 1);
             assert!(began.elapsed() >= us(3000));
         }
+    }
+
+    #[test]
+    fn a_stale_request_does_not_keep_the_old_limit() {
+        // The player goes from 30 to 40 and the engine asks for 30 once more, then for nothing.
+        let every = |stale: bool| {
+            let p = Pace::new(|| Some(40), |_| 0);
+            p.set_unless(33_333, |_| stale);
+            let c = p.clock();
+            (c.asked, c.every)
+        };
+        assert_eq!(every(true), (SIXTIETH, 25 * MS));
+        // A film of 30, or `LARP_PC_MAP_FPS_FIX=0`.
+        assert_eq!(every(false), (Duration::from_micros(33_333), Duration::from_micros(33_333)));
     }
 
     #[test]

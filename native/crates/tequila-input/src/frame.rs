@@ -11,7 +11,7 @@ use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host
 use crate::keys::{self, Kept, Keys};
 use crate::chord_gate::Gate;
 use crate::hotkeys::{Hotkeys, OURS};
-use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, stand_in, with_keys};
+use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, merged, stand_in, with_keys};
 use crate::pad_bindings::Router;
 use crate::pad_camera::{self, Bind, Camera, PadConnection};
 use crate::script::Scripted;
@@ -378,7 +378,8 @@ pub(crate) fn watch() {
     const EVERY: Duration = Duration::from_millis(4);
     let watching = std::thread::Builder::new().name("input: between frames".into()).spawn(|| {
         loop {
-            std::thread::sleep(EVERY);
+            // (Without a pad there is no press to miss.)
+            std::thread::sleep(pads::period(EVERY, playstation::connected() || pads::connected()));
             // (The frame reads for itself what it needs; it is not waited for.)
             if is_the_games()
                 && let Ok(mut reader) = READER.try_lock()
@@ -468,15 +469,13 @@ pub(crate) fn next() -> Keys {
     // the same confirmation filter as the built-in devices, only once a frame.
     let hooked = games && crate::gameinput_shim::external_gameinput_hooked();
     if hooked {
-        crate::gameinput_shim::publish(pad, raw_keyboard);
-        if let Some((keyboard, controller)) = crate::engine::external_readings() {
-            if let Some(keys) = keyboard {
-                given.keyboard = keys.without(keys::MOUSE);
-            }
-            if let Some(controller) = controller {
-                given.pad = controller;
-                given.typed = PadState::REST;
-            }
+        let (keyboard, controller) = through_mod(pad, raw_keyboard);
+        if let Some(keys) = keyboard {
+            given.keyboard = keys.without(keys::MOUSE);
+        }
+        if let Some(controller) = controller {
+            given.pad = controller;
+            given.typed = PadState::REST;
         }
     }
     let in_menu = || crate::mouselook::ui_mode() == menumouse::UiMode::Menu;
@@ -496,6 +495,15 @@ pub(crate) fn next() -> Keys {
     drop(guard);
     asked.into_iter().for_each(crate::ask);
     keyboard
+}
+
+/// The keys and the pad that an external GameInput hook makes of this frame's; `None` where it has nothing to say. A mod that never reads our pad has
+/// one of its own beside the player's controller, which goes on playing then.
+pub(crate) fn through_mod(pad: PadState, keyboard: Keys) -> (Option<Keys>, Option<PadState>) {
+    crate::gameinput_shim::publish(pad, keyboard);
+    let (keys, its) = crate::engine::external_readings().unwrap_or_default();
+    let chained = crate::gameinput_shim::pad_is_chained();
+    (keys, its.map(|its| if chained { its } else { merged(&[Some(pad), Some(its)]) }))
 }
 
 /// The frame could not be read: nothing is pressed in it.

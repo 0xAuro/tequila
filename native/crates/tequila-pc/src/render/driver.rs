@@ -374,29 +374,49 @@ fn process_affinity() -> Option<usize> {
     Some(process)
 }
 
-/// The legacy mask takes the two highest allowed logical processors. They need not share a physical core.
-fn driver_thread_mask(asked: Option<&str>, affinity: impl FnOnce() -> Option<usize>) -> Option<usize> {
-    if !asked.is_some_and(super::rays::enabled) {
+/// Where the driver's threads that compile behind the game are held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    mask: usize,
+    why: &'static str,
+}
+
+/// Unasked, only an Intel with two kinds of cores holds them, on all of its `slower` ones: Windows puts them on the fast ones as well, beside the threads
+/// a frame waits for. `LARP_DRIVER_THREADS=1` takes the two highest allowed logical processors. They need not share a physical core.
+fn driver_thread_mask(asked: Option<&str>, affinity: impl FnOnce() -> Option<usize>, slower: impl FnOnce(usize) -> Option<usize>) -> Option<Held> {
+    let asked = asked.unwrap_or_default().trim();
+    if asked.is_empty() || asked.eq_ignore_ascii_case("auto") {
+        return Some(Held { mask: slower(affinity()?)?, why: "the slower cores; LARP_DRIVER_THREADS=0 leaves them to Windows" });
+    }
+    if !super::rays::enabled(asked) {
         return None;
     }
     let allowed = affinity()?;
     let highest = |mask: usize| 1usize << (usize::BITS - 1 - mask.leading_zeros());
-    (allowed.count_ones() >= 12).then(|| highest(allowed) | highest(allowed & !highest(allowed)))
+    (allowed.count_ones() >= 12).then(|| Held { mask: highest(allowed) | highest(allowed & !highest(allowed)), why: "LARP_DRIVER_THREADS=1" })
 }
 
-/// Leave scheduling to Windows by default (`LARP_DRIVER_THREADS=0`). Confining all compile workers to two logical processors can stall CPU-bound frames.
-/// `LARP_DRIVER_THREADS=1` restores pinning. `known` records the threads already handled.
+fn held_here() -> Option<Held> {
+    static HELD: OnceLock<Option<Held>> = OnceLock::new();
+    *HELD.get_or_init(|| {
+        driver_thread_mask(std::env::var("LARP_DRIVER_THREADS").ok().as_deref(), process_affinity, crate::engine::placement::slower_of_two_kinds)
+    })
+}
+
+/// Holds the driver's compile threads where they are in nobody's way. `known` records the threads already handled.
+///
+/// With one kind of cores Windows schedules them: confining all of them to two logical processors can stall CPU-bound frames. On an Intel with two kinds
+/// they stay on the slower ones (an i9-13900H's took 4.5 processors of its twenty for minutes, with frames of 70 to 100 ms). `LARP_DRIVER_THREADS=0`
+/// leaves them to Windows everywhere, `1` pins them to the last two processors.
 ///
 /// From `driver_threads.rs` of LarpSandwich Native by MochaMishu (GPL-3.0-or-later), which measured five of twenty processors busy with it for as long as
 /// somebody played, and frames of 24.3 ms instead of 25.3 with this.
 pub(super) fn aside(known: &mut BTreeSet<u32>) {
-    static MASK: OnceLock<Option<usize>> = OnceLock::new();
-    let mask = *MASK.get_or_init(|| driver_thread_mask(std::env::var("LARP_DRIVER_THREADS").ok().as_deref(), process_affinity));
-    let Some(mask) = mask else { return };
+    let Some(Held { mask, why }) = held_here() else { return };
     let new: Vec<u32> = larp_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background") && !known.contains(&t.id())).map(|t| t.id()).collect();
     let kept = new.iter().filter(|&&id| keep_on(id, mask)).count();
     if kept > 0 {
-        tracing::info!("PC renderer: pinned {kept} D3D Background threads to processor mask {mask:#x} (LARP_DRIVER_THREADS=1)");
+        tracing::info!("PC renderer: pinned {kept} D3D Background threads to processor mask {mask:#x} ({why})");
     }
     known.extend(new);
 }
@@ -579,22 +599,46 @@ mod tests {
     }
 
     #[test]
-    fn driver_threads_leave_affinity_alone_unless_explicitly_enabled() {
-        for asked in [None, Some(""), Some("  "), Some("0"), Some("off"), Some(" FaLsE "), Some("no"), Some("auto"), Some("2"), Some("unknown")] {
-            assert_eq!(driver_thread_mask(asked, || panic!("unexpected affinity query for {asked:?}")), None, "{asked:?}");
+    fn driver_threads_go_to_all_slower_cores_unless_it_is_said_otherwise() {
+        const SLOWER: usize = 0xF_F000;
+        let held = |asked, slower: Option<usize>| {
+            let slower = |allowed| {
+                assert_eq!(allowed, 0xF_FFFF);
+                slower
+            };
+            driver_thread_mask(asked, || Some(0xF_FFFF), slower).map(|held| held.mask)
+        };
+        for asked in [None, Some(""), Some("  "), Some("auto"), Some(" AUTO ")] {
+            assert_eq!(held(asked, Some(SLOWER)), Some(SLOWER), "{asked:?}");
+            // One kind of cores: Windows schedules them.
+            assert_eq!(held(asked, None), None, "{asked:?}");
+            assert_eq!(driver_thread_mask(asked, || None, |_| panic!("no processors to choose from")), None, "{asked:?}");
         }
+    }
+
+    #[test]
+    fn driver_threads_are_left_to_windows_on_request() {
+        for asked in ["0", "off", " FaLsE ", "no", "2", "unknown"] {
+            let held = driver_thread_mask(Some(asked), || panic!("unexpected affinity query for {asked:?}"), |_| panic!("unexpected look at the cores for {asked:?}"));
+            assert_eq!(held, None, "{asked:?}");
+        }
+    }
+
+    /// `LARP_DRIVER_THREADS=<value>`, which never looks at the kinds of cores.
+    fn pinned(value: &str, allowed: Option<usize>) -> Option<usize> {
+        driver_thread_mask(Some(value), || allowed, |_| panic!("unexpected look at the cores for {value:?}")).map(|held| held.mask)
     }
 
     #[test]
     fn driver_threads_accept_explicit_pinning_overrides() {
         for value in ["1", " 1 ", "on", " TRUE ", "YeS"] {
-            assert_eq!(driver_thread_mask(Some(value), || Some(0xffff)), Some(0xc000), "{value:?}");
+            assert_eq!(pinned(value, Some(0xffff)), Some(0xc000), "{value:?}");
         }
     }
 
     #[test]
     fn driver_pinning_needs_twelve_allowed_processors_and_uses_the_highest_two() {
-        let pin = |allowed| driver_thread_mask(Some("1"), || allowed);
+        let pin = |allowed| pinned("1", allowed);
         assert_eq!(pin(None), None);
         for mask in [0, 0xff, 0x07ff, 0x8000_03ff] {
             assert_eq!(pin(Some(mask)), None, "{mask:#x}");
@@ -605,11 +649,11 @@ mod tests {
     }
 
     #[test]
-    fn aside_only_restricts_a_background_worker_on_opt_in() {
+    fn aside_holds_a_background_worker_where_this_pc_wants_it() {
         // Each process caches its choice once. Isolate the environment and use a stand-in for a driver worker.
         const CHILD: &str = "TEQUILA_TEST_DRIVER_AFFINITY";
         let Ok(mode) = std::env::var(CHILD) else {
-            let name = "render::driver::tests::aside_only_restricts_a_background_worker_on_opt_in";
+            let name = "render::driver::tests::aside_holds_a_background_worker_where_this_pc_wants_it";
             for value in [None, Some("0"), Some("1")] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 child.args(["--exact", name, "--test-threads=2"]).env(CHILD, value.unwrap_or("unset")).env_remove("LARP_DRIVER_THREADS");
@@ -635,10 +679,13 @@ mod tests {
         let mut known = BTreeSet::new();
         aside(&mut known);
         go.send(()).unwrap();
-        let pinned = mode == "1" && allowed.count_ones() >= 12;
-        let expected = if pinned { driver_thread_mask(Some("1"), || Some(allowed)).unwrap() } else { allowed };
-        assert_eq!(thread.join().unwrap(), expected);
-        assert_eq!(known.contains(&id), pinned);
+        let expected = match mode.as_str() {
+            "1" => pinned("1", Some(allowed)),
+            "0" => None,
+            _ => crate::engine::placement::slower_of_two_kinds(allowed),
+        };
+        assert_eq!(thread.join().unwrap(), expected.unwrap_or(allowed));
+        assert_eq!(known.contains(&id), expected.is_some());
     }
 
     #[test]

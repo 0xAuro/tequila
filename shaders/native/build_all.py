@@ -45,8 +45,8 @@ STAGES = {"Compute": "compute", "Pixel": "pixel", "Quad": "quad-mask-pixel", "Me
 PROFILES = {"compute": "cs_6_6", "pixel": "ps_6_6", "quad-mask-pixel": "ps_6_6", "mesh": "ms_6_6"}
 
 # Programs changed since BASE outside native_overrides and pt (all of those are new).
-CHANGED = {"clean_pair", "fog_even", "guides", "programs/0e90505eff274aa4", "programs/34fb51b8a0312e82",
-           "programs/rays_corners4",
+CHANGED = {"clean_pair", "fog_even", "guides", "neural", "plain", "programs/0e90505eff274aa4", "programs/34fb51b8a0312e82",
+           "programs/rays_corners4", "raw_energy",
            "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector",
            "screen_corner", "screen_pane", "screen_texel"}
 
@@ -266,6 +266,12 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 
 - `restore_mad` (`build_ada_lighting.py`): `-Gis` also marks explicit `mad`s precise. This lets them fuse again.
 - `surface_barycentrics` (`build_wave21.py`): restores the declared `SV_Barycentrics` mask.
+
+## Concrete road normals
+
+Both `d4f7cbbbf181e452` entries use `road_normals.hlsli` to compute fine gradients before the layer branches
+and compensate for up to two levels of negative sampler bias on the four normal maps. Set
+`LARP_PC_ROAD_NORMALS=0` before launch to use the pack's road shaders.
 
 ## Known gaps
 

@@ -7,12 +7,20 @@
 #define LARP_SKY_HIT 64.0
 #define LARP_ROUGH_CUTOFF 0.48
 #define LARP_FADE_START 0.36
+// Between these the engine itself goes from tracing every pixel to tracing none (its High quality; see TRACED_REACH in rr.rs).
+#define LARP_TRACED_CUTOFF 0.75
+#define LARP_TRACED_START 0.5
 #define LARP_MIN_HIT 0.12
 #define LARP_DEPTH_EDGE 0.04
 #define LARP_DEPTH_EDGE_MIN 0.08
 #define SKIP_HIT (1u << 6)
 #define ROUGH_IN_NORMAL (1u << 7)
 #define FIREFLY_BIAS_FIX (1u << 8)
+#define TRACED_REACH (1u << 9)
+#define RAW_RAYS (1u << 11)
+
+// How rough a surface may be to have its distance whole (x), and at all (y). Set at the start of `main`.
+static float2 larp_reach = float2(LARP_FADE_START, LARP_ROUGH_CUTOFF);
 
 float larp_valid(float value, float fallback)
 {
@@ -37,7 +45,7 @@ float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, ui
     float rough, bool has_hit, bool has_depth, bool inverted, float near_plane, float far_plane)
 {
     float hit = LARP_SKY_HIT;
-    if (!has_hit || !(rough < LARP_ROUGH_CUTOFF) || hit_size.x == 0u || hit_size.y == 0u)
+    if (!has_hit || !(rough < larp_reach.y) || hit_size.x == 0u || hit_size.y == 0u)
         return hit;
     int2 hit_max = int2(int(hit_size.x) - 1, int(hit_size.y) - 1);
     int2 full_max = int2(int(size.x) - 1, int(size.y) - 1);
@@ -70,7 +78,7 @@ float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, ui
     }
     if (inv_sum > 0.0)
         hit = lerp(LARP_SKY_HIT, clamp(w_sum / inv_sum, LARP_MIN_HIT, LARP_SKY_HIT),
-            saturate((LARP_ROUGH_CUTOFF - rough) / (LARP_ROUGH_CUTOFF - LARP_FADE_START)));
+            saturate((larp_reach.y - rough) / (larp_reach.y - larp_reach.x)));
     return hit;
 }
 
@@ -95,7 +103,7 @@ float2 larp_tap(Texture2D<float> hit_tex, Texture2D<float> depth_tex, int2 q, ui
 float larp_hit_shared(uint2 at, float zc, float rough, bool has_depth)
 {
     float hit = LARP_SKY_HIT;
-    if (!(rough < LARP_ROUGH_CUTOFF))
+    if (!(rough < larp_reach.y))
         return hit;
     int2 hc = int2(at / 2u) + 2;
     bool edges = has_depth && zc > 0.0;
@@ -117,7 +125,7 @@ float larp_hit_shared(uint2 at, float zc, float rough, bool has_depth)
     }
     if (inv_sum > 0.0)
         hit = lerp(LARP_SKY_HIT, clamp(w_sum / inv_sum, LARP_MIN_HIT, LARP_SKY_HIT),
-            saturate((LARP_ROUGH_CUTOFF - rough) / (LARP_ROUGH_CUTOFF - LARP_FADE_START)));
+            saturate((larp_reach.y - rough) / (larp_reach.y - larp_reach.x)));
     return hit;
 }
 
@@ -132,7 +140,8 @@ cbuffer Constants : register(b0) {
     float scale_y;
     float3 back;
     // bit 0: how far mirrored light went is bound; 1: the mask is made; 2: depth; 3: depth inverted; 4: the engine's mask; 5: its mask of what is
-    // seen through; 6: raw rays supply the distance; 7: t1 and t2 are identical; 8: protect rough reflections; 10: half-size hit input
+    // seen through; 6: raw rays supply the distance; 7: t1 and t2 are identical; 8: protect rough reflections; 9: distances reach as far as
+    // the engine traces; 10: half-size hit input; 11: the picture has raw rays
     uint flags;
     uint hit_width;
     uint hit_height;
@@ -209,9 +218,11 @@ void write_bias(uint2 pixel, float roughness) {
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
         bias = saturate((luma - 4.0) / 12.0) * 0.85;
         // A bright single ray is weak evidence of a changing pixel. Fade
-        // out that guess by the hit filter's rough cutoff. Sky has no surface.
+        // out that guess towards rough surfaces. Sky has no surface.
         if ((flags & FIREFLY_BIAS_FIX) != 0u && roughness <= 1.0) {
-            bias *= 1.0 - smoothstep(0.0, LARP_ROUGH_CUTOFF, roughness);
+            // With raw rays a smooth surface is as noisy: a spark that forgets the
+            // frames before it glimmers, on paint more than anywhere.
+            bias *= (flags & RAW_RAYS) != 0u ? 0.0 : 1.0 - smoothstep(0.0, LARP_ROUGH_CUTOFF, roughness);
         }
     }
     // Real particle, glass and reactive weights always take precedence.
@@ -280,6 +291,8 @@ float convert(uint3 id) {
 // two texels each way lie over one of the snapshot.
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    if ((flags & TRACED_REACH) != 0u)
+        larp_reach = float2(LARP_TRACED_START, LARP_TRACED_CUTOFF);
     float rough = 2.0;
     if (id.x < width && id.y < height) {
         rough = convert(id);
@@ -297,7 +310,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : S
             larp_glossy = 0u;
         }
         GroupMemoryBarrierWithGroupSync();
-        if (rough < LARP_ROUGH_CUTOFF) {
+        if (rough < larp_reach.y) {
             InterlockedOr(larp_glossy, 1u);
         }
         GroupMemoryBarrierWithGroupSync();
@@ -307,7 +320,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : S
         }
         GroupMemoryBarrierWithGroupSync();
         float zc = 0.0;
-        [branch] if (has_depth && rough < LARP_ROUGH_CUTOFF) {
+        [branch] if (has_depth && rough < larp_reach.y) {
             zc = larp_linear_depth(depth_in[id.xy], inverted, near_plane, far_plane);
         }
         hit = larp_hit_shared(at.xy, zc, rough, has_depth);

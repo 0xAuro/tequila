@@ -827,6 +827,12 @@ fn prune_due(frame: u64, trim: bool, through: impl FnOnce(Instant) -> bool) -> b
     trim && frame.is_multiple_of(60) && Instant::now().checked_sub(super::dlss::GONE).is_some_and(through)
 }
 
+// VK #5238. No context can reuse the guides after a switch away from DLSS.
+// Keep the normal warm period for a transient RR miss on the same backend.
+fn detach_guides(dlss: bool, active: bool, short: bool, trim: bool) -> bool {
+    (!dlss && trim) || (short && !(dlss && active))
+}
+
 fn poll(short: bool) {
     static RETIRE: OnceLock<bool> = OnceLock::new();
     // This also runs before DLSS has installed LISTS and after switching away.
@@ -837,7 +843,7 @@ fn poll(short: bool) {
     }
     let Some(lists) = LISTS.get() else { return };
     let retire = *RETIRE.get_or_init(|| dlss_inputs::says("LARP_PC_RR_GUIDE_RETIRE"));
-    let pressure = short && !(on() && super::dlss::has_dlss());
+    let pressure = detach_guides(super::dlss::has_dlss(), on(), short, dlss_inputs::vram_trim());
     // Submission::through covers open, delayed and submitted pairs on every queue.
     // Device removal can signal all fence values without completing any work.
     let through = |when| lists.through(when) && super::card::get().is_some_and(|card| {
@@ -871,12 +877,24 @@ const ROUGH_IN_NORMAL: u32 = 1 << 7;
 /// Attenuate luminance-only bias on rough surfaces. Explicit fallback
 /// diagnostics keep the original curve, as does LARP_RR_FIREFLY_BIAS_FIX=0.
 const FIREFLY_BIAS_FIX: u32 = 1 << 8;
+/// Distances count for surfaces as rough as the engine traces: at High its program of material masks (`f0c91b4d2578f5bf`) traces every pixel up to
+/// 0.5 and none from 0.75, so what it measured on satin and matte paint was given away between 0.36 and 0.48.
+const TRACED_REACH: u32 = 1 << 9;
+/// The picture has Max Ray Tracing's raw rays: how bright a surface is says nothing of whether it changed, however smooth it is.
+const RAW_RAYS: u32 = 1 << 11;
 /// Two pixels each way lie over one of how far mirrored light went.
 const HALF: u32 = 1 << 10;
 
 pub(super) fn firefly_fix() -> bool {
     static FIX: OnceLock<bool> = OnceLock::new();
     *FIX.get_or_init(|| dlss_inputs::says("LARP_RR_FIREFLY_BIAS_FIX"))
+}
+
+/// `LARP_PC_GUIDE_OPT=0`: distances end at a roughness of 0.48 and a bright spark on smooth surfaces forgets the frames before it under Max Ray Tracing
+/// too; both as before.
+pub(super) fn guide_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| dlss_inputs::says("LARP_PC_GUIDE_OPT"))
 }
 
 /// The two distances the engine gives in either order, the nearer one first, if depth can be made a distance by them.
@@ -949,6 +967,8 @@ pub(super) fn guides_in<'a>(
         (raw.is_some(), SKIP_HIT),
         (policy == Masks::Auto && light.is_none() && firefly_fix(), FIREFLY_BIAS_FIX),
         (distance.is_some() && size.map(|s| 2 * s) == render, HALF),
+        (guide_opt(), TRACED_REACH),
+        (guide_opt() && super::raw::goes(), RAW_RAYS),
     ];
     let mut flags: u32 = flags.into_iter().filter(|(on, _)| *on).map(|(_, bit)| bit).sum();
     let normal = Some((&facing.resource, seen(facing, NUMBERS)));
@@ -1100,6 +1120,73 @@ fn firefly_bias_fades_only_luminance_and_preserves_the_title_masks() {
     assert_eq!(fixed, [217, 217, fixed[2], 0, 0, 0]);
     assert_eq!(mask(FIREFLY_BIAS_FIX | HAS_THROUGH | SKIP_HIT), [217, 217, fixed[2], 0, 153, 0]);
     assert_eq!(mask(FIREFLY_BIAS_FIX | HAS_LIGHT | HAS_THROUGH), [0, 12, 34, 78, 153, 255]);
+    // Raw rays: a spark on a mirror keeps its history too. The sky, glass and the engine's own masks stay as they are.
+    assert_eq!(mask(FIREFLY_BIAS_FIX | RAW_RAYS), [217, 0, 0, 0, 0, 0]);
+    assert_eq!(mask(FIREFLY_BIAS_FIX | RAW_RAYS | HAS_THROUGH), [217, 0, 0, 0, 153, 0]);
+    assert_eq!(mask(FIREFLY_BIAS_FIX | RAW_RAYS | HAS_LIGHT | HAS_THROUGH), [0, 12, 34, 78, 153, 255]);
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{complaints:?}");
+}
+
+/// Satin and matte paint keep what the engine measured, by both ways through the program; without the flag it is as before.
+#[test]
+fn distances_reach_as_rough_as_the_engine_traces() {
+    use super::testgpu::{Gpu, committed};
+
+    let Some(gpu) = Gpu::get() else { return };
+    let device = &gpu.device;
+    let size = [16, 8];
+    let buffer = committed(device, D3D12_HEAP_TYPE_DEFAULT, 256 * 8, D3D12_RESOURCE_FLAG_NONE);
+    let input = |size: [u32; 2], format, texel: &dyn Fn(u32) -> [u8; 4]| {
+        let t = texture(device, size, format).unwrap();
+        let mut rows = vec![0; 256 * size[1] as usize];
+        for (i, to) in rows.chunks_exact_mut(4).enumerate().filter(|(i, _)| i % 64 < size[0] as usize) {
+            to.copy_from_slice(&texel(i as u32 % 64));
+        }
+        gpu.write_buffer(&buffer, 0, &rows);
+        gpu.copy_rows(&t, &buffer, format, size, 256, true);
+        t
+    };
+    // How smooth each column is, so that they are 0, 0.3, 0.42, 0.47, 0.5, 0.625, 0.7 and 0.8 rough, two pixels each.
+    const ROUGH: [f32; 8] = [0.0, 0.3, 0.42, 0.47, 0.5, 0.625, 0.7, 0.8];
+    let smooth = |x: u32| ((1.0 - ROUGH[x as usize / 2]) * 255.0).round() as u8;
+    let normals = input(size, DXGI_FORMAT_R8G8B8A8_UNORM, &|x| [smooth(x), 255, 15, 128]);
+    let guides = FORMATS.map(|f| texture(device, size, f).unwrap());
+    let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
+    let mut pass = Pass::shared(device, PROGRAM, WORDS as u32, READS, FORMATS.len() as u32).unwrap();
+    let mut hits = |flags: u32, metres: f32| -> [f32; 8] {
+        // One texel for four pixels, or one for each.
+        let hit_size = if flags & HALF != 0 { [8, 4] } else { size };
+        let far = input(hit_size, DXGI_FORMAT_R32_FLOAT, &|_| metres.to_le_bytes());
+        let mut reads = [None; READS as usize];
+        reads[1] = Some((&normals, DXGI_FORMAT_R8G8B8A8_UNORM));
+        reads[2] = reads[1];
+        reads[4] = Some((&far, DXGI_FORMAT_R32_FLOAT));
+        gpu.run(|list| {
+            turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
+            pass.run(device, list, &words(size, None, flags | HAS_DISTANCE | ROUGH_IN_NORMAL, hit_size, [0.1, 100.0]), &reads, &writes, [2, 1]);
+            turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
+        });
+        gpu.copy_rows(&guides[3], &buffer, FORMATS[3], size, 256, false);
+        let row = gpu.read_buffer(&buffer, 4 * 256, 32);
+        let at = |i: usize| {
+            let h = u16::from_le_bytes([row[4 * i], row[4 * i + 1]]);
+            (1.0 + f32::from(h & 0x3ff) / 1024.0) * 2f32.powi(i32::from(h >> 10 & 31) - 15)
+        };
+        std::array::from_fn(at)
+    };
+    let near = |a: [f32; 8], b: [f32; 8]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1.0);
+    for way in [0, HALF] {
+        for metres in [4.0, -4.0] {
+            // (The sign is no miss: the engine's own program takes the distance without it.)
+            let before = hits(way, metres);
+            assert!(near(before, [4.0, 4.0, 34.0, 59.0, 64.0, 64.0, 64.0, 64.0]), "{way} {before:?}");
+            let now = hits(way | TRACED_REACH, metres);
+            assert!(near(now, [4.0, 4.0, 4.0, 4.0, 4.0, 34.0, 52.0, 64.0]), "{way} {now:?}");
+        }
+        // Where nothing was traced nothing is made up.
+        assert_eq!(hits(way | TRACED_REACH, 0.0), [64.0; 8]);
+    }
     let complaints = gpu.complaints();
     assert!(complaints.is_empty(), "{complaints:?}");
 }
@@ -1244,6 +1331,22 @@ mod retirement {
     }
 
     struct Resource<'a>(&'a AtomicUsize);
+
+    #[test]
+    fn leaving_dlss_detaches_guides_even_when_roomy_but_respects_leases_and_fences() {
+        assert!(!detach_guides(true, true, true, true));
+        assert!(!detach_guides(true, false, false, true));
+        assert!(!detach_guides(false, true, false, false));
+        assert!(detach_guides(true, false, true, false));
+        let mut cache = Cache::new();
+        let lease = cache.install(1080, 1);
+        let detach = detach_guides(false, true, false, true);
+        assert!(cache.poll(true, detach, |_| panic!("still recording")).is_empty());
+        assert!(cache.current.is_none());
+        drop(lease);
+        assert!(cache.poll(true, false, |_| false).is_empty());
+        assert_eq!(cache.poll(true, false, |_| true), [Arc::new(1)]);
+    }
 
     impl Drop for Resource<'_> {
         fn drop(&mut self) {

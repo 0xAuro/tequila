@@ -275,6 +275,24 @@ fn placement() -> Placement {
     })
 }
 
+/// Fewer than these are no place for work that took four and a half processors on a laptop.
+const ENOUGH_SLOWER: u32 = 4;
+
+/// All of the slower processors of an Intel that has two kinds, for the driver's threads that compile behind the game. `None`: it has one kind, too few
+/// slower ones, or another `maker`: AMD's smaller cores are of the same make, and Windows spreads the threads over all of them.
+///
+/// Unlike [`Placement::behind`] these are also there where nothing else is held anywhere, and the ones away from the large cache count too.
+fn slower_ones(cores: &[(u8, u64)], allowed: u64, maker: &[u8]) -> Option<usize> {
+    let fastest = cores.iter().map(|c| c.0).max()?;
+    let slow = cores.iter().filter(|c| c.0 < fastest).fold(0, |all, c| all | c.1) & allowed;
+    (maker == b"GenuineIntel" && slow.count_ones() >= ENOUGH_SLOWER).then_some(slow as usize)
+}
+
+/// This PC's [`slower_ones`], of the processors the program may use.
+pub(crate) fn slower_of_two_kinds(allowed: usize) -> Option<usize> {
+    slower_ones(&topology().0, allowed as u64, &maker())
+}
+
 /// The thread stays on these processors.
 fn hold(thread: HANDLE, mask: usize) -> usize {
     // SAFETY: a thread of this process, and processors of its own.
@@ -531,6 +549,25 @@ mod tests {
         // Six fast, eight slower beside them, two far off.
         let at = placed(&[cores(2, 0, 6, 2), cores(1, 12, 8, 1), cores(0, 20, 2, 1)], &[(24, 0xF_FFFF)]);
         assert_eq!(at.behind, Some(0xF_F000));
+    }
+
+    #[test]
+    fn the_drivers_threads_have_all_slower_ones_of_an_intel() {
+        const INTEL: &[u8] = b"GenuineIntel";
+        let whole = u64::MAX;
+        // 13900H: six fast with two each, eight slower.
+        let laptop = [cores(1, 0, 6, 2), cores(0, 12, 8, 1)].concat();
+        assert_eq!(slower_ones(&laptop, whole, INTEL), Some(0xF_F000));
+        // 14900K, and a Core Ultra with two more away from the large cache.
+        assert_eq!(slower_ones(&[cores(1, 0, 8, 2), cores(0, 16, 16, 1)].concat(), whole, INTEL), Some(0xFFFF_0000));
+        assert_eq!(slower_ones(&[cores(2, 0, 6, 2), cores(1, 12, 8, 1), cores(0, 20, 2, 1)].concat(), whole, INTEL), Some(0x3F_F000));
+        // Only those the program may use, and never too few of them.
+        assert_eq!(slower_ones(&laptop, 0xF_0FFF, INTEL), Some(0xF_0000));
+        assert_eq!(slower_ones(&laptop, 0x7_0FFF, INTEL), None);
+        // One kind, another maker, nothing known.
+        assert_eq!(slower_ones(&cores(0, 0, 10, 2), whole, INTEL), None);
+        assert_eq!(slower_ones(&laptop, whole, b"AuthenticAMD"), None);
+        assert_eq!(slower_ones(&[], whole, INTEL), None);
     }
 
     #[test]

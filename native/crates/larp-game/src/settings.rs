@@ -2219,6 +2219,14 @@ mod tests {
     }
 
     #[test]
+    fn upscaler_modes_keep_their_places() {
+        let mode = SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
+        let texts: Vec<_> = mode.choices.iter().map(|c| c.text).collect();
+        assert_eq!(texts, ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"]);
+        assert!(mode.choices.windows(2).all(|w| w[0].value > w[1].value));
+    }
+
+    #[test]
     fn panel_scale_is_a_live_picture_setting() {
         let def = SETTINGS.iter().find(|s| s.key == "panel_scale").unwrap();
         assert_eq!(def.page, Page::Picture);

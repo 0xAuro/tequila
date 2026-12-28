@@ -1023,6 +1023,28 @@ mod tests {
         assert_eq!(drawn.len(), 2);
     }
 
+    /// A first drive in the world, after a run that only saw the menu: all it met is there at the next start, before what others drew with.
+    #[test]
+    fn what_a_first_drive_met_is_made_ahead_at_the_next_start() {
+        let at = folder("drawn-first-drive");
+        let _ = std::fs::remove_dir_all(&at);
+        let drive = |hashes: std::ops::Range<u64>| {
+            let (mut drawn, before) = Drawn::open(&at).unwrap();
+            // (Each is on its way to the file before the next: how full the queue may be is another test's.)
+            drawn.asynchronous = false;
+            hashes.for_each(|hash| drawn.note(&of(&compute(hash)), false, &compute(hash)));
+            before
+        };
+        assert!(drive(1..20).is_empty());
+        assert_eq!(drive(20..4252).len(), 19);
+        let before = drive(0..0);
+        assert_eq!(hashes(&before), (1..4252).map(|hash| (hash, 0, false)).collect::<Vec<_>>());
+        let others: Vec<_> = (4000..4300).map(|hash| of(&compute(hash))).collect();
+        let names: Vec<u8> = others.iter().flat_map(|p| name_of(p, false).to_le_bytes()).collect();
+        assert_eq!(hashes(&frequent(&names, &others, &before, true)), (4252..4300).map(|hash| (hash, 0, false)).collect::<Vec<_>>());
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
     #[test]
     fn racing_notes_write_once_before_recency_in_both_modes() {
         let at = folder("drawn-workers");

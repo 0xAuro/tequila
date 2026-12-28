@@ -11,8 +11,8 @@
 //! around us, on the game's script thread ([`vehicle`]).
 //!
 //! `LARP_IMPULSE_TRIGGERS=0`: off. `LARP_IMPULSE_WHEELS=0`: slip guessed from the body's speed. `LARP_IMPULSE_GAIN` (0 to 2, 1): how strong.
-//! `LARP_IMPULSE_TEST=1`: the motors one after the other, over and over. `LARP_IMPULSE_COMFORT=0`: strong levels, the quick pulses and the faintest hum
-//! go to the triggers as the model has them ([`felt`], [`Config::gentle`]).
+//! `LARP_IMPULSE_TEST=1`: the motors one after the other, over and over. `LARP_IMPULSE_COMFORT=1`: strong levels are held back, the
+//! quick pulses are slower and the faintest hum rests ([`felt`], [`Config::gentle`]); without it all go to the triggers as the model has them.
 //! Xbox impulse trigger tuning and vibration scheduling adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -78,8 +78,13 @@ fn by_wheels() -> bool {
 }
 
 fn comfort() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| asked("LARP_IMPULSE_COMFORT").is_none_or(|v| v != "0"));
+    static ON: LazyLock<bool> = LazyLock::new(|| comfort_asked(asked("LARP_IMPULSE_COMFORT").as_deref()));
     *ON
+}
+
+/// Only for whoever wants it: by default the triggers are as strong as in 0.7.1.
+fn comfort_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
 }
 
 fn gain() -> f32 {
@@ -917,7 +922,7 @@ mod tests {
         let at = |level| GamepadVibration { RightTrigger: level, ..Default::default() };
         let sends = |from, to, eps| should_send(Some((at(from), t0)), at(to), t0 + OUTPUT, eps);
         assert!(!sends(0.20, 0.215, TRIGGER_EPS) && sends(0.20, 0.23, TRIGGER_EPS));
-        assert!(sends(0.20, 0.215, CHANGE_EPS), "LARP_IMPULSE_COMFORT=0");
+        assert!(sends(0.20, 0.215, CHANGE_EPS), "without LARP_IMPULSE_COMFORT=1");
         assert!(sends(0.01, 0.0, TRIGGER_EPS) && sends(0.0, 0.01, TRIGGER_EPS));
         let grip = |level| GamepadVibration { LeftMotor: level, ..Default::default() };
         assert!(should_send(Some((grip(0.2), t0)), grip(0.21), t0 + OUTPUT, TRIGGER_EPS));
@@ -931,14 +936,28 @@ mod tests {
         let strong: Vec<f32> = (0..=75).map(|i| felt(KNEE + i as f32 / 100.0, false, true)).collect();
         assert!(strong.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] <= 0.0101), "still louder for more, and no step: {strong:?}");
         assert!(strong.iter().all(|&level| level < CEILING));
-        assert_eq!([0.02, 0.55, 1.0].map(|level| felt(level, false, false)), [0.02, 0.55, 1.0], "LARP_IMPULSE_COMFORT=0");
-        // At the strength a player begins with, the lightest hum of the brakes would turn nothing.
+        assert_eq!([0.02, 0.55, 1.0].map(|level| felt(level, false, false)), [0.02, 0.55, 1.0], "without LARP_IMPULSE_COMFORT=1");
+        // At a lower strength the lightest hum of the brakes would turn nothing.
         vibration::set_strength(vibration::TRIGGER_KEY, 60.0);
         assert_eq!((felt(0.08, false, true), felt(0.08, true, true)), (0.0, 0.0));
         // Around the level it begins at, a motor doesn't go on and off.
         assert_eq!(felt(0.09, false, true), 0.0);
         assert!(felt(0.09, true, true) > RESTS);
         vibration::reset_for_test();
+    }
+
+    #[test]
+    fn the_triggers_are_softened_only_for_whoever_asks() {
+        assert!([None, Some(""), Some("0"), Some("off"), Some("2")].iter().all(|v| !comfort_asked(*v)));
+        assert!([Some("1"), Some(" 1 "), Some("on"), Some("TRUE")].iter().all(|v| comfort_asked(*v)));
+        // What a wheelspin's level is on the motor, with nothing set.
+        if !crate::alone(concat!(module_path!(), "::the_triggers_are_softened_only_for_whoever_asks"), &[]) {
+            return;
+        }
+        DRIVING.store(true, Ordering::Release);
+        VEHICLE_RT.store(0.55f32.to_bits(), Ordering::Relaxed);
+        VEHICLE_AT.store(1_000, Ordering::Relaxed);
+        assert_eq!(levels(1_000, true, [false; 2]).RightTrigger, f64::from(0.55f32));
     }
 
     #[test]

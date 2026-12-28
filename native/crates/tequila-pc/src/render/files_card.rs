@@ -27,6 +27,7 @@ use super::decode::{self, family, members, pc_format, typeless};
 use super::fast::Sum;
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::limit::{self, Pressure};
+use super::reaper::Reaper;
 use super::slow::{self, On};
 use super::space::buffer_desc;
 use super::textures::AllocationSizes;
@@ -614,6 +615,9 @@ pub(super) fn empties() {
     if let Some(card) = THE_FILES.get().and_then(Weak::upgrade) {
         card.empties();
     }
+    if let Some(reaper) = Reaper::shared() {
+        reaper.flush();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -624,6 +628,7 @@ enum Move {
 }
 
 pub(super) struct Card {
+    reaper: Option<Arc<Reaper>>,
     options: Options,
     device: ID3D12Device10,
     queue: ID3D12CommandQueue,
@@ -671,6 +676,9 @@ impl Drop for Card {
             // SAFETY: our fence; without an event the call returns when it has come so far.
             let _ = unsafe { self.fence.SetEventOnCompletion(sent, HANDLE::default()) };
         }
+        if let Some(reaper) = &self.reaper {
+            reaper.flush();
+        }
     }
 }
 
@@ -688,6 +696,7 @@ impl Card {
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();
             let card = Arc::new(Card {
+                reaper: Reaper::shared(),
                 options,
                 queue,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
@@ -792,6 +801,9 @@ impl Card {
                         drop(held.take());
                     }
                     drop(gone);
+                    if let Some(reaper) = &self.reaper {
+                        reaper.flush();
+                    }
                 });
                 let heap = heap.map_err(err("a heap for textures"))?;
                 self.left.fetch_sub(size as i64, Relaxed);
@@ -825,6 +837,7 @@ impl Card {
         let Ok(mut heaps) = self.heaps.try_lock() else { return };
         let gone: Vec<_> = heaps.all.iter_mut().flatten().filter_map(|h| h.take_if(|h| h.empty.is_some())).collect();
         drop(heaps);
+        // Allocation recovery must actually free memory before card::again retries.
         drop(gone);
     }
 
@@ -1935,7 +1948,12 @@ impl Worker {
                 gone.extend(h.take());
             }
         }
-        drop(gone);
+        // The file worker can destroy overflow itself. Never delay a pressure
+        // trim or the resource-before-place ordering in collect.
+        if !short && !gone.is_empty() && let Some(reaper) = &card.reaper {
+            let bytes = gone.iter().map(|h| h.bytes).sum();
+            let _ = reaper.offer(gone, bytes);
+        }
     }
 
     /// Gives back what nobody has used for a while.
@@ -1960,8 +1978,12 @@ impl Worker {
             }
             gone
         };
-        // (Outside the locks: it takes a while.)
-        drop(chunks);
+        // Only uniquely held chunks leave the pool. No upload can still
+        // borrow their persistent mappings, even on a list awaiting a fence.
+        if !chunks.is_empty() && let Some(reaper) = &card.reaper {
+            let bytes = chunks.iter().map(|c| c.bytes).sum();
+            let _ = reaper.offer(chunks, bytes);
+        }
     }
 
     /// Sleeps until there is something to do.
@@ -2005,6 +2027,30 @@ mod tests {
     use super::super::files_tiles::tests::{described, painted};
     use super::super::testgpu::Gpu;
     use super::*;
+
+    #[test]
+    fn reaper_only_receives_uploads_after_the_last_borrow() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).unwrap();
+        let held = card.chunk(65536).unwrap();
+        let seen = crate::render::reaper::tests::watch(&held.resource);
+        *lock(&held.taken) = Instant::now() - CHUNK_RESTS;
+        for _ in 0..CHUNKS_KEPT {
+            lock(&card.room).all.push(card.chunk(65536).unwrap());
+        }
+        lock(&card.room).all.push(held.clone());
+        Worker::default().tidy(&card);
+        assert_eq!(lock(&card.room).all.len(), CHUNKS_KEPT + 1);
+        assert!(seen.try_recv().is_err());
+        drop(held);
+        Worker::default().tidy(&card);
+        assert_eq!(lock(&card.room).all.len(), CHUNKS_KEPT);
+        let worker = card.reaper.as_ref().map(|r| r.thread().id());
+        assert_eq!(worker.is_some(), Reaper::enabled());
+        drop(card);
+        assert_eq!(seen.try_recv().unwrap(), worker.unwrap_or_else(|| std::thread::current().id()));
+        assert!(gpu.complaints().is_empty());
+    }
 
     #[test]
     fn headroom_only_accelerates_the_existing_pressure_tiers() {

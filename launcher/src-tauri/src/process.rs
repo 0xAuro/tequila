@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     config::{self, Config, GAME_EXE},
-    foreground, native, sessions,
+    foreground, native, players, sessions,
     settings::{self, DEFAULT, SETTINGS, Values},
     xemfg,
 };
@@ -336,6 +336,26 @@ fn streamline_dir(root: &Path, game_dir: &Path) -> Option<PathBuf> {
     resolve_runtime_dir(root, game_dir, "streamline", "sl.interposer.dll")
 }
 
+/// The names the DLSS INT8 package comes with where a player installs it by hand, as its own guide says: Windows then
+/// loads it with the program in that folder.
+const INT8_PROXIES: [&str; 6] = ["version.dll", "winmm.dll", "dinput8.dll", "dbghelp.dll", "dxgi.dll", "d3d12.dll"];
+
+/// Such a one in `dirs`, if its settings have it make the frames (they do unless they say `Enabled=0`). It and the MFG
+/// Unlocker do not bear each other in one process: the game ends at its start.
+fn own_int8(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let is_one = |file: &PathBuf| {
+        file.is_file() && fs::read(file).is_ok_and(|bytes| bytes.windows(16).any(|at| at == b"DlssgProxy_Name\0"))
+    };
+    let makes = |file: &PathBuf| {
+        let ini = fs::read(file.with_file_name("dlssg_sm86.ini")).unwrap_or_default();
+        !String::from_utf8_lossy(&ini)
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .any(|(key, value)| key.trim().eq_ignore_ascii_case("enabled") && value.trim().starts_with('0'))
+    };
+    dirs.iter().flat_map(|dir| INT8_PROXIES.map(|name| dir.join(name))).find(|file| is_one(file) && makes(file))
+}
+
 /// The player's own unlocker, or the one the Runtimes page installs, if there is one.
 fn find_mfg_unlocker(root: &Path, game_dir: &Path, launch: &config::LaunchOptions) -> Result<Option<PathBuf>> {
     if !launch.mfg_unlocker.as_os_str().is_empty() {
@@ -637,6 +657,26 @@ fn software_preparation() -> bool {
     std::env::var_os("LARP_WARP").is_some_and(|v| v == "1")
 }
 
+/// Leaves out, for this start, a stream budget that a card of less than 10 GiB has no room for: the
+/// engine takes the number as it is, in the place of its own limit for such cards, and the pool of the
+/// world's textures then crowds out what the picture is drawn with. An imported VODKA
+/// profile brings such a number along, chosen for another card or program. More than two thirds of
+/// the card is too much, which is the most that limit gives. A card with less than 3.5 GiB of its
+/// own may share the PC's memory, and is left alone. The text is for the log.
+fn fit_stream_budget(launch: &mut config::LaunchOptions, vram: u64, keep: bool) -> Option<String> {
+    const GIB: u64 = 1 << 30;
+    // (Windows gives a card of 4 GB a little less than 4 GiB.)
+    if keep || !(7 * GIB / 2..10 * GIB).contains(&vram) {
+        return None;
+    }
+    let mib = vram >> 20;
+    let asked = launch.stream_budget.filter(|&budget| budget > mib * 2 / 3)?;
+    launch.stream_budget = None;
+    Some(format!(
+        "The stream budget of {asked} MB in launcher-config.json does not fit a card with {mib} MB. This start uses the automatic one (LARP_STREAM_BUDGET_FIT=0 keeps yours)."
+    ))
+}
+
 /// Applies the Classic AMD RX 6000 foliage outline fix (`LARP_KILLS_GO_ON=all`).
 /// Adapted from zadyma / mati Classic (GPL-3.0-or-later).
 /// When off, `LARP_KILLS_GO_ON` is left unset (not `"0"`) so non-RX-6000 AMD cards keep
@@ -791,11 +831,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     } else {
         None
     };
+    // (Native looks for itself, also among what its mods brought: `render/unlock.rs`.)
+    let own_int8 = !native::chosen(config) && own_int8(&[root.to_owned(), root.join("mods")]).is_some();
     if let Some(mult) = xess_fg_mult {
         if kind == Kind::Play {
             child.env("LARP_XESS_FG", mult);
         }
-    } else {
+    } else if !own_int8 {
         // (XeMFG does without Streamline: an AMD or Intel card has no use for it.)
         let xemfg_parts = xemfg_parts(root, &paths.game_dir, launch, &saved_settings);
         match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some() || xemfg_parts.is_some()) {
@@ -827,7 +869,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.rr_preset != DEFAULT {
         child.env("LARP_DLSS_RR_PRESET", &launch.rr_preset).env("LARP_RR_PRESET", &launch.rr_preset);
     }
-    if launch.dlss_int8 != "off" {
+    if launch.dlss_int8 != "off" && !own_int8 {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
             .unwrap_or_else(|| root.join("dlss-int8"));
         child
@@ -1229,6 +1271,8 @@ struct Follow {
     why: Option<String>,
     /// How the last native game ended, while `tequila.exe` was still there.
     ended: Option<ExitStatus>,
+    /// Another player than the first plays. The classic version has no profiles: it would play with the first one's saves.
+    own_saves: bool,
 }
 
 impl Follow {
@@ -1240,12 +1284,19 @@ impl Follow {
             .and_then(|(_, value)| value.map(Into::into))
             .or_else(|| std::env::var_os("LARP_LOG_FILE"))?;
         let log = native::log_beside(Path::new(&log));
-        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false, chosen: false, why: None, ended: None })
+        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false, chosen: false, why: None, ended: None, own_saves: own_saves(first) })
+    }
+
+    /// The classic version is there, or about to be, with the saves of somebody else.
+    fn wrong_saves(&self) -> bool {
+        self.own_saves && self.classic
     }
 
     /// A line of `tequila.exe`'s own.
     fn read_starter(&mut self, line: &str) {
         self.chosen |= line.trim() == native::CLASSIC_CHOSEN;
+        // (Said before the classic version starts; for the first player `Runner::look` finds it once it runs.)
+        self.classic |= self.own_saves && line.split_whitespace().eq(["engine", "classic"]);
         if let Some(why) = line.trim().strip_prefix("engine").and_then(|rest| rest.trim_start().strip_prefix(native::NOT_USED)) {
             self.why = Some(why.trim().to_owned());
         }
@@ -1270,6 +1321,15 @@ impl Follow {
         }
         lines
     }
+}
+
+/// Whether the player profile this start names has saves apart from the first one's.
+fn own_saves(first: &Command) -> bool {
+    let named = match first.get_envs().find(|(key, _)| *key == players::VARIABLE) {
+        Some((_, value)) => value.map(Into::into),
+        None => std::env::var_os(players::VARIABLE),
+    };
+    named.is_some_and(|id| !matches!(id.to_string_lossy().trim(), "" | players::FIRST))
 }
 
 /// `lines` as `launcher.log` has them.
@@ -1393,7 +1453,7 @@ impl Runner {
         &self,
         app: AppHandle,
         base: &Path,
-        config: Config,
+        mut config: Config,
         kind: Kind,
         changes: Values,
         benchmark: bool,
@@ -1403,6 +1463,12 @@ impl Runner {
         ensure!(!native::running(), native::RUNNING);
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
+        let keep_budget = std::env::var("LARP_STREAM_BUDGET_FIT").is_ok_and(|v| v.trim() == "0");
+        let budget_note = if kind == Kind::Play && config.launch.stream_budget.is_some() {
+            fit_stream_budget(&mut config.launch, settings::detected_vram(), keep_budget)
+        } else {
+            None
+        };
         let mut first = prepare_command(&config, &root, kind)?;
         if benchmark {
             ensure!(kind == Kind::Play, "Only a start of the game can be a benchmark");
@@ -1439,6 +1505,12 @@ impl Runner {
             }
         }
         let no_xemfg = kind == Kind::Play && config.launch.xemfg_standalone && !first.get_envs().any(|(key, _)| key == "LARP_XEMFG");
+        let own_int8 = (kind == Kind::Play)
+            .then(|| {
+                let native = native::folder(&config.paths.larp_exe).filter(|_| native::chosen(&config));
+                own_int8(&native.into_iter().chain([root.clone(), root.join("mods")]).collect::<Vec<_>>())
+            })
+            .flatten();
         if kind == Kind::Play {
             *self.last_env.lock().unwrap() = first
                 .get_envs()
@@ -1501,10 +1573,22 @@ impl Runner {
             if details {
                 output.note("The last run lost the graphics device: this start logs what the card was doing (LARP_GPU_CRASH_DETAILS=0 turns this off).");
             }
+            if let Some(file) = &own_int8 {
+                output.note(format!("DLSS INT8 (sm86) was installed by hand: {}. It makes the frames, and MFG-Unlocker stays out of this start: the two crash together. To use the launcher's own instead, delete that file and turn on DLSS INT8 in Settings.", file.display()));
+            }
+            if let Some(note) = budget_note {
+                output.note(note);
+            }
             if no_xemfg {
                 output.note("XeMFG is on but not used in this start. It needs the MFG-Unlocker and Intel XeSS runtimes, DLSS INT8 off, and FSR or XeSS Frame Generation off.");
             }
-            let result = runner.run(first, &config, &root, &mut output);
+            let named = if kind == Kind::Play && !benchmark && native::chosen(&config) {
+                runner.choose_player(&mut first, &config, &mut output)
+            } else {
+                Ok(())
+            };
+            let unlocker = loads_mfg_unlocker(&first);
+            let result = named.and_then(|()| runner.run(first, &config, &root, &mut output));
             embed_stop.store(true, Ordering::Relaxed);
             if let Some(handle) = embed_watcher {
                 handle.thread().unpark();
@@ -1553,7 +1637,7 @@ impl Runner {
                         {
                             reason.into()
                         } else {
-                            diagnose_exit(kind, &report, &root, &config.paths.data_dir)
+                            diagnose_exit(kind, &report, &root, &config.paths.data_dir, unlocker)
                         }
                     }
                     Err(error) => {
@@ -1571,6 +1655,35 @@ impl Runner {
                 .set_process_state(None, None);
             *active = Active::default();
         });
+        Ok(())
+    }
+
+    /// With more than one player profile, asks whose saves the native version is to play with.
+    fn choose_player(&self, first: &mut Command, config: &Config, output: &mut Output) -> Result<()> {
+        let named = std::env::var(players::VARIABLE).ok();
+        let players = match players::load(&config.paths.data_dir) {
+            Ok(players) => players,
+            Err(error) => {
+                output.note(format!("The player profiles could not be read, the first one plays: {error}"));
+                return Ok(());
+            }
+        };
+        if !players::asks(named.as_deref(), &players) {
+            return Ok(());
+        }
+        output.message("Who's playing?");
+        match players::ask(&players, &|| self.active.lock().unwrap().cancelled) {
+            Ok(Some(player)) => {
+                output.note(format!("Player profile: {} ({})", player.name, player.id));
+                first.env(players::VARIABLE, &player.id);
+                self.last_env.lock().unwrap().push((players::VARIABLE.into(), player.id.clone()));
+            }
+            Ok(None) => {
+                self.active.lock().unwrap().cancelled = true;
+                anyhow::bail!("No player was chosen");
+            }
+            Err(error) => output.note(format!("Could not ask who plays, the first player profile does: {error}")),
+        }
         Ok(())
     }
 
@@ -1758,6 +1871,7 @@ impl Runner {
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
+        let mut refused = false;
         let play = output.status.kind == Kind::Play;
         let (pace, most) = if play { (PLAY_PACE, 4096) } else { (JOB_PACE, 256) };
         while exit.is_none() || !disconnected {
@@ -1804,6 +1918,12 @@ impl Runner {
             if let Some(message) = update {
                 output.message(message);
             }
+            if exit.is_none() && !refused && follow.as_ref().is_some_and(Follow::wrong_saves) {
+                refused = true;
+                if let Some(child) = self.active.lock().unwrap().child.as_mut() {
+                    child.kill().context("Stopping the classic version, which would use another player's saves")?;
+                }
+            }
             if let Some(follow) = &mut follow
                 && exit.is_none()
             {
@@ -1841,6 +1961,10 @@ impl Runner {
         }
         self.active.lock().unwrap().child = None;
         let exit = exit.unwrap();
+        if refused {
+            let why = follow.and_then(|follow| follow.why).map(|why| format!(" Reason: {why}")).unwrap_or_default();
+            anyhow::bail!("The classic version has no player profiles and would use the first player's saves, so it was stopped. To play it, choose the first player.{why}");
+        }
         if let Some(follow) = follow
             && !follow.classic
             && let Some(report) = self.follow(follow, child_pid, exit, output)?
@@ -1878,7 +2002,14 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
     lines[start..].join("\n")
 }
 
-fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+/// Whether this start loads the MFG-Unlocker. The option alone does not tell: XeSS
+/// Frame Generation and a missing Streamline leave it out.
+fn loads_mfg_unlocker(child: &Command) -> bool {
+    child.get_envs().any(|(key, value)| key == "LARP_MFG_UNLOCKER" && value.is_some())
+}
+
+/// `unlocker`: [`loads_mfg_unlocker`] of the run, so nobody is told to turn off what was off.
+fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path, unlocker: bool) -> String {
     if let Some(reason) = report.removal_reason {
         return removal_message(reason, report.exit.code());
     }
@@ -1899,7 +2030,7 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
-    diagnose_exit_code(kind, report.exit.code(), &tail)
+    diagnose_exit_code(kind, report.exit.code(), &tail, unlocker)
 }
 
 /// `tequila.exe` ended by itself and said why (exit code 1).
@@ -1970,7 +2101,7 @@ fn removal_message(reason: u32, exit: Option<i32>) -> String {
     format!("{name} 0x{reason:08X}{wrapper}. Please keep the latest log from Console → Open Logs Folder. Include the error, GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.")
 }
 
-fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String {
+fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, unlocker: bool) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
@@ -1997,11 +2128,13 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             } else if lower.contains("nvgpucomp64.dll") {
                 "Crash (0xC0000005 in NVIDIA shader compiler): Update or roll back your NVIDIA driver and clear the shader cache folder.".into()
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
-                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
+                let off = if unlocker { "Built-in MFG-Unlocker or Frame Generation" } else { "Frame Generation" };
+                format!("Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off {off}, and update your NVIDIA driver.")
             } else if lower.contains("larp-image-") {
                 "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
             } else {
-                "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                let first = if unlocker { "Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure" } else { "Ensure" };
+                format!("Crash (0xC0000005 access violation): {first} Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.")
             }
         }
         0xC000_0409 => {
@@ -2024,7 +2157,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
             }
         }
-        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
+        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail, unlocker),
         78 => {
             "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which this title requires (RTX 20-series / RX 6000-series or newer).".into()
         }
@@ -2041,7 +2174,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
 /// component (driver, Streamline, frame generation). VK's crash line names
 /// what was thrown; it is shown, with a hint for the causes it points to.
-fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
+fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, unlocker: bool) -> String {
     let lower = crash_tail.to_ascii_lowercase();
     let thrown = crash_tail
         .lines()
@@ -2071,7 +2204,13 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
-        "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
+        if unlocker {
+            "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
+        } else {
+            "It came from DLSS / Frame Generation: turn off Frame Generation and update your NVIDIA driver."
+        }
+    } else if !unlocker {
+        "Update your GPU driver, try with Frame Generation off, and click Play again. If it keeps happening, report it on GitHub with your logs (Console -> Open Logs Folder)."
     } else {
         "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Console -> Open Logs Folder)."
     };
@@ -2254,6 +2393,7 @@ mod tests {
                 chosen: false,
                 why: None,
                 ended: None,
+                own_saves: false,
             };
             starter.iter().for_each(|line| follow.read_starter(line));
             follow.message()
@@ -2263,6 +2403,27 @@ mod tests {
         assert_eq!(new(&["engine         native: not used: no room", "engine         classic"], true), format!("{FAILED}. Reason: no room"));
         assert_eq!(new(&["x native: classic chosen by the player"], true), FAILED);
         assert_eq!(new(&[], false), "Game running");
+    }
+
+    #[test]
+    fn the_classic_version_never_plays_with_another_players_saves() {
+        let follow = |player: Option<&str>, lines: &[&str]| {
+            let mut config = Config::default();
+            config.launch.engine = "native".into();
+            config.paths.larp_exe = std::env::temp_dir().join("tequila.exe");
+            let mut first = Command::new("x");
+            first.env("LARP_LOG_FILE", std::env::temp_dir().join("no-such-tequila.log"));
+            // (Set, so that no variable of whoever runs the tests counts.)
+            first.env(players::VARIABLE, player.unwrap_or_default());
+            let mut follow = Follow::of(&config, &first).unwrap();
+            lines.iter().for_each(|line| follow.read_starter(line));
+            follow.wrong_saves()
+        };
+        const FELL_BACK: &[&str] = &["engine         native", "engine         native: not used: no room", "engine         classic"];
+        assert!(follow(Some("p2"), FELL_BACK));
+        assert!(!follow(Some("p2"), &FELL_BACK[..2]), "the native version plays, or nothing does yet");
+        assert!(!follow(Some(players::FIRST), FELL_BACK), "their saves are the same in both");
+        assert!(!follow(None, FELL_BACK));
     }
 
     /// The launcher says "No effect with the native engine" at these (`nativeNotes` in launcher/src/controls.ts). When
@@ -2371,15 +2532,15 @@ mod tests {
         lost.read_native("ERROR host GPU device removed; the card's device is gone: hung");
         let exit = command("cmd.exe").args(["/c", "exit 1"]).status().unwrap();
         let report = lost.report(exit);
-        assert!(diagnose_exit(Kind::Play, &report, Path::new("x"), Path::new("")).contains("stopped answering"));
+        assert!(diagnose_exit(Kind::Play, &report, Path::new("x"), Path::new(""), true).contains("stopped answering"));
         let mut cannot = Findings::default();
         cannot.read_native("ERROR tequila: the game cannot start: no render.pack ");
-        let message = diagnose_exit(Kind::Play, &cannot.report(exit), Path::new("x"), Path::new(""));
+        let message = diagnose_exit(Kind::Play, &cannot.report(exit), Path::new("x"), Path::new(""), true);
         assert_eq!(message, "The native version cannot start: no render.pack");
         let said = |lines: &[&str]| {
             let mut findings = Findings::default();
             lines.iter().for_each(|line| findings.read(line));
-            diagnose_exit(Kind::Play, &findings.report(exit), Path::new("x"), Path::new(""))
+            diagnose_exit(Kind::Play, &findings.report(exit), Path::new("x"), Path::new(""), true)
         };
         assert_eq!(said(&["Error: the first", "Error: no room on the drive"]), "Play stopped: no room on the drive");
         assert!(said(&["Error: The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"]).contains("Open Runtimes"));
@@ -2405,7 +2566,7 @@ mod tests {
     #[test]
     fn removal_reasons_survive_wrapper_exits_and_stale_crash_text() {
         for (code, label) in [(0x887a0005u32, "REMOVED"), (0x887a0006, "HUNG"), (0x887a0007, "RESET")] {
-            let direct = diagnose_exit_code(Kind::Play, Some(code as i32), "os error 1455");
+            let direct = diagnose_exit_code(Kind::Play, Some(code as i32), "os error 1455", true);
             assert!(direct.contains(label) && direct.contains(&format!("0x{code:08X}")));
             let line = format!("error: device removed; dxgi_removal_reason=0x{code:08x}; debug layer");
             assert_eq!(host_removal_reason(&line), Some(code));
@@ -2416,35 +2577,57 @@ mod tests {
                      "; dxgi_removal_reason=0x887a00055", "; dxgi_removal_reason=0x00000000"] {
             assert_eq!(host_removal_reason(line), None);
         }
-        let fail_fast = diagnose_exit_code(Kind::Play, Some(0xc0000409u32 as i32), "");
+        let fail_fast = diagnose_exit_code(Kind::Play, Some(0xc0000409u32 as i32), "", true);
         assert!(!fail_fast.contains("VRAM"));
     }
 
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {
         let tail = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc569a (C++ .J = 0x887e0003 thrown)\ntitle said: D3D12 XDXR Error:";
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail);
+        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, true);
         assert!(message.contains("0xE06D7363"), "{message}");
         assert!(message.contains("D3D12 XDXR Error:"), "{message}");
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "");
+        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "", true);
         assert!(message.contains("Update your GPU driver"), "{message}");
         assert!(!message.contains("exit code"), "{message}");
     }
 
     #[test]
     fn shader_prepare_crashes_get_their_own_advice() {
-        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "");
+        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "", true);
         assert!(message.contains("Prepare Shaders again"), "{message}");
         assert!(!message.contains("MFG"), "{message}");
     }
 
     #[test]
+    fn crash_advice_names_the_mfg_unlocker_only_if_it_was_loaded() {
+        // The report in #162 is the first of these: a fault in no module named here.
+        for (code, tail, still) in [
+            (0xC000_0005_u32, "", "pagefile is System Managed, and check crashes.log"),
+            (0xC000_0005, "at nvwgf2umx.dll+0x1", "Frame Generation, and update your NVIDIA driver"),
+            (0xE06D_7363, "at sl.dlss_g.dll+0x1", "Frame Generation and update your NVIDIA driver"),
+            (0xE06D_7363, "", "try with Frame Generation"),
+        ] {
+            let say = |unlocker| diagnose_exit_code(Kind::Play, Some(code as i32), tail, unlocker);
+            let (on, off) = (say(true), say(false));
+            assert!(on.contains("MFG-Unlocker") && on.contains(still), "{on}");
+            assert!(!off.contains("MFG-Unlocker") && off.contains(still), "{off}");
+        }
+        let mut child = command("cmd.exe");
+        assert!(!loads_mfg_unlocker(&child));
+        child.env("LARP_MFG_UNLOCKER", "MFGUnlocker.dll");
+        assert!(loads_mfg_unlocker(&child));
+        child.env_remove("LARP_MFG_UNLOCKER");
+        assert!(!loads_mfg_unlocker(&child));
+    }
+
+    #[test]
     fn exit_code_one_explains_runtimes_and_defender() {
-        let shaders = diagnose_exit_code(Kind::Shaders, Some(1), "");
+        let shaders = diagnose_exit_code(Kind::Shaders, Some(1), "", true);
         assert!(shaders.contains("Install Standard Runtimes"), "{shaders}");
         assert!(shaders.contains("Windows Defender"), "{shaders}");
         assert!(shaders.contains("click Play directly"), "{shaders}");
-        let play = diagnose_exit_code(Kind::Play, Some(1), "");
+        let play = diagnose_exit_code(Kind::Play, Some(1), "", true);
         assert!(play.contains("Install Standard Runtimes"), "{play}");
         assert!(play.contains("Windows Defender"), "{play}");
     }
@@ -2613,6 +2796,59 @@ mod tests {
                     assert_eq!(value(key), (preset != DEFAULT).then_some(preset), "{engine} {key}");
                 }
             }
+        }
+    }
+
+    fn int8_fixture(runtime: &Path) {
+        let backend = runtime.join("dlssg_sm86").join("backend");
+        fs::create_dir_all(&backend).unwrap();
+        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
+        fs::write(backend.join("sm86_backend.dll"), b"marker").unwrap();
+    }
+
+    #[test]
+    fn a_dlss_int8_installed_by_hand_keeps_the_mfg_unlocker_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        for (folder, name) in [("mfg", "MFGUnlocker.dll"), ("streamline", "sl.interposer.dll")] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join(name), name).unwrap();
+        }
+        int8_fixture(&root.join("dlss-int8"));
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.engine = config::ENGINE_CLASSIC.into();
+        config.launch.dlss_int8 = "m-int8".into();
+        let keys = || {
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            ["LARP_MFG_UNLOCKER", "LARP_DLSS_INT8"].map(|name| child.get_envs().any(|(key, value)| key == name && value.is_some()))
+        };
+        // Another mod's file by that name is none.
+        fs::write(root.join("version.dll"), b"MZ another mod").unwrap();
+        assert_eq!(keys(), [true; 2]);
+        for (dir, name) in [(root.clone(), "version.dll"), (root.clone(), "winmm.dll"), (root.join("mods"), "dxgi.dll")] {
+            fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(name);
+            fs::write(&file, b"MZ DlssgProxy_Name\0").unwrap();
+            assert_eq!(own_int8(&[root.clone(), root.join("mods")]), Some(file.clone()));
+            assert_eq!(keys(), [false; 2], "{name}");
+            // It leaves the frames to others.
+            let ini = dir.join("dlssg_sm86.ini");
+            fs::write(&ini, "[General]\r\nEnabled=0\r\n").unwrap();
+            assert_eq!(keys(), [true; 2], "{name}");
+            fs::remove_file(ini).unwrap();
+            fs::remove_file(file).unwrap();
         }
     }
 
@@ -3118,6 +3354,28 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_from_0_7_2_leaves_the_controllers_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        // As 0.7.2 wrote them: the speaker was a switch, and there was none for the trigger motors.
+        let old = r#"{"launch":{"engine":"native","keyboardMouse":true,"dsTriggers":true,"dsHaptics":true,"dsSpeaker":false,
+            "dsPoliceRadio":true,"dsSpeakerReviewed":true,"dsPs5Feel":"auto","xboxLed":"auto"}}"#;
+        let mut config: Config = serde_json::from_str(old).unwrap();
+        config.paths.game_dir = root.to_path_buf();
+        config.paths.larp_exe = root.join("tequila.exe");
+        config.paths.cache_dir = root.join("cache");
+        config.paths.data_dir = root.join("data");
+        let child = prepare_command(&config, root, Kind::Play).unwrap();
+        for key in [
+            "LARP_MNK", "LARP_NO_PADS", "LARP_DUALSENSE", "LARP_DS_SDL", "LARP_GENERIC_PADS", "LARP_HID_PADS", "LARP_PAD_BUTTONS",
+            "LARP_SDL_PATH", "LARP_TRUEKEYS", "LARP_DS_TRIGGERS", "LARP_DS_HAPTICS", "LARP_IMPULSE_TRIGGERS",
+        ] {
+            assert!(!child.get_envs().any(|(name, value)| name == key && value.is_some()), "{key}");
+        }
+    }
+
+    #[test]
     fn xbox_triggers_reach_the_engine_only_when_off() {
         use std::ffi::OsStr;
         let temp = tempfile::tempdir().unwrap();
@@ -3265,6 +3523,41 @@ mod tests {
         assert!(text.contains("audio_volume = 45%") && text.contains("audio_realtime = on"), "{text}");
         assert!(child.get_envs().all(|(key, _)| !key.to_string_lossy().to_ascii_uppercase().starts_with("LARP_AUDIO_")));
         assert!(["DEVICE", "VOLUME", "MUTE_BACKGROUND", "SPEAKERS", "LATENCY", "CORES", "REALTIME"].iter().all(|name| !is_managed_larp_env(&format!("LARP_AUDIO_{name}"))));
+    }
+
+    /// The same for the upscaler's mode: whatever is saved reaches the game as it is, on both consoles and in both versions.
+    #[test]
+    fn a_saved_upscaler_mode_reaches_the_game_as_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        shader_fixture(&root);
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_managed_larp_env("LARP_UPSCALER_SCALE"), "one left from outside would win over the file");
+        let modes = SETTINGS.iter().find(|def| def.key == "upscaler_mode").unwrap().choices;
+        for mode in modes.iter().map(|choice| choice.text) {
+            for (engine, console) in [(config::ENGINE_NATIVE, "series-s"), (config::ENGINE_NATIVE, "series-x"), (config::ENGINE_CLASSIC, "series-s")] {
+                config.launch.engine = engine.into();
+                config.launch.console = console.into();
+                crate::settings::save(&config.paths.data_dir, &Values::from([("upscaler_mode".into(), mode.into())])).unwrap();
+                let child = prepare_command(&config, &root, Kind::Play).unwrap();
+                let set = |name: &str| child.get_envs().find(|(key, _)| key.eq_ignore_ascii_case(name)).and_then(|(_, value)| value);
+                assert_eq!(set("LARP_UPSCALER_SCALE"), None);
+                let text = fs::read_to_string(PathBuf::from(set("LARP_DATA_DIR").unwrap()).join("7952987A").join("settings.ini")).unwrap();
+                assert!(text.lines().any(|line| line == format!("upscaler_mode = {mode}")), "{engine} {console}: {text}");
+            }
+        }
     }
 
     #[test]

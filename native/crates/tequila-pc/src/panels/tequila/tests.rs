@@ -312,6 +312,65 @@ fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
     std::fs::remove_dir_all(folder).ok();
 }
 
+/// Quality to Native and on through the others, by Enter and by F10 while the value is being chosen: what is seen is there after a restart.
+#[test]
+fn an_upscaler_mode_chosen_in_f10_is_there_after_a_restart() {
+    let _one = settings::alone();
+    let folder = folder("upscaler-mode");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nupscaler = dlss\nupscaler_mode = quality\nunchanged = 7\n";
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    let edit = || {
+        let mut m = menu::Menu::default();
+        press(&mut m, f1::TOGGLE);
+        m.cursor[menu::PICTURE_PAGE] = m.rows().iter().position(|&key| key == "upscaler_mode").unwrap();
+        press(&mut m, menu::CONFIRM);
+        m
+    };
+    let kept = || std::fs::read_to_string(&file).unwrap();
+    for by in [menu::CONFIRM, f1::TOGGLE] {
+        // (To the left of quality, one after the other.)
+        for (steps, word) in ["ultra quality", "native", "default", "ultra performance", "performance", "balanced"].into_iter().enumerate() {
+            std::fs::write(&file, original).unwrap();
+            settings::load(file.clone());
+            let mut m = edit();
+            for _ in 0..=steps {
+                press(&mut m, menu::LEFT);
+            }
+            assert_eq!(kept(), original, "not before it is confirmed");
+            press(&mut m, by);
+            assert_eq!(m.open, by == menu::CONFIRM);
+            assert_eq!(kept(), original.replace("= quality", &format!("= {word}")));
+            settings::load(file.clone());
+            assert_eq!(pick("upscaler_mode"), settings::named("upscaler_mode", word).unwrap(), "{word}");
+        }
+    }
+    // B leaves it as it was, and F10 writes nothing where nothing was chosen.
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut m = edit();
+    press(&mut m, menu::LEFT);
+    press(&mut m, menu::BACK);
+    assert_eq!((m.open, m.edit), (true, None));
+    press(&mut m, f1::TOGGLE);
+    let mut m = edit();
+    press(&mut m, f1::TOGGLE);
+    assert!(!m.open && kept() == original);
+    // What cannot be saved is said, not dropped: the menu stays.
+    let mut m = edit();
+    press(&mut m, menu::LEFT);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    press(&mut m, f1::TOGGLE);
+    assert!(m.open && m.note.as_ref().is_some_and(|note| note.contains("Could not save")));
+    press(&mut m, f1::TOGGLE);
+    assert!(!m.open);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn tracing_cycles_from_off_without_duplicate_defaults() {
     let _one = settings::alone();

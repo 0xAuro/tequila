@@ -9,6 +9,7 @@
 //! wins over it.
 mod controller;
 mod file;
+mod foreign;
 mod held;
 mod late;
 mod shape;
@@ -286,6 +287,12 @@ fn environment(of: &Setting) -> Option<f64> {
 
 /// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
+    options_with(path, file, foreign::count())
+}
+
+/// `legacy`: other programs' keys may count as ours ([`foreign`]).
+fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
+    let mut brought = Vec::new();
     let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, running: None, env: environment(def), own: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
@@ -298,6 +305,16 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             if anothers_key(e.key) {
                 tracing::debug!("settings: {at}: {} is another program's, and stays as it is", e.key);
+            } else if let Some(line) = foreign::line(e.key, e.value) {
+                match line {
+                    foreign::Line::Ours(key, value) if legacy && !file.entries().any(|e| e.key == key) => {
+                        tracing::info!("settings: {at}: {} = {} counts as {key} = {value} (LARP_LEGACY_SETTINGS=0: not)", e.key, e.value);
+                        if let Some(o) = opts.iter_mut().find(|o| o.def.key == key) {
+                            o.pick = choice(o.def, value).flatten();
+                        }
+                    }
+                    _ => brought.push(e.key),
+                }
             } else {
                 tracing::warn!("settings: {at}: nobody knows `{}`", e.key);
             }
@@ -321,6 +338,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             None => tracing::warn!("settings: {at}: {} is one of {}, not `{}`", e.key, file::values(o.def), e.value),
         }
+    }
+    if !brought.is_empty() {
+        tracing::info!("settings: {}: another program's, and they do nothing here: {}", path.display(), brought.join(", "));
     }
     let last = |key| file.entries().filter(|e| e.key == key).last().map(|e| e.value);
     if let (Some(o), Some(id), Some(name)) = (opts.iter().find(|o| sound::is(o.def)), last(sound::DEVICE), last(sound::NAME)) {
@@ -682,6 +702,27 @@ pub(crate) fn panel_scale() -> f32 {
     wanted(Target::PanelScale).map_or(1.0, |v| v.clamp(0.75, 2.0) as f32)
 }
 
+/// How large the engine draws now, for the row of the upscaler's mode: a saved Native may be drawn smaller, and else nobody says so.
+pub(crate) fn drawn_status() -> String {
+    let known = state().as_ref().and_then(|s| {
+        let mode = s.opts.iter().find(|o| o.def.target == Target::UpscalerScale)?;
+        Some((s.output?, mode.value() == Some(1.0)))
+    });
+    let Some(((w, h), native)) = known else { return String::new() };
+    // (Not while the settings are held: the renderer asks for them, too.)
+    let now = crate::render::facts::now([w, h], None);
+    says_drawn([w, h], now.drawn_for.map(|[w, h, ..]| [w, h]), native, now.series_s)
+}
+
+fn says_drawn([w, h]: [u32; 2], drawn: Option<[u32; 2]>, native: bool, series_s: bool) -> String {
+    match drawn {
+        None => "No effect now: the game's own upscaler runs.".into(),
+        // (The limits are those of the renderer's `upscaler.rs`, `for_console`.)
+        Some([dw, dh]) if native && series_s && dw * 10 < w * 9 => format!("Draws {dw}x{dh} now. Series S has Native only with DLSS up to 2560x1440."),
+        Some([dw, dh]) => format!("Draws {dw}x{dh} for {w}x{h} now."),
+    }
+}
+
 /// An option as a menu shows it.
 pub(crate) struct Shown {
     pub(crate) def: &'static Setting,
@@ -693,6 +734,11 @@ pub(crate) struct Shown {
     pub(crate) fixed: Option<(String, &'static str)>,
 }
 
+/// [`Target::layer_default`], and of the upscaler's mode what the renderer takes (`render::upscaler`): the table, which is Tequila's, leaves that open.
+fn layer_default(target: Target) -> Option<&'static str> {
+    if target == Target::UpscalerScale { Some("quality") } else { target.layer_default() }
+}
+
 /// All options that do something here and can be chosen while the game runs.
 pub(crate) fn shown() -> Vec<Shown> {
     let guard = state();
@@ -700,7 +746,7 @@ pub(crate) fn shown() -> Vec<Shown> {
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: if sound::is(o.def) { sound::shown(o.def) } else { o.def },
-        usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
+        usual: layer_default(o.def.target).map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
         // The camera can change just for this session while an F7 save is pending.
         pick: if o.def.target == Target::FirstPerson { o.running } else { o.pick },
         running: o.running,
@@ -1003,8 +1049,13 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
 
 /// The engine keeps the distance of its objects' detail a second time, where these settings do not reach ([`engine::draw_distance`]).
 fn tell_distance(opts: &[Opt], scale: Option<f64>) {
-    let o = opts.iter().find(|o| o.def.key == "lod_scale");
-    engine::draw_distance::set(o.and_then(|o| o.value().or_else(|| at_distance(o.def.key, o.own?, scale?))));
+    engine::draw_distance::set(distance(opts, scale));
+}
+
+/// The distance of its objects' detail that the player's settings come to; none: the engine's own.
+fn distance(opts: &[Opt], scale: Option<f64>) -> Option<f64> {
+    let o = opts.iter().find(|o| o.def.key == "lod_scale")?;
+    o.value().or_else(|| at_distance(o.def.key, o.own?, scale?))
 }
 
 /// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
@@ -1389,6 +1440,43 @@ mod tests {
     }
 
     #[test]
+    fn every_upscaler_mode_is_kept_for_the_next_start() {
+        let _alone = alone();
+        let folder = std::env::temp_dir().join(format!("tequila-modes-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        // (As the launcher leaves it.)
+        std::fs::write(&path, "[picture]\r\nupscaler = dlss\r\nupscaler_mode = quality ; mine\r\nunchanged = 7\r\n").unwrap();
+        load(path.clone());
+        let def = setting("upscaler_mode");
+        for pick in (0..def.choices.len()).map(Some).chain([None, Some(0)]) {
+            choose("upscaler_mode", pick).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let word = pick.map_or("default", |i| def.choices[i].text);
+            assert_eq!(text.lines().filter(|l| l.starts_with("upscaler_mode")).collect::<Vec<_>>(), [format!("upscaler_mode = {word}")]);
+            assert!(text.contains("upscaler = dlss\r\n") && text.contains("unchanged = 7\r\n"));
+            // The next start.
+            *state() = None;
+            load(path.clone());
+            assert_eq!(wanted(Target::UpscalerScale), pick.map(|i| def.choices[i].value), "{word}");
+            let shown = shown().into_iter().find(|o| o.def.key == "upscaler_mode").unwrap();
+            assert_eq!((shown.pick, shown.running, shown.usual.as_str()), (pick, pick, "quality"));
+        }
+        *state() = None;
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_menu_says_when_native_is_drawn_smaller() {
+        assert_eq!(says_drawn([1920, 1080], Some([1920, 1080]), true, true), "Draws 1920x1080 for 1920x1080 now.");
+        assert_eq!(says_drawn([3840, 2160], Some([3840, 2160]), true, false), "Draws 3840x2160 for 3840x2160 now.");
+        assert_eq!(says_drawn([3840, 2160], Some([2560, 1440]), false, true), "Draws 2560x1440 for 3840x2160 now.");
+        let held = says_drawn([3840, 2160], Some([2560, 1440]), true, true);
+        assert!(held.contains("2560x1440 now") && held.contains("Series S") && held.len() <= 74, "{held}");
+        assert!(says_drawn([1920, 1080], None, true, false).contains("own upscaler"));
+    }
+
+    #[test]
     fn mip_offsets_are_not_limited_to_menu_steps() {
         let bias = |text| meant(setting("mip_bias"), text);
         assert_eq!(["-99", " -0.125 ", "1.75", "99"].map(bias), [-16.0, -0.125, 1.75, 16.0].map(Some));
@@ -1462,6 +1550,26 @@ mod tests {
             applying(&mut s, block);
             assert_eq!(block.has(setting("global_illumination_quality").target), Some(1.0));
             assert_eq!(block.has(setting("frame_rate").target), Some(setting("frame_rate").choices[0].value));
+        }
+    }
+
+    #[test]
+    fn local_shadows_keep_their_level_during_play_in_both_directions() {
+        // (The engine makes the scene they are traced in once: another level under it can crash the game. VK v0.9.2, GPL-3.0-or-later.)
+        let _alone = alone();
+        let key = "rt_local_shadows";
+        for (from, to) in [("low", "high"), ("high", "low")] {
+            let state_now = State {
+                path: PathBuf::new(), unread: None, turned_off: None, opts: opts(&format!("{key} = {from}\n")), output: Some((1920, 1080)), changed: Vec::new(),
+            };
+            let before = state().replace(state_now);
+            let went = try_out(key, to);
+            let mut current = std::mem::replace(&mut *state(), before).unwrap();
+            assert_eq!(went, Ok(()));
+            assert!(current.changed.is_empty(), "the engine hears nothing of {from} to {to}");
+            let o = opt(&mut current.opts, key);
+            assert!(matches!(when_of(o.def), When::Start(_)));
+            assert_eq!((o.pick, o.running), (named(key, to).unwrap(), named(key, from).unwrap()));
         }
     }
 
@@ -1929,6 +2037,31 @@ mod tests {
         }
     }
 
+    /// The engine's first settings are enough: nothing has to be opened or picked for a saved distance to count.
+    #[test]
+    fn a_saved_distance_counts_with_the_engines_first_settings() {
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        let Target::Field { at, kind } = setting("lod_scale").target else { panic!() };
+        // (Whatever the environment of the test says.)
+        for (scale, own_lod, wanted) in [(Some(0.7), None, Some(0.7)), (Some(1.5), None, Some(1.5)), (Some(0.7), Some(2.0), Some(2.0)), (Some(1.0), None, None), (None, None, None)] {
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new() };
+            opt(&mut s.opts, "draw_scale").env = scale;
+            opt(&mut s.opts, "lod_scale").env = own_lod;
+            assert_eq!(distance(&s.opts, scale), own_lod, "the engine's own is not known yet");
+            // SAFETY: a block of this test's.
+            let has = unsafe {
+                block.put(at, kind, 1.0);
+                applying(&mut s, block);
+                block.get(at, kind)
+            };
+            let got = distance(&s.opts, scale);
+            assert_eq!(got.map(|v| v as f32), wanted.map(|v: f64| v as f32));
+            // The world's scale is what the engine copies out of its settings by itself.
+            assert_eq!(has as f32, wanted.unwrap_or(1.0) as f32);
+        }
+    }
+
     #[test]
     fn a_change_goes_into_a_copy_of_what_the_engine_has() {
         let at = |key: &str| match setting(key).target {
@@ -1969,6 +2102,19 @@ mod tests {
         turn(&mut s);
         assert_eq!((get("lod_scale"), get("small_cull_threshold")), (1.0, 1.0));
         assert!(s.changed.is_empty());
+    }
+
+    /// The launcher's Auto leaves the line out, this menu writes `default`: either way the engine's own switch is not touched.
+    #[test]
+    fn motion_blur_on_auto_is_the_engines_own() {
+        for (line, value) in [("", None), ("motion_blur = default", None), ("motion_blur = off", Some(0.0)), ("motion_blur = on", Some(1.0))] {
+            let mut all = opts(line);
+            let blur = opt(&mut all, "motion_blur");
+            assert_eq!(blur.value(), value, "{line}");
+            for own in [None, Some(0.0), Some(1.0)] {
+                assert_eq!(held::held("motion_blur", blur.value(), own), value, "{line}, {own:?}");
+            }
+        }
     }
 
     #[test]

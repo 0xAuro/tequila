@@ -89,6 +89,8 @@ mod ledger;
 pub(crate) mod libraries;
 pub(crate) mod limit;
 pub(crate) mod mapper;
+#[path = "mod_reaper.rs"]
+mod reaper;
 mod meshtrim;
 mod met;
 mod objects;

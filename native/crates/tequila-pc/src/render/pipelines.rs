@@ -328,6 +328,12 @@ pub(super) const ROOMY: u64 = 2 << 30;
 /// So many turns a state stays at least after a draw wanted it.
 pub(crate) const STAYS: u32 = 60;
 
+/// One switch for the recorder's program cache and re-requests of known PSOs.
+pub(super) fn cache_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_PSO_CACHE_OPT"))
+}
+
 impl Made {
     /// The pipeline state, once it is made. It stays for [`STAYS`] turns after a draw wanted it ([`Pipelines::want`]).
     pub fn state(&self) -> Option<&ID3D12PipelineState> {
@@ -869,6 +875,17 @@ impl Pipelines {
         self.shared.ask(of, quad, NOW, false)
     }
 
+    /// The program already holds the canonical entry from this index. Eviction
+    /// takes only its state. Reuse the entry but still synchronize with take()
+    /// and promote any queued or in-progress preparation as in get().
+    pub(super) fn request_again(&self, made: &Arc<Made>, of: &Pipeline, quad: bool) {
+        if cache_opt() {
+            self.shared.request(made, NOW, false);
+        } else {
+            drop(self.get(of, quad));
+        }
+    }
+
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         if self.shared.options.pace && !self.threads.is_empty() {
@@ -1146,6 +1163,11 @@ impl Shared {
         let made = find_or_describe(&self.all, of, quad, self.options.shared_lookup, |name| {
             self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name))
         });
+        self.request(&made, urgency, next);
+        made
+    }
+
+    fn request(&self, made: &Arc<Made>, urgency: u8, next: bool) {
         let before = {
             // (Its state is being taken away now, perhaps: that is over, or not begun, with this.)
             let _whole = lock(&made.done);
@@ -1177,9 +1199,8 @@ impl Shared {
                 }
             }
         } else if urgency == NOW && before == BEGUN && made.there().is_none() {
-            self.raise(&made);
+            self.raise(made);
         }
-        made
     }
 
     /// A draw waits for what a thread of low rank has begun already: that thread gets the rank of those that make what a draw waits for.
@@ -1458,6 +1479,8 @@ impl Shared {
             };
             tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
         }
+        // Only what a draw waited for: many threads at the driver at once are slower for other reasons.
+        let work = (!ahead && matches!(result, Ok((_, true)))).then(|| worked(micros, at_work.share()));
         match &result {
             Ok((_, false)) => slow::spent(On::Compiled, began.elapsed()),
             Ok(_) if began.elapsed() >= LONG && at_work.share() < 50.0 => slow::spent(On::Stood, began.elapsed()),
@@ -1482,7 +1505,16 @@ impl Shared {
         if there {
             lock(&self.there).push(made.clone());
         }
+        // (Behind the draw's back: this may write a file.)
+        if let Some(work) = work {
+            super::finished::loaded(work);
+        }
     }
+}
+
+/// How long a thread was at work that took so many microseconds, `share` of a hundred of them running ([`AtWork::share`]).
+fn worked(micros: u64, share: f64) -> Duration {
+    Duration::from_micros((micros as f64 * share.clamp(0.0, 100.0) / 100.0) as u64)
 }
 
 /// The existing "from disk" timer covers all of Recipe::make, including shader selection and the D3D12 call.
@@ -2453,6 +2485,13 @@ pub(crate) mod tests {
         // A draw's own goes before all of them.
         pipelines.get(&b, false);
         assert!(pipelines.shared.next(|| true).is_some_and(|(made, ahead)| Arc::ptr_eq(&made, &asked[1]) && !ahead));
+        // Recorders already holding the same entry promote it just once.
+        for _ in 0..2 {
+            pipelines.request_again(&asked[0], &a, false);
+        }
+        let queues = lock(&pipelines.shared.queues);
+        assert_eq!(queues.now.len(), 1);
+        assert!(Arc::ptr_eq(&queues.now[0], &asked[0]));
     }
 
     #[test]
@@ -3490,6 +3529,47 @@ pub(crate) mod tests {
         assert_eq!(complaints(&device), Vec::<String>::new());
         drop(pipelines);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 193 ms at Windows' lock are no work of the driver's.
+    #[test]
+    fn only_a_threads_own_work_counts() {
+        assert_eq!([(100_000, 99.0), (193_000, 5.0), (80_000, 104.0), (80_000, -1.0)].map(|(us, share)| worked(us, share).as_millis()), [99, 9, 80, 0]);
+    }
+
+    /// Names that are not trusted any more: the kept first halves serve, nothing is compiled whole, and it is over after one time.
+    #[test]
+    fn what_is_gone_through_again_keeps_its_first_half() {
+        if separate_refusals("what_is_gone_through_again_keeps_its_first_half") {
+            return;
+        }
+        use super::super::compiled::{Compiled, HEAD, card, tests::folder};
+        use super::super::{driver::Place, finished::Mark};
+        let (Some(device), Some(pack)) = (device(), small_pack("stale")) else { return };
+        let at = folder("stale-kept");
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).unwrap();
+        let (place, head) = (Place { name: "a".into(), made: 5, bytes: 0 }, [1; HEAD]);
+        let keeps = || {
+            let compiled = Compiled::open(&at, card(&device).expect("the card")).expect("the files");
+            let finished = Finished::open(&at, &head, &place).unwrap();
+            let pipelines = Pipelines::with(&device, pack.clone(), 0, Some(compiled)).unwrap().finishing(Some(finished));
+            [1, 2].map(|sample_mask| {
+                let of = described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+                let missing = pipelines.missing(&of, false).unwrap().0;
+                pipelines.keep(&of, false).unwrap();
+                missing
+            })
+        };
+        assert_eq!(keeps(), [Missing::Whole; 2]);
+        assert_eq!(keeps(), [Missing::Nothing; 2], "a healthy cache has nothing to do");
+        let mark = Mark::new(&at, &head, &place);
+        std::fs::write(at.join("stale-a.bin"), [&b"HPCSTAL1"[..], &head, &5u64.to_le_bytes()].concat()).unwrap();
+        assert!(mark.settle());
+        assert_eq!(keeps(), [Missing::Rest; 2]);
+        assert!(!mark.settle());
+        assert_eq!(keeps(), [Missing::Nothing; 2]);
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]

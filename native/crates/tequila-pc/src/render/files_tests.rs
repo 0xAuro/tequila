@@ -548,6 +548,70 @@ fn dynamic_picture_rebind_during_transfer_keeps_the_last_frame() {
     println!("GPU readback verified the final frame after ten in-flight publications");
 }
 
+/// A mod's menu writes views of the same picture again in every frame: it is looked at each time, and no list waits for that.
+#[test]
+fn a_picture_published_every_frame_is_looked_at_and_not_waited_for() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let key = described(3, 128, 256, 1, 1, 28);
+    let (first, next, last) = (File::new(key, 5), File::new(key, 6), File::new(key, 7));
+    let mut memory = first.tiled.clone();
+    let at = memory.as_ptr() as u64;
+    let handle = f.plain(at, &key).unwrap();
+    // The frame that first shows it waits, as does each view of that frame.
+    f.view(handle, 11, 1, None);
+    f.settle();
+    for turn in 2..4 {
+        assert!(matches!(f.view(handle, 11, turn, None), Seen::Here { coming: true, .. }));
+        f.settle();
+    }
+    b.said();
+    let looked = f.counts.plain.load(Relaxed);
+    for turn in 4..14 {
+        f.frame();
+        assert!(matches!(f.view(handle, 11, turn, None), Seen::Here { coming: false, .. }));
+        f.settle();
+        assert!(b.said().is_empty(), "the slot is not written anew for the same bytes");
+    }
+    assert_eq!(f.counts.plain.load(Relaxed), looked + 10);
+    // Written without a word: the look still finds it, and the slot is told.
+    memory.copy_from_slice(&next.tiled);
+    f.frame();
+    assert!(matches!(f.view(handle, 11, 14, None), Seen::Here { coming: false, .. }));
+    f.settle();
+    b.holds(handle, &next, 0);
+    assert!(matches!(b.said().as_slice(), [(11, 14, Some(_), false)]));
+    // The title says that it wrote while such a look is on its way, before it has begun and after: that one is waited for.
+    f.frame();
+    f.view(handle, 11, 15, None);
+    memory.copy_from_slice(&last.tiled);
+    f.memory_written(at);
+    assert!(matches!(f.seen(handle, None), Seen::Here { coming: true, .. }));
+    f.settle();
+    b.holds(handle, &last, 0);
+    f.view(handle, 11, 16, None);
+    let load = lock(&f.loads.0).pop_front().unwrap();
+    f.books().get(handle).unwrap().own.as_mut().unwrap().begun = true;
+    assert!(matches!(f.seen(handle, None), Seen::Here { coming: false, .. }));
+    f.memory_written(at);
+    assert!(matches!(f.seen(handle, None), Seen::Here { coming: true, .. }));
+    b.said();
+    f.lay(&load);
+    assert!(matches!(b.said().as_slice(), [(11, 16, Some(_), true)]), "the slot goes on waiting for the read behind the look");
+    f.settle();
+    assert!(matches!(b.said().as_slice(), [(11, 16, Some(_), false)]));
+    // Another object in its place: the frame of its first view waits again.
+    f.memory_left(at);
+    f.memory_written(at);
+    f.settle();
+    memory.copy_from_slice(&first.tiled);
+    f.frame();
+    assert!(matches!(f.view(handle, 11, 17, None), Seen::Here { coming: true, .. }));
+    f.settle();
+    b.holds(handle, &first, 0);
+    b.quiet();
+}
+
 #[test]
 fn dynamic_picture_filter_only_accepts_flat_color_images() {
     for format in [27, 28, 29, 87, 90, 91] {

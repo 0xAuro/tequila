@@ -7,6 +7,13 @@ const SIZE: [u32; 2] = [32, 16];
 const PITCH: u32 = 256;
 
 #[test]
+fn keeping_nr_on_with_low_headroom_requires_an_explicit_request() {
+    assert!(!nr_force(None));
+    assert!(["", "0", "auto", "no", "off", "false", "unknown"].into_iter().all(|s| !nr_force(Some(s))));
+    assert!(["1", " ON ", "true", "Yes"].into_iter().all(|s| nr_force(Some(s))));
+}
+
+#[test]
 fn numbers_that_are_none_become_harmless_ones() {
     let bad = Numbers { jitter: [f32::NAN, 0.25], vectors_scale: [0.0, f32::INFINITY], milliseconds: -1.0, before_exposure: f32::NAN };
     assert_eq!(bad.sound(), Numbers { jitter: [0.0, 0.25], vectors_scale: [1.0, 1.0], milliseconds: 16.667, before_exposure: 1.0 });
@@ -156,7 +163,11 @@ fn two_masks_become_one_and_a_plain_picture_is_as_large_as_it_is_wanted() {
     assert_eq!([at(0, 8), at(8, 0), at(8, 8)], [255, 255, 0]);
     // The corner of 16x8, twice as large.
     let color = made(&all, 0x300, 10);
-    fill(&gpu, &color.resource, DXGI_FORMAT_R16G16B16A16_FLOAT, |x, y| if x < 8 && y < 8 { four([ONE; 4]) } else { four([TWO, NONE, TWO, ONE]) });
+    fill(&gpu, &color.resource, DXGI_FORMAT_R16G16B16A16_FLOAT, |x, y| match (x, y) {
+        (1, 1) => four([ENDLESS, ONE, ENDLESS, ONE]),
+        (0..8, 0..8) => four([ONE; 4]),
+        _ => four([TWO, NONE, TWO, ONE]),
+    });
     let out = texture(&gpu.device, SIZE, DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap();
     gpu.run(|l| {
         turn(l, &out, Is::Home, Is::Written);
@@ -167,5 +178,11 @@ fn two_masks_become_one_and_a_plain_picture_is_as_large_as_it_is_wanted() {
     let bytes = read(&gpu, &out, DXGI_FORMAT_R16G16B16A16_FLOAT);
     let at = |x: u32, y: u32| -> [u16; 2] { std::array::from_fn(|i| u16::from_le_bytes([bytes[(y * PITCH + 8 * x) as usize + 2 * i], bytes[(y * PITCH + 8 * x) as usize + 2 * i + 1]])) };
     assert_eq!([at(0, 0), at(12, 15), at(31, 15)], [[ONE; 2], [ONE; 2], [TWO, 0]]);
+    // Read without a clean copy, an endless one is no light: nothing around it is brighter for it.
+    for (x, y) in (0..6).flat_map(|y| (0..6).map(move |x| (x, y))) {
+        let [red, green] = at(x, y);
+        assert!(red <= ONE && green == ONE, "{x}, {y}: {red:04x} {green:04x}");
+    }
+    assert!(at(2, 2)[0] < ONE);
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }

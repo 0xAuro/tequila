@@ -186,6 +186,7 @@ export interface Hardware {
   ramBytes: number | null
   logicalCores: number
   os: string
+  developerModeTip: boolean
   cpu: { name: string | null; hybrid: boolean | null; x3d: boolean; logicalCores: number }
   cpuAuto: { profile: string | null; values: CpuProfileValues; reason: string }
   cpuProfiles: CpuProfile[]
@@ -299,6 +300,15 @@ export interface NativeState {
   madeBytes: number
   pipelineBytes: number
   freeBytes: number | null
+}
+
+/** What "Clear Shader Cache" deleted. */
+export interface ClearedShaders {
+  removedFiles: number
+  freedBytes: number
+  locations: string[]
+  /** Files another program holds, which stay. */
+  failedFiles: number
 }
 
 /** Whether a start finds the file with which the native engine makes 3x and 4x on an RTX 40. */

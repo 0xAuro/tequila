@@ -23,6 +23,8 @@ cbuffer Set : register(b0) {
     uint two;
     /// The card counted the groups of the engine's dispatch: with none it wrote nothing, and there is nothing to do.
     uint counted;
+    /// A sample that is no number, or endless, is none on every way out (`LARP_RR_RAW_FINITE`).
+    uint finite_only;
 };
 static const float max_rough_diff = 0.1;
 Texture2D<float4> samples : register(t0);
@@ -114,6 +116,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
     uint own_word = 0xffffffffu;
     bool own_inside = all(dtid.xy < uint2(width, height));
     float3 own_rgb = own_inside ? samples[dtid.xy].rgb : 0.0;
+    // The ways out below that weigh nothing store it as it is. An endless one would be packed as 65408: a white dot that is a number
+    // like any other, which nothing behind this takes out again.
+    if (finite_only != 0u) own_rgb = select(isfinite(own_rgb), own_rgb, 0.0);
     [unroll]
     for (uint oy = 0; oy < 32; oy += 16) {
         [unroll]
