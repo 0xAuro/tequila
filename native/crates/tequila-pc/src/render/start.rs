@@ -159,6 +159,7 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
 pub(super) fn broken(device: &ID3D12Device, folder: Option<&Path>) -> Option<Broken> {
     let broken = Broken::open(folder?, &compiled::card(device).ok()?);
     broken.say();
+    super::theirs::crashed_on(&broken);
     Some(broken)
 }
 
