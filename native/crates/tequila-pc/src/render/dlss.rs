@@ -1239,6 +1239,32 @@ fn no_list<T>() -> Result<T, String> {
     Err("no list to be had".to_owned())
 }
 
+/// Builds the unique enhanced-barrier transitions for XeSS's inputs and output.
+/// Engine textures rest at `Is::Home`, while private sanitized copies rest at `sanitize_home`
+/// (`Is::Input` when `LARP_PC_DLSS_SANITIZE_BATCH` is enabled).
+fn xess_barriers<T: PartialEq + Copy>(
+    out: T,
+    engine: impl IntoIterator<Item = T>,
+    clean: impl IntoIterator<Item = T>,
+    sanitize_home: Is,
+) -> ([(T, Is, Is); 9], usize) {
+    let mut changes = [(out, Is::Home, Is::Written); 9];
+    let mut count = 1;
+    let mut push = |texture: T, from: Is| {
+        if !changes[..count].iter().any(|&(seen, ..)| seen == texture) {
+            changes[count] = (texture, from, Is::Read);
+            count += 1;
+        }
+    };
+    for t in engine {
+        push(t, Is::Home);
+    }
+    for t in clean {
+        push(t, sanitize_home);
+    }
+    (changes, count)
+}
+
 /// # Safety
 /// The recorder's context is this thread's, and `desc` is the engine's description of a picture.
 unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(), String> {
@@ -1490,15 +1516,17 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let clean = if dlss_inputs::cleans_for_others() { dlss_inputs::clean(&renderer.device, &batch, [(&color, render), (&vectors, area)]) } else { [None, None] };
             // (AMD's library turns them itself.)
             let ours = matches!(context, Other::Xess(_));
-            let mut changes = [(&out.resource, Is::Home, Is::Written); 9];
-            let mut count = 1;
+            let (mut changes, count) = if ours {
+                xess_barriers(
+                    &out.resource,
+                    textures.into_iter().flatten().map(|t| &t.resource),
+                    clean.iter().flatten(),
+                    dlss_inputs::input_home(),
+                )
+            } else {
+                ([(&out.resource, Is::Home, Is::Written); 9], 0)
+            };
             if ours {
-                for t in textures.into_iter().flatten().map(|t| &t.resource).chain(clean.iter().flatten()) {
-                    if !changes[..count].iter().any(|&(seen, ..)| seen == t) {
-                        changes[count] = (t, Is::Home, Is::Read);
-                        count += 1;
-                    }
-                }
                 turn_batch(list, &changes[..count]);
             }
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
@@ -1532,7 +1560,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 turn_batch(list, &changes[..count]);
             }
             if made.is_ok() {
-                inputs = super::generate::copied(list, &depth, &vectors, said);
+                inputs = super::generate::copied_with_motion(list, &depth, clean[1].as_ref().unwrap_or(&vectors.resource), said);
             }
             done = Some(made);
             neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
@@ -1673,6 +1701,28 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xess_barriers_restore_sanitized_copies_to_their_own_resting_state() {
+        for sanitize_home in [Is::Input, Is::Home] {
+            let (changes, count) = xess_barriers(99, [1, 2, 3, 4, 2], [7, 8], sanitize_home);
+            assert_eq!(
+                &changes[..count],
+                &[
+                    (99, Is::Home, Is::Written),
+                    (1, Is::Home, Is::Read),
+                    (2, Is::Home, Is::Read),
+                    (3, Is::Home, Is::Read),
+                    (4, Is::Home, Is::Read),
+                    (7, sanitize_home, Is::Read),
+                    (8, sanitize_home, Is::Read),
+                ]
+            );
+            let restored: Vec<_> = changes[..count].iter().map(|&(t, from, to)| (t, to, from)).collect();
+            assert_eq!(restored[5], (7, Is::Read, sanitize_home));
+            assert_eq!(restored[6], (8, Is::Read, sanitize_home));
+        }
+    }
 
     #[test]
     fn native_frame_api_publishes_once_and_follows_client_lifetime() {
