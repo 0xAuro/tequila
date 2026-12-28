@@ -7,6 +7,7 @@
 //! Administrator).
 
 use crate::panels::f1::base::ours;
+use crate::settings;
 use std::sync::Mutex;
 
 use super::State;
@@ -1299,28 +1300,68 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     tracing::info!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 
-/// Alt+Enter switched the window (`crate::panels::f1::base::gpu::on_alt_enter`): the display
-/// mode is kept as the menu's row keeps it, so the row shows what is on the
-/// screen and the next start opens in it. Nothing is kept while the
-/// environment or the command line fixes the option, as it goes first at the
-/// next start anyway.
-// (`system::window` changes the window on Alt+Enter, and does not call this yet: the change is not kept.)
-#[allow(dead_code)]
-pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
-    let Some(i) = STARTS.iter().position(|o| o.key == "display_mode") else {
-        return;
+/// Alt+Enter switched the window (`crate::system::window`): `display_mode` follows it, so that F1 and F10 show what is on the screen and the next start
+/// opens in it. An environment variable that says the option goes first at the next start anyway: nothing is kept then.
+pub(crate) fn alt_enter_switched(borderless: bool) {
+    let _ = keep_window_mode(borderless);
+}
+
+/// The choice counts at once on the caller's thread; the file is written via `keep_later` on another thread, matching F7/F3 so rapid toggles never race.
+fn keep_window_mode(borderless: bool) -> Option<std::thread::JoinHandle<()>> {
+    const KEY: &str = "display_mode";
+    let word = if borderless { "borderless" } else { "windowed" };
+    let row = &STARTS[start(KEY)?];
+    if ours::fixed(KEY) {
+        tracing::info!("settings: Alt+Enter: {KEY} is not kept, the environment says it");
+        return None;
+    }
+    // (No value: there are no settings.)
+    if row.values.get(ours::now(KEY, row.values)?)?.0 == word {
+        return None;
+    }
+    match settings::choose_later(KEY, word) {
+        Ok(handle) => {
+            crate::panels::changed();
+            handle
+        }
+        Err(why) => {
+            tracing::warn!("settings: Alt+Enter: {KEY}: {why}");
+            None
+        }
+    }
+}
+
+#[test]
+fn alt_enter_is_kept_and_both_menus_show_it() {
+    let _alone = settings::alone();
+    let folder = std::env::temp_dir().join(format!("tequila-alt-enter-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "[picture]\nhdr = off\n").unwrap();
+    settings::load(file.clone());
+    let row = &STARTS[start("display_mode").unwrap()];
+    // F1's row and F10's option.
+    let shown = || {
+        let f10 = settings::shown().into_iter().find(|o| o.def.key == row.key).unwrap();
+        (row.values[ours::now(row.key, row.values).unwrap()].0, f10.pick.map(|i| f10.def.choices[i].text))
     };
-    if fixed(i) {
-        return;
-    }
-    let o = &STARTS[i];
-    let wanted = if borderless { "borderless" } else { "windowed" };
-    let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
-    if current(s, i) == to {
-        return;
-    }
-    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
-    tracing::info!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
+    let kept = || std::fs::read_to_string(&file).unwrap();
+    assert_eq!(shown(), ("borderless", None));
+    // It is so already: the file stays as the player has it.
+    assert!(keep_window_mode(true).is_none() && !kept().contains("display_mode"));
+    let first = keep_window_mode(false).unwrap();
+    assert_eq!(shown(), ("windowed", Some("windowed")), "before the disk has it");
+    first.join().unwrap();
+    assert!(kept().contains("display_mode = windowed") && kept().contains("hdr = off"), "{}", kept());
+    // Several in a row, while somebody else writes: the last one stands, in the menus and in the file.
+    let busy = settings::hold_writes();
+    let all: Vec<_> = [true, false, true].into_iter().filter_map(keep_window_mode).collect();
+    assert_eq!((all.len(), shown()), (3, ("borderless", Some("borderless"))));
+    drop(busy);
+    all.into_iter().for_each(|one| one.join().unwrap());
+    assert_eq!(shown(), ("borderless", Some("borderless")));
+    assert!(kept().contains("display_mode = borderless") && !kept().contains("windowed"), "{}", kept());
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
