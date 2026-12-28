@@ -175,8 +175,8 @@ pub struct LaunchOptions {
     pub xemfg_standalone: bool,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
-    /// Updates may also be the dev and release-candidate builds of [`crate::updater::DEV_REPO`]. Off by default:
-    /// that repository is not asked at all then.
+    /// Updates may also be the dev and release-candidate builds of [`crate::updater::DEV_REPO`]. On by default,
+    /// also for files from before the option. Off: that repository is not asked at all.
     pub allow_dev_updates: bool,
 }
 
@@ -306,7 +306,7 @@ impl Default for LaunchOptions {
             mfg_unlocker: PathBuf::new(),
             xemfg_standalone: false,
             fg_camera: FG_CAMERA_REAL.into(),
-            allow_dev_updates: false,
+            allow_dev_updates: true,
         }
     }
 }
@@ -1649,21 +1649,26 @@ mod tests {
     }
 
     #[test]
-    fn dev_updates_default_off_and_round_trip() {
-        assert!(!Config::default().launch.allow_dev_updates);
+    fn dev_updates_default_on_and_round_trip() {
+        assert!(Config::default().launch.allow_dev_updates);
         // Files from before the option, and from the old fork, whose switch does not carry over.
         for old in [
             r#"{}"#,
             r#"{"launch":{}}"#,
-            r#"{"launch":{"includeMarcUpdates":true}}"#,
-            r#"{"includeMarcUpdates":true,"launch":{"vsync":true}}"#,
+            r#"{"launch":{"includeMarcUpdates":false}}"#,
+            r#"{"includeMarcUpdates":false,"launch":{"vsync":true}}"#,
         ] {
-            assert!(!Config::parse_saved(old.as_bytes()).unwrap().launch.allow_dev_updates, "{old}");
+            assert!(Config::parse_saved(old.as_bytes()).unwrap().launch.allow_dev_updates, "{old}");
         }
+        // Switched off stays off.
+        let off = br#"{"launch":{"allowDevUpdates":false}}"#;
+        assert!(!Config::parse_saved(off).unwrap().launch.allow_dev_updates);
         let mut config = Config::default();
-        config.launch.allow_dev_updates = true;
-        let json = serde_json::to_string(&config).unwrap();
-        assert!(json.contains(r#""allowDevUpdates":true"#), "{json}");
-        assert_eq!(Config::parse_saved(json.as_bytes()).unwrap(), config);
+        for allow in [false, true] {
+            config.launch.allow_dev_updates = allow;
+            let json = serde_json::to_string(&config).unwrap();
+            assert!(json.contains(&format!(r#""allowDevUpdates":{allow}"#)), "{json}");
+            assert_eq!(Config::parse_saved(json.as_bytes()).unwrap(), config);
+        }
     }
 }

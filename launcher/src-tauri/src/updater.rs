@@ -20,9 +20,9 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
-/// Asked first, and the only one unless the player turns on "Allow dev updates".
+/// Asked first, and the only one where the player turned off "Allow dev updates".
 pub const OFFICIAL_REPO: &str = "recompdev/tequila";
-/// Dev and release-candidate builds, asked only with "Allow dev updates" on.
+/// Dev and release-candidate builds, asked only with "Allow dev updates" on (the default).
 pub const DEV_REPO: &str = "Ememas07/tequila";
 
 /// A build made with `TEQUILA_UPDATE_REPO` knows that repository alone.
