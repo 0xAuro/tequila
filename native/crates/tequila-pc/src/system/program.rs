@@ -42,7 +42,31 @@ struct Kept {
     sections: u32,
     /// Where the version's name stands.
     name: u32,
-    _even: u32,
+    /// Zero in programs made before in-image Story entries.
+    story_count: u32,
+}
+
+// Keep the entry points in the main image for clients that chain the host's
+// save services. Code is RX throughout; only the separate address table is RW.
+const STORY_COUNT: usize = super::services::STORY.len();
+const STRIDE: u32 = 16;
+
+#[derive(Clone, Copy)]
+pub(super) struct StoryEntries {
+    slots: u32,
+    code: u32,
+}
+
+impl StoryEntries {
+    /// # Safety
+    /// The program is mapped at base. Bind each entry once before publishing it.
+    pub(super) unsafe fn bind(self, base: usize, index: usize, target: usize) -> usize {
+        assert!(index < STORY_COUNT);
+        let slot = (base + self.slots as usize) as *mut usize;
+        // SAFETY: make reserves one aligned address per entry in .pcdata.
+        unsafe { slot.add(index).write(target) };
+        base + self.code as usize + index * STRIDE as usize
+    }
 }
 
 fn read_u16(data: &[u8], at: usize) -> Option<u16> {
@@ -177,6 +201,7 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
 
     let mut data = Block { rva: info.size_of_image.next_multiple_of(section_align), bytes: Vec::new() };
     let first = data.room(8, size_of::<Kept>());
+    let slots = data.room(8, STORY_COUNT * size_of::<usize>());
     let kept = Kept {
         magic: MAGIC,
         hash,
@@ -186,7 +211,7 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
         imports: directory(dir::IMPORT)?.1,
         sections: count as u32,
         name: data.text(name),
-        _even: 0,
+        story_count: STORY_COUNT as u32,
     };
     // SAFETY: plain words without gaps between them.
     data.set(first, unsafe { std::slice::from_raw_parts((&raw const kept).cast::<u8>(), size_of::<Kept>()) });
@@ -250,6 +275,15 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
     let mut code = Block { rva: data.at().next_multiple_of(section_align), bytes: Vec::new() };
     code.put(1, &[0xFF, 0x25]);
     code.put(1, &slot.wrapping_sub(code.rva + 6).to_le_bytes());
+    // After the process entry, one aligned tail jump per service. RIP-relative
+    // addressing works at any load address and preserves the entire Windows ABI.
+    for index in 0..STORY_COUNT as u32 {
+        let at = code.put(STRIDE as usize, &[0xFF, 0x25]);
+        let cell = slots + index * size_of::<usize>() as u32;
+        let delta = i32::try_from(i64::from(cell) - i64::from(at + 6)).map_err(|_| "Story service table out of range")?;
+        code.put(1, &delta.to_le_bytes());
+        code.put(1, &[0xCC; STRIDE as usize - 6]);
+    }
     if mod_tls {
         let getter = code.put(16, &larp_loader::native_tls_slot_getter());
         let i = exports.iter().position(|(name, _)| name == TLS_GETTER).unwrap();
@@ -318,6 +352,7 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
 
 /// The process's program, when it is one of [`make`]'s.
 pub struct Own {
+    pub(super) story: Option<StoryEntries>,
     /// The original as it describes itself: its sections, what it asks for, where it begins.
     pub info: ImageInfo,
     /// BLAKE3 of the original file.
@@ -389,6 +424,19 @@ unsafe fn read(base: usize) -> Option<Own> {
     if kept.magic != MAGIC || kept.sections as usize + 2 != sections.len() {
         return None;
     }
+    let story = match kept.story_count {
+        0 => None,
+        n if n as usize == STORY_COUNT => {
+            let code = sections.iter().find(|s| s.name.as_bytes() == &CODE[..7])?;
+            if data.virtual_size < (size_of::<Kept>() + STORY_COUNT * size_of::<usize>()) as u32
+                || code.virtual_size < (n + 1) * STRIDE
+            {
+                return None;
+            }
+            Some(StoryEntries { slots: data.rva + size_of::<Kept>() as u32, code: code.rva + STRIDE })
+        }
+        _ => return None,
+    };
     sections.truncate(kept.sections as usize);
     let info = ImageInfo {
         machine: half(file)?,
@@ -412,7 +460,7 @@ unsafe fn read(base: usize) -> Option<Own> {
         has_load_config: true,
         codeview: None,
     };
-    Some(Own { info, hash: kept.hash, name: image.text(kept.name)? })
+    Some(Own { story, info, hash: kept.hash, name: image.text(kept.name)? })
 }
 
 /// An image in memory, read by the places it names itself.
@@ -625,6 +673,35 @@ mod tests {
         assert!(!windows_has("api-ms-win-core-synch-l1-1-0.dll", &name("NoSuchFunction")));
         assert!(windows_has("WS2_32.dll", &ImportSymbol::Ordinal(115)));
         assert!(!windows_has("no-such-library.dll", &name("SetEvent")));
+    }
+
+    #[test]
+    fn story_entries_belong_to_the_program_and_forward_stack_arguments() {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        };
+        extern "system" fn sample(a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
+            a + 2 * b + 3 * c + 4 * d + 5 * e
+        }
+        mapped(&small_program(), |module| {
+            let base = module as usize;
+            // SAFETY: our mapped program, with no other users. Each entry is
+            // called only after binding it to a function of exactly this type.
+            unsafe {
+                let story = read(base).unwrap().story.unwrap();
+                assert_eq!(STORY_COUNT, 9);
+                for i in 0..STORY_COUNT {
+                    let at = story.bind(base, i, sample as *const () as usize);
+                    let mut owner = std::ptr::null_mut();
+                    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+                    assert_ne!(GetModuleHandleExW(flags, at as *const u16, &mut owner), 0);
+                    assert_eq!(owner, module);
+                    assert_ne!((at as *const [u8; 6]).read(), [0xFF, 0x25, 0, 0, 0, 0]);
+                    let call: extern "system" fn(usize, usize, usize, usize, usize) -> usize = std::mem::transmute(at);
+                    assert_eq!(call(1, 2, 3, 4, i), sample(1, 2, 3, 4, i));
+                }
+            }
+        });
     }
 
     /// The game's own: `TEQUILA_TEST_PROGRAM=<its exe>`.
