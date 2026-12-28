@@ -85,6 +85,7 @@ type HashSet<T> = std::collections::HashSet<T, BuildHasherDefault<Sum>>;
 struct Options {
     /// Rollback `LARP_PC_FILES_OPT2`: less work under the locks that upload threads and frames share.
     opt2: bool,
+    stutter_guard: bool,
     stream: bool,
     skip_empty: bool,
     batch: bool,
@@ -100,6 +101,7 @@ impl Options {
         let on = |name| !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         Self {
             opt2: super::files::files_opt2(),
+            stutter_guard: on("LARP_PC_STUTTER_GUARD"),
             stream: super::files::stream_opt(),
             skip_empty: on("LARP_PC_FILES_CARD_SKIP_EMPTY"),
             batch: on("LARP_PC_FILES_CARD_BATCH"),
@@ -565,6 +567,16 @@ struct Pending {
     jobs: VecDeque<Job>,
     /// A producer has already asked the worker to look since the last selection, even if some jobs are paced.
     notified: bool,
+}
+
+/// The worker may be scanning the queue with the previous frame's budget. On contention
+/// leave it a wake even if a producer already signalled. The auto-reset event coalesces wakes.
+fn wake_for_frame(pending: &Mutex<Pending>, guard: bool) -> bool {
+    if guard {
+        pending.try_lock().map_or(true, |p| !p.jobs.is_empty())
+    } else {
+        !lock(pending).jobs.is_empty()
+    }
 }
 
 struct Event(HANDLE);
@@ -1323,7 +1335,7 @@ impl Card {
     /// A frame begins: it has bytes for finer levels again, and whatever waits for them goes.
     pub(super) fn begins(&self) {
         self.frames.fetch_add(1, Relaxed);
-        if !lock(&self.pending).jobs.is_empty() {
+        if wake_for_frame(&self.pending, self.options.stutter_guard) {
             // SAFETY: our event.
             let _ = unsafe { SetEvent(self.woken[0].0) };
         }
@@ -2027,6 +2039,37 @@ mod tests {
     use super::super::files_tiles::tests::{described, painted};
     use super::super::testgpu::Gpu;
     use super::*;
+
+    #[test]
+    fn rc3_frame_wakes_without_waiting_for_upload_selection() {
+        let pending = Mutex::<Pending>::default();
+        let guard = Options::new().stutter_guard;
+        assert!(!wake_for_frame(&pending, guard));
+        std::thread::scope(|scope| {
+            let mut selection = lock(&pending);
+            selection.notified = true;
+            let (ready, start) = std::sync::mpsc::sync_channel(0);
+            let (send, receive) = std::sync::mpsc::channel();
+            let queue = &pending;
+            scope.spawn(move || {
+                ready.send(()).unwrap();
+                let start = Instant::now();
+                send.send((wake_for_frame(queue, guard), start.elapsed())).unwrap();
+            });
+            start.recv().unwrap();
+            // With rollback, simulate a 20 ms selection. With the guard the frame must
+            // return before we unlock, regardless of scheduler timing.
+            let timeout = if guard { Duration::from_secs(5) } else { Duration::from_millis(20) };
+            let result = receive.recv_timeout(timeout);
+            drop(selection);
+            assert_eq!(result.is_ok(), guard);
+            let (wake, elapsed) = result.unwrap_or_else(|_| receive.recv().unwrap());
+            assert_eq!(wake, guard);
+            println!("guard={guard}: frame wake decision took {elapsed:?}, returned before unlock: {guard}");
+        });
+        assert!(lock(&pending).notified);
+        assert!(!wake_for_frame(&pending, guard));
+    }
 
     #[test]
     fn reaper_only_receives_uploads_after_the_last_borrow() {
