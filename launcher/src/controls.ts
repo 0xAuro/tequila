@@ -98,7 +98,7 @@ export const nativeNotes: Record<string, string> = {
 }
 
 /** Options only the native engine reads: greyed out while the classic one is chosen. */
-export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix', 'overlay_mode', 'overlay_key', 'first_person_key']
+export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix', 'overlay_mode', 'overlay_key', 'first_person_key', 'fastStartup']
 
 export const launchFields: LaunchFieldMeta[] = [
   {
@@ -382,6 +382,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: 'Jumps straight past startup logos to the title screen.',
+    control: 'toggle',
+  },
+  {
+    key: 'fastStartup',
+    label: 'Fast Startup',
+    description: 'Continues with your signed-in account and skips the opening camera flight and waits on the first load.',
     control: 'toggle',
   },
   {
@@ -760,7 +766,7 @@ export const soundTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['engine', 'skipIntro', 'weatherFix', 'allowDevUpdates']
+export const gameTabLaunchFields: string[] = ['engine', 'skipIntro', 'fastStartup', 'weatherFix', 'allowDevUpdates']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

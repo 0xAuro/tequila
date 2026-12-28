@@ -22,6 +22,7 @@ pub mod draw_distance;
 pub mod effects;
 mod exit_game;
 mod far_objects;
+pub(crate) mod fast_startup;
 pub(crate) mod finer;
 pub mod first_person;
 mod futex;
