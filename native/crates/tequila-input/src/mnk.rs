@@ -1,5 +1,6 @@
 //! Mouse and keyboard as a pad, from `bindings.ini` (`LARP_MNK_BINDINGS`,
-//! the file's path; unset or a file that does not read: off). Ported from
+//! the file's path); a line that does not read is left out, the others count.
+//! Ported from
 //! Darner's `mnk.rs` (v2026.12.04.01): keys and mouse buttons press the
 //! pad's buttons, triggers and left stick as the file binds them; the
 //! mouse's motion is the right stick (the cursor kept at the window's
@@ -838,13 +839,62 @@ pub(crate) fn upsert_ini_key(text: &str, key_name: &str, aliases: &[&str], value
 
 /// Puts `text` in the file's place. After a power cut there is what was there before, or this, and nothing in between.
 pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    save_by(path, text, |tmp| std::fs::rename(tmp, path))
+}
+
+/// Writes `text` beside the file and has `replace` put it in its place. If that fails, nothing is left beside it.
+fn save_by(path: &Path, text: &str, replace: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     folder_of(path)?;
     let tmp = path.with_extension("ini.new");
     let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
     drop(file);
-    std::fs::rename(&tmp, path)
+    let done = written.and_then(|()| replace(&tmp));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// How often a save is tried again while another program holds the file, and the pause before each.
+const SAVE_RETRIES: u32 = 5;
+const SAVE_PAUSE: Duration = Duration::from_millis(10);
+
+/// `LARP_BINDINGS_SAVE_RETRY` (default on; `0`: a save is tried once, and does not look whether the file changed meanwhile).
+fn save_retry_enabled() -> bool {
+    std::env::var("LARP_BINDINGS_SAVE_RETRY").ok().and_then(|v| flag(&v)) != Some(false)
+}
+
+// Adapted from VK v0.9.1 (`save_ini`, `retry_persist`), GPL-3.0-or-later.
+/// [`save_atomic`], but a virus scanner or an editor that holds the file for a moment does not fail it, and what another program saved since `before` was
+/// read (`None`: there was no file) is not written over.
+fn save_over(path: &Path, before: Option<&str>, text: &str, mut pause: impl FnMut()) -> std::io::Result<()> {
+    let once = |tmp: &Path| {
+        let now = match text_of(path) {
+            Ok(now) => Some(now),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if now.as_deref() != before {
+            return Err(std::io::Error::other("bindings.ini was changed by another program meanwhile"));
+        }
+        std::fs::rename(tmp, path)
+    };
+    save_by(path, text, |tmp| {
+        for _ in 0..SAVE_RETRIES {
+            match once(tmp) {
+                Err(e) if held(&e) => pause(),
+                done => return done,
+            }
+        }
+        once(tmp)
+    })
+}
+
+/// Whether another program has the file open so that it cannot be read or replaced now.
+fn held(e: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    e.raw_os_error().is_some_and(|code| [ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION].contains(&(code as u32)))
 }
 
 /// The first file. One that is there after all (it could not be seen for a moment) stays as it is, and that is an error.
@@ -1569,14 +1619,19 @@ fn allowed(new: (Bindings, Vec<String>), known: &[String]) -> Result<(Bindings, 
 fn change(make: impl FnOnce(&LiveStore, &str, &str) -> Result<String, String>) -> Result<PathBuf, String> {
     let live = store().ok_or("bindings.ini not active")?;
     let mut raw = live.raw_text.lock().unwrap_or_else(|e| e.into_inner());
-    let disk = match text_of(&live.path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => raw.clone(),
+    let before = match text_of(&live.path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),
     };
-    let text = make(live, &raw, &disk)?;
+    let text = make(live, &raw, before.as_deref().unwrap_or(&raw))?;
     let (bindings, wrong) = understood(&text, true)?;
-    save_atomic(&live.path, &text).map_err(|e| e.to_string())?;
+    let saved = if save_retry_enabled() {
+        save_over(&live.path, before.as_deref(), &text, || std::thread::sleep(SAVE_PAUSE))
+    } else {
+        save_atomic(&live.path, &text)
+    };
+    saved.map_err(|e| e.to_string())?;
     live.publish(&mut raw, text, bindings, &wrong);
     Ok(live.path.clone())
 }
@@ -3430,6 +3485,50 @@ mod tests {
         assert_eq!(of(&format!("# mine\n{file}")), Ok(4));
         assert_eq!(of(&file.replace("Horn = Qx", "Horn = Q")), Ok(3));
         assert_eq!(of(&file.replace("LS = C ", "LS = Cc ")), Err("line 6: LS = Cc".into()));
+    }
+
+    #[test]
+    fn a_file_held_for_a_moment_is_saved_and_another_programs_save_is_kept() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let folder = std::env::temp_dir().join(format!("tequila-held-{}", std::process::id()));
+        let path = folder.join("bindings.ini");
+        let new = path.with_extension("ini.new");
+        let says = || text_of(&path).unwrap();
+        // 0: nobody else can even read it; 1: they can, but not replace it.
+        let hold = |share| std::fs::File::options().read(true).share_mode(share).open(&path).unwrap();
+        // No file yet.
+        save_over(&path, None, "MoveUp = W\n", || panic!("nobody holds it")).unwrap();
+        for share in [0, 1] {
+            save_atomic(&path, "MoveUp = W\n").unwrap();
+            // Held for two tries.
+            let (mut other, mut pauses) = (Some(hold(share)), 0);
+            save_over(&path, Some("MoveUp = W\n"), "MoveUp = Z\n", || {
+                pauses += 1;
+                if pauses == 2 {
+                    other = None;
+                }
+            })
+            .unwrap();
+            assert_eq!((pauses, says().as_str(), new.exists()), (2, "MoveUp = Z\n", false));
+
+            // Held for good: an error, after so many tries, and nothing changes.
+            let (other, mut pauses) = (hold(share), 0);
+            let error = save_over(&path, Some("MoveUp = Z\n"), "MoveUp = S\n", || pauses += 1).unwrap_err();
+            drop(other);
+            assert!(held(&error), "{error}");
+            assert_eq!((pauses, says().as_str(), new.exists()), (SAVE_RETRIES, "MoveUp = Z\n", false));
+
+            // Whoever held it was saving it: theirs stays.
+            let mut other = Some(hold(share));
+            let error = save_over(&path, Some("MoveUp = Z\n"), "MoveUp = S\n", || {
+                other = None;
+                std::fs::write(&path, "MoveUp = E\n").unwrap();
+            })
+            .unwrap_err();
+            assert!(!held(&error), "{error}");
+            assert_eq!((says().as_str(), new.exists()), ("MoveUp = E\n", false));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
