@@ -9,6 +9,7 @@
 //!
 //! Recorders tell of those ([`targets`], [`Recorder::tell_of_rays`]); [`find`] takes what fits the picture that is to be made. Without surfaces, which
 //! is said once, DLSS makes the picture alone. From Darner's `dlss/rr.rs` and Tequila's `rr.rs`, `rr/convert.rs`, `rrdecode.rs` (GPL-3.0-or-later).
+use std::cell::LazyCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
@@ -220,7 +221,7 @@ pub(super) fn on() -> bool {
 
 /// The card has too little memory for it just now.
 static NO_ROOM: AtomicBool = AtomicBool::new(false);
-/// On a card with less than this what it needs does not fit beside generated pictures, nor while memory is short. (One of 10 GB has some 9.3 GiB for us.)
+/// On a card with less than this what it needs may not fit beside generated pictures, nor while memory is short. (One of 10 GB has some 9.3 GiB for us.)
 const NEEDS_CARD: u64 = 19 << 29;
 /// Keep the long hold after exhaustion or Frame Generation. The card's early warning
 /// (less than 768 MiB free) gets a grace period and a shorter hold of its own.
@@ -232,6 +233,45 @@ const RR_RECOVERY_HEADROOM: u64 = 1536 << 20;
 const RETRIP_MS: u64 = 30_000;
 const STABLE_MS: u64 = 60_000;
 const COOLDOWN_MS: [u64; 4] = [RECOVER_MS, 15_000, 60_000, 300_000];
+
+/// `LARP_PC_RR_CAR_OPT=0`: on a card with less than [`NEEDS_CARD`] it steps aside whenever pictures are generated or less than 768 MiB are free, as before.
+/// (Super Resolution, which then takes its place without a word in the picture, leaves the grain of mirrored light on the paint of cars.)
+fn car_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| dlss_inputs::says("LARP_PC_RR_CAR_OPT"))
+}
+
+/// What [`need`] says of the picture that is made now (0: none was asked for yet).
+static NEED: AtomicU64 = AtomicU64::new(0);
+
+/// A picture drawn and shown so large is asked for.
+pub(super) fn shows(render: [u32; 2], output: [u32; 2]) {
+    if car_opt() {
+        NEED.store(need(render, output), Relaxed);
+    }
+}
+
+/// The bytes it takes of the card for a picture: the library's part, and our [`FORMATS`] with the distance that is kept. The library's is a line through
+/// what an RTX 4080 with driver 621.14 gave each of its models (`dlss::tests::what_each_kind_takes_of_the_card_s_memory`), the most of them:
+///
+/// | drawn, shown | D, E | F | Super Resolution K | M |
+/// |---|---|---|---|---|
+/// | 720p, 1080p | 157 MiB | 176 | 80 | 164 |
+/// | 960p, 1440p | 334 | 307 | 141 | 287 |
+/// | 1440p, 2160p | 606 | 688 | 303 | 646 |
+/// | 2160p, 2160p | 1314 | 1308 | 303 | 1085 |
+///
+/// So Super Resolution in its place, which is M by itself, gives next to nothing back: in play at 960p for 1440p with 7400 MiB, 6480 to 6544 MiB were in
+/// use with M and 6566 to 6583 with E. (668 MiB less were seen while neither was there.)
+fn need(render: [u32; 2], output: [u32; 2]) -> u64 {
+    let [drawn, shown] = [render, output].map(|[w, h]| u64::from(w) * u64::from(h));
+    let library = (138 * drawn + 24 * shown).max(158 * drawn + 6 * shown);
+    // MiB for a million pixels; and bytes for each.
+    (library << 20) / 1_000_000 + 31 * drawn
+}
+
+/// So much stays free beside it, at the least and at the most: as much as it takes, for whoever takes its place is made before it is gone.
+const LEFT: [u64; 2] = [256 << 20, 768 << 20];
 
 fn forced(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
@@ -289,13 +329,15 @@ struct Pressure {
     soft_until: u64,
     recovered_at: Option<u64>,
     trips: usize,
+    /// What it takes for the picture of now ([`need`]; 0: there is none yet). None: the card's size and its early warning alone count.
+    need: Option<u64>,
 }
 
 static PRESSURE: LazyLock<Mutex<Pressure>> = LazyLock::new(|| Mutex::new(Pressure::new(dlss_inputs::says("LARP_PC_RR_THRASH_GUARD"))));
 
 impl Pressure {
     fn new(guard: bool) -> Self {
-        Self { guard, hard: None, short_since: None, soft_until: 0, recovered_at: None, trips: 0 }
+        Self { guard, hard: None, short_since: None, soft_until: 0, recovered_at: None, trips: 0, need: None }
     }
 
     fn reset_trips(&mut self, now: u64) {
@@ -315,9 +357,15 @@ impl Pressure {
         if self.recovered_at.is_some_and(|at| now.saturating_sub(at) >= STABLE_MS) {
             self.reset_trips(now);
         }
-        let warning = room < NEEDS_CARD && short;
-        // card::look gives us the budget alone. Query usage only for exhaustion or a due retry.
-        let exhausted = warning && !generates && memory().is_some_and(|[used, budget]| budget != 0 && used >= budget);
+        // Generated pictures are no reason by themselves where it is known what fits: they are in what is used.
+        let left = self.need.map(|need| need.clamp(LEFT[0], LEFT[1]));
+        let generates = generates && left.is_none();
+        // card::look gives us the budget alone. Query usage once at the most, and only for a warning, exhaustion or a due retry.
+        let memory = LazyCell::new(memory);
+        let free = || memory.map(|[used, budget]| budget.saturating_sub(used));
+        // (More free than the early warning asks for: memory was refused.)
+        let warning = room < NEEDS_CARD && short && left.is_none_or(|left| free().is_none_or(|free| free < left || free >= LEFT[1]));
+        let exhausted = warning && !generates && memory.is_some_and(|[used, budget]| budget != 0 && used >= budget);
         let (hard, last) = no_room(room, generates, exhausted, self.hard.is_some(), now, self.hard.unwrap_or_default());
         self.hard = hard.then_some(last);
         let sustained = if warning {
@@ -335,7 +383,10 @@ impl Pressure {
         if retrip || sustained || (warning && self.soft_until != 0) {
             self.soft_until = now.saturating_add(COOLDOWN_MS[self.trips]);
         } else if self.soft_until != 0 && now >= self.soft_until
-            && (!self.guard || (!hard && !short && memory().is_some_and(|[used, budget]| budget.saturating_sub(used) >= RR_RECOVERY_HEADROOM)))
+            && (!self.guard || match self.need.zip(left) {
+                None => !hard && !short && free().is_some_and(|free| free >= RR_RECOVERY_HEADROOM),
+                Some((need, left)) => !hard && !warning && free().is_some_and(|free| free >= need + left),
+            })
         {
             self.soft_until = 0;
         }
@@ -366,6 +417,7 @@ pub(super) fn has_room(room: u64, short: bool) {
     }
     let generates = room != 0 && room < NEEDS_CARD && super::generate::wanted().is_ok_and(|n| n > 0);
     let mut pressure = held(&PRESSURE);
+    pressure.need = car_opt().then(|| NEED.load(Relaxed));
     let is = pressure.update(room, generates, short, now_ms(), super::card::memory_used);
     let was = NO_ROOM.swap(is, Relaxed);
     drop(pressure);
@@ -373,7 +425,7 @@ pub(super) fn has_room(room: u64, short: bool) {
         (false, true) => tracing::info!(
             "Ray Reconstruction: {} MiB of the card's memory are less than it needs while {}: Super Resolution takes its place (Ray Reconstruction on \"force on\": it does not)",
             room >> 20,
-            if generates { "pictures are generated" } else { "memory is short" }
+            if generates && !car_opt() { "pictures are generated" } else { "memory is short" }
         ),
         (true, false) => tracing::info!("Ray Reconstruction: there is room for it again"),
         _ => {}
@@ -1290,6 +1342,88 @@ mod pressure_tests {
             assert!(p.update(ROOM, false, false, 499 + STAYS_AWAY_MS, || panic!("still in the hard hold")));
             assert!(!p.update(ROOM, false, false, 500 + STAYS_AWAY_MS, roomy));
         }
+    }
+
+    /// Drawn and shown, and the most the library took for any of D, E and F, in MiB: `dlss::tests::what_each_kind_takes_of_the_card_s_memory`.
+    #[test]
+    fn what_it_needs_is_no_less_than_what_was_measured() {
+        for (render, output, measured) in [
+            ([1280, 720], [1920, 1080], 176),
+            ([1920, 1080], [1920, 1080], 339),
+            ([1280, 720], [2560, 1440], 213),
+            ([1707, 960], [2560, 1440], 334),
+            ([2560, 1440], [2560, 1440], 597),
+            ([2293, 960], [3440, 1440], 446),
+            ([1920, 1080], [3840, 2160], 464),
+            ([2560, 1440], [3840, 2160], 688),
+            ([3840, 2160], [3840, 2160], 1314),
+        ] {
+            let need = need(render, output) >> 20;
+            assert!((measured..=measured * 5 / 4 + 16).contains(&need), "{render:?} to {output:?}: {need}, measured {measured}");
+        }
+        assert_eq!(need([0; 2], [0; 2]), 0);
+    }
+
+    /// An 8 GB card with 6.4 GiB for the game and 5.8 in use, a picture of 720p shown in 1080p, and two pictures generated for each: Super Resolution had
+    /// always made it, whatever model of Ray Reconstruction was chosen. Now it stays for as long as it fits.
+    #[test]
+    fn generated_pictures_leave_it_where_it_fits() {
+        const MIB: u64 = 1 << 20;
+        let room = 6554 * MIB;
+        let memory = |free: u64| move || Some([room - free * MIB, room]);
+        let mut old = Pressure::new(true);
+        assert!(old.update(room, true, true, 0, memory(615)));
+        let new = || {
+            let mut p = Pressure::new(true);
+            p.need = Some(need([1280, 720], [1920, 1080]));
+            p
+        };
+        let mut p = new();
+        for ms in (0..60_000).step_by(16) {
+            assert!(!p.update(room, true, true, ms, memory(615 - ms / 16 % 300)), "{ms}");
+        }
+        // Less than what its place would take is left: not for one frame, but where it stays so.
+        assert!(!p.update(room, true, true, 60_000, memory(200)));
+        assert!(p.update(room, true, true, 60_000 + GRACE_MS, memory(200)));
+        // Back only where all of it fits beside that.
+        assert!(p.update(room, true, true, 70_000, memory(400)));
+        assert!(!p.update(room, true, true, 70_001, memory(615)));
+        // Nothing left at all: at once, and for long.
+        assert!(p.update(room, true, true, 70_100, memory(0)));
+        assert!(p.update(room, true, true, 70_099 + STAYS_AWAY_MS, memory(615)));
+        assert!(!p.update(room, true, true, 70_100 + STAYS_AWAY_MS, memory(615)));
+        // Memory was refused though Windows says there is plenty.
+        let mut p = new();
+        assert!(!p.update(room, false, true, 0, memory(2000)));
+        assert!(p.update(room, false, true, GRACE_MS, memory(2000)));
+        // No budget to be had: the early warning alone counts, and it does not come back blindly.
+        let mut p = new();
+        assert!(!p.update(room, true, true, 0, || None));
+        assert!(p.update(room, true, true, GRACE_MS, || None));
+        assert!(p.update(room, true, false, 60_000, || None));
+    }
+
+    /// A run at 1440p with 7400 MiB sent it away sixteen times, with never less than 397 MiB free. 2160p keeps nearly the old marks.
+    #[test]
+    fn a_swinging_budget_does_not_send_it_away_while_there_is_room() {
+        const MIB: u64 = 1 << 20;
+        let room = 7400 * MIB;
+        let away = |need: Option<u64>| {
+            let mut p = Pressure::new(true);
+            p.need = need;
+            let mut pictures = 0;
+            for ms in (0..300_000u64).step_by(16) {
+                let free = if ms / 5_000 % 4 == 0 { 397 } else { 1600 };
+                pictures += u32::from(p.update(room, false, free < 768, ms, || Some([room - free * MIB, room])));
+            }
+            pictures
+        };
+        // (Most of the 18750.)
+        assert!(away(None) > 9_375, "{}", away(None));
+        assert_eq!(away(Some(need([1712, 960], [2560, 1440]))), 0);
+        let large = need([2560, 1440], [3840, 2160]);
+        assert_eq!(large.clamp(LEFT[0], LEFT[1]), 768 * MIB);
+        assert!((large + LEFT[1]).abs_diff(RR_RECOVERY_HEADROOM) < 96 * MIB);
     }
 
     #[test]
