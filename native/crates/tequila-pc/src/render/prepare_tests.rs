@@ -155,6 +155,7 @@ fn ready_requires_the_windows_cache_it_recorded() {
     std::fs::write(folder.join(compiled::LIST), [1; 64]).unwrap();
     ready.say(Some(&place)).unwrap();
     assert_eq!(ready.check(), ReadyState::WithWindowsCache);
+    assert_eq!(ready.said(), Some((64, place.clone())), "the marks of what Windows lost go by the same place");
     ready.say(Some(&Place { bytes: place.bytes + 1, ..place.clone() })).unwrap();
     assert_eq!(ready.check(), ReadyState::Missing, "Windows' file shrank");
     ready.say(Some(&Place { made: place.made + 1, ..place })).unwrap();
@@ -182,6 +183,11 @@ fn what_says_that_nothing_is_missing_goes_first() {
     assert!(there(compiled::LIST) && there(compiled::CODE));
     assert_eq!(gone_from(&folder, true).unwrap(), 2);
     assert!(there("places.bin"));
+    // Whoever has it looked at again may have what Windows lost repaired once more; what waits to be repaired still is.
+    ["ready-1.bin", "repaired-1.bin", "stale-1.bin", "finished-1.bin"].into_iter().for_each(write);
+    assert_eq!(gone_from(&folder, false).unwrap(), 2);
+    assert!(there("stale-1.bin") && there("finished-1.bin"));
+    assert_eq!(gone_from(&folder, true).unwrap(), 2);
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -805,7 +811,7 @@ fn another_process_compiles_what_is_missing() {
         let (kept, list) = work_in(&folder);
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept).unwrap())).unwrap();
-        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept)));
+        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept), false));
         let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed());
         gone(if ended.is_ok() { 0 } else { 5 });
     }
@@ -898,7 +904,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         filling::watch(move |now| now.own > before + 6 * TAKEN as u64);
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept))).unwrap();
-        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept))).without(known_broken(&gpu.device, Some(&kept)));
+        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept), false)).without(known_broken(&gpu.device, Some(&kept)));
         let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed());
         gone(if ended.is_ok() { 0 } else { 5 });
     }

@@ -41,7 +41,7 @@ use super::compiled::{self, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
 use super::driver::Place;
 use super::filling::{self, Memory};
-use super::finished::Finished;
+use super::finished::{self, Finished, Mark, repairs};
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines, Scan, pair_key};
 use super::start::{Places, broken as known_broken, folder, kept, known};
@@ -191,30 +191,42 @@ impl Ready {
         std::fs::metadata(list).map_or(0, |m| m.len())
     }
 
+    /// How long the list was then, and where Windows kept its half (without a name: nowhere).
+    fn parse(have: &[u8]) -> Option<(u64, Place)> {
+        let (numbers, name) = have.split_first_chunk::<24>()?;
+        let [len, made, bytes] = numbers.as_chunks::<8>().0 else { return None };
+        let [len, made, bytes] = [*len, *made, *bytes].map(u64::from_le_bytes);
+        Some((len, Place { name: String::from_utf8_lossy(name).into_owned(), made, bytes }))
+    }
+
+    /// How long the list was then, and where Windows kept its half (without a name: nowhere).
+    fn said(&self) -> Option<(u64, Place)> {
+        let have = std::fs::read(&self.file).unwrap_or_default();
+        let have = have.strip_prefix(Self::TAG).and_then(|have| have.strip_prefix(&self.of.to_le_bytes()))?;
+        Self::parse(have)
+    }
+
+    /// Whether what a marker says of the files is so still. `have`: what stands behind its name.
+    fn holds(&self, have: &[u8]) -> ReadyState {
+        let Some((len, place)) = Self::parse(have) else { return ReadyState::Missing };
+        if len == 0 || self.kept() < len {
+            return ReadyState::Missing;
+        }
+        if place.name.is_empty() {
+            ReadyState::WithoutWindowsCache
+        } else if place.is_there() {
+            ReadyState::WithWindowsCache
+        } else {
+            ReadyState::Missing
+        }
+    }
+
     /// (Somebody may have deleted what is kept: then the list is shorter than it was, or Windows' file is another one.)
     fn check(&self) -> ReadyState {
         let have = std::fs::read(&self.file).unwrap_or_default();
         match have.strip_prefix(Self::TAG).and_then(|have| have.strip_prefix(&self.of.to_le_bytes())) {
             Some(have) => self.holds(have),
             None => ReadyState::Missing,
-        }
-    }
-
-    /// Whether what a marker says of the files is so still. `have`: what stands behind its name.
-    fn holds(&self, have: &[u8]) -> ReadyState {
-        let Some((numbers, name)) = have.split_first_chunk::<24>() else { return ReadyState::Missing };
-        let [len, made, bytes] = numbers.as_chunks::<8>().0 else { return ReadyState::Missing };
-        let [len, made, bytes] = [*len, *made, *bytes].map(u64::from_le_bytes);
-        let name = String::from_utf8_lossy(name).into_owned();
-        if len == 0 || self.kept() < len {
-            return ReadyState::Missing;
-        }
-        if name.is_empty() {
-            ReadyState::WithoutWindowsCache
-        } else if (Place { name, made, bytes }).is_there() {
-            ReadyState::WithWindowsCache
-        } else {
-            ReadyState::Missing
         }
     }
 
@@ -267,9 +279,10 @@ pub(super) fn gone_from(folder: &Path, all: bool) -> std::io::Result<usize> {
     let turn = |name: &str| {
         let numbered = |of: &str| name.starts_with(of) && name.ends_with(".bin");
         match name {
-            _ if numbered("ready-") => Some(0),
+            // (Whoever has it looked at again may have Windows' half repaired again, too: [`super::finished::Mark`].)
+            _ if numbered("ready-") || numbered("repaired-") => Some(0),
             compiled::LIST if all => Some(1),
-            _ if all && (name == compiled::CODE || name == broken::FILE || numbered("finished-")) => Some(2),
+            _ if all && (name == compiled::CODE || name == broken::FILE || numbered("finished-") || numbered("stale-")) => Some(2),
             _ => None,
         }
     };
@@ -476,7 +489,14 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
         return (Came::Unknown, state == ReadyState::WithWindowsCache);
     }
     match state {
-        ReadyState::WithWindowsCache => return (Came::Whole, true),
+        ReadyState::WithWindowsCache => {
+            let mark = ready.said().map(|(_, place)| Mark::new(&folder, &head, &place));
+            if !(repairs() && mark.as_ref().is_some_and(Mark::is_stale) && roomy(&folder)) {
+                mark.into_iter().for_each(finished::watch);
+                return (Came::Whole, true);
+            }
+            tracing::info!("PC renderer: the last run found that the driver shader cache had dropped precompiled entries: all are checked before play, and what is missing is rebuilt");
+        }
         ReadyState::WithoutWindowsCache => return (Came::Whole, false),
         ReadyState::Missing => {}
     }
@@ -548,6 +568,9 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
             if let Err(why) = ready.say(place.as_ref()) {
                 tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
             }
+            if let Some(place) = &place {
+                finished::watch(Mark::new(&folder, &head, place));
+            }
         }
         Ok(_) if missing == 0 => {
             tracing::info!("PC renderer: {looked} pipelines were looked at in {minutes:.1} minutes, and nobody waited for the rest; the next start looks again");
@@ -616,7 +639,7 @@ pub(super) fn beside_play(device: &ID3D12Device, places: &Places, pack: &Pack, p
     let (Some(threads), Some(folder)) = (rest_threads(), folder(places)) else { return };
     // (What this start still compiles is what it needs first.)
     lets_go(pipelines);
-    pipelines.finishes(finished(device, Some(&folder)));
+    pipelines.finishes(finished(device, Some(&folder), false));
     drawn.extend(named_in(&seconds()));
     let began = Instant::now();
     let goes_on = AtomicBool::new(true);
@@ -973,7 +996,7 @@ fn compiler_caches(
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     // Track the file actually used by this device, including on older drivers
     // without independent devices and with either explicit cache policy.
-    Ok((compiled, finished(device, Some(folder)), drawn))
+    Ok((compiled, finished(device, Some(folder), true), drawn))
 }
 
 /// Compiles everything that is missing. This is all such a process does; behind [`super::card`].
@@ -995,8 +1018,9 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     work(pipelines, &pack, &known(places), drawn, threads, ByGame::handed())
 }
 
-/// What Windows has finished of what is kept in `folder`, for this program.
-fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
+/// What Windows has finished of what is kept in `folder`, for this program. `anew`: nothing counts if the game found that Windows lost some of it
+/// ([`Mark`]).
+fn finished(device: &ID3D12Device, folder: Option<&Path>, anew: bool) -> Option<Finished> {
     let folder = folder?;
     // (It is opened when something is compiled.)
     driver::wake(device).inspect_err(|why| tracing::warn!(why, "PC renderer: the driver's compiler")).ok()?;
@@ -1005,6 +1029,9 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
         return None;
     };
     let opened = compiled::card(device).and_then(|head| {
+        if anew && repairs() {
+            Mark::new(folder, &head, &place).settle();
+        }
         std::fs::create_dir_all(folder).and_then(|()| Finished::open(folder, &head, &place)).map_err(|e| e.to_string())
     });
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
