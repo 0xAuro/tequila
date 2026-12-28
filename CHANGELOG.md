@@ -5,7 +5,7 @@
 - **A test build on top of v0.8.1.** Please report what you see. We would most like to hear from players with an **RTX 20 or 30** card (3x and 4x frame generation) and with an **Xbox controller** (trigger feel).
 
 ### Launcher
-- **Mod Manager V2:** mods are installed, updated, switched off and removed as packages, several ZIPs at once if you like. Collections keep sets of mods, updates and removals can be undone, and an interrupted change is rolled back (by Marc Mas).
+- **Mod Manager V2:** mods are installed, updated, switched off and removed as packages, several ZIPs at once if you like. Collections keep sets of mods, updates and removals can be undone, and an interrupted change is rolled back (by albiiced).
 - **VIrage v1.0.0 (headless)**, an optional download for the benchmark, on the Runtimes page (by Marc Mas).
 - **XeSS frame generation as a choice, off by default:** XeMFG with MFG-Unlocker, and XeSS as the frame generation engine of the DLSS INT8 package. With thanks to dashdogy, sdli1995 and Intel (by Marc Mas).
 - **Allow dev updates**, in Settings → Game and on by default: release candidates from Ememas07/tequila are offered as well. An official release always comes first, and with the switch off that repository is never asked (by Marc Mas).
@@ -16,14 +16,14 @@
 - Marc Mas is credited by that name everywhere.
 
 ### Native version: mods
-- **ViceHook V2:** mods that need ViceHook start after it, in the right order (by Marc Mas).
-- **FasterMP:** the stock host and client of build 198 start through Tequila's own V7 adapter once the world is on screen (by Marc Mas).
-- **VISE 1.2.0:** its Story save functions work (by Marc Mas).
-- **TrueKeys V2** works from the `mods` folder, and the keyboard stays usable on the start screens (by Marc Mas).
+- **ViceHook V2:** mods that need ViceHook start after it, in the right order (by albiiced).
+- **FasterMP:** the stock host and client of build 198 start through Tequila's own V7 adapter once the world is on screen (by albiiced).
+- **VISE 1.2.0:** its Story save functions work (by albiiced).
+- **TrueKeys V2** works from the `mods` folder, and the keyboard stays usable on the start screens (by albiiced).
 - **Harmless mods no longer slow the game down:** a mod that leaves the engine's job system alone, such as most mods for the controls, keeps Native's CPU job optimizations on. They still go off for mods that change that code or load others (ViceHook, VISE, proxy DLLs), and the log says why. `LARP_MODS_KEEP_JOB_HOOKS` and `LARP_MODS_DISABLE_JOB_HOOKS` work as before, and `LARP_MODS_KEEP_JOB_HOOKS=0` turns them off with any mod (by thefrizzynero).
-- **Fluid Smoke Dynamics** v4.1.7 works in Native as it is: mods that draw along with DLSS find its functions while the game loads, and see the game's original size as long as they are active. `LARP_MOD_PE_COMPAT=0` turns the latter off. It needs DLSS.
-- **Opus audio bridge** for mods, and **Enhanced Gore's** shader overlay is supported (by Marc Mas).
-- **Pictures of the interface** that change while the game runs are looked at again, so reused memory no longer shows an old one (by Marc Mas).
+- **Fluid Smoke Dynamics** v4.1.7 works in Native as it is: mods that draw along with DLSS find its functions while the game loads, and see the game's original size as long as they are active. `LARP_MOD_PE_COMPAT=0` turns the latter off. It needs DLSS (by albiiced).
+- **Opus audio bridge** for mods, and **Enhanced Gore's** shader overlay is supported (by albiiced).
+- **Pictures of the interface** that change while the game runs are looked at again, so reused memory no longer shows an old one (by albiiced).
 
 ### Native version: picture
 - **Reflections of parked cars and people no longer pop** in and out at the edge of the ray-traced reflections. `LARP_RT_STEADY_OBJECTS=0` goes back (by Marc Mas).
