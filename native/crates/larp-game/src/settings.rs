@@ -139,6 +139,12 @@ pub enum Target {
     /// Which top corner the F9 performance overlay sits in
     /// (`larp_gpu::overlay::ask_panel_side`): 0 left, 1 right.
     PanelSide,
+    /// How much of the performance overlay there is: 0 none, 1 the strip, 2 the small panel, 3 all. Kept from one start to the next.
+    /// Not chosen: as the launcher's switch says. (The two after VK v0.9.1, `perf_overlay` and `panel_key`, GPL-3.0-or-later.)
+    OverlayMode,
+    /// A key of the program's own, by Windows' number for it (0: none), and which it is unless chosen.
+    OverlayKey,
+    FirstPersonKey,
     /// Something of the PC program's own, around the title ([`Ours`]).
     Ours(Ours),
 }
@@ -269,6 +275,9 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("left"),
+            Target::OverlayMode => Some("launcher"),
+            Target::OverlayKey => Some("f9"),
+            Target::FirstPersonKey => Some("f7"),
             Target::BeerRr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
@@ -325,6 +334,9 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelSide
+            | Target::OverlayMode
+            | Target::OverlayKey
+            | Target::FirstPersonKey
             | Target::BeerRr
             | Target::HdrPaperWhite
             | Target::RainFix
@@ -726,6 +738,29 @@ const VOLUMES: &[Choice] = &[
 
 /// The F9 overlay's corner.
 const PANEL_SIDES: &[Choice] = &[c("left", 0.0), c("right", 1.0)];
+/// ... its sizes, in the order its key goes through them ...
+const OVERLAY_MODES: &[Choice] = &[c("off", 0.0), c("mini", 1.0), c("simple", 2.0), c("full", 3.0)];
+/// ... and the keys it can have. (F10 has the menu, F11 the alerts and F12 the pictures of the screen; Windows tells no window that Print Screen
+/// went down.)
+const OVERLAY_KEYS: &[Choice] = &[
+    c("f1", 0x70 as f64),
+    c("f2", 0x71 as f64),
+    c("f3", 0x72 as f64),
+    c("f4", 0x73 as f64),
+    c("f5", 0x74 as f64),
+    c("f6", 0x75 as f64),
+    c("f7", 0x76 as f64),
+    c("f8", 0x77 as f64),
+    c("f9", 0x78 as f64),
+    c("insert", 0x2d as f64),
+    c("home", 0x24 as f64),
+    c("end", 0x23 as f64),
+    c("pageup", 0x21 as f64),
+    c("pagedown", 0x22 as f64),
+    c("pause", 0x13 as f64),
+    c("scrolllock", 0x91 as f64),
+    c("off", 0.0),
+];
 
 /// Shares of the whole.
 const PERCENT: &[Choice] = &[
@@ -1873,6 +1908,36 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_HUD_SIDE"),
     },
+    Setting {
+        key: "overlay_mode",
+        page: Page::Picture,
+        label: "Performance overlay mode",
+        about: "Off, Mini, Simple or Full. Its key changes this too, and the next start remembers it.",
+        target: Target::OverlayMode,
+        choices: OVERLAY_MODES,
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY"),
+    },
+    Setting {
+        key: "overlay_key",
+        page: Page::Picture,
+        label: "Performance overlay key",
+        about: "Goes through Off, Mini, Simple and Full. The key does nothing else then. Off: no key.",
+        target: Target::OverlayKey,
+        choices: OVERLAY_KEYS,
+        when: When::Now,
+        env: Some("LARP_OVERLAY_KEY"),
+    },
+    Setting {
+        key: "first_person_key",
+        page: Page::Picture,
+        label: "First-person key",
+        about: "Choose Off to free F7 for another action.",
+        target: Target::FirstPersonKey,
+        choices: &[c("f7", 0x76 as f64), c("off", 0.0)],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_KEY"),
+    },
     // (Tequila has these two in its menu only, for as long as the game runs.)
     ours(
         "hdr_brightness_multiplier",
@@ -2251,6 +2316,26 @@ mod tests {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
         }
+    }
+
+    #[test]
+    fn the_overlay_keeps_its_mode_and_has_a_key_of_its_own() {
+        let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        for (key, target, usual, env) in [
+            ("overlay_mode", Target::OverlayMode, "launcher", "LARP_PERF_OVERLAY"),
+            ("overlay_key", Target::OverlayKey, "f9", "LARP_OVERLAY_KEY"),
+            ("first_person_key", Target::FirstPersonKey, "f7", "LARP_FIRST_PERSON_KEY"),
+        ] {
+            let def = of(key);
+            assert_eq!((def.target, def.target.layer_default(), def.env, def.when), (target, Some(usual), Some(env), When::Now));
+            assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+            assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}");
+        }
+        assert_eq!(of("overlay_mode").choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "mini", "simple", "full"]);
+        let keys = of("overlay_key").choices;
+        let vk = |text: &str| keys.iter().find(|c| c.text == text).map(|c| c.value);
+        assert_eq!([vk("f1"), vk("f9"), vk("off"), vk("f10"), vk("f11"), vk("f12")], [Some(112.0), Some(120.0), Some(0.0), None, None, None]);
+        assert!(keys.iter().enumerate().all(|(i, a)| keys[..i].iter().all(|b| a.value != b.value)), "each key once");
     }
 
     /// Tequila's table, as its own crate has it.

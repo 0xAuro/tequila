@@ -148,6 +148,9 @@ const TITLE_CASE: Values = {
   cas: 'CAS',
   off: 'Off',
   on: 'On',
+  pageup: 'Page Up',
+  pagedown: 'Page Down',
+  scrolllock: 'Scroll Lock',
   boost: 'Boost',
   hardware: 'Hardware',
   native: 'Native / DLAA (Experimental)',
@@ -4380,6 +4383,12 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
+  // The switch counts again, and not the mode the game kept from the last time.
+  if (key === 'perfOverlay' && config.paths.dataDir) {
+    delete values.overlay_mode
+    pendingSettingWrites.overlay_mode = 'default'
+    void flushSettingWrites()
+  }
   // Each console has its preset: graphics quality back to the game's own for that
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)

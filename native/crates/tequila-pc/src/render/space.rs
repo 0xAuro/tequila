@@ -260,6 +260,9 @@ fn arena_attempts(bytes: u64, tuned: bool) -> u64 {
 
 /// Frames after which no list reads what was let go any more.
 const FRAMES: u64 = 6;
+/// A temporary copy may publish its tile before its ownership bit is set.
+/// Readers that see this count must wait for the backing lock.
+const PUBLISHING_COPY: usize = usize::MAX;
 /// In [`Part::shown_at`]: nobody needs the title's own memory there (any more).
 const LOOSE: u16 = 1 << 15;
 /// Likewise: nobody but those who had an address alone ([`Wants::Always`]). A buffer of the card's may take the place of either.
@@ -505,7 +508,6 @@ impl Backing {
                 // Clear the stale address without putting a nonexistent tile back in either pool.
                 tracing::error!(why, granule = g, "PC renderer: retiring a tile without backing");
                 self.places.remove(&g);
-                self.copied.remove(&g);
                 return true;
             }
         };
@@ -514,7 +516,6 @@ impl Backing {
             return false;
         }
         self.places.remove(&g);
-        self.copied.remove(&g);
         heap.used -= 1;
         if heap.used == 0 {
             self.empty.push_back((now, tile.0, Instant::now()));
@@ -604,6 +605,8 @@ struct Part {
     also_before: Box<[AtomicBool]>,
     /// For each granule the block of the title's own memory that stands for it (its number and one, and [`LOOSE`] or [`NAMED`]; 0: none).
     shown_at: Box<[AtomicU16]>,
+    /// Mirror of Backing::copied, allocated only in steps used by copy_for_now.
+    copied: OnceLock<Box<[AtomicU64]>>,
     /// How often each granule was written, or got other memory.
     written: Box<[AtomicU32]>,
     /// Permanent page guards for LARP_PC_GUARD_OPT=0.
@@ -636,6 +639,22 @@ impl Tile {
 }
 
 impl Part {
+    /// Writers are serialized by Space::backing. A reader samples just one word,
+    /// so it cannot combine different generations of a multi-word range.
+    fn mark_copy(&self, g: u64, present: bool) {
+        let words = self.copied.get_or_init(|| (0..PER / 64).map(|_| AtomicU64::new(0)).collect());
+        let word = &words[(g % PER / 64) as usize];
+        let bit = 1 << (g % 64);
+        let old = word.load(Relaxed);
+        word.store(if present { old | bit } else { old & !bit }, Release);
+    }
+
+    fn copied_in_word(&self, first: u64, last: u64) -> bool {
+        let Some(words) = self.copied.get() else { return false };
+        let mask = (u64::MAX << (first % 64)) & (u64::MAX >> (63 - last % 64));
+        words[(first % PER / 64) as usize].load(Acquire) & mask != 0
+    }
+
     /// A run never leaves this step. Only GPU upload tiles of the same heap can be joined.
     fn destination(&self, at: u64, left: u64, runs: bool) -> Option<(*mut u8, u64, bool)> {
         let i = (at % STEP / GRANULE) as usize;
@@ -794,6 +813,7 @@ pub(crate) struct Space {
     /// A successful L0 allocation in place of GPU_UPLOAD indicates a refusal only with a local provider.
     local_upload: bool,
     staged: bool,
+    opt: bool,
     pub(super) benches: Mutex<Vec<IdleBuildBuffer>>,
     copy: CopyOptions,
     placement: Placement,
@@ -1030,6 +1050,7 @@ impl Space {
         Ok(Space {
             reaper: Reaper::shared(),
             staged,
+            opt: super::dlss_inputs::says("LARP_PC_SPACE_OPT"),
             second_from: second.as_ref().map_or(0, |s| s.from),
             device: device.clone(),
             local_upload: !staged && cvv::on_card(device),
@@ -1075,6 +1096,7 @@ impl Space {
                 granules: (0..PER).map(|_| AtomicUsize::new(0)).collect(),
                 also_before: (0..PER).map(|_| AtomicBool::new(false)).collect(),
                 shown_at: (0..PER).map(|_| AtomicU16::new(0)).collect(),
+                copied: OnceLock::new(),
                 written: (0..PER).map(|_| AtomicU32::new(0)).collect(),
                 unordered: OnceLock::new(),
                 second: (0..PER).map(|_| AtomicU32::new(0)).collect(),
@@ -1227,7 +1249,10 @@ impl Space {
         if address >= SPAN {
             return None;
         }
-        if self.shown(address).is_none() && self.window_at(address).is_none() {
+        if self.opt && let Some(place) = self.place(address) {
+            return Some(place);
+        }
+        if self.opt || self.shown(address).is_none() && self.window_at(address).is_none() {
             let _one = self.lock();
             self.window(address / STEP).ok()?;
         }
@@ -1475,6 +1500,13 @@ impl Space {
         if let Some(s) = self.shown(address) {
             return address + len <= s.to;
         }
+        // Resolve a step once. Keep the per-tile alias checks across seams.
+        if self.opt && len <= STEP - address % STEP {
+            let Some(p) = self.part(address / STEP) else { return false };
+            let first = address % STEP / GRANULE;
+            let past = (address % STEP + len.max(1)).div_ceil(GRANULE);
+            return p.granules[first as usize..past as usize].iter().all(|a| Tile(a.load(Acquire)).cpu() != 0);
+        }
         Self::touched(address, len)
             .all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g)))
     }
@@ -1701,8 +1733,8 @@ impl Space {
             if shown && !needed {
                 b.meant.remove(&g);
             }
-            b.copied.remove(&g);
             b.held.entry(g).or_default().users += 1;
+            self.forget_copy(&mut b, g);
         }
         self.copied_granules.store(b.copied.len(), Release);
         Ok(shown && !needed)
@@ -1713,10 +1745,25 @@ impl Space {
         Self::holds(address, len) && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0)
     }
 
+    fn forget_copy(&self, b: &mut Backing, g: u64) {
+        if b.copied.remove(&g) && self.opt {
+            self.part_of(g / PER).mark_copy(g, false);
+        }
+    }
+
     /// Whether any granule in `[address, address + len)` was populated by [`Self::copy_for_now`].
     pub(crate) fn any_copied(&self, address: u64, len: u64) -> bool {
-        if self.copied_granules.load(Acquire) == 0 || !Self::holds(address, len) {
+        let count = self.copied_granules.load(Acquire);
+        if count == 0 || !Self::holds(address, len) {
             return false;
+        }
+        if self.opt {
+            let first = address / GRANULE;
+            let last = (address + len.max(1) - 1) / GRANULE;
+            if count != PUBLISHING_COPY && first / 64 == last / 64 {
+                return self.part(first / PER).is_some_and(|p| p.copied_in_word(first, last));
+            }
+            return self.lock().copied.range(first..=last).next().is_some();
         }
         let b = self.lock();
         Self::touched(address, len).any(|(g, _)| b.copied.contains(&g))
@@ -1730,7 +1777,17 @@ impl Space {
         if Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0) {
             return Ok(None);
         }
-        self.back_locked(&mut b, address, len, false)?;
+        // A recorder which observes a newly backed tile must also observe
+        // either this marker or the completed bitmap publication below.
+        if self.opt {
+            self.copied_granules.store(PUBLISHING_COPY, Release);
+        }
+        if let Err(why) = self.back_locked(&mut b, address, len, false) {
+            if self.opt {
+                self.copied_granules.store(b.copied.len(), Release);
+            }
+            return Err(why);
+        }
         let end = address + len.max(1);
         let mut writes = Vec::new();
         for (g, _) in Self::touched(address, len) {
@@ -1738,7 +1795,9 @@ impl Space {
             let was_free = entry.users == 0;
             entry.users += 1;
             if was_free || b.copied.contains(&g) {
-                b.copied.insert(g);
+                if b.copied.insert(g) && self.opt {
+                    self.part_of(g / PER).mark_copy(g, true);
+                }
                 let lo = address.max(g * GRANULE);
                 let hi = end.min((g + 1) * GRANULE);
                 if hi > lo {
@@ -1837,10 +1896,11 @@ impl Space {
             }
             b.held.remove(&g);
             if !b.meant.contains_key(&g) && b.return_tile(g, now) {
-                self.copied_granules.store(b.copied.len(), Release);
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
                 self.set_granule(g, Tile(0));
                 self.set_also_before(g, false);
+                self.forget_copy(&mut b, g);
+                self.copied_granules.store(b.copied.len(), Release);
                 if let Some(second) = &mut b.second {
                     if let Some(p) = self.part(g / PER) {
                         p.second[(g % PER) as usize].store(0, Release);
@@ -2132,7 +2192,9 @@ impl Space {
         let undo = |b: &mut Backing, fresh: &[u64], why: String| {
             let now = self.frames();
             for &g in fresh {
-                b.return_tile(g, now);
+                if b.return_tile(g, now) {
+                    self.forget_copy(b, g);
+                }
             }
             why
         };
@@ -2217,17 +2279,32 @@ impl Space {
         runs.sort_by_key(of);
         // Resolve every window and heap before enqueueing the first mapping. A failure must
         // not leave a pending mapping to a tile returned by back_with.
-        if of(&runs[0]) != of(&runs[runs.len() - 1]) {
-            for some in runs.chunk_by(|a, b| of(a) == of(b)) {
-                b.heap(some[0].heap)?;
-                self.window_from(some[0].window, some[0].earlier)?;
+        let row = |r: &Run| Row { to: r.to, from: r.from, tiles: r.tiles };
+        let groups = || runs.chunk_by(|a, b| of(a) == of(b));
+        let several = of(&runs[0]) != of(&runs[runs.len() - 1]);
+        if self.opt && several {
+            self.mapper.map_groups(runs.len(), groups().map(|some| {
+                let heap = b.heap(some[0].heap)?;
+                let w = self.window_from(some[0].window, some[0].earlier)?;
+                Ok((&w.resource, &heap.heap, some.iter().map(row)))
+            }))?;
+        } else {
+            if several {
+                for some in groups() {
+                    b.heap(some[0].heap)?;
+                    self.window_from(some[0].window, some[0].earlier)?;
+                }
             }
-        }
-        for some in runs.chunk_by(|a, b| of(a) == of(b)) {
-            let heap = b.heap(some[0].heap)?;
-            let w = self.window_from(some[0].window, some[0].earlier)?;
-            let rows: Vec<Row> = some.iter().map(|r| Row { to: r.to, from: r.from, tiles: r.tiles }).collect();
-            self.mapper.map(&w.resource, Some(&heap.heap), &rows);
+            for some in groups() {
+                let heap = b.heap(some[0].heap)?;
+                let w = self.window_from(some[0].window, some[0].earlier)?;
+                if self.opt && some.len() == 1 {
+                    self.mapper.map(&w.resource, Some(&heap.heap), &[row(&some[0])]);
+                } else {
+                    let rows: Vec<Row> = some.iter().map(row).collect();
+                    self.mapper.map(&w.resource, Some(&heap.heap), &rows);
+                }
+            }
         }
         for r in &runs {
             for i in 0..r.tiles {
@@ -4579,6 +4656,118 @@ mod tests {
             left() < BYTES >> 21
         });
         assert!(gone, "{} MiB of {} stayed behind", left(), BYTES >> 20);
+    }
+
+    #[test]
+    fn copied_ranges_match_the_tree_across_words_steps_and_reuse() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).unwrap();
+        let base = 4 * STEP - 2 * 64 * GRANULE;
+        let check = || {
+            let copied = space.lock().copied.clone();
+            for i in 0..193 {
+                for len in [0, 1, 2, GRANULE, 17 * GRANULE, 64 * GRANULE, 129 * GRANULE] {
+                    let at = base + (i + 1) * GRANULE - 1;
+                    let expected = Space::touched(at, len).any(|(g, _)| copied.contains(&g));
+                    assert_eq!(space.any_copied(at, len), expected, "{i}, {len}");
+                }
+            }
+        };
+        for i in [0, 63, 64, 127, 128, 191] {
+            let at = base + i * GRANULE;
+            space.hold_for_copy(at, 1).unwrap().unwrap();
+            space.let_go(at, 1);
+        }
+        check();
+        if space.opt {
+            let _held = space.lock();
+            assert!(space.any_copied(base, 64 * GRANULE));
+            assert!(!space.any_copied(base + GRANULE, 62 * GRANULE));
+        }
+        space.hold(base + 63 * GRANULE, 2 * GRANULE).unwrap();
+        check();
+        for _ in 0..FRAMES {
+            space.frame();
+        }
+        // Keep the global count nonzero so a stale bit in another word is observable.
+        space.hold_for_copy(base + GRANULE, 1).unwrap().unwrap();
+        check();
+        assert!(!space.any_copied(0, 1) && !space.any_copied(SPAN - 1, 2));
+    }
+
+    #[test]
+    #[ignore = "CPU recording contention, run with optimizations and --nocapture"]
+    fn recording_lookup_throughput() {
+        use std::hint::black_box;
+        use std::sync::Barrier;
+        const THREADS: usize = 4;
+        const LOOKUPS: usize = 100_000;
+        let gpu = Gpu::get().expect("device for setup");
+        let mut space = Space::new(&gpu.device).unwrap();
+        space.opt = true; // Populate the bitmap even when invoked with the rollback set.
+        let base = 4 * STEP;
+        space.back(base, 256 * GRANULE).unwrap();
+        for g in (0..256).step_by(32) {
+            space.hold_for_copy(base + g * GRANULE, 16).unwrap().unwrap();
+        }
+        space.mapper.settle();
+        let mut times = [Vec::new(), Vec::new()];
+        let mut expected = None;
+        for opt in [false, true, true, false].repeat(3) {
+            space.opt = opt;
+            let space = &space;
+            let start = &Barrier::new(THREADS + 1);
+            let (elapsed, hits) = std::thread::scope(|scope| {
+                let jobs: Vec<_> = (0..THREADS).map(|t| scope.spawn(move || {
+                    start.wait();
+                    let mut hits = 0;
+                    for i in 0..LOOKUPS {
+                        let at = black_box(base + ((i * 73 + t) % 256) as u64 * GRANULE);
+                        let len = black_box((1 + i % 8) as u64 * GRANULE);
+                        if space.backed(at, len) && space.any_copied(at, len) {
+                            hits += 1;
+                        }
+                    }
+                    hits
+                })).collect();
+                let began = Instant::now();
+                start.wait();
+                let hits = jobs.into_iter().map(|j| j.join().unwrap()).sum::<usize>();
+                (began.elapsed(), hits)
+            });
+            assert_eq!(*expected.get_or_insert(hits), hits);
+            times[usize::from(opt)].push(elapsed.as_nanos() as f64 / (LOOKUPS * THREADS) as f64);
+        }
+        for (opt, mut samples) in times.into_iter().enumerate() {
+            samples.sort_by(f64::total_cmp);
+            eprintln!("opt={opt} {THREADS} readers, {LOOKUPS} lookups each, ns/lookup {samples:.2?}, hits={expected:?}");
+        }
+
+        // Repeat valid mappings of one tile from each heap. Measure the producer
+        // through publication, draining the mapping queue outside the timer.
+        let runs: Vec<_> = {
+            let b = space.lock();
+            (0..256).step_by(16).map(|to| {
+                let (heap, from) = b.places[&(base / GRANULE + to)];
+                Run { window: base / STEP, earlier: 0, to: to as u32, heap, from, tiles: 1 }
+            }).collect()
+        };
+        let mut times = [Vec::new(), Vec::new()];
+        for opt in [false, true, true, false].repeat(3) {
+            space.opt = opt;
+            let mut b = space.lock();
+            let began = Instant::now();
+            for _ in 0..512 {
+                space.map(&mut b, runs.clone()).unwrap();
+            }
+            times[usize::from(opt)].push(began.elapsed().as_nanos() as f64 / 512.0);
+            drop(b);
+            space.mapper.settle();
+        }
+        for (opt, mut samples) in times.into_iter().enumerate() {
+            samples.sort_by(f64::total_cmp);
+            eprintln!("opt={opt} 16 groups, ns/request {samples:.2?}");
+        }
     }
 
     #[test]

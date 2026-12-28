@@ -370,7 +370,7 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     if crate::panels::message(message, wparam, lparam) {
         return Some(0);
     }
-    if message == WM_KEYDOWN && wparam == F7 && lparam & STILL_DOWN == 0 {
+    if message == WM_KEYDOWN && wparam == F7 && lparam & STILL_DOWN == 0 && crate::panels::first_person_key() {
         crate::settings::change_first_person();
     }
     if let Some(answer) = MESSAGES.get().and_then(|messages| messages(window, message, wparam, lparam)) {

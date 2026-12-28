@@ -53,7 +53,7 @@ and compensate for up to two levels of negative sampler bias on the four normal 
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
-## Programs new or changed since `207a096c` (164)
+## Programs new or changed since `207a096c` (171)
 
 | DXIL | HLSL source | Profile | Entry | Defines | After dxc | Command |
 |---|---|---|---|---|---|---|
@@ -218,9 +218,16 @@ and compensate for up to two levels of negative sampler bias on the four normal 
 | `rays_instances_vector.dxil` | `native/crates/tequila-pc/shaders/rays.hlsl` | `cs_6_6` | `instances` | `RAYS_VECTOR` | - | `dxc -T cs_6_6 -D RAYS_VECTOR -E instances -Fo rays_instances_vector.dxil native/crates/tequila-pc/shaders/rays.hlsl` |
 | `rays_positions_vector.dxil` | `native/crates/tequila-pc/shaders/rays.hlsl` | `cs_6_6` | `positions` | `RAYS_VECTOR` | - | `dxc -T cs_6_6 -D RAYS_VECTOR -E positions -Fo rays_positions_vector.dxil native/crates/tequila-pc/shaders/rays.hlsl` |
 | `rays_triangles_vector.dxil` | `native/crates/tequila-pc/shaders/rays.hlsl` | `cs_6_6` | `triangles` | `RAYS_VECTOR` | - | `dxc -T cs_6_6 -D RAYS_VECTOR -E triangles -Fo rays_triangles_vector.dxil native/crates/tequila-pc/shaders/rays.hlsl` |
+| `rr_objects_ask.dxil` | `native/crates/tequila-pc/shaders/rr_objects.hlsl` | `cs_6_0` | `ask` | - | - | `dxc -T cs_6_0 -E ask -Fo rr_objects_ask.dxil native/crates/tequila-pc/shaders/rr_objects.hlsl` |
+| `rr_objects_keep.dxil` | `native/crates/tequila-pc/shaders/rr_objects.hlsl` | `cs_6_0` | `keep` | - | - | `dxc -T cs_6_0 -E keep -Fo rr_objects_keep.dxil native/crates/tequila-pc/shaders/rr_objects.hlsl` |
+| `rr_objects_pair.dxil` | `native/crates/tequila-pc/shaders/rr_objects.hlsl` | `cs_6_0` | `pair` | - | - | `dxc -T cs_6_0 -E pair -Fo rr_objects_pair.dxil native/crates/tequila-pc/shaders/rr_objects.hlsl` |
+| `rr_objects_reset.dxil` | `native/crates/tequila-pc/shaders/rr_objects.hlsl` | `cs_6_0` | `reset` | - | - | `dxc -T cs_6_0 -E reset -Fo rr_objects_reset.dxil native/crates/tequila-pc/shaders/rr_objects.hlsl` |
+| `rr_objects_take.dxil` | `native/crates/tequila-pc/shaders/rr_objects.hlsl` | `cs_6_0` | `take` | - | - | `dxc -T cs_6_0 -E take -Fo rr_objects_take.dxil native/crates/tequila-pc/shaders/rr_objects.hlsl` |
 | `screen_corner.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `vs_6_6` | `corner` | - | - | `dxc -T vs_6_6 -E corner -Qstrip_reflect -Fo screen_corner.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
 | `screen_pane.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `ps_6_6` | `pane` | - | - | `dxc -T ps_6_6 -E pane -Qstrip_reflect -Fo screen_pane.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
 | `screen_texel.dxil` | `native/crates/tequila-pc/shaders/screen.hlsl` | `ps_6_6` | `texel` | - | - | `dxc -T ps_6_6 -E texel -Fo screen_texel.dxil native/crates/tequila-pc/shaders/screen.hlsl` |
+| `screen_ui_alpha.dxil` | `native/crates/tequila-pc/shaders/screen_ui.hlsl` | `ps_6_6` | `ui_alpha` | - | - | `dxc -T ps_6_6 -E ui_alpha -O3 -WX -Fo screen_ui_alpha.dxil native/crates/tequila-pc/shaders/screen_ui.hlsl` |
+| `screen_ui_pane.dxil` | `native/crates/tequila-pc/shaders/screen_ui.hlsl` | `ps_6_6` | `ui_pane` | - | - | `dxc -T ps_6_6 -E ui_pane -O3 -WX -Fo screen_ui_pane.dxil native/crates/tequila-pc/shaders/screen_ui.hlsl` |
 
 ## Programs unchanged since `207a096c`
 

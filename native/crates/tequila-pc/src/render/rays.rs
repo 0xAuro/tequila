@@ -357,7 +357,7 @@ pub(super) fn enabled(value: &str) -> bool {
     ["1", "on", "true", "yes"].iter().any(|on| value.trim().eq_ignore_ascii_case(on))
 }
 
-fn pipeline(device: &ID3D12Device, signature: &ID3D12RootSignature, code: &[u8]) -> Result<ID3D12PipelineState, String> {
+pub(super) fn pipeline(device: &ID3D12Device, signature: &ID3D12RootSignature, code: &[u8]) -> Result<ID3D12PipelineState, String> {
     let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -580,7 +580,7 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
     emit(list, &[memory, structures]);
 }
 
-fn emit(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {
+pub(super) fn emit(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: all.len() as u32,
@@ -1418,7 +1418,7 @@ mod vector_tests {
 }
 
 #[test]
-fn before_build_covers_inline_unpacking_without_a_position_pass() {
+fn inline_build_barriers_cover_unpacking_and_the_position_pass() {
     for compute in [false, true] {
         let b = scoped(Edge::BeforeBuild, compute);
         // ALL_SHADING on a direct list includes compute, but has its own bit.
@@ -1433,6 +1433,16 @@ fn before_build_covers_inline_unpacking_without_a_position_pass() {
             assert_eq!(b.AccessBefore & u.AccessBefore, u.AccessBefore);
             assert_eq!(b.AccessAfter & u.AccessAfter, u.AccessAfter);
         }
+        // Positions reads the same SRVs as the BLAS and writes a separate UAV.
+        // Both must finish before the next scratch use or a shader reading the pool.
+        let done = scoped(Edge::Built, compute);
+        let stages = D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+        let access = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+        assert_eq!(done.SyncBefore & stages, stages);
+        assert_eq!(done.AccessBefore & access, access);
+        let readers = if compute { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
+        assert_eq!(done.SyncAfter & readers, readers);
+        assert_eq!(done.AccessAfter & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
     }
 }
 

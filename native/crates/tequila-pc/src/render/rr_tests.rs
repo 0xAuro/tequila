@@ -338,8 +338,72 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     gpu.copy_rows(&mask.unwrap(), &buffer, DXGI_FORMAT_R8_UNORM, SIZE, PITCH, false);
     let mask = gpu.read_buffer(&buffer, 0, (PITCH * SIZE[1]).into());
     assert_eq!([(0, 0), (0, 8), (8, 0), (8, 8)].map(|(x, y)| mask[(y * PITCH + x) as usize]), [102, 51, 102, 0]);
+    // Compare the actual pixels, including the clean motion and the raw normal-to-hit
+    // dependency. A compute queue runs the same preparation as a direct queue.
+    fill(&gpu, &vectors, DXGI_FORMAT_R16G16_FLOAT, 4, |x, _| if x == 1 { 0x3c00_7e00 } else { 0xbc00_3c00 });
+    fill(&gpu, &color, DXGI_FORMAT_R11G11B10_FLOAT, 4, |x, _| if x == 2 { 0xffff_ffff } else { 0x781e_03c0 });
+    let capture = |raw: bool, joint: bool| {
+        let mut clean = None;
+        let depth_view = (&depth.resource, DXGI_FORMAT(depth.view_format(0, false, 0).unwrap() as i32));
+        let distance = raw.then(|| crate::render::raw::Distance::test_untraced(&gpu.device, depth_view, SIZE));
+        let mut record = |list: &ID3D12GraphicsCommandList7| {
+            let batch = Batch::new(list);
+            if !joint {
+                clean = Some(dlss_inputs::clean(&gpu.device, &batch, [(&color, SIZE), (&vectors, SIZE)]));
+            }
+            guides_in(&gpu.device, &batch, &found, SIZE, &beside, distance.clone(), joint.then_some((&vectors, &mut clean))).unwrap();
+            let complaints = gpu.complaints();
+            assert!(complaints.is_empty(), "raw={raw}, joint={joint}: {complaints:?}");
+        };
+        if joint {
+            // SAFETY: the allocator and all textures stay through execution.
+            unsafe {
+                let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+                let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(kind).unwrap();
+                let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, kind, &allocator, None).unwrap();
+                record(&list);
+                list.Close().unwrap();
+                gpu.execute_beside(&list);
+            }
+        } else {
+            gpu.run(record);
+        }
+        let clean = clean.unwrap();
+        let copies = clean.iter().zip([DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16_FLOAT]).filter_map(|(t, f)| Some((t.as_ref()?, f)));
+        found.guides.get().unwrap().iter().zip(FORMATS).chain(copies).map(|(tex, format)| {
+            gpu.copy_rows(tex, &buffer, format, SIZE, PITCH, false);
+            let bytes = gpu.read_buffer(&buffer, 0, (PITCH * SIZE[1]).into());
+            let width = SIZE[0] as usize * match format {
+                DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+                DXGI_FORMAT_R16_FLOAT => 2,
+                DXGI_FORMAT_R8_UNORM => 1,
+                _ => 4,
+            };
+            bytes.chunks_exact(PITCH as usize).flat_map(|row| &row[..width]).copied().collect::<Vec<_>>()
+        }).collect::<Vec<_>>()
+    };
+    for raw in [false, true] {
+        let original = capture(raw, false);
+        if dlss_inputs::says("LARP_DLSS_SANITIZE") {
+            assert_eq!(original.len(), 7);
+        }
+        let prepared = capture(raw, dlss_inputs::joint_guides());
+        assert_eq!(original.len(), prepared.len());
+        for (index, (before, after)) in original.iter().zip(prepared).enumerate() {
+            assert!(*before == after, "raw={raw}, output {index} differs");
+        }
+    }
+    if Masks::now() == Masks::None {
+        let unmasked = Beside { masks: [None, None], ..beside };
+        let fresh = look(&told, &wanted, 100).unwrap();
+        gpu.run(|list| assert!(super::guides(&gpu.device, list, &fresh, SIZE, &unmasked).unwrap().mask.is_none()));
+        // SAFETY: a query of a texture still held by fresh.
+        let desc = unsafe { fresh.guides.get().unwrap()[4].GetDesc() };
+        assert_eq!([desc.Width as u32, desc.Height], if dlss_inputs::rr_gpu_opt() { [1, 1] } else { SIZE });
+    }
     crate::render::rr_hit::tests::keep(None, 0, 0);
-    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{complaints:?}");
 }
 
 /// A number of sixteen bits (those that are ordinary, and none).

@@ -31,6 +31,7 @@ export interface LaunchOptions {
   console: string
   resolution: string
   skipIntro: boolean
+  fastStartup: boolean
   streamBudget: number | null
   cardBudget: number | null
   keptMipsMb: number | null

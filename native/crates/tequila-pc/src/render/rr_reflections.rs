@@ -18,6 +18,7 @@ const KEEP_RAYS: u32 = 1 << 15;
 const SCENE_RAYS: u32 = 1 << 16;
 const WATER_RAYS: u32 = 1 << 17;
 const MOTION: u32 = 1 << 18;
+const OBJECTS: u32 = 1 << 19;
 
 fn water() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -141,14 +142,14 @@ fn pair(device: &ID3D12Device, pool: &'static Mutex<Pool>, render: [u32; 2], sur
 // The auxiliary modes write u0 and optionally u3. Unused UAV slots must
 // still have descriptors in Native's fixed table. No additional scratch.
 fn auxiliary(device: &ID3D12Device, batch: &Batch, words: &[u32; WORDS], reads: &[Option<Seen>; READS as usize],
-    first: Seen, other: Option<Seen>, buffer: u64) -> Option<()> {
+    first: Seen, other: Option<Seen>, buffers: [u64; 2]) -> Option<()> {
     let mut slot = held(&PASS);
     let pass = slot.as_mut()?;
     let outputs = [Some(first.0), other.map(|s| s.0)];
     let mut writes = [first; 5];
     writes[3] = other.unwrap_or(first);
     turn_pair(batch.list, outputs, Is::Home, Is::Written);
-    pass.run_with(device, batch, words, reads, &writes, &[buffer], [words[0], words[1]].map(|n| n.div_ceil(8)));
+    pass.run_with(device, batch, words, reads, &writes, &buffers, [words[0], words[1]].map(|n| n.div_ceil(8)));
     turn_pair(batch.list, outputs, Is::Written, Is::Home);
     Some(())
 }
@@ -198,7 +199,7 @@ impl Recorder {
         unsafe {
             self.aside_at(&[surface.clone(), depth.clone()], &[], |list| {
                 recorded = auxiliary(&r.device, &Batch::new(list), &constants, &inputs,
-                    (&kept[0], SURFACE), Some((&kept[1], DXGI_FORMAT_R32_FLOAT)), r.nothing.va);
+                    (&kept[0], SURFACE), Some((&kept[1], DXGI_FORMAT_R32_FLOAT)), [r.nothing.va; 2]);
             });
         }
         recorded?;
@@ -248,7 +249,7 @@ impl Recorder {
         unsafe {
             self.aside_at(std::slice::from_ref(&from), &[], |list| {
                 recorded = auxiliary(&r.device, &Batch::new(list), &constants, &inputs,
-                    (&kept[0], GRID), Some((&kept[1], METRES)), va);
+                    (&kept[0], GRID), Some((&kept[1], METRES)), [va; 2]);
             });
         }
         recorded?;
@@ -321,15 +322,23 @@ fn relative(current: &View, old: &View) -> [[f32; 4]; 3] {
 
 pub(super) fn record_motion<'a>(device: &ID3D12Device, batch: &Batch, found: &'a Found, mut constants: [u32; WORDS],
     mut reads: [Option<Seen<'a>>; READS as usize], guides: &'a Made5) -> Option<Arc<ID3D12Resource>> {
-    let (old, scale) = found.previous?;
-    let current = found.current.as_ref()?;
     let render = [constants[0], constants[1]];
-    let format = DXGI_FORMAT(found.vectors.view_format(0, false, 0)? as i32);
-    if constants[15] & (SCENE_RAYS | WATER_RAYS) == 0 || constants[15] & DEPTH_INVERTED == 0
-        || reads[6].is_none() || !matches!(format.0, 16 | 34) || found.vectors.title.samples > 1
-        || found.vectors.title.depth != 1 || current.projection[3][2] <= 0.0 {
-        return None;
-    }
+    let inputs = (|| {
+        let (old, scale) = found.previous?;
+        let current = found.current.as_ref()?;
+        let format = DXGI_FORMAT(found.vectors.view_format(0, false, 0)? as i32);
+        if constants[15] & (SCENE_RAYS | WATER_RAYS) == 0 || constants[15] & DEPTH_INVERTED == 0
+            || reads[6].is_none() || !matches!(format.0, 16 | 34) || found.vectors.title.samples > 1
+            || found.vectors.title.depth != 1 || current.projection[3][2] <= 0.0 {
+            return None;
+        }
+        Some((current, old, scale, format))
+    })();
+    // Keep the current list even on reset, water-only or missing-hit frames.
+    // Only an opaque trace with usable cameras can consume pairs.
+    let cameras = inputs.as_ref().filter(|_| constants[15] & SCENE_RAYS != 0).map(|(now, old, ..)| (*now, old));
+    let objects = found.objects.as_ref().and_then(|input| input.advance(batch.list, cameras));
+    let (current, old, scale, format) = inputs?;
     let mut cache = held(&MOVEMENT);
     let lease = match cache.acquire(|s| *s == render) {
         Some(lease) => lease,
@@ -337,6 +346,9 @@ pub(super) fn record_motion<'a>(device: &ID3D12Device, batch: &Batch, found: &'a
     };
     drop(cache);
     constants[15] |= MOTION;
+    if objects.is_some() {
+        constants[15] |= OBJECTS;
+    }
     constants[22..24].copy_from_slice(&scale.map(f32::to_bits));
     constants[24..28].copy_from_slice(&[old.projection[0][0], old.projection[1][1], current.projection[2][2], current.projection[3][2]].map(f32::to_bits));
     for (row, dst) in relative(current, &old).iter().zip(constants[28..].chunks_exact_mut(4)) {
@@ -345,7 +357,7 @@ pub(super) fn record_motion<'a>(device: &ID3D12Device, batch: &Batch, found: &'a
     reads[0] = Some((&found.vectors.resource, format));
     reads[1] = Some((&guides[2], FORMATS[2]));
     reads[4] = Some((&guides[3], FORMATS[3]));
-    auxiliary(device, batch, &constants, &reads, (&lease, VECTORS), None, found.nothing)?;
+    auxiliary(device, batch, &constants, &reads, (&lease, VECTORS), None, objects.unwrap_or([found.nothing; 2]))?;
     Some(lease)
 }
 
@@ -411,15 +423,15 @@ mod tests {
             reads[10] = Some((&depths, DXGI_FORMAT_R32_FLOAT));
             let mut capture = words(size, None, KEEP_WATER, size, [0.; 2]);
             capture[21] = snapshots.turn;
-            auxiliary(device, &batch, &capture, &reads, (&surface_copy[0], SURFACE), Some((&surface_copy[1], DXGI_FORMAT_R32_FLOAT)), va).unwrap();
+            auxiliary(device, &batch, &capture, &reads, (&surface_copy[0], SURFACE), Some((&surface_copy[1], DXGI_FORMAT_R32_FLOAT)), [va; 2]).unwrap();
             capture[15] = KEEP_RAYS;
             capture[20] = snapshots.stamp;
             for (source, result) in rays.iter().zip([&dry, &wet]) {
                 reads[4] = Some((source, DXGI_FORMAT_R32_FLOAT));
-                auxiliary(device, &batch, &capture, &reads, (&result[0], GRID), Some((&result[1], METRES)), va).unwrap();
+                auxiliary(device, &batch, &capture, &reads, (&result[0], GRID), Some((&result[1], METRES)), [va; 2]).unwrap();
             }
         });
-        let run = |snapshots: &Snapshots| gpu.run(|list| {
+        let run = |snapshots: &Snapshots, objects: Option<[u64; 2]>| gpu.run(|list| {
             let batch = Batch::new(list);
             let mut reads = [None; READS as usize];
             reads[1] = Some((&normal, SURFACE));
@@ -430,24 +442,26 @@ mod tests {
             snapshots.bind(&mut reads, &mut w);
             let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
-            held(&PASS).as_mut().unwrap().run_with(device, &batch, &w, &reads, &writes, &[va], [1, 1]);
+            held(&PASS).as_mut().unwrap().run_with(device, &batch, &w, &reads, &writes, &[va; 2], [1, 1]);
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
             reads[0] = Some((&vectors, VECTORS));
             reads[1] = Some(writes[2]);
             reads[4] = Some(writes[3]);
             w[15] |= MOTION;
+            if objects.is_some() { w[15] |= OBJECTS; }
+            for i in [4, 9, 14] { w[i] = 1f32.to_bits(); }
             w[7] = 1f32.to_bits();
             w[11] = 1f32.to_bits();
             w[22..28].copy_from_slice(&[-2f32, 1., 1., 1., 0., 1.].map(f32::to_bits));
             w[28..].copy_from_slice(&[1f32,0.,0.,0.5, 0.,1.,0.,0., 0.,0.,1.,0.].map(f32::to_bits));
-            auxiliary(device, &batch, &w, &reads, (&movement, VECTORS), None, va).unwrap();
+            auxiliary(device, &batch, &w, &reads, (&movement, VECTORS), None, objects.unwrap_or([va; 2])).unwrap();
         });
         let read = |tex, format, stride: u64| {
             gpu.copy_rows(tex, &buffer, format, size, 256, false);
             let row = gpu.read_buffer(&buffer, 0, 8 * stride);
             row.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>()
         };
-        run(&snapshots);
+        run(&snapshots, None);
         let hits = || read(&guides[3], METRES, 2);
         assert_eq!(hits(), [0x4600, 0x4200, 0x4600, 0x4200, 0x7bff, 0x7bff, 0x4400, 0x7bff]);
         let normals = read(&guides[2], FORMATS[2], 8);
@@ -462,11 +476,38 @@ mod tests {
         assert!((0xb200..0xb800).contains(&motion[2]), "{motion:x?}"); // glossy road
         assert_eq!(motion[6], 0xb800); // glass
         assert_eq!(motion[10], 0x4400); // moving object
+        // Two compact records. The second moves +0.5 along X, so the
+        // glossy road gets twice the camera-only motion. Water, glass,
+        // a moving surface, a far hit and an out-of-range index do not.
+        let make_buffer = |words: &[u32]| {
+            let b = committed(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+            gpu.write_buffer(&b, 0, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+            b
+        };
+        let mut records = [0; 4 + 2 * 12];
+        records[0] = 2;
+        records[4 + 12 + 3] = 0.5f32.to_bits();
+        let pairs = make_buffer(&records);
+        let mut hit_words = [[0, 1 << 17, 0x8000_0000]; 16];
+        hit_words[6][1] = 2 << 17;
+        let trace = make_buffer(&hit_words.concat());
+        // SAFETY: both buffers live past the synchronous readback.
+        let addresses = unsafe { [trace.GetGPUVirtualAddress(), pairs.GetGPUVirtualAddress()] };
+        run(&snapshots, Some(addresses));
+        let moved = read(&movement, VECTORS, 4);
+        assert!(moved[2].abs_diff(motion[2] + 0x400) <= 2, "{moved:x?} vs {motion:x?}");
+        for i in [0, 2, 3, 4, 5, 6, 7] {
+            assert_eq!(moved[2 * i], motion[2 * i]);
+        }
+        hit_words[1][2] |= 0x2000_0000;
+        gpu.write_buffer(&trace, 0, &hit_words.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        run(&snapshots, Some(addresses));
+        assert_eq!(read(&movement, VECTORS, 4), motion);
         snapshots.turn = 3;
-        run(&snapshots);
+        run(&snapshots, None);
         assert_eq!(hits()[0], 0x4200);
         snapshots.stamp += 1;
-        run(&snapshots);
+        run(&snapshots, None);
         assert_eq!(hits(), [0; 8]);
         let complaints = gpu.complaints();
         assert!(complaints.is_empty(), "{complaints:?}");

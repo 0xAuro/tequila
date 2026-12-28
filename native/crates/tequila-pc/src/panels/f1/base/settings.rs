@@ -785,7 +785,8 @@ pub static SETTINGS: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::ne
         })
         .collect();
     for o in ours::SETTINGS {
-        if all.iter().any(|s| s.key == o.key) || super::ours::has_row(o.key) {
+        // (The menu's own figures have the row `perf_overlay`.)
+        if o.target == ours::Target::OverlayMode || all.iter().any(|s| s.key == o.key) || super::ours::has_row(o.key) {
             continue;
         }
         let page = match o.page {

@@ -684,4 +684,12 @@ export default {
   "The shader cache is already empty.": "ذاكرة التخزين المؤقت للمظللات فارغة بالفعل.",
   "TEQUILA is still running. Close it before clearing the shader cache.": "ما زال TEQUILA يعمل. أغلقه قبل مسح ذاكرة التخزين المؤقت للمظللات.",
   "Stop TEQUILA before clearing the shader cache": "أوقف TEQUILA قبل مسح ذاكرة التخزين المؤقت للمظللات",
+  "Mini": "مصغّر",
+  "Simple": "بسيط",
+  "Performance overlay mode": "وضع طبقة الأداء",
+  "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.": "حجم طبقة الأداء. يغيّره مفتاحها أيضًا، ويُحفظ للتشغيل التالي. يتبع الوضع التلقائي مفتاح «طبقة الأداء».",
+  "Performance overlay key": "مفتاح تراكب الأداء",
+  "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "يتنقل بين معطّل ومصغّر وبسيط وكامل. لا يفعل المفتاح عندها أي شيء آخر في اللعبة. معطّل: بلا مفتاح.",
+  "First-person key": "مفتاح منظور الشخص الأول",
+  "Choose Off to free F7 for another action.": "اختر إيقاف لاستخدام F7 لإجراء آخر.",
 } satisfies Record<string, string>

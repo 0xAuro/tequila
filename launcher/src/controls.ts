@@ -98,7 +98,7 @@ export const nativeNotes: Record<string, string> = {
 }
 
 /** Options only the native engine reads: greyed out while the classic one is chosen. */
-export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix']
+export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects', 'rdna2ShadowFix', 'overlay_mode', 'overlay_key', 'first_person_key', 'fastStartup']
 
 export const launchFields: LaunchFieldMeta[] = [
   {
@@ -385,6 +385,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'fastStartup',
+    label: 'Fast Startup',
+    description: 'Continues with your signed-in account and skips the opening camera flight and waits on the first load.',
+    control: 'toggle',
+  },
+  {
     key: 'sharpShadows',
     label: 'Sharp Sun & Night Shadows',
     description: 'Opt-in shadow tuning by Peacerabbit: sharper 3072 sun shadows with wider range, no half-res drops, and crisper nighttime local-light shadows (Classic + Native).',
@@ -653,6 +659,9 @@ export const graphicsTabFields: string[] = [
   'rtFarObjects',
   'gamma',
   'perfOverlay',
+  'overlay_mode',
+  'overlay_key',
+  'first_person_key',
   'hidePipelineBanner',
 ]
 
@@ -757,7 +766,7 @@ export const soundTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['engine', 'skipIntro', 'weatherFix', 'allowDevUpdates']
+export const gameTabLaunchFields: string[] = ['engine', 'skipIntro', 'fastStartup', 'weatherFix', 'allowDevUpdates']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -939,6 +948,13 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '0', label: 'Off (0)' },
     { value: '1', label: '1' },
     { value: '2', label: '2' },
+  ],
+  overlay_mode: [
+    { value: 'default', label: 'Auto' },
+    { value: 'off', label: 'Off' },
+    { value: 'mini', label: 'Mini' },
+    { value: 'simple', label: 'Simple' },
+    { value: 'full', label: 'Full' },
   ],
   audio_mute_background: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },

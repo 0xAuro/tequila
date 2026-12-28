@@ -684,4 +684,12 @@ export default {
   "The shader cache is already empty.": "シェーダーキャッシュはすでに空です。",
   "TEQUILA is still running. Close it before clearing the shader cache.": "TEQUILAがまだ実行中です。シェーダーキャッシュを消去する前に終了してください。",
   "Stop TEQUILA before clearing the shader cache": "シェーダーキャッシュを消去する前にTEQUILAを停止してください",
+  "Mini": "ミニ",
+  "Simple": "簡易",
+  "Performance overlay mode": "パフォーマンスオーバーレイの表示モード",
+  "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.": "パフォーマンスオーバーレイの大きさです。専用キーでも切り替わり、次回の起動時にも引き継がれます。自動では「パフォーマンスオーバーレイ」のスイッチに従います。",
+  "Performance overlay key": "パフォーマンスオーバーレイの切り替えキー",
+  "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "オフ、ミニ、簡易、完全の順に切り替えます。設定したキーはゲーム内の他の操作には使われません。オフ：キーなし。",
+  "First-person key": "一人称視点のキー",
+  "Choose Off to free F7 for another action.": "オフにすると F7 を別の操作に使えます。",
 } satisfies Record<string, string>

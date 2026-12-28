@@ -54,6 +54,11 @@ pub(crate) struct Pane {
 static OPEN: AtomicBool = AtomicBool::new(false);
 /// How much there is of the figures: none, how fast the game runs, all.
 static FIGURES: AtomicU8 = AtomicU8::new(0);
+/// The key that goes through the sizes of the figures, by Windows' number for it (0: none), and whether F7 changes the camera: `overlay_key` and
+/// `first_person_key` in the settings.
+static OVERLAY_KEY: AtomicU8 = AtomicU8::new(USUAL_OVERLAY_KEY);
+const USUAL_OVERLAY_KEY: u8 = 0x78;
+static FIRST_PERSON_KEY: AtomicBool = AtomicBool::new(true);
 /// The size of the pictures the panels lie over: width, height.
 static PICTURE: AtomicU64 = AtomicU64::new(0);
 /// Something lies over them.
@@ -157,6 +162,21 @@ pub(crate) fn page_changed() {
     tell(Event::Page);
 }
 
+/// Whether this key is the performance overlay's.
+pub(crate) fn is_overlay_key(vk: usize) -> bool {
+    vk != 0 && vk == usize::from(OVERLAY_KEY.load(Relaxed))
+}
+
+/// Whether F7 is for the camera, and nobody else's.
+pub(crate) fn first_person_key() -> bool {
+    FIRST_PERSON_KEY.load(Relaxed)
+}
+
+/// Whether the overlay's key is for the overlay now: the imported menu keeps F1 to F4, and an open menu every key but those with an F.
+fn for_overlay(vk: usize, menu_open: bool, imported: bool) -> bool {
+    is_overlay_key(vk) && !(imported && (0x70..=0x73).contains(&vk)) && (!menu_open || (0x70..=0x7B).contains(&vk))
+}
+
 fn more_figures() {
     if !tequila::others() {
         return tequila::more_figures();
@@ -225,6 +245,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     }
     // (F1 to F4 are only the imported menu's.)
     let theirs = ours && tequila::others();
+    let overlays = for_overlay(wparam, open(), tequila::others());
     match message {
         WM_KEYDOWN | WM_SYSKEYDOWN if theirs && wparam == F2 => {
             if !again {
@@ -239,7 +260,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if ours && wparam == F9 => {
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && overlays => {
             if !again {
                 more_figures();
             }
@@ -261,7 +282,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         // (With nothing to dismiss the key is the game's.)
         WM_KEYDOWN if ours && wparam == F11 && !again && tequila::dismiss() => true,
         // (Also with the menu open.)
-        WM_KEYDOWN if ours && wparam == F7 && open() && !tequila::others() => {
+        WM_KEYDOWN if ours && wparam == F7 && first_person_key() && open() && !tequila::others() => {
             if !again {
                 settings::change_first_person();
             }
@@ -277,7 +298,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             key(false);
             true
         }
-        WM_KEYUP | WM_SYSKEYUP if open() || matches!(wparam, F9 | F10) || (matches!(wparam, F1 | F2 | F3) && tequila::others()) => {
+        WM_KEYUP | WM_SYSKEYUP if open() || overlays || wparam == F10 || (matches!(wparam, F1 | F2 | F3) && tequila::others()) => {
             key(false);
             true
         }
@@ -681,6 +702,34 @@ mod tests {
         assert!([0x70, 0x79].iter().all(|&key| !message(WM_KEYDOWN, key, 0)) && !open());
         asked(Asked::Menu);
         assert!(!open());
+    }
+
+    #[test]
+    fn the_overlays_key_is_the_one_chosen_and_f7_can_be_freed() {
+        use larp_game::settings::Target;
+        const F7: usize = 0x76;
+        const F9: usize = 0x78;
+        const PAGE_UP: usize = 0x21;
+        let _one = settings::alone();
+        let key = |vk: Option<f64>| tequila::settings_are(Target::OverlayKey, vk);
+        assert!(is_overlay_key(F9) && !is_overlay_key(F7) && first_person_key());
+        key(Some(F7 as f64));
+        assert!(is_overlay_key(F7) && !is_overlay_key(F9), "F9 is free");
+        assert!(for_overlay(F7, true, false) && for_overlay(F7, false, true));
+        // The menu turns its pages with these.
+        key(Some(PAGE_UP as f64));
+        assert!(for_overlay(PAGE_UP, false, false) && !for_overlay(PAGE_UP, true, false));
+        // The imported menu has its own F1 to F4.
+        key(Some(f64::from(0x70)));
+        assert!(for_overlay(0x70, false, false) && !for_overlay(0x70, false, true));
+        key(Some(0.0));
+        assert!((0..=0xff).all(|vk| !is_overlay_key(vk)), "no key at all");
+        key(None);
+        assert!(is_overlay_key(F9));
+        tequila::settings_are(Target::FirstPersonKey, Some(0.0));
+        assert!(!first_person_key());
+        tequila::settings_are(Target::FirstPersonKey, None);
+        assert!(first_person_key());
     }
 
     #[test]

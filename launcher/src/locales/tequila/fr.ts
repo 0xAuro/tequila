@@ -684,4 +684,12 @@ export default {
   "The shader cache is already empty.": "Le cache de shaders est déjà vide.",
   "TEQUILA is still running. Close it before clearing the shader cache.": "TEQUILA est encore en cours d'exécution. Fermez-le avant de vider le cache de shaders.",
   "Stop TEQUILA before clearing the shader cache": "Arrêtez TEQUILA avant de vider le cache de shaders",
+  "Mini": "Mini",
+  "Simple": "Simple",
+  "Performance overlay mode": "Mode de l’overlay de performance",
+  "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.": "Taille de l’overlay de performance. Sa touche la change aussi, et le prochain lancement s’en souvient. Automatique suit l’option Overlay de performance.",
+  "Performance overlay key": "Touche du panneau de performances",
+  "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Passe de Désactivé à Mini, Simple et Complet. La touche ne fait alors plus rien d’autre en jeu. Désactivé : aucune touche.",
+  "First-person key": "Touche de vue subjective",
+  "Choose Off to free F7 for another action.": "Choisissez Désactivé pour libérer F7 pour une autre action.",
 } satisfies Record<string, string>

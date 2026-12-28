@@ -1,5 +1,12 @@
 # Changelog — Tequila
 
+## v0.8.2-rc4 — experimental build `rc4-exp` (2026-12-28)
+
+- **A manual experimental build on top of v0.8.2-rc4**, with further pull requests that are still being tested. It reports itself as 0.8.2-rc4 and is not offered as an update. Some shader programs are made again at the first start.
+
+### Lights & Visuals
+- **Dark square blocks in the sky, clouds and fog on RTX 50 cards** fixed: the cloud shadow is read only inside its map, as the title's own shader does (Ememas07/tequila #9, by jorjanion). Tested by its author on one RTX 5060 Ti.
+
 ## v0.8.2-rc4 (2026-12-28)
 
 - **A test build on top of v0.8.2-rc3.** `render.pack` stays compatible.

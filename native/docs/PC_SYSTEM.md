@@ -83,6 +83,29 @@ The program's log lies beside that of `tequila.exe` (`LARP_LOG_FILE`) as `<its n
 Whatever goes wrong is said in the log, and in a window if there is nobody to read one. What tests ask for (`LARP_SCENE`, `LARP_PC_CENSUS`) comes in
 between and does nothing otherwise.
 
+### Fast Startup
+
+Native enables **Fast Startup** by default. Turn it off in the launcher's Game tab
+(`fastStartup`) or start with `LARP_FAST_STARTUP=0` to bypass the entire feature.
+Skip Intro Movies (`LARP_SKIP_INTRO`) still controls the videos. The separate
+`skip_start` setting still sends A periodically if explicitly enabled.
+
+On build 1.0.2.1 the first idle account screen continues once a player is signed
+in. An open account picker is left alone. Until the first load ends, only the
+controller-disconnected prompt gets an automatic answer. The opening camera
+must match both a name returned by the opening script and a scene it created
+under the loading picture. Only then can the two streaming waits be shortened.
+After loading, the hooks pass through for the rest of the process.
+
+Native reads small ranges of `shaders.rpf` from a temporary snapshot (about
+393 MiB on this build), released at the end of that load. An explicit
+`LARP_LOAD_POLL_US` takes precedence over the fast file polls. NVIDIA's
+Streamline and NGX readers can reuse a profile session during initialization
+when the driver export matches its file and is reachable. Native keeps its
+writable shader heap and ReBAR session separate. The log reports cache use.
+No VISE plugin or proxy DLL is needed. Remove the standalone Faster Startup
+mod before using the native version to avoid competing hooks.
+
 ## Settings
 
 `src/settings/`. One file, `settings.ini` beside the saves, with the keys and meanings it has always had, so other programs that share the saves

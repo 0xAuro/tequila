@@ -100,10 +100,10 @@ fn rr_mirror_guides_bound_reflectance_and_ignore_nonfinite_mask_weights() {
     constants[..3].copy_from_slice(&[SIZE[0], SIZE[1], 1.0f32.to_bits()]);
     constants[15] = 2 | 16 | 32 | 128; // mask, light, transparency, packed roughness
     let nothing = committed(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
-    let mut pass = Pass::with_buffers(device, include_bytes!("../../shaders/guides.dxil"), 40, 14, 5, 1).unwrap();
+    let mut pass = Pass::with_buffers(device, include_bytes!("../../shaders/guides.dxil"), 40, 14, 5, 2).unwrap();
     gpu.run(|list| {
         turn_batch(list, &out.each_ref().map(|t| (t, Is::Home, Is::Written)));
-        pass.run_with(device, &Batch::new(list), &constants, &reads, &writes, &[unsafe { nothing.GetGPUVirtualAddress() }], SIZE.map(|s| s.div_ceil(8)));
+        pass.run_with(device, &Batch::new(list), &constants, &reads, &writes, &[unsafe { nothing.GetGPUVirtualAddress() }; 2], SIZE.map(|s| s.div_ceil(8)));
         turn_batch(list, &out.each_ref().map(|t| (t, Is::Written, Is::Home)));
     });
     let specular = read(&gpu, &out[1], rgba);
@@ -158,7 +158,11 @@ fn two_masks_become_one_and_a_plain_picture_is_as_large_as_it_is_wanted() {
     fill(&gpu, &light.resource, DXGI_FORMAT_R8_UNORM, |x, _| [if x < 4 { 200 } else { 100 }]);
     fill(&gpu, &through.resource, DXGI_FORMAT_R8_UNORM, |_, y| [if y < 4 { 200 } else { 0 }]);
     let mut both = None;
-    gpu.run(|l| both = mask(&gpu.device, l, Some(&light), &through, SIZE));
+    gpu.run(|l| {
+        let batch = Batch::new(l);
+        assert!(mask(&gpu.device, &batch, None, &through, SIZE).is_some());
+        both = mask(&gpu.device, &batch, Some(&light), &through, SIZE);
+    });
     let bytes = read(&gpu, &both.unwrap(), DXGI_FORMAT_R8_UNORM);
     let at = |x: u32, y: u32| bytes[(y * PITCH + x) as usize];
     assert_eq!([at(0, 8), at(8, 0), at(8, 8)], [255, 255, 0]);

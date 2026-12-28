@@ -684,4 +684,12 @@ export default {
   "The shader cache is already empty.": "셰이더 캐시가 이미 비어 있습니다.",
   "TEQUILA is still running. Close it before clearing the shader cache.": "TEQUILA가 아직 실행 중입니다. 셰이더 캐시를 지우기 전에 종료하세요.",
   "Stop TEQUILA before clearing the shader cache": "셰이더 캐시를 지우기 전에 TEQUILA를 중지하세요",
+  "Mini": "미니",
+  "Simple": "간단히",
+  "Performance overlay mode": "성능 오버레이 모드",
+  "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.": "성능 오버레이의 크기입니다. 단축키로도 바뀌며 다음 실행 때도 유지됩니다. 자동은 성능 오버레이 스위치를 따릅니다.",
+  "Performance overlay key": "성능 오버레이 단축키",
+  "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "끄기, 미니, 간단히, 최고 순서로 전환합니다. 지정한 키는 게임에서 다른 동작을 하지 않습니다. 끄기: 단축키 없음.",
+  "First-person key": "1인칭 시점 키",
+  "Choose Off to free F7 for another action.": "끄기를 선택하면 F7을 다른 동작에 사용할 수 있습니다.",
 } satisfies Record<string, string>
