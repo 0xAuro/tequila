@@ -223,6 +223,13 @@ impl State {
         self.drawn |= matches!(layout, Layout::Written | Layout::Target | Layout::Depth);
         self.tested |= layout == Layout::DepthRead;
     }
+
+    #[inline]
+    fn track(&mut self, layout: Layout, in_place_wrote: &mut bool) {
+        self.wrote |= layout != Layout::Home;
+        *in_place_wrote |= layout != Layout::Home && self.tex.in_place.is_some();
+        self.marks(layout);
+    }
 }
 
 /// A bound target: the texture, its part and the layout it must have.
@@ -596,6 +603,7 @@ impl Split {
 /// See the module. One for each context.
 #[derive(Default)]
 pub(crate) struct Tracker {
+    lighting: bool,
     elide: bool,
     /// Each part of a texture changes once in front of a command ([`Self::settle`]).
     dense: bool,
@@ -636,6 +644,7 @@ impl Tracker {
     pub(crate) fn recording(compute_queue: bool) -> Self {
         let elide = super::dlss_inputs::says("LARP_PC_LAYOUT_ELIDE");
         Self {
+            lighting: super::dlss_inputs::says("LARP_PC_LIGHTING_OPT"),
             elide,
             dense: opt2(),
             scope_home: !compute_queue && super::waits::home_scope() && super::waits::exact(),
@@ -652,9 +661,7 @@ impl Tracker {
         let (from, target) = (state.now[first], to(state, first));
         let alike = each.all(|i| state.now[i] == from && to(state, i) == target);
         if alike {
-            state.wrote |= target != Layout::Home;
-            *in_place_wrote |= target != Layout::Home && state.tex.in_place.is_some();
-            state.marks(target);
+            state.track(target, in_place_wrote);
             if from != target {
                 let whole = range == Range::whole(&state.tex);
                 let change = Change::new(&state.tex, from, target, (!whole).then_some(range));
@@ -667,9 +674,7 @@ impl Tracker {
         }
         for i in range.each(mips, slices) {
             let (from, to) = (state.now[i], to(state, i));
-            state.wrote |= to != Layout::Home;
-            *in_place_wrote |= to != Layout::Home && state.tex.in_place.is_some();
-            state.marks(to);
+            state.track(to, in_place_wrote);
             if from != to {
                 let range = Some(Range::one(i as u32, mips, slices));
                 if pending.push(Change::new(&state.tex, from, to, range)) {
@@ -686,7 +691,17 @@ impl Tracker {
 
     /// The engine says how a part of a texture is used from here on: shaders write it, or not. `now`: the change is due (a list of ours is
     /// being recorded, and it is no target the part becomes, which binding it sees to).
+    #[inline]
     pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
+        // Lighting begins with hundreds of first reads before the first write.
+        // No texture can have left Home or be bound without an entry.
+        if self.lighting && !written && self.states.is_empty() {
+            return;
+        }
+        self.set_state(tex, range, written, now);
+    }
+
+    fn set_state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
         let to = if written && tex.written() { Layout::Written } else { Layout::Home };
         let state = if to == Layout::Home {
             // What never left home need not be told to stay there.
@@ -695,9 +710,22 @@ impl Tracker {
         } else {
             self.states.entry(tex.id).or_insert_with(|| State::new(tex))
         };
-        let [mips, slices, _] = shape(tex);
-        range.each(mips, slices).for_each(|i| state.want[i] = to);
-        if now {
+        let whole = self.lighting && range == Range::whole(tex);
+        if whole {
+            state.want.fill(to);
+        } else {
+            let [mips, slices, _] = shape(tex);
+            range.each(mips, slices).for_each(|i| state.want[i] = to);
+        }
+        if now && whole && state.now.len() == 1 {
+            // No range walks for the common single-level UAV. Even an unchanged
+            // layout must register this list's writes for readback and overlap.
+            let from = std::mem::replace(&mut state.now[0], to);
+            state.track(to, &mut self.in_place_wrote);
+            if from != to && self.pending.push(Change::new(&state.tex, from, to, None)) {
+                self.waits.all();
+            }
+        } else if now {
             Self::turn(&mut self.pending, &mut self.waits, &mut self.in_place_wrote, state, range, |_, _| to);
         }
         if self.bound.iter().any(|b| b.tex.id == tex.id) {
@@ -1193,6 +1221,107 @@ mod tests {
             gpu.device.cast::<ID3D12InfoQueue>().expect("D3D12 debug layer must be active");
         }
         Some(gpu)
+    }
+
+    #[test]
+    fn lighting_first_uses_preserve_barriers_and_touches() {
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let single = texture(&textures, 1, 1, 28, TARGET | UNORDERED);
+        let copy = texture(&textures, 1, 1, 28, TARGET | UNORDERED);
+        let bytes = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 64 * 256, D3D12_RESOURCE_FLAG_NONE);
+        let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let chain = texture(&textures, 4, 2, 28, UNORDERED);
+        let mut trackers = [false, true].map(|lighting| Tracker { lighting, ..Tracker::recording(false) });
+        let [whole, levels] = [&single, &chain].map(|tex| Range::whole(tex));
+        let mip = Range::one(6, 4, 2);
+        let target = Bound { tex: single.clone(), range: whole, layout: Layout::Target };
+        let mut traces = Vec::new();
+        for t in &mut trackers {
+            let pixels: Vec<_> = (0..64 * 256).map(|i| (i * 13) as u8 ^ u8::from(t.lighting)).collect();
+            gpu.write_buffer(&bytes, 0, &pixels);
+            gpu.copy_rows(&single.resource, &bytes, format, [64; 2], 256, true);
+            let mut trace = Vec::new();
+            gpu.run(|list| {
+                t.enter(true);
+                t.state(&single, whole, false, true);
+                t.state(&single, whole, true, false);
+                t.bind(std::slice::from_ref(&target));
+                t.state(&single, whole, true, true);
+                assert!(!t.targets_settled());
+                t.unbind();
+                trace.push(t.pending.changes.clone());
+                t.emit_said(list);
+                t.touched(|_, _| {});
+                t.state(&single, whole, true, true);
+                let mut touched = Vec::new();
+                t.touched(|id, drawn| touched.push((id, drawn)));
+                assert_eq!(touched, [(single.id, true)]);
+                t.state(&chain, mip, true, true);
+                trace.push(t.pending.changes.clone());
+                t.emit_said(list);
+                t.state(&chain, levels, true, true);
+                t.state(&single, whole, false, true);
+                t.state(&single, whole, true, true);
+                assert!(!t.waits.none());
+                t.settle();
+                trace.push(t.pending.changes.clone());
+                t.emit_said(list);
+                t.leave();
+                t.emit_said(list);
+                // SAFETY: identical textures, both back in COMMON for the copy.
+                unsafe { list.CopyResource(&copy.resource, &single.resource) };
+            });
+            gpu.copy_rows(&copy.resource, &bytes, format, [64; 2], 256, false);
+            assert_eq!(gpu.read_buffer(&bytes, 0, 64 * 256), pixels);
+            traces.push(trace);
+        }
+        assert_eq!(traces[0], traces[1]);
+        let counts = trackers.map(|t| (t.counts.emitted, t.counts.textures, t.counts.handed));
+        assert_eq!(counts[0], counts[1]);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn lighting_layout_cost() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let gpu = checked_gpu().expect("D3D12 device");
+        let textures = Textures::new(&gpu.device).unwrap();
+        let views: Vec<_> = (0..40).map(|_| texture(&textures, 1, 1, 28, UNORDERED)).collect();
+        let mut t = Tracker::recording(false);
+        let mut samples = [Vec::new(), Vec::new()];
+        // Reads and writes between commands in the lighting setup capture, including
+        // the copy before the first dispatch. Only the CPU tracking is timed.
+        let batches = [(327, 1), (3, 4), (0, 1), (0, 1), (4, 15), (0, 0), (0, 2), (0, 0), (0, 3), (0, 0), (0, 0), (0, 6), (6, 7)];
+        for round in 0..18 {
+            for mode in [round % 2, 1 - round % 2] {
+                t.lighting = mode != 0;
+                let start = Instant::now();
+                for _ in 0..1024 {
+                    let mut next = 0;
+                    for (reads, writes) in batches {
+                        for tex in views.iter().cycle().take(reads) {
+                            t.state(black_box(tex), Range::whole(tex), false, true);
+                        }
+                        for tex in &views[next..next + writes] {
+                            t.state(black_box(tex), Range::whole(tex), true, true);
+                        }
+                        next += writes;
+                        black_box(&t.pending);
+                        t.pending.clear();
+                    }
+                    t.states.clear();
+                }
+                samples[mode].push(start.elapsed().as_nanos() as f64 / 1024.);
+            }
+        }
+        for (mode, mut times) in samples.into_iter().enumerate() {
+            times.sort_by(f64::total_cmp);
+            eprintln!("lighting={mode} 380 first uses median {:.2} ns", times[times.len() / 2]);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

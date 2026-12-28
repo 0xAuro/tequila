@@ -596,6 +596,7 @@ impl Deferred {
 }
 
 struct Options {
+    lighting: bool,
     defer: bool,
     optimize: bool,
     opt2: bool,
@@ -613,6 +614,7 @@ impl Options {
     fn new() -> Self {
         let on = super::dlss_inputs::says;
         Self {
+            lighting: on("LARP_PC_LIGHTING_OPT"),
             defer: defer_on_wine(),
             optimize: on("LARP_PC_VIEWS_OPT"),
             opt2: on("LARP_PC_VIEWS_OPT2"),
@@ -1352,9 +1354,21 @@ impl Views {
         }
     }
 
+    /// A ring slot never enters loose or bare. It needs no saved copy of the record.
+    fn stand_draw(&self, address: u64, len: u64) {
+        if !self.space.backed(address, len)
+            && let Err(why) = self.space.show(address, len, Wants::Always("a draw's view"))
+        {
+            self.why_with(|| format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
+        }
+    }
+
     /// Sees to it that memory stands behind bytes a slot shows: the title's own where nobody says that a buffer lies there.
     fn stands(&self, slot: u32, address: u64, len: u64, says: &Says, last: bool) {
         let ring = Self::of_ring(slot);
+        if ring && self.options.ring {
+            return self.stand_draw(address, len);
+        }
         if last && !ring && !self.space.backed(address, len) && pieces::around(address as usize).is_none() {
             // Not streamed memory: whoever puts a buffer there says so, if late, and the view shows its place already. (To be shown now, the page would
             // have to be opened by its address, while others write into it. See [`pieces`].)
@@ -1368,10 +1382,6 @@ impl Views {
                 self.why_with(|| format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
                 return;
             }
-        }
-        // A draw never enters loose or bare. The second range walk could only discard its result.
-        if ring && self.options.ring {
-            return;
         }
         if self.space.backed(address, len) {
             if !ring && self.space.may_go(address) {
@@ -1941,8 +1951,12 @@ impl Views {
     /// As [`Self::read`]. `ring` belongs to this list.
     pub(super) unsafe fn draw_slot(&self, ring: &mut DrawViews, record: u64) -> u32 {
         // SAFETY: the caller's.
-        let says = unsafe { self.read(record) };
-        if let Some(r) = &says && let Some(v) = self.draw_buffer(r) {
+        let words = unsafe { get::<Words>(record as usize) };
+        let direct = self.options.lighting && self.options.ring && placed_srv(&words);
+        let view = if direct { self.placed_buffer(&words) } else { None };
+        // Keep the full decoder for objects (including their turns), UAVs and all diagnostics.
+        let says = if view.is_none() { records::read(&self.shapes, &words) } else { None };
+        if let Some(v) = view.or_else(|| self.draw_buffer(says.as_ref()?)) {
             // Twelve-byte texels may require a second window and additional tile
             // mappings. UAVs must register their write range even on a repeat.
             let cache = !v.unordered && !matches!(v.form, Form::Typed { texel: 12, .. });
@@ -1963,7 +1977,11 @@ impl Views {
             let slot = ring.take(self, 1);
             ring.written += 1;
             self.turn(slot, None);
-            self.stands(slot, v.address, bytes, r, false);
+            if let Some(r) = &says {
+                self.stands(slot, v.address, bytes, r, false);
+            } else {
+                self.stand_draw(v.address, bytes);
+            }
             if self.buffer_range(slot, &v, bytes) && cache {
                 let bucket = &mut ring.recent[index];
                 bucket[1] = if self.options.opt2 && ring.valid & bit != 0 { bucket[0] } else { None };
@@ -2016,6 +2034,15 @@ impl Views {
         }
     }
 
+    /// The buffer case of records::described. There is no numbered shape or object
+    /// to resolve. Keep alignment, bounds, format conversion and slack in decode::buffer.
+    #[inline]
+    fn placed_buffer(&self, w: &Words) -> Option<BufferView> {
+        let memory = u64::from(w[2]) | u64::from(w[3]) << 32;
+        let desc = [w[4] & 255, decode::BUFFER, w[7], 0, w[5], w[4] >> 8 & 255, w[6], w[4] >> 16, w[1] >> 8 & 1, 0];
+        decode::buffer(&desc, false, self.space.title_address(memory)).ok()
+    }
+
     /// The bytes a view made for one draw shows, if it is one of raw bytes for shaders to read: their address and number.
     ///
     /// # Safety
@@ -2029,6 +2056,19 @@ impl Views {
     /// for constants. Preserve Native's title-address translation for both buffer kinds.
     #[inline]
     pub(super) fn raw_bytes_of(&self, record: &Words) -> Option<(u64, u64)> {
+        if self.options.lighting {
+            // Only SRVs can supply raw bytes. An object without a description
+            // may still be a whole buffer, so leave it to the normal lookup.
+            if !matches!(record[1] & 7, SHADER | PLACED_SHADER)
+                || (record[1] & DESCRIBED != 0 && record[1] >> 4 & 15 != decode::BUFFER)
+            {
+                return None;
+            }
+            if placed_srv(record) {
+                let v = self.placed_buffer(record)?;
+                return raw_range(v);
+            }
+        }
         let (words, memory) = match records::read(&self.shapes, record)? {
             Says::Shader { resource, desc } => match resource.what()? {
                 What::Buffer { address, bytes } => (desc.unwrap_or_else(|| whole_buffer(bytes, false)), address),
@@ -2041,7 +2081,7 @@ impl Views {
             _ => return None,
         };
         let v = decode::buffer(&words, false, self.space.title_address(memory)).ok()?;
-        (v.form == Form::Raw).then(|| (v.address + u64::from(v.shift), v.bytes() - u64::from(v.shift)))
+        raw_range(v)
     }
 
     /// The bytes a view shows, whatever its kind and format: their address and number. None of a texture.
@@ -2779,6 +2819,22 @@ fn placed_view<const N: usize>(desc: &[u32; N]) -> (&[u32; 10], u64) {
     (&desc.as_chunks::<10>().0[0], u64::from(desc[10]) | u64::from(desc[11]) << 32)
 }
 
+// Header bits of the engine's 32-byte records (records::head and records::describe).
+const SHADER: u32 = 2;
+const PLACED_SHADER: u32 = 4;
+const DESCRIBED: u32 = 1 << 3;
+
+#[inline]
+fn placed_srv(w: &Words) -> bool {
+    // Only ordinary 47-bit addresses. Folded file handles need records::unfold.
+    w[0] == records::TAG && w[1] & 255 == (PLACED_SHADER | DESCRIBED | decode::BUFFER << 4) && w[3] < 0x8000
+}
+
+#[inline]
+fn raw_range(v: BufferView) -> Option<(u64, u64)> {
+    (v.form == Form::Raw).then(|| (v.address + u64::from(v.shift), v.bytes() - u64::from(v.shift)))
+}
+
 /// A whole buffer as raw bytes, in a view's words.
 fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
     let mut w = [0u32; 10];
@@ -2793,6 +2849,109 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
+
+    fn lighting_views(gpu: &Gpu) -> Views {
+        let d = &gpu.device;
+        let space = Arc::new(Space::new(d).unwrap());
+        let textures = Arc::new(Textures::new(d).unwrap());
+        let tables = Arc::new(Mapped::new(d, WORDS + 65536).unwrap());
+        let views = Views::new(d, space, textures, tables, Files::new(d).unwrap()).unwrap();
+        Arc::try_unwrap(views).unwrap_or_else(|_| panic!("only the test owns the views"))
+    }
+
+    fn placed_read(v: &Views, address: u64, first: u64, count: u32, format: u32, stride: u32) -> Words {
+        let mut d = [0; 16];
+        (d[0], d[1], d[2]) = (format, decode::BUFFER, 0x1688);
+        (d[4], d[5], d[6], d[7], d[8]) = (first as u32, (first >> 32) as u32, count, stride, u32::from(format == 39));
+        (d[10], d[11]) = (address as u32, (address >> 32) as u32);
+        records::placed(&v.shapes, false, &[1; 14], &d, records::NOWHERE).unwrap()
+    }
+
+    #[test]
+    fn lighting_reads_match_the_full_decoder() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut v = lighting_views(&gpu);
+        let address = 9u64 << 30;
+        let cpu = v.space.arena(address, 65536, 65536, 65536).unwrap() as u64;
+        let mut check = |w: Words| {
+            v.options.lighting = false;
+            let expected = v.raw_bytes_of(&w);
+            v.options.lighting = true;
+            assert_eq!(v.raw_bytes_of(&w), expected, "{w:x?}");
+            if placed_srv(&w) {
+                assert_eq!(v.placed_buffer(&w), v.draw_buffer(&records::read(&v.shapes, &w).unwrap()), "{w:x?}");
+            }
+        };
+        // Use a separate shape table to build the buffer records. They carry no shape index.
+        let shapes = Shapes::new(1);
+        let mut d = [0; 16];
+        d[1] = decode::BUFFER;
+        for at in [0, cpu, cpu + 4, address + 12, address + 3, 1 << 62 | 1234] {
+            (d[10], d[11]) = (at as u32, (at >> 32) as u32);
+            for (format, stride, raw) in [(39, 0, 1), (39, 0, 0), (0, 12, 0), (0, 0, 0), (6, 0, 0), (42, 0, 0), (255, 0, 0)] {
+                (d[0], d[7], d[8]) = (format, stride, raw);
+                for (low, high, count) in [(0, 0, 0), (3, 0, 13), (u32::MAX, 255, u32::MAX)] {
+                    (d[4], d[5], d[6]) = (low, high, count);
+                    check(records::placed(&shapes, false, &[1; 14], &d, 11).unwrap());
+                }
+            }
+        }
+        check([0; 8]);
+        check(records::constants(address, 256, 1));
+        let object = crate::render::resources::tests::buffer(address, 65536);
+        let name = Name::of(object);
+        for unordered in [false, true] {
+            check(records::of_object(unordered, name, None, 0).unwrap());
+            check(records::of_object(unordered, name, Some(&whole_buffer(128, unordered)), 0).unwrap());
+            check(records::of_object(unordered, name, Some(&[28, 4, 0, 0, 0, 1, 0, 0, 0, 0]), 0).unwrap());
+        }
+        assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
+        check(records::of_object(false, name, None, 0).unwrap());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn lighting_view_cost() {
+        use std::hint::black_box;
+        let gpu = Gpu::get().expect("D3D12 device");
+        let mut v = lighting_views(&gpu);
+        let address = 9u64 << 30;
+        v.space.hold(address, 65536).unwrap();
+        let reads: Vec<_> = (0..16).map(|i| {
+            let (format, stride) = if i % 2 == 0 { (39, 0) } else { (0, 16) };
+            placed_read(&v, address + i * 1024, i % 4, 32, format, stride)
+        }).collect();
+        // One pass creates the descriptors, the next reuses them. The mixed run
+        // stays within one trip around the ring and includes both D3D12 writes.
+        for (label, lists, passes) in [("cached", 1, 8192), ("half reused", 512, 2)] {
+            let mut samples = [Vec::new(), Vec::new()];
+            let mut ring = DrawViews::new();
+            for round in 0..18 {
+                for mode in [round % 2, 1 - round % 2] {
+                    v.options.lighting = mode != 0;
+                    let start = Instant::now();
+                    for _ in 0..lists {
+                        ring.begin(false);
+                        for _ in 0..passes {
+                            for w in &reads {
+                                black_box(v.raw_bytes_of(black_box(w)));
+                                // SAFETY: the vector owns the record throughout the call.
+                                black_box(unsafe { v.draw_slot(&mut ring, black_box(w.as_ptr() as u64)) });
+                            }
+                        }
+                    }
+                    samples[mode].push(start.elapsed().as_nanos() as f64 / (lists * passes * reads.len()) as f64);
+                }
+            }
+            assert_eq!(ring.written, (36 * lists * reads.len()) as u64);
+            for (mode, mut times) in samples.into_iter().enumerate() {
+                times.sort_by(f64::total_cmp);
+                eprintln!("lighting={mode} raw lookup + draw slot ({label}) median {:.2} ns", times[times.len() / 2]);
+            }
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
 
     #[test]
     fn view_deferral_defaults_to_wine_and_accepts_explicit_overrides() {
