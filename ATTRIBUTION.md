@@ -48,6 +48,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 
 ## The native version (`native/`, `crates/larp-pack`, `crates/larp-archive`)
 
+- **VK** v0.9.2 (GPL-3.0-or-later) informed the first and last difference search adapted to trim clean cache lines from Native buffer uploads in `native/crates/tequila-pc/src/render/buffers.rs`.
 - **VK** v0.9.2 (GPL-3.0-or-later, #20) supplied the approach for sharing decoded packed indices and positions within one ray tracing build batch and counting packed-index reuse separately for builds and refits.
 - **VK** v0.9.2 (GPL-3.0-or-later) supplied the bounded background D3D12 resource and heap release design in `renderopt.rs` and `heaps.rs`, adapted for the native renderer.
 - **VK** v0.9.2 (GPL-3.0-or-later) supplied the range-length hashing and cache-line layout of `FedTableSrvCache` in `crates/larp-gpu/src/draw.rs`, adapted for Native's per-list buffer SRV cache in `native/crates/tequila-pc/src/render/views.rs`.
