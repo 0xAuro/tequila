@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::ahead::{Drawn, OFTEN, Wanted, often};
+use super::ahead::{Drawn, OFTEN, Wanted, often_split};
 use super::broken::Broken;
 use super::card;
 use super::compiled::{self, Compiled};
@@ -304,20 +304,28 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
             }
-            // All programs of compute, those first that are often drawn with. There is a set number of them, and they take longest: on a drive of
-            // three minutes (12-27, Ryzen 5 7535HS, RTX 4050, 16 GB) 119 of the 127 pipelines that draws stood still for and no list had were of these.
-            let compute = super::ahead::rest_of_compute(prepare::alone(&pack), &before);
-            let roomy = super::pipelines::memory_here() >= 11 << 30;
-            let with_compute = if prepared && roomy { r.programs.ahead(&compute, there) } else { there };
-            tracing::info!("PC renderer: {} of {} compute programs not drawn with yet are made ahead", with_compute - there, compute.len());
-            // What is often drawn with and this PC has not yet: from disk now, not in the middle of a drive.
+            // Queue #47's driving-stall and met.bin entries before speculative compute programs so a long drawn.bin cannot push them out.
             let lookup = Instant::now();
             let all = || descriptions.iter().filter_map(|list| list.get().ok()).flatten().chain(prepare::met(&pack));
-            let named = [&before[..], &compute[..with_compute - there]].concat();
-            let others = often(OFTEN, all(), &named);
-            tracing::info!(ms = lookup.elapsed().as_millis() as u64, "pc-ahead: looked up frequent pipelines");
+            let (priority, mut others) = often_split(OFTEN, all(), &before);
+            tracing::info!(ms = lookup.elapsed().as_millis() as u64, priority = priority.len(), others = others.len(), "pc-ahead: looked up frequent pipelines");
+            let with_priority = r.programs.ahead(&priority, there);
+            // All programs of compute, those first that are often drawn with. There is a set number of them, and they take longest: on a drive of
+            // three minutes (12-27, Ryzen 5 7535HS, RTX 4050, 16 GB) 119 of the 127 pipelines that draws stood still for and no list had were of these.
+            let mut named = [&before[..], &priority[..with_priority - there]].concat();
+            let compute = super::ahead::rest_of_compute(prepare::alone(&pack), &named);
+            let roomy = super::pipelines::memory_here() >= super::pipelines::PRELOAD_MIN_RAM;
+            let with_compute = if prepared && roomy { r.programs.ahead(&compute, with_priority) } else { with_priority };
+            tracing::info!("PC renderer: {} of {} compute programs not drawn with yet are made ahead", with_compute - with_priority, compute.len());
+            let queued_compute = &compute[..with_compute - with_priority];
+            if !queued_compute.is_empty() {
+                let seen: std::collections::HashSet<_> = queued_compute.iter().map(|(p, quad)| super::ahead::name_of(p, *quad)).collect();
+                others.retain(|(p, quad)| !seen.contains(&super::ahead::name_of(p, *quad)));
+                named.extend_from_slice(queued_compute);
+            }
             let now = r.programs.ahead(&others, with_compute);
-            tracing::info!("PC renderer: {there} pipelines of earlier runs are made ahead, and {} of {} that are often drawn with; {} MiB of memory are free", now - with_compute, others.len(), super::pipelines::memory_free() >> 20);
+            tracing::info!("PC renderer: {there} pipelines of earlier runs, {} priority, {} compute, and {} of {} that are often drawn with are made ahead; {} MiB of memory are free",
+                with_priority - there, with_compute - with_priority, now - with_compute, others.len(), super::pipelines::memory_free() >> 20);
             let new = descriptions.iter().find(|l| l.path == own).and_then(|l| l.get().ok()).map_or(0, |all| r.programs.keep(all));
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
@@ -337,7 +345,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-ahead".into(), Box::new(ahead))?;
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
-    preload.wait(&r.programs, &over);
+    if prepared {
+        preload.wait(&r.programs, &over);
+    }
     // SAFETY: as above, and no code of the title runs yet.
     #[cfg(retail_pt_hooks)]
     unsafe { super::pt::backend::register(base)?; }
