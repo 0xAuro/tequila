@@ -124,6 +124,7 @@ pub(crate) mod read_back;
 pub(crate) mod recorder;
 mod rectangles;
 mod rings;
+pub(crate) mod antilag;
 pub(crate) mod reflex;
 pub(crate) mod records;
 mod renewed;
