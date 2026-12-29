@@ -42,3 +42,11 @@ test('playtime visibility defaults to shown unless explicitly disabled', () => {
   assert.equal(isVisible({ showPlaytime: true }), true)
   assert.equal(isVisible({ showPlaytime: false }), false)
 })
+
+test('livePlaytime clears active sessionSeconds once sessionStartedAtMs is null', () => {
+  const ended = livePlaytime(
+    { totalSeconds: 600, activeSessionSeconds: 45, sessionStartedAtMs: null },
+    1_700_000_999_000,
+  )
+  assert.deepEqual(ended, { totalSeconds: 600, sessionSeconds: null })
+})

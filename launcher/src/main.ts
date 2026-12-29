@@ -13,6 +13,7 @@ import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
 import { hasReleaseNotes } from './release-notes'
 import { formatPlaytime, formatSessionElapsed, livePlaytime } from './playtime'
+import { CUSTOM_RES_BOUNDS, parseCustomResolution } from './custom-resolution'
 import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
 import { askBeforeReset } from './reset-dialog'
 import { allowsNative, recommendedPresetFor, upscalerModeChoices } from './preset'
@@ -231,8 +232,8 @@ let releasesError = ''
 let selectedReleaseTag = ''
 let autoPlayTriggered = false
 let customResOpen = false
-let customResDraftW = ''
-let customResDraftH = ''
+let customResDraftW: string | null = null
+let customResDraftH: string | null = null
 let customResError = ''
 let reportBusy = false
 let lastReportName = ''
@@ -1477,26 +1478,9 @@ function isPresetResolution(value: string): boolean {
   return value === 'default' || resolutionChoices().includes(value)
 }
 
-function parseCustomResolution(wRaw: string, hRaw: string): { value: string } | { error: string } {
-  const wTrim = wRaw.trim()
-  const hTrim = hRaw.trim()
-  if (!/^\d+$/.test(wTrim) || !/^\d+$/.test(hTrim)) {
-    return { error: 'Enter whole numbers for width and height.' }
-  }
-  const w = Number.parseInt(wTrim, 10)
-  const h = Number.parseInt(hTrim, 10)
-  if (w < 640 || w > 7680 || h < 360 || h > 4320) {
-    return { error: 'Width must be 640–7680 and height 360–4320.' }
-  }
-  if (w % 2 !== 0 || h % 2 !== 0) {
-    return { error: 'Width and height must both be even numbers.' }
-  }
-  return { value: `${w}x${h}` }
-}
-
 function currentCustomResInputs(current: string): [string, string] {
-  if (customResDraftW !== '' || customResDraftH !== '') {
-    return [customResDraftW, customResDraftH]
+  if (customResDraftW !== null || customResDraftH !== null) {
+    return [customResDraftW ?? '', customResDraftH ?? '']
   }
   const match = /^(\d+)x(\d+)$/.exec(current)
   if (match) return [match[1], match[2]]
@@ -1510,12 +1494,15 @@ function renderCustomResolutionControlsHtml(current: string, disabled = false): 
   const dis = disabled ? ' disabled' : ''
   return `
     <div class="custom-res-inline" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;">
-      <input type="number" class="input" data-custom-res="w" min="640" max="7680" step="2"
-        value="${esc(wVal)}" placeholder="Width" aria-label="Custom resolution width" style="width:82px;"${dis}>
+      <input type="text" inputmode="numeric" class="input" data-custom-res="w"
+        value="${esc(wVal)}" placeholder="Width" aria-label="Custom resolution width"
+        autocomplete="off" spellcheck="false" style="width:82px;"${dis}>
       <span aria-hidden="true">×</span>
-      <input type="number" class="input" data-custom-res="h" min="360" max="4320" step="2"
-        value="${esc(hVal)}" placeholder="Height" aria-label="Custom resolution height" style="width:82px;"${dis}>
+      <input type="text" inputmode="numeric" class="input" data-custom-res="h"
+        value="${esc(hVal)}" placeholder="Height" aria-label="Custom resolution height"
+        autocomplete="off" spellcheck="false" style="width:82px;"${dis}>
       <button type="button" class="btn sm primary" data-action="apply-custom-res"${dis}>Apply</button>
+      <span class="custom-res-hint" style="width:100%;font-size:12px;opacity:0.75;">Even numbers, ${CUSTOM_RES_BOUNDS.minWidth}–${CUSTOM_RES_BOUNDS.maxWidth} × ${CUSTOM_RES_BOUNDS.minHeight}–${CUSTOM_RES_BOUNDS.maxHeight}</span>
       ${customResError ? `<span class="pad-chord-warning" role="alert" style="width:100%;font-size:12px;">${esc(customResError)}</span>` : ''}
     </div>`
 }
@@ -1529,8 +1516,8 @@ function applyCustomResolution(): void {
     return
   }
   customResError = ''
-  customResDraftW = ''
-  customResDraftH = ''
+  customResDraftW = null
+  customResDraftH = null
   customResOpen = !isPresetResolution(parsed.value)
   setLaunchOptionValue('resolution', parsed.value)
 }
@@ -1539,14 +1526,14 @@ function renderResolutionSelectHtml(id: string, disabled = false): string {
   const current = config.launch.resolution
   const isCustomSaved = !isPresetResolution(current)
   const showCustom = customResOpen || isCustomSaved
-  const customLabel = isCustomSaved ? `Custom (${formatChoiceLabel(current)})…` : 'Custom…'
+  const customLabel = isCustomSaved ? t('Custom ({0})…', formatChoiceLabel(current)) : 'Custom…'
   return `
     <div class="resolution-control-stack" style="display:flex;flex-direction:column;align-items:flex-end;width:100%;">
       <div class="select-wrap" style="width:100%;">
         <select id="${id}" class="select-native" data-option="resolution"${disabled ? ' disabled' : ''}>
           <option value="default"${current === 'default' && !customResOpen ? ' selected' : ''}>Auto (Desktop)</option>
           ${resolutionOptionsHtml(resolutionChoices(), showCustom ? '' : current)}
-          <option value="custom"${showCustom ? ' selected' : ''}>${esc(customLabel)}</option>
+          <option value="custom"${showCustom ? ' selected' : ''}${isCustomSaved ? ' data-no-i18n' : ''}>${esc(customLabel)}</option>
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>
@@ -1649,12 +1636,17 @@ function updateHeroLiveReadout(): void {
   const totalEl = el('telemetry-total-playtime')
   const fpsEl = el('telemetry-fps')
   const msEl = el('telemetry-ms')
+  const showPlaytime = isPlaytimeVisible()
   const live = livePlaytime(playtime)
   if (sinceEl) sinceEl.textContent = telemetry.startedAt ? clockTime(telemetry.startedAt) : '—'
-  if (sessionEl) sessionEl.textContent = live.sessionSeconds != null ? formatSessionElapsed(live.sessionSeconds) : '—'
+  const sessionStat = sessionEl?.closest<HTMLElement>('.live-stat')
+  if (sessionStat) sessionStat.hidden = !showPlaytime
+  if (sessionEl) {
+    sessionEl.textContent = showPlaytime && live.sessionSeconds != null ? formatSessionElapsed(live.sessionSeconds) : '—'
+  }
   const totalStat = totalEl?.closest<HTMLElement>('.live-stat')
-  if (totalStat) totalStat.hidden = !isPlaytimeVisible()
-  if (totalEl) totalEl.textContent = formatPlaytime(live.totalSeconds)
+  if (totalStat) totalStat.hidden = !showPlaytime
+  if (totalEl) totalEl.textContent = showPlaytime ? formatPlaytime(live.totalSeconds) : '—'
   if (fpsEl) {
     fpsEl.innerHTML = telemetry.fps != null ? `${telemetry.fps.toFixed(1)}<small>fps</small>` : '—'
   }
@@ -1689,24 +1681,34 @@ function updatePlaytimeUi(): void {
     const val = el('hero-playtime-val')
     const liveWrap = el('hero-playtime-live-wrap')
     const liveVal = el('hero-playtime-live')
-    if (val) val.textContent = formatPlaytime(live.totalSeconds)
-    if (liveWrap && liveVal) {
-      const running = live.sessionSeconds != null
-      liveWrap.hidden = !running
-      if (running) liveVal.textContent = formatSessionElapsed(live.sessionSeconds!)
+    if (showPlaytime) {
+      if (val) val.textContent = formatPlaytime(live.totalSeconds)
+      if (liveWrap && liveVal) {
+        const running = live.sessionSeconds != null
+        liveWrap.hidden = !running
+        liveVal.textContent = running ? formatSessionElapsed(live.sessionSeconds!) : '00:00'
+      }
+      hero.title = playtimeTooltip(playtime, live.sessionSeconds)
+    } else {
+      if (liveWrap) liveWrap.hidden = true
+      if (liveVal) liveVal.textContent = '00:00'
+      hero.removeAttribute('title')
     }
-    hero.title = playtimeTooltip(playtime, live.sessionSeconds)
   }
   const sessionEl = el('telemetry-session')
-  if (sessionEl) sessionEl.textContent = live.sessionSeconds != null ? formatSessionElapsed(live.sessionSeconds) : '—'
+  const sessionStat = sessionEl?.closest<HTMLElement>('.live-stat')
+  if (sessionStat) sessionStat.hidden = !showPlaytime
+  if (sessionEl) {
+    sessionEl.textContent = showPlaytime && live.sessionSeconds != null ? formatSessionElapsed(live.sessionSeconds) : '—'
+  }
   const totalEl = el('telemetry-total-playtime')
   const totalStat = totalEl?.closest<HTMLElement>('.live-stat')
   if (totalStat) totalStat.hidden = !showPlaytime
-  if (totalEl) totalEl.textContent = formatPlaytime(live.totalSeconds)
+  if (totalEl) totalEl.textContent = showPlaytime ? formatPlaytime(live.totalSeconds) : '—'
 }
 
 function syncPlaytimeTicker(): void {
-  const active = playtime.sessionStartedAtMs != null
+  const active = playtime.sessionStartedAtMs != null && isPlaytimeVisible()
   if (active && playtimeTimer === undefined) {
     playtimeTimer = window.setInterval(updatePlaytimeUi, 1000)
   } else if (!active && playtimeTimer !== undefined) {
@@ -2137,7 +2139,7 @@ function renderPlay(): string {
           <span class="live-stat-label">Playing since</span>
           <span class="live-stat-val" id="telemetry-since">—</span>
         </div>
-        <div class="live-stat">
+        <div class="live-stat"${isPlaytimeVisible() ? '' : ' hidden'}>
           <span class="live-stat-label">Session</span>
           <span class="live-stat-val" id="telemetry-session" data-no-i18n>—</span>
         </div>
@@ -2921,17 +2923,41 @@ function commitCapturedKey(token: string): void {
 function renderDisplaySelectorRow(): string {
   const current = config.launch.display || 'default'
   const modified = isLaunchModified('display')
-  const monitors = hardware?.monitors ?? []
-  const options: [string, string][] = [
-    ['default', 'Default (Primary)'],
-    ...monitors.map(m => [
-      String(m.index),
-      `Monitor ${m.index}: ${m.name} (${m.width}×${m.height})${m.primary ? ' · Primary' : ''}`,
-    ] as [string, string]),
+  const monitors = (hardware?.monitors ?? []).filter(m => m.index >= 1 && m.index <= 16)
+  const options: [string, string, boolean][] = [
+    ['default', 'Default (Primary)', false],
+    ...monitors.map(
+      m =>
+        [
+          String(m.index),
+          m.primary
+            ? t('Monitor {0}: {1} ({2}×{3}) · Primary', m.index, m.name, m.width, m.height)
+            : t('Monitor {0}: {1} ({2}×{3})', m.index, m.name, m.width, m.height),
+          true,
+        ] as [string, string, boolean],
+    ),
   ]
-  if (current !== 'default' && !options.some(([v]) => v === current)) {
-    options.push([current, `Monitor ${current} (disconnected)`])
+  const missingSavedMonitor = current !== 'default' && !options.some(([v]) => v === current)
+  const disconnected = hardware != null && missingSavedMonitor
+  if (missingSavedMonitor) {
+    options.push([
+      current,
+      disconnected ? t('Monitor {0} (disconnected)', current) : t('Monitor {0}', current),
+      true,
+    ])
   }
+  const disconnectedNotice = disconnected
+    ? monitors.length > 0
+      ? t(
+          'Monitor {0} is not currently connected ({1} detected). TEQUILA will fall back to your primary display until it reconnects or you choose another monitor.',
+          current,
+          monitors.length,
+        )
+      : t(
+          'Monitor {0} is not currently connected. TEQUILA will fall back to your primary display until it reconnects or you choose another monitor.',
+          current,
+        )
+    : ''
   return `
     <div class="setting-row ${modified ? 'is-modified' : ''}" data-row-key="display">
       <div class="setting-info">
@@ -2941,6 +2967,7 @@ function renderDisplaySelectorRow(): string {
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">Selects which monitor the game launches on in Native mode (sets <code>LARP_DISPLAY</code>). Default uses your primary display.</p>
+        ${disconnectedNotice ? `<p class="pad-chord-warning" role="status" data-no-i18n>${esc(disconnectedNotice)}</p>` : ''}
       </div>
       <div class="setting-control-cell wide">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -2948,7 +2975,12 @@ function renderDisplaySelectorRow(): string {
           title="Reset Display / Monitor" aria-label="Reset Display / Monitor">${icons.revert}</button>
         <div class="select-wrap">
           <select id="option-display" class="select-native" data-option="display">
-            ${options.map(([v, l]) => `<option value="${esc(v)}"${v === current ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+            ${options
+              .map(
+                ([v, l, translated]) =>
+                  `<option value="${esc(v)}"${v === current ? ' selected' : ''}${translated ? ' data-no-i18n' : ''}>${esc(l)}</option>`,
+              )
+              .join('')}
           </select>
           <span class="select-chevron">${icons.chevron}</span>
         </div>
@@ -3537,8 +3569,8 @@ function renderVersionRollbackSection(): string {
     const date = r.publishedAt ? r.publishedAt.slice(0, 10) : ''
     const bits = [
       `v${r.version}`,
-      r.isCurrent ? '(Installed)' : '',
-      r.prerelease ? 'Pre-release' : '',
+      r.isCurrent ? t('(Installed)') : '',
+      r.prerelease ? t('Pre-release') : '',
       date,
     ].filter(Boolean)
     return bits.join(' · ')
@@ -3607,8 +3639,14 @@ function askBeforeVersionSwitch(entry: ReleaseEntry): Promise<boolean> {
   dialog.setAttribute('aria-labelledby', 'rollback-title')
   dialog.setAttribute('aria-describedby', 'rollback-body')
   dialog.innerHTML = `
-    <h2 id="rollback-title">Switch to TEQUILA v${esc(entry.version)}?</h2>
-    <p id="rollback-body">TEQUILA will download and SHA-256 verify <strong>${esc(entry.tag)}</strong> (${esc(entry.source)}), replace the launcher and core files, and restart automatically. Your saves, settings, and mods will stay intact.</p>
+    <h2 id="rollback-title" data-no-i18n>${esc(t('Switch to TEQUILA v{0}?', entry.version))}</h2>
+    <p id="rollback-body" data-no-i18n>${esc(
+      t(
+        'TEQUILA will download and SHA-256 verify {0} ({1}), replace the launcher and core files, and restart automatically. Your saves, settings, and mods will stay intact.',
+        entry.tag,
+        entry.source,
+      ),
+    )}</p>
     <div class="ask-buttons">
       <button type="button" class="btn ghost" data-answer="cancel">Cancel</button>
       <button type="button" class="btn primary" data-answer="confirm">Switch &amp; Restart</button>
@@ -4051,6 +4089,7 @@ function syncSliderInPlace(key: string): void {
 function refreshSettingsViewPreservingFocus(): void {
   if (tab !== 'Play' && tab !== 'Settings') return
   const activeEl = document.activeElement
+  const activeCustomRes = activeEl instanceof HTMLElement ? activeEl.dataset.customRes : undefined
   const activeKey =
     activeEl instanceof HTMLElement
       ? activeEl.id || activeEl.dataset.segKey || activeEl.dataset.option || activeEl.dataset.setting
@@ -4058,7 +4097,11 @@ function refreshSettingsViewPreservingFocus(): void {
   const activeSegVal = activeEl instanceof HTMLElement ? activeEl.dataset.segValue : undefined
   if (tab === 'Play') updateQuickGraphics()
   else drawSettingsTabContent()
-  if (activeKey) {
+  if (activeCustomRes) {
+    document
+      .querySelector<HTMLElement>(`input[data-custom-res="${CSS.escape(activeCustomRes)}"]`)
+      ?.focus({ preventScroll: true })
+  } else if (activeKey) {
     const nextFocus = activeSegVal
       ? document.querySelector<HTMLElement>(
           `button[data-seg-key="${CSS.escape(activeKey)}"][data-seg-value="${CSS.escape(activeSegVal)}"]`,
@@ -5194,8 +5237,8 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   if (!target.reportValidity()) return
   if (key === 'aspectRatio') {
     customResOpen = false
-    customResDraftW = ''
-    customResDraftH = ''
+    customResDraftW = null
+    customResDraftH = null
     customResError = ''
     setLaunchOptionValue('resolution', resolutionForAspect(target.value, config.launch.resolution, resolutionChoices(), hardware))
     return
@@ -5212,8 +5255,8 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
       return
     }
     customResOpen = false
-    customResDraftW = ''
-    customResDraftH = ''
+    customResDraftW = null
+    customResDraftH = null
     customResError = ''
   }
   const field = launchFields.find(f => f.key === key)
@@ -5294,6 +5337,10 @@ async function resetAllSettings(): Promise<void> {
   const before = structuredClone(config.launch)
   if (!(await replaceSettings('reset_settings'))) return
   launchBeforeReset = before
+  customResOpen = false
+  customResDraftW = null
+  customResDraftH = null
+  customResError = ''
   for (const key of [
     ...graphicsTabFields,
     'display',
@@ -5322,7 +5369,7 @@ async function undoReset(): Promise<void> {
 type ImportedSettings = { config: Config; values: Values; launchCount: number; settingsCount: number; tequila: string }
 
 async function loadPs5PresetValues(): Promise<void> {
-  if (ps5PresetValues) return
+  if (ps5PresetValues && ps5RtPresetValues) return
   try {
     ;[ps5PresetValues, ps5RtPresetValues] = await Promise.all([
       invoke<Values>('ps5_pro_preset_values'),
@@ -5475,8 +5522,8 @@ async function resetActiveSettingsTab(): Promise<void> {
   if (settingsTab === 'graphics') {
     tabLabel = 'Display'
     customResOpen = false
-    customResDraftW = ''
-    customResDraftH = ''
+    customResDraftW = null
+    customResDraftH = null
     customResError = ''
     launchChanged = resetKeys([...graphicsTabFields, 'display'])
   } else if (settingsTab === 'hdrfx') {
@@ -6752,6 +6799,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         updateProgress = undefined
         setNotice(error, true)
         updateChrome()
+        if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
       }
       break
     }
@@ -7047,8 +7095,8 @@ function wireEvents(): void {
         } else {
           if (key === 'resolution') {
             customResOpen = false
-            customResDraftW = ''
-            customResDraftH = ''
+            customResDraftW = null
+            customResDraftH = null
             customResError = ''
           }
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
@@ -7089,6 +7137,7 @@ function wireEvents(): void {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions | 'aspectRatio')
     } else if (target.dataset.configBool === 'showPlaytime') {
       config.showPlaytime = (target as HTMLInputElement).checked
+      syncPlaytimeTicker()
       updatePlaytimeUi()
       updateHeroLiveReadout()
       void saveConfig(`Show time played: ${config.showPlaytime ? 'On' : 'Off'}`).catch(() => undefined)
@@ -7580,7 +7629,7 @@ function mountShell(): void {
                     <h1 class="page-title" id="topbar-title">Play</h1>
                     <p class="page-meta" id="topbar-meta"></p>
                   </div>
-                  <div class="hero-playtime" id="hero-playtime" aria-label="Time played">
+                  <div class="hero-playtime" id="hero-playtime" aria-label="Time played"${isPlaytimeVisible() ? '' : ' hidden'}>
                     ${icons.clock}
                     <span>Time played</span>
                     <strong id="hero-playtime-val" data-no-i18n>0m</strong>
@@ -7654,6 +7703,8 @@ async function askHardware(): Promise<void> {
     updateQuickGraphics()
   } else if (tab === 'Settings' && (settingsTab === 'upscaling' || settingsTab === 'graphics')) {
     drawSettingsTabContent()
+  } else if (tab === 'Setup') {
+    renderPane()
   }
   const meta = el('topbar-meta')
   if (meta && tab === 'Play') meta.textContent = getTopbarSubtitle()

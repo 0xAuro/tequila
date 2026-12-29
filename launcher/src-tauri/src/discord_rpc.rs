@@ -695,10 +695,15 @@ fn run_loop(
             if let Some(c) = client.as_mut() {
                 match c.poll_incoming() {
                     Ok(()) => {
+                        let total_seconds = if config.show_playtime {
+                            playtime.snapshot().total_seconds
+                        } else {
+                            0
+                        };
                         let large_text = compose_large_text(
                             &resolved_app.large_text,
                             config.show_playtime,
-                            playtime.snapshot().total_seconds,
+                            total_seconds,
                         );
                         let key = (
                             payload.clone(),
@@ -1232,5 +1237,32 @@ mod tests {
         let formatted = compose_large_text(&long_base, true, 12 * 3600 + 30 * 60);
         assert!(formatted.len() <= 128);
         assert!(formatted.ends_with('…'));
+    }
+
+    #[test]
+    fn activity_json_suppresses_cumulative_playtime_when_disabled() {
+        let payload = PresencePayload {
+            details: "Exploring Vice Beach".into(),
+            state: "Driving".into(),
+            started_at: 1_700_000_000,
+            pid: 42,
+        };
+        let shown_text = compose_large_text("Grand Theft Auto VI", true, 5 * 3600 + 15 * 60);
+        let shown_json = payload.to_activity_json("gta6", &shown_text);
+        assert_eq!(shown_json["assets"]["large_text"], "Grand Theft Auto VI · 5h 15m played");
+
+        let hidden_text = compose_large_text("Grand Theft Auto VI", false, 5 * 3600 + 15 * 60);
+        let hidden_json = payload.to_activity_json("gta6", &hidden_text);
+        assert_eq!(hidden_json["assets"]["large_text"], "Grand Theft Auto VI");
+        assert!(!hidden_json["assets"]["large_text"].as_str().unwrap().contains("played"));
+        assert_ne!(shown_text, hidden_text);
+
+        assert_eq!(compose_large_text("   ", true, 120), "2m played");
+        assert_eq!(compose_large_text("   ", false, 120), "");
+
+        let utf8_base = "日本語".repeat(50);
+        let truncated = compose_large_text(&utf8_base, true, 3600);
+        assert!(truncated.len() <= 128);
+        assert!(truncated.ends_with('…'));
     }
 }

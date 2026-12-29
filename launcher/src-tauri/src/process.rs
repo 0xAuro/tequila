@@ -828,11 +828,48 @@ pub struct LaunchCommandPreview {
 }
 
 fn quote_cli_arg(value: &str) -> String {
-    if value.is_empty() || value.bytes().any(|b| b.is_ascii_whitespace() || b == b'"') {
-        format!("\"{}\"", value.replace('"', "\\\""))
-    } else {
-        value.to_owned()
+    let needs_quotes = value.is_empty()
+        || value.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'"' | b'\'' | b'&' | b'|' | b'<' | b'>' | b'^' | b'%' | b'$' | b'`' | b'(' | b')' | b';'
+                )
+        });
+    if !needs_quotes {
+        return value.to_owned();
     }
+    // Windows CommandLineToArgvW quoting: backslashes immediately preceding a quote
+    // or the closing quote must be doubled so they stay literal.
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in value.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            if ch == '\r' || ch == '\n' {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 /// Builds a side-effect-free preview of the exact executable, CLI arguments, and sorted `LARP_*`
@@ -854,25 +891,28 @@ pub fn preview_launch_command(config: &Config, base: &Path) -> Result<LaunchComm
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let mut env_map = std::collections::BTreeMap::<String, String>::new();
+    // Deduplicate case-insensitively (matching Windows env semantics) while sorting canonically.
+    let mut env_map = std::collections::BTreeMap::<String, (String, String)>::new();
     for (key, value) in cmd.get_envs() {
         let name = key.to_string_lossy().into_owned();
-        if !name.to_ascii_uppercase().starts_with("LARP_") {
+        let upper = name.to_ascii_uppercase();
+        if !upper.starts_with("LARP_") {
             continue;
         }
         match value {
             Some(val) => {
-                env_map.insert(name, val.to_string_lossy().into_owned());
+                env_map.insert(upper, (name, val.to_string_lossy().into_owned()));
             }
             None => {
-                env_map.remove(&name);
+                env_map.remove(&upper);
             }
         }
     }
-    let env: Vec<(String, String)> = env_map.into_iter().collect();
+    let env: Vec<(String, String)> = env_map.into_values().collect();
     let mut lines = Vec::with_capacity(env.len() + 4);
     for (k, v) in &env {
-        lines.push(format!("{k}={v}"));
+        let clean_v = v.replace(['\r', '\n'], " ");
+        lines.push(format!("{k}={clean_v}"));
     }
     if !lines.is_empty() {
         lines.push(String::new());
@@ -967,7 +1007,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             return Ok(child);
         }
     } else {
-        config::data_dir(&paths.data_dir)?;
+        if dry_run {
+            config::validate_path("dataDir", &paths.data_dir)?;
+        } else {
+            config::data_dir(&paths.data_dir)?;
+        }
         config::validate_path("bindings", &paths.bindings)?;
         let bindings_file = if !paths.bindings.as_os_str().is_empty() {
             Some(paths.bindings.clone())
@@ -1188,11 +1232,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let (workers, async_compute) =
         match crate::cpu_profile::resolve(&launch.cpu_profile, &crate::cpu_profile::detect()) {
             Some(values) => {
-                eprintln!(
-                    "launcher: CPU profile {}: {}",
-                    launch.cpu_profile,
-                    crate::cpu_profile::describe(values)
-                );
+                if !dry_run {
+                    eprintln!(
+                        "launcher: CPU profile {}: {}",
+                        launch.cpu_profile,
+                        crate::cpu_profile::describe(values)
+                    );
+                }
                 (values.workers, values.async_compute)
             }
             None => (launch.subrender_workers, launch.async_compute),
@@ -1237,7 +1283,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !launch.keyboard_mouse {
         child.env("LARP_MNK", "0");
     }
-    if apply_truekeys_compat(&mut child, kind, &paths.game_dir, crate::debug_vars::given(&debug, RAW_MOUSE_THREAD).as_deref()) {
+    if apply_truekeys_compat(&mut child, kind, &paths.game_dir, crate::debug_vars::given(&debug, RAW_MOUSE_THREAD).as_deref())
+        && !dry_run
+    {
         eprintln!("launcher: TrueKeys found in the game folder; Tequila's raw-mouse thread stays off");
     }
     if !launch.allow_tearing {
@@ -1251,7 +1299,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
     }
-    if async_compute && workers > 5 {
+    if async_compute && workers > 5 && !dry_run {
         // Never silent: the engine log says it too (`subrender.rs`).
         eprintln!(
             "launcher: {} subrender workers turn the game's async compute OFF (1 + {}x2 > 12 context slots) \
@@ -2804,9 +2852,11 @@ mod tests {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let Ok(controls) = fs::read_to_string(repo.join("launcher/src/controls.ts")) else { return };
         let Ok(native) = fs::read_to_string(repo.join("native/crates/larp-game/src/settings.rs")) else { return };
+        let reno4 = fs::read_to_string(repo.join("crates/larp-game/src/reno4_rows.rs")).unwrap_or_default();
         for def in SETTINGS {
             let noted = controls.contains(&format!("  {}: noNativeEffect,", def.key));
-            let there = native.contains(&format!("\"{}\"", def.key));
+            let key = format!("\"{}\"", def.key);
+            let there = native.contains(&key) || (native.contains("reno4_rows.rs") && reno4.contains(&key));
             assert_eq!(noted, !there, "{}: noted in controls.ts {noted}, in native's table {there}", def.key);
         }
     }
@@ -4237,11 +4287,12 @@ mod tests {
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
         let cache = temp.path().join("cache-not-created");
+        let data = temp.path().join("data-not-created");
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game.clone(),
                 larp_exe: root.join("tequila.exe"),
-                data_dir: temp.path().join("data"),
+                data_dir: data.clone(),
                 cache_dir: cache.clone(),
                 ..Default::default()
             },
@@ -4251,6 +4302,8 @@ mod tests {
         config.launch.display = DEFAULT.into();
         let base_preview = preview_launch_command(&config, temp.path()).unwrap();
         assert!(!cache.exists(), "preview must not create cache_dir");
+        assert!(!data.exists(), "preview must not create data_dir");
+        assert!(!game.join("bindings.ini").exists(), "preview must not create bindings.ini");
         assert!(!base_preview.env.iter().any(|(k, _)| k == "LARP_DISPLAY"));
         assert!(base_preview.env.iter().any(|(k, v)| k == "LARP_RESOLUTION" && v == "2560x1080"));
         let keys: Vec<&str> = base_preview.env.iter().map(|(k, _)| k.as_str()).collect();
@@ -4261,10 +4314,65 @@ mod tests {
         config.launch.display = "2".into();
         config.launch.engine = config::ENGINE_NATIVE.into();
         let multi = preview_launch_command(&config, temp.path()).unwrap();
+        assert!(!data.exists(), "native preview must not create data_dir");
         assert!(multi.env.iter().any(|(k, v)| k == "LARP_DISPLAY" && v == "2"));
         assert!(multi.env.iter().any(|(k, v)| k == "LARP_ENGINE" && v == "native"));
         assert!(multi.formatted.contains("LARP_DISPLAY=2"));
         assert!(multi.formatted.contains("tequila.exe"));
         assert!(multi.args.iter().any(|a| a == "--execute"));
+    }
+
+    #[test]
+    fn quote_cli_arg_handles_spaces_trailing_backslashes_quotes_and_metacharacters() {
+        assert_eq!(quote_cli_arg("--execute"), "--execute");
+        assert_eq!(quote_cli_arg(""), "\"\"");
+        assert_eq!(quote_cli_arg(r"C:\My Games\tequila.exe"), r#""C:\My Games\tequila.exe""#);
+        assert_eq!(quote_cli_arg(r"C:\My Games\"), r#""C:\My Games\\""#);
+        assert_eq!(quote_cli_arg(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(quote_cli_arg("$env:PATH&whoami"), r#""$env:PATH&whoami""#);
+        assert_eq!(quote_cli_arg("a\nb"), "\"a b\"");
+    }
+
+    #[test]
+    fn ps_single_quote_preserves_quotes_typographic_quotes_dollars_backticks_and_unicode() {
+        assert_eq!(ps_single_quote("$env:USERPROFILE`n"), "'$env:USERPROFILE`n'");
+        assert_eq!(
+            ps_single_quote("C:\\Users\\O'Neil \u{2018}Test\u{2019} \u{201a}日本語\u{201b}\\$a`b"),
+            "'C:\\Users\\O''Neil \u{2018}\u{2018}Test\u{2019}\u{2019} \u{201a}\u{201a}日本語\u{201b}\u{201b}\\$a`b'"
+        );
+    }
+
+    #[test]
+    fn preview_launch_command_deduplicates_larp_env_case_insensitively() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        shader_fixture(&root);
+        fs::write(root.join("tequila.exe"), b"exe").unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data-unused"),
+                cache_dir: temp.path().join("cache-unused"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.display = "3".into();
+        config.launch.debug_vars = "larp_log=debug\nLARP_DISPLAY=2".into();
+        let preview = preview_launch_command(&config, temp.path()).unwrap();
+        assert_eq!(
+            preview.env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("LARP_DISPLAY")).count(),
+            1
+        );
+        assert_eq!(
+            preview.env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("LARP_LOG")).count(),
+            1
+        );
+        assert!(!temp.path().join("data-unused").exists());
+        assert!(!temp.path().join("cache-unused").exists());
     }
 }

@@ -163,8 +163,8 @@ fn enumerate_monitors() -> Vec<MonitorInfo> {
         if unsafe { GetMonitorInfoW(hmonitor, &mut info) } == 0 {
             return 1;
         }
-        let width = (info.rc_monitor.right - info.rc_monitor.left).max(0) as u32;
-        let height = (info.rc_monitor.bottom - info.rc_monitor.top).max(0) as u32;
+        let width = info.rc_monitor.right.saturating_sub(info.rc_monitor.left).max(0) as u32;
+        let height = info.rc_monitor.bottom.saturating_sub(info.rc_monitor.top).max(0) as u32;
         if width == 0 || height == 0 {
             return 1;
         }
@@ -256,8 +256,8 @@ fn finish(
 ) -> Hardware {
     let cpu = cpu_profile::detect();
     let ram = crate::config::host_ram();
-    let display = primary_display();
     let monitors = enumerate_monitors();
+    let display = primary_display().or_else(|| monitors.first().map(|m| (m.width, m.height)));
     Hardware {
         display_width: display.map(|d| d.0),
         display_height: display.map(|d| d.1),
@@ -412,4 +412,27 @@ fn monitors_sort_primary_first_then_left_to_right_and_top_to_bottom() {
             (4, "Right", false),
         ]
     );
+}
+
+#[test]
+fn hardware_serializes_vendor_id_and_monitors_in_camel_case() {
+    let mut hw = finish(
+        Some(0x1002),
+        Some("AMD Radeon RX 6800".into()),
+        Some(16usize << 30),
+        None,
+        "Windows 11".into(),
+    );
+    hw.monitors = vec![MonitorInfo {
+        index: 1,
+        name: "Main Monitor".into(),
+        width: 2560,
+        height: 1440,
+        primary: true,
+    }];
+    let json = serde_json::to_value(&hw).unwrap();
+    assert_eq!(json["vendorId"], 0x1002);
+    assert_eq!(json["monitors"][0]["index"], 1);
+    assert_eq!(json["monitors"][0]["name"], "Main Monitor");
+    assert_eq!(json["monitors"][0]["primary"], true);
 }

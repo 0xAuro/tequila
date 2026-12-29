@@ -400,9 +400,25 @@ fn desktop_dir() -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
 fn create_shortcut_at(link_path: &Path, target_exe: &Path, args: &str) -> Result<()> {
-    let link = link_path.to_path_buf();
-    let target = target_exe.to_path_buf();
+    if let Some(parent) = link_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Creating shortcut folder {}", parent.display()))?;
+    }
+    let link = strip_verbatim_prefix(link_path);
+    let target = strip_verbatim_prefix(target_exe);
     let arguments = args.to_owned();
     std::thread::spawn(move || -> Result<()> {
         use std::os::windows::ffi::OsStrExt;
@@ -470,12 +486,60 @@ fn create_shortcut_at(link_path: &Path, target_exe: &Path, args: &str) -> Result
 #[cfg(all(windows, test))]
 #[test]
 fn creates_direct_launch_lnk_file() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::{
+            Storage::FileSystem::WIN32_FIND_DATAW,
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+                CoInitializeEx, CoUninitialize, IPersistFile, STGM_READ,
+            },
+            UI::Shell::{IShellLinkW, ShellLink},
+        },
+        core::{Interface, PCWSTR},
+    };
+
     let dir = tempfile::tempdir().unwrap();
-    let lnk = dir.path().join("TEQUILA (Direct Launch).lnk");
-    let exe = std::env::current_exe().unwrap();
-    create_shortcut_at(&lnk, &exe, "--play").unwrap();
+    let tricky = dir.path().join("O'Neil \u{2018}Test\u{2019} $var `tick café_日本語");
+    fs::create_dir_all(&tricky).unwrap();
+    let target = tricky.join("tequila-launcher.exe");
+    fs::write(&target, b"MZ").unwrap();
+    let lnk = tricky.join("TEQUILA (Direct Launch).lnk");
+    let verbatim_target = PathBuf::from(format!(r"\\?\{}", target.display()));
+    create_shortcut_at(&lnk, &verbatim_target, "--play").unwrap();
     let meta = fs::metadata(&lnk).unwrap();
     assert!(meta.is_file() && meta.len() > 64);
+
+    // Read the `.lnk` back via COM to confirm exact Unicode target and `--play` args.
+    let link_w: Vec<u16> = lnk.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (resolved_path, resolved_args) = std::thread::spawn(move || -> (String, String) {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            let persist: IPersistFile = shell_link.cast().unwrap();
+            persist.Load(PCWSTR(link_w.as_ptr()), STGM_READ).unwrap();
+            let mut path_buf = [0u16; 1024];
+            let mut find_data = WIN32_FIND_DATAW::default();
+            shell_link.GetPath(&mut path_buf, &mut find_data, 0).unwrap();
+            let mut args_buf = [0u16; 256];
+            shell_link.GetArguments(&mut args_buf).unwrap();
+            CoUninitialize();
+            let to_str = |buf: &[u16]| {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                String::from_utf16_lossy(&buf[..len])
+            };
+            (to_str(&path_buf), to_str(&args_buf))
+        }
+    })
+    .join()
+    .unwrap();
+    assert_eq!(resolved_args, "--play");
+    assert!(
+        !resolved_path.starts_with(r"\\?\")
+            && resolved_path.eq_ignore_ascii_case(&target.display().to_string()),
+        "got {resolved_path:?}, expected {:?}",
+        target.display()
+    );
 }
 
 #[tauri::command]
@@ -653,7 +717,15 @@ async fn install_release(
             if let Some(folder) = native::folder(&larp_exe) {
                 native::stop_later(&folder)?;
             }
-            updater::install_release(&app, &state.base, &larp_exe, tag, asset_url, checksums_url)
+            updater::install_release(
+                &app,
+                &state.base,
+                &larp_exe,
+                tag,
+                asset_url,
+                checksums_url,
+                allow_dev_updates(&state),
+            )
         })())
     })
     .await
