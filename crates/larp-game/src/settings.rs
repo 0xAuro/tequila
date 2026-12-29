@@ -109,6 +109,8 @@ pub enum Target {
     PanelScale,
     /// F9 performance overlay background opacity (how much of the game shows through).
     PanelOpacity,
+    /// Where the HUD and the menus are on a picture wider than 16:9 (`larp-wide`): 0 in its 16:9 middle, 1 at its edges.
+    HudPlacement,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
     /// When the performance advisor shows alerts or its limiter bar
@@ -151,6 +153,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
+            Target::HudPlacement => Some("centered"),
             Target::PerfAlerts => Some("auto"),
             Target::F10Style => Some("tequila"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter | Target::PanelScale => Some("100%"),
@@ -192,6 +195,7 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
             | Target::F10Style => false,
@@ -294,8 +298,9 @@ pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
     ((w * k).round() as u32, (h * k).round() as u32)
 }
 
-/// The size a `LARP_RESOLUTION`-style text names, if it is one of the
-/// Resolution option's choices (case ignored, e.g. `2560x1600`).
+/// The size a `LARP_RESOLUTION`-style text names (case ignored, e.g.
+/// `2560x1600`): one of the Resolution option's choices, or another one that
+/// [`custom_size`] takes.
 pub fn output_choice(text: &str) -> Option<(u32, u32)> {
     let def = SETTINGS
         .iter()
@@ -304,6 +309,17 @@ pub fn output_choice(text: &str) -> Option<(u32, u32)> {
         .iter()
         .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
         .map(|c| size_of(c.value))
+        .or_else(|| custom_size(text))
+}
+
+/// A size of the player's own (`WxH`, case ignored): both sides even, from
+/// 640x360 to 7680x4320.
+fn custom_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once(['x', 'X'])?;
+    let side = |t: &str| t.bytes().all(|b| b.is_ascii_digit()).then(|| t.parse::<u32>().ok())?;
+    let (w, h) = (side(w)?, side(h)?);
+    let fits = (640..=7680).contains(&w) && (360..=4320).contains(&h);
+    (fits && w % 2 == 0 && h % 2 == 0).then_some((w, h))
 }
 
 /// When a changed value reaches the game.
@@ -1336,6 +1352,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "On a picture wider than 16:9: the HUD and the menus in its 16:9 middle or at the screen's edges.",
+        target: Target::HudPlacement,
+        choices: TitleChoices::Fixed(&[c("centered", 0.0), c("screen edges", 1.0)]),
+        when: When::Start("the interface is laid out for one place, before the game begins"),
+        env: Some("LARP_HUD_PLACEMENT"),
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -1558,6 +1584,26 @@ mod tests {
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));
         assert_eq!(output_choice("3441x1440"), None);
+    }
+
+    #[test]
+    fn a_size_of_the_players_own_is_taken_if_even_and_in_range() {
+        let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        for (text, size) in [
+            ("2558x1078", (2558, 1078)),
+            (" 3000X1250 ", (3000, 1250)),
+            ("640x360", (640, 360)),
+            ("7680x4320", (7680, 4320)),
+        ] {
+            assert_eq!(output_choice(text), Some(size), "{text}");
+        }
+        assert!(def.choices.iter().all(|c| c.text != "2558x1078" && c.text != "3000x1250"));
+        for text in [
+            "2560x1441", "2559x1440", "9999x9999", "0x0", "638x360", "640x358", "7682x4320", "7680x4322", "", "x", "2558x", "x1078", "2558",
+            "2558x1078x2", "+2558x1078", "-2558x1078", "2558 x 1078", "99999999999x1078",
+        ] {
+            assert_eq!(output_choice(text), None, "{text}");
+        }
     }
 
     #[test]

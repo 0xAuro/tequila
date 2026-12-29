@@ -517,7 +517,8 @@ pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
 }
 
 /// The size a `LARP_RESOLUTION`-style text names, if it is one of the
-/// Resolution option's choices (case ignored, e.g. `2560x1600`).
+/// Resolution option's choices (case ignored, e.g. `2560x1600`) or a custom
+/// even size from 640x360 to 7680x4320.
 pub fn output_choice(text: &str) -> Option<(u32, u32)> {
     let def = SETTINGS
         .iter()
@@ -526,6 +527,17 @@ pub fn output_choice(text: &str) -> Option<(u32, u32)> {
         .iter()
         .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
         .map(|c| size_of(c.value))
+        .or_else(|| custom_size(text))
+}
+
+/// A size of the player's own (`WxH`, case ignored): both sides even, from
+/// 640x360 to 7680x4320.
+fn custom_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once(['x', 'X'])?;
+    let side = |t: &str| t.bytes().all(|b| b.is_ascii_digit()).then(|| t.parse::<u32>().ok())?;
+    let (w, h) = (side(w)?, side(h)?);
+    let fits = (640..=7680).contains(&w) && (360..=4320).contains(&h);
+    (fits && w % 2 == 0 && h % 2 == 0).then_some((w, h))
 }
 
 /// When a changed value reaches the game.
@@ -883,7 +895,7 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 133;
+pub const TEQUILAS: usize = 134;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -1498,6 +1510,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "Where the HUD, the menus and the HUD of the mini-games are on a picture wider than 16:9: in the 16:9 middle or at the screen's edges. Backgrounds, the map and fades fill the screen either way.",
+        target: Target::HudPlacement,
+        choices: &[c("centered", 0.0), c("screen edges", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HUD_PLACEMENT"),
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -1683,16 +1705,6 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("AMD's library is loaded once, before the game begins"),
         env: Some("LARP_FSR4_INT8"),
-    },
-    Setting {
-        key: "hud_placement",
-        page: Page::Picture,
-        label: "HUD placement",
-        about: "Experimental: where the radar is on a picture wider than 16:9, beside the rest of the interface or at the screen's edge.",
-        target: Target::HudPlacement,
-        choices: &[c("centered", 0.0), c("screen edges", 1.0)],
-        when: When::Now,
-        env: Some("LARP_HUD_PLACEMENT"),
     },
     Setting {
         key: "hud_scale",
@@ -2452,7 +2464,7 @@ mod tests {
     #[test]
     fn tequilas_rows_come_first_and_are_the_truth() {
         // Its renderer reads these once, at the start; here they count at once, and say so.
-        let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze"];
+        let live = ["depth_of_field", "vignette", "dark_edges", "heat_haze", "hud_placement"];
         // Which files are wanted (Frame Warp needs none here), and that it is changed at once.
         let said_otherwise = ["frame_generator", "frame_warp", "frame_warp_reach"];
         assert!(SETTINGS.len() > tequila::SETTINGS.len());

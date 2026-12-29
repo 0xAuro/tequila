@@ -153,7 +153,6 @@ export const nativeOnlyFields: string[] = [
   'mip_bias',
   'leave_out',
   'nvapi_cvv',
-  'hud_placement',
   'hud_scale',
   'panel_side',
   'overlay_mode',

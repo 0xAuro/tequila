@@ -489,7 +489,6 @@
 {"name": "LARP_HOST_OFFLOCK_PREP", "in": "classic", "about": "larp-more-better v0.6.3 (GPL-3.0-or-later, crates/larp-gpu/src/perf_flags.rs) found LARP_HEAP_PASS_CLAIM, LARP_STORE_PROVENANCE, LARP_DEEP_BARRIERS, LARP_COPY_BATCH_BARRIERS and LARP_HOST_OFFLOCK_PREP cause tree / barrier flicker and ships them default-off."},
 {"name": "LARP_HOST_RAM_FLOOR_MB", "in": "classic", "about": "Variables of these names change nothing a blob's name follows from: runtime knobs, logging, UI/presentation toggles, stall and crash diagnostics, and this switch itself."},
 {"name": "LARP_HUDLESS_RING_GROWS", "in": "classic", "about": "LARP_HUDLESS_RING_GROWS (default on): a capture texture is made only where all before it are in use, so that there are as many as frames in flight need (32 MB each at 4K)."},
-{"name": "LARP_HUD_PLACEMENT", "in": "native"},
 {"name": "LARP_HUD_SCALE", "in": "native"},
 {"name": "LARP_HUD_SIDE", "in": "native"},
 {"name": "LARP_HYDRATE_PSOS", "in": "classic", "about": "Whether hydration runs: more than 32 GiB of RAM (ram, in GiB) and LARP_HYDRATE_PSOS (setting) not 0/off/false/no."},
