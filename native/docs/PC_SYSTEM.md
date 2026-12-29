@@ -484,6 +484,9 @@ stands between the engine and Windows, and no thread of ours stays for it.
 | `audio_cores` | `LARP_AUDIO_CORES` | fast | As above, from the next start on. |
 | `audio_realtime` | `LARP_AUDIO_REALTIME=1` | off | The decoding threads are under "Pro Audio" too, a step below the mixer, from the next start on. |
 
+The engine used to begin its output anew when any device went away, and when any became the usual one, microphones too. It now hears only of what concerns
+the output it plays on (`endpoint.rs`), for some receivers and soundbars stay silent after a new beginning. `LARP_AUDIO_RESTART_ANY=1`: of everything, as before.
+
 A 5.1 output whose surround loudspeakers are behind the listener gets the sound of the sides there (`LARP_AUDIO_51_REMAP=0`: not), and the four channels
 of a DualSense are taken for headphones, as two of them shake it. `LARP_AUDIO_PROXY=0` leaves every output as it is: then there is no choice of loudspeakers, volume
 or muting.
