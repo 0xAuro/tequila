@@ -1171,6 +1171,7 @@
 {"name": "LARP_PT_HIT_PROBE_MODE", "in": "native", "about": "Optional probe mode (LARP_PT_HIT_PROBE_MODE=0..4: albedo, normal, uv, bin, mirror).", "value": "0..4"},
 {"name": "LARP_PT_LITE", "in": "native", "about": "What LARP_PT_LITE makes of the choice in settings.ini."},
 {"name": "LARP_PT_MODE", "in": "native"},
+{"name": "LARP_PT_PLANT_SHADOWS", "in": "native", "about": "Hooks the title's main RT scene fill (INSERT_CALL -> INSERT) so that while path traced sun shadows are active (LARP_PT_PLANT_SHADOWS, default on), the inserted BVH settings disable plant cell culling (PLANT_CELL = 0.0) and enable plant wind BLAS updates out to 48 m (PLANT_WIND_ON = 1, …"},
 {"name": "LARP_PT_RADIANCE_CACHE", "in": "native"},
 {"name": "LARP_PT_REAL_BOUNCE", "in": "native"},
 {"name": "LARP_PT_RESERVOIRS", "in": "native"},
