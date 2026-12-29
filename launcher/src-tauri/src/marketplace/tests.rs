@@ -1175,3 +1175,47 @@ fn one_source_that_cannot_be_asked_leaves_the_other_updates() {
         assert_eq!(found, [other]);
     }
 }
+
+#[test]
+fn default_source_presets_decode_to_valid_https_urls() {
+    let urls = sources::default_source_urls();
+    assert_eq!(urls.len(), 2);
+    for raw in &urls {
+        let parsed = reqwest::Url::parse(raw).expect("preset must be a valid URL");
+        assert_eq!(parsed.scheme(), "https");
+        let host = parsed.host_str().expect("preset must have a host");
+        assert!(host.contains('.'));
+    }
+    assert_ne!(urls[0], urls[1]);
+}
+
+#[test]
+fn add_presets_adds_skips_duplicates_and_keeps_going_on_error() {
+    let bench = Bench::new();
+    let first = Server::start(&[("/mods", listing("1.0"))]);
+    let second = Server::start(&[("/mods/", listing("2.0"))]);
+    let broken = Server::start(&[("/broken", status(500, "down"))]);
+
+    let urls = vec![
+        first.at("/mods"),
+        broken.at("/broken"),
+        second.at("/mods/"),
+    ];
+    let report = bench.sources.add_presets(&urls, http_for).unwrap();
+    assert_eq!(report.added.len(), 2);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(bench.sources.list().unwrap().len(), 2);
+
+    // Repeating (even with/without trailing slash) skips already-added sources.
+    let repeat_urls = vec![
+        first.at("/mods/"),
+        second.at("/mods"),
+        broken.at("/broken"),
+    ];
+    let second_report = bench.sources.add_presets(&repeat_urls, http_for).unwrap();
+    assert!(second_report.added.is_empty());
+    assert_eq!(second_report.skipped, 2);
+    assert_eq!(second_report.errors.len(), 1);
+    assert_eq!(bench.sources.list().unwrap().len(), 2);
+}

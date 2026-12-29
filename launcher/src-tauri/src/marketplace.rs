@@ -614,6 +614,18 @@ pub async fn marketplace_add_source(
 }
 
 #[tauri::command]
+pub async fn marketplace_add_default_sources(
+    state: State<'_, Launcher>,
+) -> Reply<DefaultSourcesReport> {
+    let sources = state.market_sources();
+    off_thread(move || {
+        let urls = sources::default_source_urls();
+        sources.add_presets(&urls, |url| Ok(Http::for_url(&source_url(url)?)?))
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn marketplace_edit_source(
     state: State<'_, Launcher>,
     id: String,

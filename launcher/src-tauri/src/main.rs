@@ -1152,6 +1152,7 @@ fn main() {
             marketplace::marketplace_list_sources,
             marketplace::marketplace_probe_source,
             marketplace::marketplace_add_source,
+            marketplace::marketplace_add_default_sources,
             marketplace::marketplace_edit_source,
             marketplace::marketplace_enable_source,
             marketplace::marketplace_remove_source,
