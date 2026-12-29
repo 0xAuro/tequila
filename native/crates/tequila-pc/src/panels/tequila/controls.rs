@@ -566,8 +566,8 @@ impl Menu {
         rows.extend(wrapped(list[at].view().3, ABOUT_ROWS, Tone::Text));
         let (effect, tone) = match list[at] {
             _ if self.rebind.is_some() => (larp_core::i18n::text("menu.f10.ctrl.effect.rebind").to_owned(), Tone::Later),
-            _ if self.capture.is_some() => (t("menu.f10.ctrl.effect.capture", "Press the controller buttons together, then let go. Esc cancels; Delete clears.").to_owned(), Tone::Later),
-            Control::PadMenu | Control::PadMenuKey => (t("menu.f10.ctrl.effect.pad_menu", "Applies immediately and is kept in settings.ini, which the launcher reads too.").to_owned(), Tone::Now),
+            _ if self.capture.is_some() => (larp_core::i18n::lookup("menu.f10.ctrl.effect.capture").unwrap_or("Press the controller buttons together, then let go. Esc cancels; Delete clears.").to_owned(), Tone::Later),
+            Control::PadMenu | Control::PadMenuKey => (larp_core::i18n::lookup("menu.f10.ctrl.effect.pad_menu").unwrap_or("Applies immediately and is kept in settings.ini, which the launcher reads too.").to_owned(), Tone::Now),
             Control::Pad(pad) if pad.row().is_some() => (larp_core::i18n::text("menu.f10.ctrl.effect.pad_saved").to_owned(), Tone::Now),
             Control::Pad(_) => (larp_core::i18n::text("menu.f10.ctrl.effect.pad_session").to_owned(), Tone::Now),
             Control::Bind(i) => (larp_core::i18n::format("menu.f10.ctrl.effect.bind", &[&mnk::CONTROLS[i].default_text]), Tone::Now),
