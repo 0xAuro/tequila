@@ -33,7 +33,7 @@ use super::{
 use crate::mods::{ini, library};
 use crate::mods::install::{
     Item, SETTINGS, Step, Undo, check_writable, copy, has_extension, installed_target,
-    move_to_removed, same, target,
+    move_to_removed, same, send_hook_plugins, target,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,6 +294,7 @@ pub fn install(
     let root = &places.root;
     let mods_dir = root.join("mods");
     check_writable(&mods_dir)?;
+    let items = send_hook_plugins(root, &unpacked.items)?;
     let mut manifest = Manifest::read(&places.manifest)?;
     let key = &new.own.item.key;
     let old = manifest.at(places, key).map(|at| manifest.mods[at].clone());
@@ -316,8 +317,7 @@ pub fn install(
         source_name: new.source_name.to_owned(),
         page_url: new.own.item.page_url.clone(),
         installed_at: new.now,
-        files: unpacked
-            .items
+        files: items
             .iter()
             .map(|item| {
                 Ok(Owned {
@@ -342,7 +342,7 @@ pub fn install(
     };
     // What the Mod Manager holds is not replaced: it could no longer restore it.
     let held = library::settle(root)?;
-    for item in unpacked.items.iter().filter(|item| !is_old(&item.rel)) {
+    for item in items.iter().filter(|item| !is_old(&item.rel)) {
         if let Some((_, title)) = held.iter().find(|(path, _)| same(path, &item.rel)) {
             bail!(
                 "{} belongs to {title} in Mod Manager. Remove it there first",
@@ -351,7 +351,7 @@ pub fn install(
         }
     }
     let mut in_the_way = Vec::new();
-    for item in unpacked.items.iter().filter(|item| !is_old(&item.rel)) {
+    for item in items.iter().filter(|item| !is_old(&item.rel)) {
         let waiting = listed(&item.rel).map(|name| format!("mods/{DISABLED_DIR}/{name}"));
         for place in std::iter::once(item.rel.clone()).chain(waiting) {
             let path = installed_target(root, &place)?;
@@ -382,7 +382,7 @@ pub fn install(
     let mut kept = Vec::new();
     if let Some(old) = &old {
         kept = clear(old, &trash.0, &mut undo, |path| {
-            has_extension(path, SETTINGS) && unpacked.items.iter().any(|item| same(&item.rel, path))
+            has_extension(path, SETTINGS) && items.iter().any(|item| same(&item.rel, path))
         })?;
         for path in &kept {
             report.notes.push(kept_note(path));
@@ -393,7 +393,7 @@ pub fn install(
             .with_context(|| format!("Moving {} away", path.display()))?;
         undo.steps.push(Step::Moved(path, now));
     }
-    for (index, item) in unpacked.items.iter().enumerate() {
+    for (index, item) in items.iter().enumerate() {
         if let Some(path) = kept.iter().find(|path| same(path, &item.rel)) {
             if let Some(old) = &old
                 && has_extension(path, &["ini"])
@@ -940,6 +940,29 @@ mod tests {
         bench.put(7, "2.0", &[("Cops.asi", &plugin)], true).unwrap();
         assert_eq!(bench.read("plugins/Cops.asi"), plugin);
         assert!(!bench.has("mods/Cops.asi"));
+    }
+
+    #[test]
+    fn a_hook_plugin_goes_where_its_loader_reads() {
+        let plugin = sample::hook_plugin();
+        let bench = Bench::new();
+        bench.put(7, "1.0", &[("Cash.asi", &plugin)], false).unwrap();
+        assert!(bench.has("mods/Cash.asi"));
+
+        let bench = Bench::new();
+        bench.write(sample::PLUGIN_FOLDER_LOADER, b"loader");
+        bench.write("plugins/Cash.asi", b"by hand");
+        let report = bench.put(7, "1.0", &[("Cash.asi", &plugin)], false).unwrap();
+        assert_eq!(
+            report.conflicts,
+            [Conflict {
+                path: "plugins/Cash.asi".into(),
+                owner: None
+            }]
+        );
+        bench.put(7, "1.0", &[("Cash.asi", &plugin)], true).unwrap();
+        assert_eq!(bench.read("plugins/Cash.asi"), plugin);
+        assert!(!bench.has("mods/Cash.asi"));
     }
 
     #[test]
