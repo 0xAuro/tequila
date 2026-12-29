@@ -391,6 +391,23 @@ struct CompactSource {
 }
 
 impl Heap {
+    /// Whether it goes, if nobody has anything of it. `spare`: one of this kind may still stay for what comes next. (On a full card a heap that became
+    /// empty went at once, a quarter of a second later the next texture needed one again, and Windows had to put something away for that.)
+    fn goes(&mut self, short: bool, keep: Duration, spare: &mut bool) -> bool {
+        let Some(empty) = self.empty else { return false };
+        if empty.elapsed() >= keep {
+            return true;
+        }
+        if !short {
+            return self.closing.is_some();
+        }
+        if self.beside || !std::mem::take(spare) {
+            return true;
+        }
+        self.closing = None;
+        false
+    }
+
     /// Occupied spans end where the next occupied or free span starts. Their sizes already include D3D12 alignment.
     fn places(&self) -> Vec<(u64, u64)> {
         self.of.keys().copied().map(|at| {
@@ -996,6 +1013,7 @@ impl Card {
                     if let Some(h) = h
                         && h.beside == beside
                         && h.closing.is_none()
+                        && (h.used > 0 || (!only_free && since.is_none()))
                         && since.is_none_or(|s| h.born >= s)
                         && let Some(at) = h.stretches.take(bytes)
                     {
@@ -1130,7 +1148,7 @@ impl Card {
                     self.counts.stubborn.fetch_add(1, Relaxed);
                 }
                 closing += usize::from(h.closing.is_some());
-                if !h.beside {
+                if !h.beside && h.used > 0 {
                     all += h.bytes;
                     if !compact || h.closing.is_none() {
                         free += h.bytes - h.used;
@@ -2452,23 +2470,37 @@ impl Worker {
         let short = card.short.load(Relaxed);
         let headroom = if super::dlss_inputs::vram_trim() { card.headroom.load(Relaxed) } else { 0 };
         let keep = heap_retention(limit::pressure(), headroom, limit::trims().heaps);
+        let moving = card.moving().is_some();
         // (When memory is short they go here and not on the reaper's thread. The rest goes in the next turn, or is used again before.)
         let mut most = if card.options.pace && short && !card.urgent() { GONE_AT_ONCE } else { u64::MAX };
         let mut heaps = lock(&card.heaps);
         let Heaps { all, compacted, .. } = &mut *heaps;
-        for (kind, h) in all.iter_mut().enumerate().flat_map(|(kind, all)| all.iter_mut().map(move |h| (kind, h))) {
-            if most == 0 {
-                break;
-            }
-            if let Some(h) = h.take_if(|h| h.empty.is_some_and(|e| short || h.closing.is_some() || e.elapsed() >= keep)) {
-                if h.closing.is_some() {
-                    card.counts.emptied.fetch_add(1, Relaxed);
-                    if !h.beside && h.bytes == card.heap_size(kind) {
-                        compacted[kind] = Some(Instant::now());
-                    }
+        for (kind, list) in all.iter_mut().enumerate() {
+            let mut spare = !moving;
+            let nominal = card.heap_size(kind);
+            for h in list {
+                if most == 0 {
+                    break;
                 }
-                most = most.saturating_sub(h.bytes);
-                gone.push(h);
+                let Some(is) = h else { continue };
+                if is.empty.is_none() {
+                    continue;
+                }
+                let closed = is.closing.is_some();
+                let mut one = spare && is.bytes == nominal;
+                let had = one;
+                if is.goes(short, keep, &mut one) {
+                    if closed {
+                        card.counts.emptied.fetch_add(1, Relaxed);
+                        if !is.beside && is.bytes == nominal {
+                            compacted[kind] = Some(Instant::now());
+                        }
+                    }
+                    most = most.saturating_sub(is.bytes);
+                    gone.extend(h.take());
+                } else if had && !one {
+                    spare = false;
+                }
             }
         }
         drop(heaps);
