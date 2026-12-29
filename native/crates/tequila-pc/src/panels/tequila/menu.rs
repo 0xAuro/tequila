@@ -96,6 +96,7 @@ pub(super) struct Menu {
     tried: Option<(&'static str, Pick)>,
     dragging: bool,
     pub(super) rebind: Option<controls::Rebind>,
+    pub(super) capture: Option<controls::Capture>,
     held: u32,
     repeat: Option<(u32, Instant)>,
     swallow: Option<(u32, Instant)>,
@@ -122,7 +123,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         "upscaler" | "upscaler_mode" | "upscaler_sharpener" | "upscaler_sharpening" | "dlss_preset"
         | "fsr4_int8" | "frame_generation" | "frame_generator" | "reflex" | "frame_warp"
         | "frame_warp_reach" | "neural_rendering" | "neural_rendering_scale" | "nr_passes"
-        | "nr_intensity" | "nr_structure" | "nr_tone" | "nr_skin" | "nr_color_tone" => UPSCALING_PAGE,
+        | "nr_preset" | "nr_style" | "nr_intensity" | "nr_structure" | "nr_tone" | "nr_skin" | "nr_color_tone" => UPSCALING_PAGE,
 
         // 3. Ray Tracing
         "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "path_tracing"
@@ -133,14 +134,14 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "rt_dynamic_shadows" => RAY_TRACING_PAGE,
 
         // 4. HDR & FX
-        "hdr" | "hdr_peak_brightness" | "hdr_peak_nits" | "hdr_black_level" | "hdr_brightness"
+        "hdr" | "dolby_vision" | "hdr_peak_brightness" | "hdr_peak_nits" | "hdr_black_level" | "hdr_brightness"
         | "hdr_paper_white" | "hdr_brightness_multiplier" | "exposure" | "gamma"
         | "color_temperature" | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges"
         | "darkening_strength" | "heat_haze" | "yellow_filter" | "lens_flare" | "motion_blur"
         | "motion_blur_limit" | "motion_blur_scale" | "taa" | "rain_fix" | "weather" => HDR_FX_PAGE,
 
         // 5. Camera & World
-        "first_person" | "first_person_fov" | "pad_first_person" | "first_person_key"
+        "first_person" | "first_person_fov" | "pad_first_person" | "first_person_key" | "first_person_prompt"
         | "camera_notice" | "draw_scale" | "crowd_density" | "traffic_density" | "texture_detail"
         | "sharper_textures" | "mip_bias" | "leave_out" | "nvapi_cvv" => CAMERA_WORLD_PAGE,
 
@@ -202,7 +203,7 @@ const UPSCALING_ORDER: &[&str] = &[
     "upscaler", "upscaler_mode", "upscaler_sharpener", "upscaler_sharpening", "dlss_preset",
     "fsr4_int8", "frame_generation", "frame_generator", "reflex", "frame_warp",
     "frame_warp_reach", "neural_rendering", "neural_rendering_scale", "nr_passes",
-    "nr_intensity", "nr_structure", "nr_tone", "nr_skin", "nr_color_tone",
+    "nr_preset", "nr_style", "nr_intensity", "nr_structure", "nr_tone", "nr_skin", "nr_color_tone",
 ];
 const RAY_TRACING_ORDER: &[&str] = &[
     "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "path_tracing",
@@ -212,14 +213,14 @@ const RAY_TRACING_ORDER: &[&str] = &[
     "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows",
 ];
 const HDR_FX_ORDER: &[&str] = &[
-    "hdr", "hdr_peak_brightness", "hdr_peak_nits", "hdr_black_level", "hdr_brightness",
+    "hdr", "dolby_vision", "hdr_peak_brightness", "hdr_peak_nits", "hdr_black_level", "hdr_brightness",
     "hdr_paper_white", "hdr_brightness_multiplier", "exposure", "gamma", "color_temperature",
     "depth_of_field", "vignette", "aim_vignette", "dark_edges", "darkening_strength",
     "heat_haze", "yellow_filter", "lens_flare", "motion_blur", "motion_blur_limit",
     "motion_blur_scale", "taa", "rain_fix", "weather",
 ];
 const CAMERA_WORLD_ORDER: &[&str] = &[
-    "first_person", "first_person_fov", "pad_first_person", "first_person_key",
+    "first_person", "first_person_fov", "pad_first_person", "first_person_key", "first_person_prompt",
     "camera_notice", "draw_scale", "crowd_density", "traffic_density", "texture_detail",
     "sharper_textures", "mip_bias", "leave_out", "nvapi_cvv",
 ];
@@ -343,6 +344,8 @@ fn text(o: &Shown, pick: Pick) -> String {
         Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
         Some(i) if target == Target::Hdr => ["Off", "HDR10", "RenoDX HDR"][i].into(),
+        Some(i) if target == Target::NrStyle => ["Standard", "Natural", "Cinematic", "Style 3"].get(i).copied().unwrap_or(o.def.choices[i].text).into(),
+        None if target == Target::NrStyle => "default (Standard)".into(),
         Some(i) => o.def.choices[i].text.into(),
         None if o.usual.is_empty() => "title".into(),
         None if target.in_block() => format!("title ({})", o.usual),
@@ -450,7 +453,7 @@ impl MaxRt {
 /// How an option stands, where somebody can say.
 fn status(o: &Shown) -> String {
     let def = o.def;
-    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "hdr_brightness_multiplier" | "hdr_peak_nits") && !render::hdr::on() {
+    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "hdr_brightness_multiplier" | "hdr_peak_nits" | "dolby_vision") && !render::hdr::on() {
         return larp_core::i18n::text("menu.f10.hdr_inactive").to_owned();
     }
     match def.target {
@@ -459,7 +462,7 @@ fn status(o: &Shown) -> String {
         Target::UpscalerScale => settings::drawn_status(),
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPasses | Target::NrColorTone => render::neural::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPreset | Target::NrStyle | Target::NrPasses | Target::NrColorTone => render::neural::status(),
         Target::PerfAlerts => advisor::status(),
         _ => String::new(),
     }
@@ -585,6 +588,12 @@ impl Menu {
             return true;
         }
         let now = Instant::now();
+        if self.open && self.capture.is_some() {
+            if self.captures(tequila_input::chord_buttons(&tequila_input::pads_now()), held, keys, now) {
+                self.show();
+            }
+            return true;
+        }
         if !self.open {
             return match self.swallow {
                 Some((by, until)) if held & by != 0 && now < until => true,
@@ -607,6 +616,9 @@ impl Menu {
             }
             _ => {}
         }
+        if self.deletes_hotkey(keys) {
+            self.show();
+        }
         if act != 0 {
             self.act(act);
             if self.open {
@@ -626,6 +638,8 @@ impl Menu {
         mnk::set_capturing_rebind(false);
         // (The next look at the mods reads the disk anew.)
         self.mods.snapshot = None;
+        tequila_input::set_capturing_chord(false);
+        self.capture = None;
         self.swallow = Some((self.held & by, Instant::now() + SWALLOW_MAX));
         (self.open, self.edit, self.rebind, self.repeat, self.note, self.dragging) = (false, None, None, None, None, false);
         overlay::hide();
@@ -797,7 +811,7 @@ impl Menu {
     /// A button went down at a place of the window (parts of its width and height): a tab turns to its page, a row gets the cursor, and the row that
     /// has it its next choice (the right button: the one before).
     pub(super) fn click(&mut self, picture: [u32; 2], at: [f32; 2], right: bool) {
-        if !self.open || self.rebind.is_some() {
+        if !self.open || self.rebind.is_some() || self.capture.is_some() {
             return;
         }
         let picture = (picture[0], picture[1]);

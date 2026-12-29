@@ -55,7 +55,7 @@ use super::cached::Cached;
 use super::card;
 use super::cvv;
 use super::files;
-use super::limit::{self, Pressure};
+use super::limit::{self, Falls, Pressure};
 use super::mapper::{Bytes, Mapper, Row};
 use super::reaper::Reaper;
 use super::slow::{self, On};
@@ -188,9 +188,18 @@ const LOOKED: Duration = Duration::from_millis(50);
 /// there are 1.25 GiB again. Such cards spend whole sessions between the two, and every new buffer went beside the card then, to be read over the bus for as
 /// long as it lived, with 0.8 to 1.2 GiB free. So buffers go by what is left: they stay on the card while it does not become short by them
 /// ([`card::trim_short`] without its additions for caches). `LARP_PC_LOW_VRAM_OPT=0`: by the pressure alone, as before.
+///
+/// Where its memory has been calm for a while, less is enough: as much as was lost within a few seconds lately ([`Falls`]), and no less than
+/// [`limit::least_left`]. The card reads a buffer beside it over the bus in every frame that draws with it: with 300 to 600 MiB there an RTX 3070 took
+/// 2.4 ms longer for a frame of the city. `LARP_PC_SPACE_SPILL_UNDER_MB`: a fixed number in place of that (from 1536 on: by the pressure alone).
 struct LocalRoom {
     on: bool,
-    looked: Mutex<Option<Instant>>,
+    under: Option<u64>,
+    looked: Mutex<(Option<Instant>, Falls)>,
+    /// A heap for the card came to lie beside it all the same: until then there is no room, whatever Windows says.
+    refused: Mutex<Option<Instant>>,
+    /// How much has to be left, by [`Falls`].
+    margin: AtomicU64,
     /// In use and to be had (0: nobody knows, or it is no small card), and the bytes of our heaps on the card, all as of then.
     used: AtomicU64,
     room: AtomicU64,
@@ -198,12 +207,22 @@ struct LocalRoom {
 }
 
 impl LocalRoom {
-    fn new(on: bool) -> Self {
-        Self { on, looked: Mutex::new(None), used: AtomicU64::new(0), room: AtomicU64::new(0), local: AtomicU64::new(0) }
+    fn new(on: bool, under: Option<u64>) -> Self {
+        Self {
+            on,
+            under,
+            looked: Mutex::new((None, Falls::new())),
+            refused: Mutex::new(None),
+            margin: AtomicU64::new(Falls::MOST),
+            used: AtomicU64::new(0),
+            room: AtomicU64::new(0),
+            local: AtomicU64::new(0),
+        }
     }
 
-    /// Once a frame, with none of the space's locks: `ask` is a question to the driver. `local`: the bytes of our heaps on the card.
-    fn look(&self, now: Instant, capacity: u64, local: u64, ask: impl FnOnce() -> Option<[u64; 2]>) {
+    /// Once a frame, with none of the space's locks: `ask` is a question to the driver. `local`: the bytes of our heaps on the card. `settled`: the game
+    /// is not loading, nor was a moment ago.
+    fn look(&self, now: Instant, capacity: u64, local: u64, settled: bool, ask: impl FnOnce() -> Option<[u64; 2]>) {
         if !self.on {
             return;
         }
@@ -213,21 +232,46 @@ impl LocalRoom {
             return;
         }
         let mut looked = self.looked.lock().unwrap_or_else(|e| e.into_inner());
-        if looked.is_some_and(|at| now.duration_since(at) < LOOKED) {
+        let (at, falls) = &mut *looked;
+        if at.is_some_and(|at| now.duration_since(at) < LOOKED) {
             return;
         }
-        *looked = Some(now);
-        let [used, room] = ask().unwrap_or_default();
+        *at = Some(now);
+        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = if refused.is_some_and(|until| now < until) { None } else { ask() };
+        let [used, room] = answer.unwrap_or_default();
+        // (After an answer that failed, or memory that was refused or moved out, it has to be calm anew.)
+        let left = room.min(i64::MAX as u64) as i64 - used.min(i64::MAX as u64) as i64;
+        self.margin.store(falls.observe(now, left, settled && room != 0), Relaxed);
         self.used.store(used, Relaxed);
         self.local.store(local, Relaxed);
         self.room.store(room, Relaxed);
+    }
+
+    /// The card had no room for a heap that was to lie there.
+    fn refuses(&self, now: Instant) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        *refused = Some(now + card::KEPT);
+        self.room.store(0, Relaxed);
+    }
+
+    /// How much of `room` has to be left. By itself never more than what makes a card short.
+    fn margin(&self, room: u64) -> u64 {
+        let least = limit::least_left(room);
+        match self.under {
+            Some(under) if under >= 1536 << 20 => u64::MAX,
+            // (A card of 6 GB does not go over what Windows gives it by this either.)
+            Some(under) if least > Falls::LEAST => under.max(least),
+            Some(under) => under,
+            None => self.margin.load(Relaxed).max(least).min(limit::margin(room, false)),
+        }
     }
 
     /// Whether one more heap leaves the card enough. What was made since the last look counts: hundreds of MiB can come in one frame.
     fn fits(&self, local: u64) -> bool {
         let room = self.room.load(Relaxed);
         let used = self.used.load(Relaxed).saturating_add(local.saturating_sub(self.local.load(Relaxed))).saturating_add(HEAP);
-        room != 0 && !card::trim_short(false, used, room, false, false)
+        room != 0 && room.saturating_sub(used) >= self.margin(room)
     }
 
     /// The pressure by which buffers are placed.
@@ -253,6 +297,11 @@ fn stock_pressure(on: bool, caches: Pressure, capacity: u64, [used, room]: [u64;
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
 const TRIED: u64 = 3 << 30;
+
+/// `LARP_PC_SPACE_DIRECT_TAIL=0`: without Resizable BAR the frames' data that the processor reads too gets a copy in ordinary memory, as before.
+fn direct_tail() -> bool {
+    super::dlss_inputs::says("LARP_PC_SPACE_DIRECT_TAIL")
+}
 
 fn arena_attempts(bytes: u64, tuned: bool) -> u64 {
     (TRIED / bytes).min(if tuned { 4 } else { 64 })
@@ -1056,7 +1105,10 @@ impl Space {
             local_upload: !staged && cvv::on_card(device),
             benches: Mutex::default(),
             placement: Placement::new(),
-            local_room: LocalRoom::new(super::dlss_inputs::says("LARP_PC_LOW_VRAM_OPT")),
+            local_room: LocalRoom::new(
+                super::dlss_inputs::says("LARP_PC_LOW_VRAM_OPT"),
+                limit::spill_under(std::env::var("LARP_PC_SPACE_SPILL_UNDER_MB").ok().as_deref()),
+            ),
             burst_stock: super::dlss_inputs::says("LARP_PC_SPACE_BURST_STOCK"),
             shadows: Shadows::configured(),
             copy: CopyOptions {
@@ -1861,7 +1913,7 @@ impl Space {
 
     /// The pressure as far as it says what is kept ready ([`stock_pressure`]).
     fn stock_pressure(&self) -> Pressure {
-        stock_pressure(self.burst_stock, limit::pressure(), capacity(), card::seen(), super::strayed::bytes())
+        stock_pressure(self.burst_stock, limit::pressure(), capacity(), card::seen(), super::strayed::known())
     }
 
     /// The pressure as far as it says where new buffers go.
@@ -1878,10 +1930,12 @@ impl Space {
 
     /// A frame ended: memory nobody has held for [`FRAMES`] of them is free for others.
     pub(crate) fn frame(&self) {
-        // (While Windows puts some of ours away, no more of it belongs on the card.)
-        self.local_room.look(Instant::now(), capacity(), self.bytes_on_card(), || {
-            card::memory_used().filter(|_| super::strayed::bytes() < super::strayed::WORTH_A_WORD)
+        // (While Windows puts some of ours away, no more of it belongs on the card, nor right after it refused some.)
+        let settled = super::frames::world_for().is_some_and(|d| d >= Falls::WITHIN) && !tequila_input::on_loading_screen();
+        self.local_room.look(Instant::now(), capacity(), self.bytes_on_card(), settled, || {
+            card::memory_used().filter(|_| super::strayed::known() < super::strayed::WORTH_A_WORD && !card::refused())
         });
+        limit::publish_room_left(self.placement.spill && self.local_room.fits(self.bytes_on_card()));
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut b = self.lock();
         while let Some(&(since, g)) = b.leaving.front()
@@ -2344,7 +2398,10 @@ impl Space {
         let cpu = first_heap.cpu;
         let upload = first_heap.gpu_upload;
         let on_card = if first_heap.local { card * GRANULE } else { 0 };
-        let copy = match (own != 0).then(|| self.heap(own * GRANULE)).transpose() {
+        // Without card memory the processor can write, the copy would be ordinary memory too: the card reads the tail over the bus either way,
+        // so it reads the engine's own bytes there, as it does in front of them.
+        let direct = !self.local_upload && cvv::probe::shared() && direct_tail();
+        let copy = match (own != 0 && !direct).then(|| self.heap(own * GRANULE)).transpose() {
             Ok(copy) => copy,
             Err(why) => {
                 drop(b);
@@ -2356,15 +2413,18 @@ impl Space {
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
         let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
         let first = b.heaps.len() as u32;
+        // (Where the processor's tail lies: behind the card's part in one shared heap, or in the last heap by itself.)
+        let tail = if heaps.len() == 1 { (first, card) } else { (first + 1, 0) };
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
-        let second = b.heaps.len() as u32;
+        let second = if copy.is_some() { (b.heaps.len() as u32, 0) } else { tail };
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
-        for (heap, tile, count) in [(first, 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
-            runs.extend(split_window_runs(address, tile, count, heap));
+        for ((heap, begins), tile, count) in [((first, 0), 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
+            runs.extend(split_window_runs(address, tile, count, heap).into_iter().map(|r| Run { from: r.from + begins as u32, ..r }));
             for t in 0..count {
-                b.places.insert(from + tile + t, (heap, t as u32));
-                runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: t as u32, tiles: 1 }));
+                let own = (begins + t) as u32;
+                b.places.insert(from + tile + t, (heap, own));
+                runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: own, tiles: 1 }));
             }
         }
         self.map(&mut b, runs)?;
@@ -2638,6 +2698,7 @@ impl Space {
                 card::stays(&self.device, &heap, false);
             } else if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD && self.local_upload {
                 // CVV recovered from a refused local heap with L0. Shared-only cards use L0 normally.
+                self.local_room.refuses(Instant::now());
                 card::invalidate_look_cache();
             }
             self.device
@@ -2690,6 +2751,7 @@ impl Space {
                 Ok(Heap { heap, on_card: Some(whole), local: true, ..own })
             }
             Err(why) => {
+                self.local_room.refuses(Instant::now());
                 card::invalidate_look_cache();
                 tracing::warn!(why, "PC renderer: using the shared buffer over the bus for this heap");
                 Ok(own)
@@ -2884,17 +2946,19 @@ impl Space {
             for_good,
             c.with_others.load(Relaxed)
         ) + &format!(
-            "; {} granules with a second address, {} constants without one, {} granules in windows for texels of 12 bytes; {} MiB of explicit spills, {} spill fallbacks, {} heaps kept on a card with room, {shared} MiB of dealt heaps in shared fallback, {} MiB on the card in all",
+            "; {} granules with a second address, {} constants without one, {} granules in windows for texels of 12 bytes; {} MiB of explicit spills, {} spill fallbacks, {} heaps kept on a card with room ({} MiB are to be left), {shared} MiB of dealt heaps in shared fallback, {} MiB on the card in all",
             c.second.load(Relaxed),
             c.no_second.load(Relaxed),
             c.earlier.load(Relaxed),
             mib(&c.spilled),
             c.spill_fallbacks.load(Relaxed),
             c.stayed.load(Relaxed),
+            self.local_room.margin(self.local_room.room.load(Relaxed)).min(capacity()) >> 20,
             self.bytes_on_card() >> 20
         )
             + &self.arena.get().map_or(String::new(), |b| {
-                let cached = b.cached.as_ref().map_or(String::new(), |c| {
+                let none = || if b.on_card == 0 { ", all of it read by the card in place".to_string() } else { String::new() };
+                let cached = b.cached.as_ref().map_or_else(none, |c| {
                     let location = if b.copy_local { "on the card" } else { "in shared memory" };
                     format!(", the last {} MiB with a copy {location}: {}", c.len() >> 20, c.line())
                 });
@@ -3584,8 +3648,8 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     fn looked(on: bool, card: u64, used: u64, room: u64) -> LocalRoom {
-        let it = LocalRoom::new(on);
-        it.look(Instant::now(), card, 0, || Some([used, room]));
+        let it = LocalRoom::new(on, None);
+        it.look(Instant::now(), card, 0, true, || Some([used, room]));
         it
     }
 
@@ -3630,9 +3694,9 @@ mod tests {
         for (card, room) in SMALL_CARDS {
             // 300 MiB more than the line, and 800 MiB come within one frame.
             let used = room - 1068 * MIB;
-            let it = LocalRoom::new(true);
+            let it = LocalRoom::new(true, None);
             let before = 1500 * MIB;
-            it.look(Instant::now(), card, before, || Some([used, room]));
+            it.look(Instant::now(), card, before, true, || Some([used, room]));
             let (mut local, mut beside) = (before, 0);
             for _ in 0..800 * MIB / HEAP {
                 if it.pressure(Pressure::Tight, local) == Pressure::Tight { beside += HEAP } else { local += HEAP }
@@ -3648,8 +3712,8 @@ mod tests {
         use Pressure::*;
         // One of 10, 12, 16 and 24 GB, however little is left. (No question to the driver either.)
         for (card, room) in [(10_051 * MIB, 9300 * MIB), (11_943 * MIB, 11_000 * MIB), (16_048 * MIB, 15_280 * MIB), (24 << 30, 23 << 30), (0, 6 << 30)] {
-            let it = LocalRoom::new(true);
-            it.look(Instant::now(), card, 0, || panic!("asked for a card of {card} bytes"));
+            let it = LocalRoom::new(true, None);
+            it.look(Instant::now(), card, 0, true, || panic!("asked for a card of {card} bytes"));
             for free in [0, 500 * MIB, 1100 * MIB, 4 << 30] {
                 for fg in [false, true] {
                     let caches = Pressure::sample(room, room - free, false, fg).0;
@@ -3666,23 +3730,101 @@ mod tests {
     fn a_look_lasts_a_while_and_nothing_known_is_no_room() {
         use Pressure::*;
         let (card, room, now) = (7895 * MIB, 6771 * MIB, Instant::now());
-        let it = LocalRoom::new(true);
+        let it = LocalRoom::new(true, None);
         assert_eq!(it.pressure(Tight, 0), Tight, "not looked yet");
-        it.look(now, card, 0, || Some([room - 1100 * MIB, room]));
-        it.look(now + LOOKED / 2, card, 0, || panic!("asked again so soon"));
+        it.look(now, card, 0, true, || Some([room - 1100 * MIB, room]));
+        it.look(now + LOOKED / 2, card, 0, true, || panic!("asked again so soon"));
         assert_eq!([Normal, Small, Tight].map(|p| it.pressure(p, 0)), [Normal, Small, Small]);
         // Windows does not say, or moves memory of ours out.
-        it.look(now + LOOKED, card, 0, || None);
+        it.look(now + LOOKED, card, 0, true, || None);
         assert_eq!(it.pressure(Tight, 0), Tight);
         // A limit of the player's makes a small card of a large one, until it is lifted.
-        it.look(now + 2 * LOOKED, 6 << 30, 0, || Some([3 << 30, 6 << 30]));
+        it.look(now + 2 * LOOKED, 6 << 30, 0, true, || Some([3 << 30, 6 << 30]));
         assert_eq!(it.pressure(Tight, 0), Small);
-        it.look(now + 2 * LOOKED, 16 << 30, 0, || panic!("asked for a large card"));
+        it.look(now + 2 * LOOKED, 16 << 30, 0, true, || panic!("asked for a large card"));
         assert_eq!(it.pressure(Tight, 0), Tight);
         // Switched off it neither asks nor changes anything.
-        let off = LocalRoom::new(false);
-        off.look(now, card, 0, || panic!("asked though switched off"));
+        let off = LocalRoom::new(false, None);
+        off.look(now, card, 0, true, || panic!("asked though switched off"));
         assert_eq!(off.pressure(Tight, 0), Tight);
+    }
+
+    /// A room that was looked at for 20 s with so much left, and the time of the last look.
+    fn calm(card: u64, room: u64, free: u64, under: Option<u64>) -> (LocalRoom, Instant) {
+        let (it, start) = (LocalRoom::new(true, under), Instant::now());
+        let at = |s| start + Duration::from_secs(s);
+        for s in 0..=20 {
+            it.look(at(s), card, 0, true, || Some([room - free, room]));
+        }
+        (it, at(20))
+    }
+
+    #[test]
+    fn a_calm_card_of_8_gb_keeps_its_buffers_until_less_is_left_than_it_loses_at_times() {
+        let (card, room) = (7895 * MIB, 6771 * MIB);
+        let used = |free: u64| Some([room - free, room]);
+        // As ever at first; after a while 384 MiB are enough, and what is made since the last look counts.
+        assert!(!looked(true, card, room - 500 * MIB, room).fits(0));
+        let (it, now) = calm(card, room, 500 * MIB, None);
+        assert_eq!(it.margin(room), Falls::LEAST);
+        assert!(it.fits(116 * MIB - HEAP) && !it.fits(116 * MIB));
+        assert_eq!(it.pressure(Pressure::Tight, 0), Pressure::Small);
+        // 450 MiB went within two seconds: that much has to be left from then on.
+        it.look(now + Duration::from_secs(1), card, 0, true, || used(950 * MIB));
+        it.look(now + Duration::from_secs(3), card, 0, true, || used(500 * MIB));
+        assert_eq!(it.margin(room), 450 * MIB);
+        assert!(it.fits(49 * MIB) && !it.fits(50 * MIB));
+        // More than what makes the card short is never asked for.
+        it.look(now + Duration::from_secs(4), card, 0, true, || used(4000 * MIB));
+        it.look(now + Duration::from_secs(5), card, 0, true, || used(768 * MIB + HEAP));
+        assert!(it.margin(room) == 768 * MIB && it.fits(0) && !it.fits(1));
+        // A loading screen, memory that was moved out and a refusal all begin it anew.
+        for how in 0..3 {
+            let (it, now) = calm(card, room, 500 * MIB, None);
+            match how {
+                0 => it.look(now + LOOKED, card, 0, false, || used(500 * MIB)),
+                1 => it.look(now + LOOKED, card, 0, true, || None),
+                _ => {
+                    it.refuses(now);
+                    assert!(!it.fits(0), "at once");
+                    it.look(now + LOOKED, card, 0, true, || panic!("asked a card that has just refused"));
+                }
+            }
+            assert!(!it.fits(0) && it.margin(room) == 768 * MIB, "{how}");
+            it.look(now + card::KEPT, card, 0, true, || used(500 * MIB));
+            assert!(!it.fits(0), "{how}");
+            it.look(now + card::KEPT + LOOKED, card, 0, true, || used(800 * MIB));
+            assert!(it.fits(0), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_card_of_6_gb_does_not_go_over_what_windows_gives_it_however_calm() {
+        let (card, gives) = (6141 * MIB, 5152 * MIB);
+        // As it counts, and as Windows says it.
+        for room in [5632 * MIB, gives] {
+            for under in [None, Some(0), Some(384 * MIB)] {
+                let (it, _) = calm(card, room, 600 * MIB, under);
+                let mut local = 0;
+                while it.fits(local) {
+                    local += HEAP;
+                }
+                assert!(room - 600 * MIB + local <= gives, "{room} {under:?}");
+                assert!(it.margin(room) >= 512 * MIB);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fixed_number_takes_the_place_of_the_measured_one() {
+        let (card, room) = (7895 * MIB, 6771 * MIB);
+        let fits = |free, under| calm(card, room, free, Some(under)).0.fits(0);
+        assert!(fits(600 * MIB + HEAP, 600 * MIB) && !fits(600 * MIB, 600 * MIB));
+        assert!(fits(2 * HEAP, 0), "never beside it");
+        assert!(!fits(2000 * MIB, 4096 * MIB) && !fits(2000 * MIB, 1536 * MIB), "as it was: by the pressure alone");
+        // Refused or not known is no room even so.
+        let it = LocalRoom::new(true, Some(0));
+        assert!(!it.fits(0));
     }
 
     #[test]
@@ -3693,6 +3835,7 @@ mod tests {
         cvv::REFUSE_UPLOAD.set(true);
         space.hold(at, GRANULE).unwrap();
         assert!(!cvv::REFUSE_UPLOAD.get());
+        assert_eq!(space.local_room.refused.lock().unwrap().is_some(), space.local_upload);
         space.hold(at + GRANULE, GRANULE).unwrap();
         assert_eq!(space.counts.heaps.load(Relaxed), HEAP);
         assert_eq!((space.bytes_on_card(), space.lock().local, space.counts.spilled.load(Relaxed)), (0, 0, 0));
@@ -4178,7 +4321,8 @@ mod tests {
         let len = 6 * GRANULE;
         space.arena(address, len, GRANULE, 4 * GRANULE).unwrap();
         assert_eq!(space.bytes_on_card(), 0);
-        assert_eq!(space.counts.heaps_most.load(Relaxed), len + 2 * GRANULE, "only the arena and the cached tail's copy");
+        let copied = if direct_tail() { 0 } else { 2 * GRANULE };
+        assert_eq!(space.counts.heaps_most.load(Relaxed), len + copied, "only the arena, and the cached tail's copy where there is one");
         assert!(!space.direct_upload(address, len));
         space.hold(address + len, GRANULE).unwrap();
         assert!(!space.direct_upload(address + len, GRANULE));
@@ -4186,7 +4330,7 @@ mod tests {
         let bus = if space.staged { 0 } else { HEAP };
         assert!(line.contains(&format!("{} MiB of dealt heaps in shared fallback", bus >> 20)));
         assert_eq!(space.bytes_on_card(), HEAP - bus);
-        assert!(line.contains("with a copy in shared memory"));
+        assert!(line.contains(if direct_tail() { "all of it read by the card in place" } else { "with a copy in shared memory" }));
         assert_eq!(space.counts.spilled.load(Relaxed), 0);
         assert!(gpu.complaints().is_empty());
     }
@@ -4230,9 +4374,13 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), own as *mut u8, 200_000) };
         let (window, at) = space.place(seam).expect("a window");
         let seen = gpu.read_buffer(window, at, 200_000);
-        assert!(seen[..BEFORE] == bytes[..BEFORE] && seen[BEFORE..].iter().all(|b| *b == 0), "the card read something else before");
+        let local = cvv::on_card(&gpu.device);
+        // (Without memory of the card's to copy to, the card reads the processor's bytes in place and nothing has to be said.)
+        let direct = !local && direct_tail();
+        assert!(seen[..BEFORE] == bytes[..BEFORE], "the card read something else before");
+        assert!(if direct { seen[BEFORE..] == bytes[BEFORE..200_000] } else { seen[BEFORE..].iter().all(|b| *b == 0) }, "the card read something else before");
         // SAFETY: as above, and nobody writes there.
-        assert!(unsafe { space.written_back(own, 200_000) } && !unsafe { space.written_back(cpu, 200_000) });
+        assert!(unsafe { space.written_back(own, 200_000) } != direct && !unsafe { space.written_back(cpu, 200_000) });
         assert!(gpu.read_buffer(window, at, 200_000) == bytes[..200_000], "the card read something else over the seam");
         // What is written for the engine there is seen at once.
         // SAFETY: memory of the test's.
@@ -4240,8 +4388,8 @@ mod tests {
         assert!(gpu.read_buffer(window, at + 50_000, 70_000) == bytes[7..70_007], "the card read something else afterwards");
         // SAFETY: as above.
         assert!(unsafe { std::slice::from_raw_parts((own + 50_000) as *const u8, 70_000) } == &bytes[7..70_007], "the processor read something else");
-        let local = cvv::on_card(&gpu.device);
-        assert!(space.line().contains(if local { "with a copy on the card" } else { "with a copy in shared memory" }));
+        let said = if local { "with a copy on the card" } else if direct { "all of it read by the card in place" } else { "with a copy in shared memory" };
+        assert!(space.line().contains(said));
         assert_eq!(space.arena.get().map(|b| b.on_card), Some(if local { 100 << 17 } else { 0 }));
         assert_eq!(space.bytes_on_card(), if local { len } else { 0 });
         // All of it to be read, or nothing: one kind of memory.
@@ -4250,7 +4398,7 @@ mod tests {
             let cpu = space.arena(address, len, 1 << 17, read).expect("the arena");
             let last = cpu + len as usize - 4;
             // SAFETY: as above.
-            assert_eq!(unsafe { (last as *mut u32).write(77); space.written_back(last, 4) }, read == 0);
+            assert_eq!(unsafe { (last as *mut u32).write(77); space.written_back(last, 4) }, read == 0 && !direct);
             let (window, at) = space.place(address + len - 4).expect("a window");
             assert_eq!((gpu.read_buffer(window, at, 4), space.arena.get().map(|b| b.on_card)), (vec![77, 0, 0, 0], Some(if local { read } else { 0 })));
         }

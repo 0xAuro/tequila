@@ -282,14 +282,10 @@ fn set_up() -> Result<Option<usize>, String> {
         panels::install();
         advice::begins();
         achievements::install(base, &game.storage);
-        // (The game's own pause menu stays untouched unless asked for.)
-        if achievements::pause::asked() {
-            achievements::pause::install(base, image.info().size_of_image as usize);
-        }
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         player::photos::install(base);
-        system::install(title::BUILD, base, game, bbc_clients.active())?;
+        system::install(title::BUILD, base, game, bbc_clients.active() || mods::title_watch::active())?;
         mods::truekeys_mod::start(&image, &at.game, &at.program);
         tequila_input::install(base, host)?;
         achievements::tell_of_steps();
@@ -310,11 +306,36 @@ fn set_up() -> Result<Option<usize>, String> {
     // on this thread after binding imports, before handing control to the title.
     // SAFETY: the verified image and its TLS are live, and title code has not run.
     unsafe { bbc_clients.start(base, larp_loader::title_tls_index(), &at.program) };
+    let watched = mods::title_watch::active();
+    if watched {
+        // SAFETY: as below. A one-shot texture provider finishes before the watcher can wrap the factory.
+        unsafe { system::storage::prepare() };
+    }
     // SAFETY: the import table is now final and all clients are still mapped.
     unsafe { system::storage::connect() };
+    if watched {
+        // SAFETY: a title watcher wraps the factory only once the title runs.
+        unsafe { system::storage::watch() };
+    }
     // The title imports are complete now, including Native sound and video.
     mods::late_plugins::start(&image);
+    // (After every mod that starts before the game: ours go in front of theirs, and the last row is then ours.)
+    if achievements::pause::asked() || achievements::pause::exit_wanted() {
+        let size = image.info().size_of_image as usize;
+        if watched {
+            // SAFETY: nothing of the title runs yet; the image stays mapped.
+            unsafe { achievements::pause::install_later(base, size) };
+        } else {
+            // SAFETY: nothing of the title runs yet.
+            unsafe { achievements::pause::install(base, size) };
+        }
+    }
     system::ends_with_its_start();
+    if watched {
+        // (After every mod that starts before the title, so that the watcher finds the title's own text lookup.)
+        // SAFETY: the program of this build; nothing of it has run.
+        unsafe { mods::title_watch::lookup::stand_aside(base) };
+    }
     // (`tequila.exe` waits for this line: apps/larp/src/native.rs.)
     tracing::info!("everything is in place; the game begins");
     larp_core::logging::write_behind();

@@ -12,6 +12,7 @@ mod file;
 mod foreign;
 mod held;
 mod late;
+pub(crate) mod pad_menu;
 mod shape;
 pub(crate) mod sound;
 
@@ -134,6 +135,7 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     if of.target == Target::Hdr {
         return hdr_mode(text).map(|n| Some(n as usize));
     }
+    let text = if of.target == Target::NrStyle && text.trim().eq_ignore_ascii_case("style 3") { "3" } else { text };
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || {
         let n = match of.target {
@@ -319,7 +321,7 @@ fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
     for e in file.entries() {
         let at = format!("{} line {}", path.display(), e.line);
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
-            if e.key == sound::NAME {
+            if e.key == sound::NAME || pad_menu::is(e.key) {
                 continue;
             }
             if anothers_key(e.key) {
@@ -486,6 +488,7 @@ pub fn load(path: PathBuf) {
     };
     let file = file::File::parse(&text);
     tequila_input::pad_bindings::load(file.entries().map(|e| (e.key, e.value)));
+    pad_menu::load(file.entries().map(|e| (e.key, e.value)));
     let mut opts = options(&path, &file);
     let turned_off = without_what_lost_the_card(&path, &mut opts);
     path_tracing_brings_its_denoiser(&mut opts);
@@ -613,10 +616,13 @@ fn tell(o: &Opt) {
         }
         Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
         Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
+        Target::NrPreset => crate::render::neural::ask_preset(value.map(|v| v as u32)),
+        Target::NrStyle => crate::render::neural::ask_style(value.map(|v| v as u32)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
+        Target::FirstPersonPrompt => engine::first_person::offer(value == Some(1.0)),
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
@@ -698,6 +704,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
             crate::engine::cutscene_bars::show(value != Some(0.0));
         }
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
+        Ours::DolbyVision => crate::render::hdr::dolby::set(crate::render::hdr::dolby::Mode::of(value)),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
         Ours::CameraNotice | Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::AudioCores => {}
     }
@@ -936,6 +943,21 @@ fn f7_pick(o: &mut Opt, on: bool) -> Result<(), &'static str> {
     }
     o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
     Ok(())
+}
+
+/// The title's own 1P/3P prompt changed the view: the menu's row follows, for this run only, as with the pad's shortcut. Called on the game's
+/// update thread, so it does not wait: while the settings are busy the change stays queued.
+pub(crate) fn follow_first_person() {
+    let mut guard = match STATE.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let Some(on) = engine::first_person::take_prompted() else { return };
+    if let Some(o) = guard.as_mut().and_then(|s| s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson && o.env.is_none())) {
+        // `pick` is what the file keeps: only `running` belongs to the prompt.
+        o.running = choice(o.def, if on { "on" } else { "off" }).flatten();
+    }
 }
 
 /// The player looks through the eyes of the person played, or does not any more; the file keeps it.
@@ -2287,6 +2309,11 @@ mod tests {
     fn the_log_says_what_is_asked_of_dlss() {
         let all = opts("ray_reconstruction = on\nrr_preset = f\ndlss_preset = k");
         assert_eq!(dlss_state(&all), "ray_reconstruction = on, rr_preset = f, dlss_preset = k, beer_rr = default");
+        let nr = opts("nr_style = 1\nnr_preset = 2");
+        assert_eq!(opt(&mut nr.into_iter().collect::<Vec<_>>(), "nr_style").value(), Some(1.0));
+        let mut nr = opts("nr_style = Style 3\nnr_preset = 3");
+        assert_eq!(opt(&mut nr, "nr_style").value(), Some(3.0));
+        assert_eq!(opt(&mut nr, "nr_preset").value(), Some(3.0));
     }
 
     #[test]
@@ -2358,6 +2385,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         *state() = None;
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn dolby_vision_compatibility_is_off_until_chosen_and_takes_its_three_words() {
+        use crate::render::hdr::dolby::Mode;
+        let of = setting("dolby_vision");
+        assert_eq!((of.env, of.target.layer_default()), (Some("LARP_DOLBY_VISION"), Some("off")));
+        assert_eq!(Mode::of(None), Mode::Off);
+        for (text, mode) in [("off", Mode::Off), (" AUTO ", Mode::Auto), ("on", Mode::On), ("0", Mode::Off), ("1", Mode::On)] {
+            assert_eq!(Mode::of(meant(of, text)), mode, "{text}");
+            assert!(meant(of, text).is_some(), "{text}");
+        }
+        for text in ["", "lldv", "3"] {
+            assert_eq!(meant(of, text), None, "{text:?}");
+        }
     }
 
     #[test]

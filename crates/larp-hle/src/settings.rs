@@ -408,6 +408,8 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::FirstPersonFov
         | Target::NeuralRenderingScale
         | Target::NrLevel(_)
+        | Target::NrPreset
+        | Target::NrStyle
         | Target::RainFix
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(text, 0.20, 1.50),
@@ -477,6 +479,8 @@ fn ours(target: Target, value: Option<f64>) {
             };
             nr::ask_level(of, value);
         }
+        Target::NrPreset => larp_gpu::dlss::nr::ask_preset(value.map(|v| v as u32)),
+        Target::NrStyle => larp_gpu::dlss::nr::ask_style(value.map(|v| v as u32)),
         Target::FrameGenerator => {
             RUNNING_XESS.store(value == Some(XESS), Ordering::Relaxed);
             larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32));
@@ -545,7 +549,7 @@ fn ours_status(def: &Setting) -> String {
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::BeerRr => larp_gpu::rrraw::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPreset | Target::NrStyle => larp_gpu::dlss::nr::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
@@ -1034,6 +1038,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NrLevel(_)
+            | Target::NrPreset
+            | Target::NrStyle
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1084,6 +1090,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NrLevel(_)
+            | Target::NrPreset
+            | Target::NrStyle
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1512,9 +1520,11 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Release);
 }
 
-/// `base` by the draw distance `scale`, as [`apply_draw_scale`] has it.
+/// `base` by the draw distance `scale`, as [`apply_draw_scale`] has it. Not under half: with less, the title leaves out
+/// parts of buildings, the sides of roads and cars near the player. (VODKA 0.9.2's floor, GPL-3.0-or-later; `lod_scale`
+/// written by itself still goes lower.)
 fn scaled_lod(base: f64, scale: f64) -> f64 {
-    if base > 0.0 { (base * scale).clamp(0.15, 4.0) } else { base }
+    if base > 0.0 { (base * scale).clamp(base.min(0.5), 4.0) } else { base }
 }
 
 /// The object detail distance our settings ask for: `lod_scale` where it is
@@ -3156,7 +3166,12 @@ mod tests {
         assert_eq!(wanted("draw_scale = 100%\n", Some(1.0)), None);
         // By the draw distance from the title's own value, never without one.
         assert_eq!(wanted("draw_scale = 150%\n", Some(1.0)), Some(1.5));
-        assert_eq!(wanted("draw_scale = 50%\n", Some(0.75)), Some(0.375));
+        assert_eq!(wanted("draw_scale = 80%\n", Some(1.0)), Some(0.8));
+        // Not under half of its own, but where the title's own is less, or it is written so.
+        assert_eq!(wanted("draw_scale = 40%\n", Some(1.0)), Some(0.5));
+        assert_eq!(wanted("draw_scale = 50%\n", Some(0.75)), Some(0.5));
+        assert_eq!(wanted("draw_scale = 40%\n", Some(0.4)), Some(0.4));
+        assert_eq!(wanted("draw_scale = 40%\nlod_scale = 0.25\n", Some(1.0)), Some(0.25));
         assert_eq!(wanted("draw_scale = 150%\n", None), None);
         assert_eq!(wanted("draw_scale = 150%\n", Some(0.0)), None);
         // Written by itself it goes first.

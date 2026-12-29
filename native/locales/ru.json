@@ -823,6 +823,8 @@
         "look.start.dlc_owned.label": "Дополнения с консоли",
         "look.start.dlss_preset.about": "Модель DLSS: K, J, M или L. Нужен свежий файл DLSS.",
         "look.start.dlss_preset.label": "Модель DLSS",
+        "look.start.dolby_vision.about": "??? ?????????? HDR: ?? ???????? ?????????? HDR10, ????? Windows ????? ?????????? ??????????? ??? Dolby Vision. ???? ??-???????? ??????? HDR (PQ, BT.2020). ????: ?????? ???? Windows ???????? ?? ????? Dolby Vision. ??? ?? ????????? ?? ???????????? ? Dolby Vision. ??????????? ????? ???????????.",
+        "look.start.dolby_vision.label": "????????????? ? DOLBY VISION ? WINDOWS",
         "look.start.ds_haptics.about": "Направляет субмикс PadHaptics игры на USB-вибромоторы DualSense (каналы 3–4; встроенный динамик остаётся без звука). Переключается на лету при активных хуках.",
         "look.start.ds_haptics.label": "USB-тактильная отдача DualSense",
         "look.start.ds_lightbar.about": "Управляет световой панелью DualSense на лету: повторять динамическую подсветку игры, выбрать фиксированный цвет или выключить светодиод.",
@@ -1951,10 +1953,14 @@
         "setting.nr_intensity.label": "NR Intensity",
         "setting.nr_passes.about": "Применяет DLSS 5 к собственному результату до десяти раз. Каждый проход расходует время GPU и память. Изменение числа перезагружает модель.",
         "setting.nr_passes.label": "Проходы NR",
+        "setting.nr_preset.about": "Пресет модели DLSS 5 (от 0 до 3). Недоступные пресеты сбрасываются на стандартный из DLL. Перезагружает модель.",
+        "setting.nr_preset.label": "Пресет NR",
         "setting.nr_skin.about": "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
         "setting.nr_skin.label": "NR Skin Structure",
         "setting.nr_structure.about": "How much DLSS 5 works on fine detail such as textures, edges and hair. Lower is softer. Skin has its own row.",
         "setting.nr_structure.label": "NR Local Structure",
+        "setting.nr_style.about": "Стиль DLSS 5: Standard (0), Natural (1), Cinematic (2) или Style 3 (3). Применяется сразу.",
+        "setting.nr_style.label": "Стиль NR",
         "setting.nr_tone.about": "How much DLSS 5 lightens and darkens parts of the picture. 0% leaves that to the game's own lighting.",
         "setting.nr_tone.label": "NR Local Tone",
         "setting.nvapi_cvv.about": "Опциональная память NVAPI CPU-Visible VRAM для NVIDIA с ReBAR (> 256 МиБ), если недоступен D3D12 GPU_UPLOAD (RTX 20 или Win 10). Применяется при следующем запуске.",
@@ -2577,6 +2583,11 @@
         "trainer.wetness.pick3": "одежда",
         "trainer.wetness.pick4": "высушить",
         "trainer.wind.about": "How strong the wind blows at least, from a breeze on the left to a storm on the right; far left leaves each weather its own wind.",
-        "trainer.wind.label": "Wind"
+        "trainer.wind.label": "Wind",
+        "exit_game.row": "Выйти из игры",
+        "exit_game.question": "Выйти из игры?",
+        "exit_game.warning": "Несохранённый прогресс будет потерян.",
+        "exit_game.cancel": "Отмена",
+        "look.reset_all.kept": "Прежний settings.ini сохранён: «Восстановить прежние настройки» в лаунчере вернёт его."
     }
 }

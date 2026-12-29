@@ -820,6 +820,8 @@
         "look.start.dlc_owned.label": "Vlastněné doplňky z konzole",
         "look.start.dlss_preset.about": "Předvolba modelu DLSS: K, J, M nebo L. Vyžaduje novější verzi souboru DLSS.",
         "look.start.dlss_preset.label": "Model DLSS",
+        "look.start.dolby_vision.about": "P?i zapnut?m HDR: vynech? metadata HDR10, aby Windows mohl obraz zpracovat jako Dolby Vision. Hra d?l pos?l? HDR (PQ, BT.2020). Auto: jen kdy? Windows pos?l? na obrazovku Dolby Vision. Zat?m neov??eno na hardwaru s Dolby Vision. Projev? se po restartu.",
+        "look.start.dolby_vision.label": "KOMPATIBILITA S DOLBY VISION VE WINDOWS",
         "look.start.ds_haptics.about": "Posílá dílčí zvukový mix PadHaptics do vibračních členů ovladače DualSense připojeného přes USB (kanály 3–4, vestavěný reproduktor zůstane zticha). Pokud je funkce aktivní, lze ji přepínat za běhu.",
         "look.start.ds_haptics.label": "HAPTIKA DUALSENSE",
         "look.start.ds_lightbar.about": "Upravuje světelný proužek ovladače DualSense za běhu. Můžete použít světelné efekty hry, vybrat stálou barvu nebo LED vypnout.",
@@ -1948,10 +1950,14 @@
         "setting.nr_intensity.label": "NR Intensity",
         "setting.nr_passes.about": "Spustí DLSS 5 na vlastní výsledek až desetkrát. Každý průchod stojí čas GPU i paměť. Změna počtu znovu načte model.",
         "setting.nr_passes.label": "Průchody NR",
+        "setting.nr_preset.about": "Předvolba modelu DLSS 5 (0 až 3). Nedostupné předvolby použijí výchozí nastavení DLL. Znovu načte model.",
+        "setting.nr_preset.label": "Předvolba NR",
         "setting.nr_skin.about": "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
         "setting.nr_skin.label": "NR Skin Structure",
         "setting.nr_structure.about": "How much DLSS 5 works on fine detail such as textures, edges and hair. Lower is softer. Skin has its own row.",
         "setting.nr_structure.label": "NR Local Structure",
+        "setting.nr_style.about": "Vzhled DLSS 5: Standard (0), Natural (1), Cinematic (2) nebo Style 3 (3). Projeví se okamžitě.",
+        "setting.nr_style.label": "Styl NR",
         "setting.nr_tone.about": "How much DLSS 5 lightens and darkens parts of the picture. 0% leaves that to the game's own lighting.",
         "setting.nr_tone.label": "NR Local Tone",
         "setting.nvapi_cvv.about": "Zpřístupní procesoru grafickou paměť přes NVIDIA NVAPI na kartách NVIDIA s Resizable BAR / rozšířeným BAR1 (> 256 MiB), pokud není dostupný D3D12 GPU_UPLOAD (například na RTX 20 Turing nebo na RTX 30/40/50 ve Windows 10 či Windows 11 před 24H2). Ve výchozím nastavení je vypnuto. Změna se projeví při příštím spuštění.",
@@ -2574,6 +2580,11 @@
         "trainer.wetness.pick3": "oblečení",
         "trainer.wetness.pick4": "osušit",
         "trainer.wind.about": "How strong the wind blows at least, from a breeze on the left to a storm on the right; far left leaves each weather its own wind.",
-        "trainer.wind.label": "Wind"
+        "trainer.wind.label": "Wind",
+        "exit_game.row": "Ukončit hru",
+        "exit_game.question": "Ukončit hru?",
+        "exit_game.warning": "Neuložený postup bude ztracen.",
+        "exit_game.cancel": "Zrušit",
+        "look.reset_all.kept": "Původní settings.ini zůstává uložen: v launcheru ho vrátí „Restore previous settings“."
     }
 }

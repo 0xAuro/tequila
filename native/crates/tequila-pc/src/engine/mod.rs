@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod addon_records;
 mod audio_cmd_ring;
 mod beside;
 pub mod budget;
@@ -15,11 +16,14 @@ mod bvh_pool;
 pub mod color_filter;
 mod command_pages;
 mod crashguard;
+mod vehicleguard;
 pub mod crowds;
 mod csm_tuning;
 pub mod cutscene_bars;
 pub mod draw_distance;
 pub mod effects;
+mod entity_components;
+mod event_pool;
 mod exit_game;
 mod far_objects;
 pub(crate) mod fast_startup;
@@ -31,14 +35,18 @@ mod hair;
 mod hotspots;
 pub mod hud_width;
 mod image;
+mod interior_bounds;
 mod jobpool;
 mod joinwake;
+mod kind_lookup;
+mod model_check;
 mod lock_retry;
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
 pub(crate) mod object_room;
 pub(crate) mod order;
+mod page_transitions;
 mod patch_pair;
 mod phone_exposure;
 pub mod placement;
@@ -46,6 +54,7 @@ mod poolfull;
 #[cfg(test)]
 pub(crate) mod program_tests;
 pub(crate) mod pt;
+mod pt_plants;
 pub mod rain;
 mod rain_range;
 mod ranges;
@@ -55,7 +64,9 @@ mod record32;
 mod record_guard;
 mod record_room;
 mod repairguard;
+mod requests;
 pub mod shapes;
+mod slots;
 mod small;
 mod spins;
 mod split;
@@ -64,10 +75,13 @@ mod steady_reflections;
 mod tables;
 mod textures;
 pub mod threads;
+mod title_code;
 mod tree_fade;
 mod tree_keys;
 mod tree_quality;
 pub(crate) mod ultra;
+mod uploads;
+mod vehicle_lod_distances;
 mod vehfree;
 mod vehlock;
 pub mod view_angle;
@@ -153,6 +167,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         audio_cmd_ring::start(crate::title::BUILD, base)?;
         buffer_deadline::install(crate::title::BUILD, base)?;
         bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
+        pt_plants::install(crate::title::BUILD, base);
         ray_scene::install(crate::title::BUILD, base);
         far_objects::install(crate::title::BUILD, base);
         steady_reflections::install(crate::title::BUILD, base);
@@ -164,6 +179,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         // (It compares the places the next one changes.)
         joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
+        requests::install(base)?;
         object_room::install(base)?;
         draw_distance::install(base, hooks)?;
         view_watch::install(base);
@@ -199,6 +215,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         record32::install(base)?;
         crashguard::install(crate::title::BUILD, base);
         repairguard::install(crate::title::BUILD, base);
+        vehicleguard::install(crate::title::BUILD, base);
     }
     jobpool::install(crate::title::BUILD, base);
     poolfull::install(crate::title::BUILD, base);
@@ -213,6 +230,16 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Foam and ripples of small waters, on unless `LARP_WATER_DISTURBER_ORDER=0`. It compares the lock `spins` replaces in `finish`.)
     // SAFETY: by contract.
     unsafe { water_order::install(crate::title::BUILD, base) };
+    // (More of the kind, from Suspect Native and Darner: each compares its places first, and is left out where one of them differs.)
+    event_pool::install(base);
+    vehicle_lod_distances::install(base);
+    interior_bounds::install(base);
+    entity_components::install(base);
+    page_transitions::install(base);
+    model_check::install(base);
+    kind_lookup::install(base);
+    addon_records::install(base);
+    uploads::install(base);
     Ok(())
 }
 

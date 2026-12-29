@@ -32,7 +32,8 @@ use super::{
 };
 use crate::mods::{ini, library};
 use crate::mods::install::{
-    Item, SETTINGS, Step, Undo, check_writable, copy, has_extension, move_to_removed, same, target,
+    Item, SETTINGS, Step, Undo, check_writable, copy, follow_plugins, has_extension,
+    installed_target, move_to_removed, same,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,14 +137,14 @@ impl Entry {
 
     /// Where a file is now, and whether that is its place as an enabled one.
     fn locate(&self, path: &str) -> Result<Option<(PathBuf, bool)>> {
-        let own = target(&self.root, path)?;
+        let own = installed_target(&self.root, path)?;
         if own.is_file() {
             return Ok(Some((own, true)));
         }
         let Some(waiting) = self.waiting(path) else {
             return Ok(None);
         };
-        let waiting = target(&self.root, &waiting)?;
+        let waiting = installed_target(&self.root, &waiting)?;
         Ok(waiting.is_file().then_some((waiting, false)))
     }
 
@@ -296,6 +297,12 @@ pub fn install(
     let mut manifest = Manifest::read(&places.manifest)?;
     let key = &new.own.item.key;
     let old = manifest.at(places, key).map(|at| manifest.mods[at].clone());
+    let owned: Vec<&str> = old
+        .iter()
+        .flat_map(|old| &old.files)
+        .map(|file| file.path.as_str())
+        .collect();
+    let items = follow_plugins(root, &unpacked.items, &owned)?;
     let enabled = match &old {
         Some(old) => old.enabled()?.unwrap_or(true),
         None => true,
@@ -315,8 +322,7 @@ pub fn install(
         source_name: new.source_name.to_owned(),
         page_url: new.own.item.page_url.clone(),
         installed_at: new.now,
-        files: unpacked
-            .items
+        files: items
             .iter()
             .map(|item| {
                 Ok(Owned {
@@ -341,7 +347,7 @@ pub fn install(
     };
     // What the Mod Manager holds is not replaced: it could no longer restore it.
     let held = library::settle(root)?;
-    for item in unpacked.items.iter().filter(|item| !is_old(&item.rel)) {
+    for item in items.iter().filter(|item| !is_old(&item.rel)) {
         if let Some((_, title)) = held.iter().find(|(path, _)| same(path, &item.rel)) {
             bail!(
                 "{} belongs to {title} in Mod Manager. Remove it there first",
@@ -350,10 +356,10 @@ pub fn install(
         }
     }
     let mut in_the_way = Vec::new();
-    for item in unpacked.items.iter().filter(|item| !is_old(&item.rel)) {
+    for item in items.iter().filter(|item| !is_old(&item.rel)) {
         let waiting = listed(&item.rel).map(|name| format!("mods/{DISABLED_DIR}/{name}"));
         for place in std::iter::once(item.rel.clone()).chain(waiting) {
-            let path = target(root, &place)?;
+            let path = installed_target(root, &place)?;
             if path.symlink_metadata().is_err() {
                 continue;
             }
@@ -381,7 +387,7 @@ pub fn install(
     let mut kept = Vec::new();
     if let Some(old) = &old {
         kept = clear(old, &trash.0, &mut undo, |path| {
-            has_extension(path, SETTINGS) && unpacked.items.iter().any(|item| same(&item.rel, path))
+            has_extension(path, SETTINGS) && items.iter().any(|item| same(&item.rel, path))
         })?;
         for path in &kept {
             report.notes.push(kept_note(path));
@@ -392,7 +398,7 @@ pub fn install(
             .with_context(|| format!("Moving {} away", path.display()))?;
         undo.steps.push(Step::Moved(path, now));
     }
-    for (index, item) in unpacked.items.iter().enumerate() {
+    for (index, item) in items.iter().enumerate() {
         if let Some(path) = kept.iter().find(|path| same(path, &item.rel)) {
             if let Some(old) = &old
                 && has_extension(path, &["ini"])
@@ -404,8 +410,14 @@ pub fn install(
             }
             continue;
         }
-        copy(root, item, &target(root, &item.rel)?, false, &mut undo)
-            .with_context(|| format!("Copying {}", item.rel))?;
+        copy(
+            root,
+            item,
+            &installed_target(root, &item.rel)?,
+            false,
+            &mut undo,
+        )
+        .with_context(|| format!("Copying {}", item.rel))?;
     }
     if !enabled {
         switch(&entry, false, &mut undo)?;
@@ -624,7 +636,7 @@ fn switch(entry: &Entry, enabled: bool, undo: &mut Undo) -> Result<()> {
             continue;
         }
         let place = if enabled { &file.path } else { &waiting };
-        let to = target(&entry.root, place)?;
+        let to = installed_target(&entry.root, place)?;
         ensure!(
             to.symlink_metadata().is_err(),
             "{place} is there already. Remove one of the two on the Mods page"
@@ -664,7 +676,7 @@ fn remove_empty(root: &Path, folders: &[String]) {
     for folder in folders.into_iter().rev() {
         // (Read back from a file: checked again, and never followed as a link.)
         if check_place(&format!("{folder}/x")).is_ok()
-            && let Ok(path) = target(root, folder)
+            && let Ok(path) = installed_target(root, folder)
         {
             let _ = fs::remove_dir(path);
         }
@@ -888,6 +900,99 @@ mod tests {
         assert_eq!(bench.tree(), before);
         assert_eq!(bench.read("saves/slot1"), b"save");
         assert!(uninstall(&bench.places, &key(7)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn linked_content_folders_stay_linked() {
+        let bench = Bench::new();
+        let shared = bench.tmp.path().join("shared");
+        for name in ["mods", "plugins", "scripts"] {
+            mods::install::junction(&bench.places.root.join(name), &shared.join(name));
+        }
+        let one = sample::dll(&[]);
+        let files: &[(&str, &[u8])] = &[("One.asi", &one), ("scripts/one/one.luau", b"v1")];
+        bench.put(7, "1.0", files, false).unwrap();
+        assert!(shared.join("mods/One.asi").is_file());
+        assert!(shared.join("scripts/one/one.luau").is_file());
+        set_enabled(&bench.places, &key(7), false).unwrap();
+        assert!(!shared.join("scripts/one/one.luau").exists());
+        set_enabled(&bench.places, &key(7), true).unwrap();
+        assert!(shared.join("scripts/one/one.luau").is_file());
+        uninstall(&bench.places, &key(7)).unwrap();
+        assert!(!shared.join("mods/One.asi").exists());
+        for name in ["mods", "plugins", "scripts"] {
+            let meta = bench.places.root.join(name).symlink_metadata().unwrap();
+            assert!(meta.file_type().is_symlink(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_loader_plugin_meets_the_copy_in_plugins() {
+        let bench = Bench::new();
+        let (plain, plugin) = (sample::dll(&[]), sample::loader_plugin());
+        bench.put(7, "1.0", &[("Cops.asi", &plain)], false).unwrap();
+        bench.write("plugins/Cops.asi", b"by hand");
+        let report = bench.put(7, "2.0", &[("Cops.asi", &plugin)], false).unwrap();
+        assert_eq!(
+            report.conflicts,
+            [Conflict {
+                path: "plugins/Cops.asi".into(),
+                owner: None
+            }]
+        );
+        assert!(bench.has("mods/Cops.asi"));
+        bench.put(7, "2.0", &[("Cops.asi", &plugin)], true).unwrap();
+        assert_eq!(bench.read("plugins/Cops.asi"), plugin);
+        assert!(!bench.has("mods/Cops.asi"));
+    }
+
+    #[test]
+    fn a_hook_plugin_goes_where_its_loader_reads() {
+        let plugin = sample::hook_plugin();
+        let bench = Bench::new();
+        bench.put(7, "1.0", &[("Cash.asi", &plugin)], false).unwrap();
+        assert!(bench.has("mods/Cash.asi"));
+
+        let bench = Bench::new();
+        bench.write(sample::PLUGIN_FOLDER_LOADER, b"loader");
+        bench.write("plugins/Cash.asi", b"by hand");
+        let report = bench.put(7, "1.0", &[("Cash.asi", &plugin)], false).unwrap();
+        assert_eq!(
+            report.conflicts,
+            [Conflict {
+                path: "plugins/Cash.asi".into(),
+                owner: None
+            }]
+        );
+        bench.put(7, "1.0", &[("Cash.asi", &plugin)], true).unwrap();
+        assert_eq!(bench.read("plugins/Cash.asi"), plugin);
+        assert!(!bench.has("mods/Cash.asi"));
+    }
+
+    #[test]
+    fn an_asi_follows_the_copy_in_plugins() {
+        let bench = Bench::new();
+        let plain = sample::dll(&[]);
+        bench.write("plugins/Dial.asi", b"by hand");
+        let report = bench.put(7, "1.0", &[("Dial.asi", &plain)], false).unwrap();
+        assert_eq!(
+            report.conflicts,
+            [Conflict {
+                path: "plugins/Dial.asi".into(),
+                owner: None
+            }]
+        );
+        bench.put(7, "1.0", &[("Dial.asi", &plain)], true).unwrap();
+        assert_eq!(bench.read("plugins/Dial.asi"), plain);
+        assert!(!bench.has("mods/Dial.asi"));
+
+        // Switched off, nothing is in plugins, and the update still belongs there.
+        set_enabled(&bench.places, &key(7), false).unwrap();
+        bench.put(7, "2.0", &[("Dial.asi", &plain)], false).unwrap();
+        set_enabled(&bench.places, &key(7), true).unwrap();
+        assert!(bench.has("plugins/Dial.asi"));
+        assert!(!bench.has("mods/Dial.asi"));
     }
 
     #[test]

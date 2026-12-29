@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     config::{self, Config, GAME_EXE},
-    foreground, native, players, sessions,
+    foreground, native, optiscaler_xefg, players, sessions,
     settings::{self, DEFAULT, SETTINGS, Values},
     xemfg,
 };
@@ -147,6 +147,26 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     command
+}
+
+/// Shows a file in Explorer, selected in its folder.
+pub fn show_in_folder(path: &Path) -> Result<()> {
+    let explorer = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .context("The Windows folder could not be located")?
+        .join("explorer.exe");
+    let mut command = command(explorer);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer wants the quotes around the path alone; around the whole argument it
+        // opens Documents instead.
+        command.raw_arg(format!("/select,\"{}\"", path.display()));
+    }
+    #[cfg(not(windows))]
+    command.arg(path);
+    command.spawn().context("Opening Windows Explorer")?;
+    Ok(())
 }
 
 fn ps_single_quote(text: &str) -> String {
@@ -410,12 +430,55 @@ fn xemfg_parts(root: &Path, game_dir: &Path, launch: &config::LaunchOptions, set
 /// those who switched XeMFG on (`xemfg.rs` says what they do to others); the next start does it as well.
 pub fn renew_xemfg_pair(root: &Path, config: &Config) {
     let launch = &config.launch;
+    let saved_settings = if config.paths.data_dir.is_absolute() {
+        crate::settings::load(&config.paths.data_dir).unwrap_or_default()
+    } else {
+        Values::new()
+    };
     if launch.xemfg_standalone
-        && let Some((unlocker, xess)) = xemfg_parts(root, &config.paths.game_dir, launch, &Values::new())
+        && !launch.optiscaler_xefg
+        && let Some((unlocker, xess)) = xemfg_parts(root, &config.paths.game_dir, launch, &saved_settings)
         && let Err(error) = xemfg::copy_pair(&unlocker, &xess)
     {
         eprintln!("XeMFG standalone: {error:#}");
     }
+}
+
+/// Synchronizes OptiScaler v10 + `dlssg-to-xefg` + Intel XeSS files and `OptiScaler.ini` for the current engine.
+/// When enabled, installs/updates the active engine directory (Classic `root` or Native `native/`), cleans the
+/// inactive directory, and cleans any Tequila-marked MFG-Unlocker XeMFG files. When disabled, removes all
+/// Tequila-marked OptiScaler files from both directories. Returns a human-readable warning on failure.
+pub fn sync_optiscaler_xefg(root: &Path, config: &Config) -> Option<String> {
+    let native_dir = native::folder(&config.paths.larp_exe).filter(|dir| dir.is_dir());
+    let (active_dir, inactive_dir) = if native::chosen(config) {
+        (native_dir.as_deref().unwrap_or(root), native_dir.as_ref().map(|_| root))
+    } else {
+        (root, native_dir.as_deref())
+    };
+    if !config.launch.optiscaler_xefg {
+        let mut warnings = Vec::new();
+        for dir in [Some(root), native_dir.as_deref()].into_iter().flatten() {
+            if let Err(error) = optiscaler_xefg::cleanup(dir) {
+                warnings.push(format!("{error:#}"));
+            }
+        }
+        return (!warnings.is_empty()).then(|| warnings.join("; "));
+    }
+    if let Some(other) = inactive_dir
+        && let Err(error) = optiscaler_xefg::cleanup(other)
+    {
+        eprintln!("OptiScaler XeFG cleanup ({}): {error:#}", other.display());
+    }
+    let Some(sources) = optiscaler_xefg::find_sources(root, &config.paths.game_dir) else {
+        return Some(
+            "OptiScaler + dlssg-to-xefg MFG is enabled, but one or more runtimes are missing (install OptiScaler, dlssg-to-xefg, and Intel XeSS)."
+                .to_owned(),
+        );
+    };
+    if let Err(error) = optiscaler_xefg::install(active_dir, &sources, config.launch.optiscaler_xefg_multiplier) {
+        return Some(format!("OptiScaler + dlssg-to-xefg could not be installed: {error:#}"));
+    }
+    None
 }
 
 /// What the page says of the unlocker. The classic engine makes 3x and 4x on an RTX 40 by itself; the native one asks
@@ -575,6 +638,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_XESS_FG",
     "LARP_MFG_UNLOCKER",
     "LARP_XEMFG",
+    "LARP_OPTISCALER_XEFG",
+    "LARP_OPTISCALER_XEFG_MULT",
     "LARP_FG_CAMERA",
     "LARP_FRAME_CAP",
     "LARP_DLSS_PRESET",
@@ -604,6 +669,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_STEADY_INDIRECT_LIGHT",
     "LARP_RT_FAR_OBJECTS",
     "LARP_SHADOW_FIX",
+    "LARP_PAD_MENU_CHORD",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
     "LARP_HAPTICS_GAIN_DB",
@@ -863,30 +929,70 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     // (Native looks for itself, also among what its mods brought: `render/unlock.rs`.)
     let own_int8 = !native::chosen(config) && own_int8(&[root.to_owned(), root.join("mods")]).is_some();
-    if let Some(mult) = xess_fg_mult {
+    let dirs_for_mfg = || {
+        let mut dirs = vec![root.to_owned()];
+        dirs.extend(native::folder(&paths.larp_exe).filter(|f| native::chosen(config) && f.is_dir()));
+        dirs
+    };
+    let clean_xemfg = || {
+        let unlocker = find_mfg_unlocker(root, &paths.game_dir, launch).ok().flatten();
+        xemfg::cleanup(&dirs_for_mfg(), unlocker.as_deref());
+    };
+    if launch.optiscaler_xefg {
+        // Strict mutual exclusion: OptiScaler + dlssg-to-xefg completely suppresses MFG-Unlocker and XeMFG standalone.
         if kind == Kind::Play {
-            child.env("LARP_XESS_FG", mult);
+            clean_xemfg();
+            if let Some(warning) = sync_optiscaler_xefg(root, config) {
+                eprintln!("OptiScaler XeFG: {warning}");
+            }
+            child
+                .env("LARP_OPTISCALER_XEFG", "1")
+                .env(
+                    "LARP_OPTISCALER_XEFG_MULT",
+                    launch
+                        .optiscaler_xefg_multiplier
+                        .clamp(optiscaler_xefg::MIN_MULTIPLIER, optiscaler_xefg::MAX_MULTIPLIER)
+                        .to_string(),
+                );
         }
-    } else if !own_int8 {
-        // (XeMFG does without Streamline: an AMD or Intel card has no use for it.)
-        let xemfg_parts = xemfg_parts(root, &paths.game_dir, launch, &saved_settings);
-        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some() || xemfg_parts.is_some()) {
-            Ok(Some(mfg)) => {
-                child.env("LARP_MFG_UNLOCKER", &mfg);
-                if kind == Kind::Play {
-                    let mut dirs = vec![root.to_owned()];
-                    dirs.extend(native::folder(&paths.larp_exe).filter(|f| native::chosen(config) && f.is_dir()));
-                    for dir in &dirs {
-                        settle_mfg_ui(dir);
-                    }
-                    let xess = xemfg_parts.as_ref().map(|(_, xess)| xess.as_path());
-                    if xemfg::settle(&dirs, &mfg, xess, xemfg::multiplier(&saved_settings)) {
-                        child.env("LARP_XEMFG", "1");
+    } else {
+        if kind == Kind::Play
+            && let Some(warning) = sync_optiscaler_xefg(root, config)
+        {
+            eprintln!("OptiScaler XeFG cleanup: {warning}");
+        }
+        if let Some(mult) = xess_fg_mult {
+            if kind == Kind::Play {
+                clean_xemfg();
+                child.env("LARP_XESS_FG", mult);
+            }
+        } else if !own_int8 {
+            // (XeMFG does without Streamline: an AMD or Intel card has no use for it.)
+            let xemfg_parts = xemfg_parts(root, &paths.game_dir, launch, &saved_settings);
+            match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some() || xemfg_parts.is_some()) {
+                Ok(Some(mfg)) => {
+                    child.env("LARP_MFG_UNLOCKER", &mfg);
+                    if kind == Kind::Play {
+                        let dirs = dirs_for_mfg();
+                        for dir in &dirs {
+                            settle_mfg_ui(dir);
+                        }
+                        let xess = xemfg_parts.as_ref().map(|(_, xess)| xess.as_path());
+                        if xemfg::settle(&dirs, &mfg, xess, xemfg::multiplier(&saved_settings)) {
+                            child.env("LARP_XEMFG", "1");
+                        }
                     }
                 }
+                Ok(None) => {
+                    if kind == Kind::Play {
+                        clean_xemfg();
+                    }
+                }
+                Err(error) if kind == Kind::Play => return Err(error),
+                _ => {}
             }
-            Err(error) if kind == Kind::Play => return Err(error),
-            _ => {}
+        } else if kind == Kind::Play {
+            clean_xemfg();
         }
     }
     if launch.resolution != DEFAULT {
@@ -1548,7 +1654,10 @@ impl Runner {
                 first.env("LARP_D3D12_DRED", "faults");
             }
         }
-        let no_xemfg = kind == Kind::Play && config.launch.xemfg_standalone && !first.get_envs().any(|(key, _)| key == "LARP_XEMFG");
+        let no_xemfg = kind == Kind::Play && !config.launch.optiscaler_xefg && config.launch.xemfg_standalone && !first.get_envs().any(|(key, value)| key == "LARP_XEMFG" && value.is_some());
+        let optiscaler_missing = kind == Kind::Play
+            && config.launch.optiscaler_xefg
+            && optiscaler_xefg::find_sources(&root, &config.paths.game_dir).is_none();
         let own_int8 = (kind == Kind::Play)
             .then(|| {
                 let native = native::folder(&config.paths.larp_exe).filter(|_| native::chosen(&config));
@@ -1624,7 +1733,10 @@ impl Runner {
                 output.note(note);
             }
             if no_xemfg {
-                output.note("XeMFG is on but not used in this start. It needs the MFG-Unlocker and Intel XeSS runtimes, DLSS INT8 off, and FSR or XeSS Frame Generation off.");
+                output.note("XeMFG is on but not used in this start. It needs Built-in MFG-Unlocker turned on, the MFG-Unlocker and Intel XeSS runtimes, DLSS INT8 off, and FSR or XeSS Frame Generation off.");
+            }
+            if optiscaler_missing {
+                output.note("OptiScaler + dlssg-to-xefg MFG is enabled, but OptiScaler, dlssg-to-xefg, or Intel XeSS runtime files are missing. Install them in Settings -> Upscaling or Runtimes. MFG-Unlocker stays disabled while this mode is on.");
             }
             let named = if kind == Kind::Play && !benchmark && native::chosen(&config) {
                 runner.choose_player(&mut first, &config, &mut output)
@@ -2997,11 +3109,153 @@ mod tests {
         // An AMD or Intel card needs no Streamline for it; DLSS's frame generation still does.
         fs::remove_dir_all(root.join("streamline")).unwrap();
         assert!(env(&config, Kind::Play, "LARP_MFG_UNLOCKER").is_some());
+        // Turning XeMFG off without Streamline cleans up the marked pair and JSON switch.
+        config.launch.xemfg_standalone = false;
+        assert_eq!(env(&config, Kind::Play, "LARP_XEMFG"), None);
+        assert_eq!(env(&config, Kind::Play, "LARP_MFG_UNLOCKER"), None);
+        assert!(!pair.exists(), "copied pair must be removed without Streamline");
+        assert!(!fs::read_to_string(&json).unwrap().contains("\"xemfgStandalone\":1"));
+
+        // Re-enabling without Streamline sets both up again; turning use_mfg_unlocker off cleans them up.
+        config.launch.xemfg_standalone = true;
+        assert_eq!(env(&config, Kind::Play, "LARP_XEMFG"), Some("1".into()));
+        assert!(pair.join("libxess_fg.dll").is_file());
+        config.launch.use_mfg_unlocker = false;
+        assert_eq!(env(&config, Kind::Play, "LARP_XEMFG"), None);
+        assert!(!pair.exists());
+        assert!(!fs::read_to_string(&json).unwrap().contains("\"xemfgStandalone\":1"));
+
+        // Switching to XeSS FG also cleans up XeMFG's marked pair and JSON switch.
+        config.launch.use_mfg_unlocker = true;
+        assert_eq!(env(&config, Kind::Play, "LARP_XEMFG"), Some("1".into()));
+        crate::settings::save(&config.paths.data_dir, &Values::from([("frame_generation".into(), "2x".into()), ("frame_generator".into(), "xess".into())])).unwrap();
+        renew_xemfg_pair(&root, &config);
+        assert_eq!(env(&config, Kind::Play, "LARP_XEMFG"), None);
+        assert_eq!(env(&config, Kind::Play, "LARP_XESS_FG"), Some("2".into()));
+        assert!(!pair.exists());
+        assert!(!fs::read_to_string(&json).unwrap().contains("\"xemfgStandalone\":1"));
+
+        // And renew_xemfg_pair does not re-copy the pair while XeSS FG is active.
+        renew_xemfg_pair(&root, &config);
+        assert!(!pair.exists());
+        crate::settings::save(&config.paths.data_dir, &Values::from([("frame_generation".into(), "off".into())])).unwrap();
+
         fs::remove_dir_all(root.join("xess")).unwrap();
-        fs::remove_dir_all(&pair).unwrap();
         assert_eq!(env(&config, Kind::Play, "LARP_XEMFG"), None, "no XeSS runtime: the game starts all the same");
         assert_eq!(env(&config, Kind::Play, "LARP_MFG_UNLOCKER"), None);
         assert!(is_managed_larp_env("LARP_XEMFG"));
+    }
+
+    #[test]
+    fn optiscaler_xefg_suppresses_mfg_unlocker_and_reverses_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        for (folder, name) in [
+            ("mfg", "MFGUnlocker.dll"),
+            ("streamline", "sl.interposer.dll"),
+            ("xess", "libxess_fg.dll"),
+            ("xess", "libxell.dll"),
+            (optiscaler_xefg::OPTI_RUNTIME_FOLDER, optiscaler_xefg::OPTI_DLL_NAME),
+            ("dlssg-to-xefg", optiscaler_xefg::PLUGIN_DLL_NAME),
+        ] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join(name), name).unwrap();
+        }
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.engine = config::ENGINE_CLASSIC.into();
+        let env = |config: &Config, name: &str| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| Some(value?.to_owned()))
+        };
+        let (pair, json) = (root.join("mfg").join("RTXMFG-XeSS"), root.join("MFG-Unlocker").join("RTXMFG-Universal.json"));
+
+        // Start with MFG-Unlocker + XeMFG active so there are marked files to clean up.
+        config.launch.use_mfg_unlocker = true;
+        config.launch.xemfg_standalone = true;
+        assert_eq!(env(&config, "LARP_XEMFG"), Some("1".into()));
+        assert!(pair.exists());
+        assert!(fs::read_to_string(&json).unwrap().contains("\"xemfgStandalone\":1"));
+
+        // Enabling OptiScaler + dlssg-to-xefg suppresses MFG-Unlocker and XeMFG completely and installs proxy + INI.
+        config.launch.optiscaler_xefg = true;
+        config.launch.optiscaler_xefg_multiplier = 5;
+        assert_eq!(env(&config, "LARP_OPTISCALER_XEFG"), Some("1".into()));
+        assert_eq!(env(&config, "LARP_OPTISCALER_XEFG_MULT"), Some("5".into()));
+        assert_eq!(env(&config, "LARP_MFG_UNLOCKER"), None);
+        assert_eq!(env(&config, "LARP_XEMFG"), None);
+        assert!(!pair.exists(), "XeMFG DLL pair must be removed while OptiScaler XeFG is active");
+        assert!(!fs::read_to_string(&json).unwrap().contains("\"xemfgStandalone\":1"));
+        assert!(root.join(optiscaler_xefg::PROXY_DLL).is_file());
+        assert!(root.join(optiscaler_xefg::PLUGIN_REL).is_file());
+        let ini = fs::read_to_string(root.join(optiscaler_xefg::CONFIG_FILE)).unwrap();
+        assert!(ini.contains("InterpolationCount=4\r\n") && ini.contains("OverrideInterpolationCount=4\r\n"));
+        assert!(is_managed_larp_env("LARP_OPTISCALER_XEFG"));
+        assert!(is_managed_larp_env("LARP_OPTISCALER_XEFG_MULT"));
+
+        // renew_xemfg_pair must never re-copy XeMFG DLLs while OptiScaler XeFG is active.
+        renew_xemfg_pair(&root, &config);
+        assert!(!pair.exists());
+
+        // Switching OptiScaler XeFG back off cleanly removes every Tequila-managed file.
+        config.launch.optiscaler_xefg = false;
+        assert_eq!(env(&config, "LARP_OPTISCALER_XEFG"), None);
+        assert!(!root.join(optiscaler_xefg::PROXY_DLL).exists());
+        assert!(!root.join(optiscaler_xefg::CONFIG_FILE).exists());
+        assert!(!root.join(optiscaler_xefg::OPTI_FOLDER).exists());
+    }
+
+    #[test]
+    fn xemfg_configures_both_root_and_native_dirs_without_streamline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let native_dir = root.join("native");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        for (folder, name) in [("mfg", "MFGUnlocker.dll"), ("xess", "libxess_fg.dll"), ("xess", "libxell.dll")] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join(name), name).unwrap();
+        }
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.engine = config::ENGINE_NATIVE.into();
+        config.launch.xemfg_standalone = true;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert!(child.get_envs().any(|(k, v)| k == "LARP_XEMFG" && v == Some(std::ffi::OsStr::new("1"))));
+        assert!(child.get_envs().any(|(k, v)| k == "LARP_MFG_UNLOCKER" && v.is_some()));
+        let pair = root.join("mfg").join("RTXMFG-XeSS");
+        let root_json = root.join("MFG-Unlocker").join("RTXMFG-Universal.json");
+        let native_json = native_dir.join("MFG-Unlocker").join("RTXMFG-Universal.json");
+        assert!(pair.join("libxess_fg.dll").is_file() && pair.join("libxell.dll").is_file());
+        assert!(fs::read_to_string(&root_json).unwrap().contains("\"xemfgStandalone\":1"));
+        assert!(fs::read_to_string(&native_json).unwrap().contains("\"xemfgStandalone\":1"));
+        config.launch.xemfg_standalone = false;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert!(!child.get_envs().any(|(k, v)| k == "LARP_XEMFG" && v.is_some()));
+        assert!(!pair.exists());
+        assert!(!fs::read_to_string(&root_json).unwrap().contains("\"xemfgStandalone\":1"));
+        assert!(!fs::read_to_string(&native_json).unwrap().contains("\"xemfgStandalone\":1"));
     }
 
     #[test]

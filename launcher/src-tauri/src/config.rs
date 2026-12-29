@@ -161,6 +161,10 @@ pub struct LaunchOptions {
     /// 12 GB cards). Missing in older files: those are checked once by [`review_console`].
     #[serde(default)]
     pub console_reviewed: bool,
+    /// A combination of controller buttons opens and closes Native's menu ([`LaunchOptions::pad_menu_chord`]). Off by default.
+    pub pad_menu: bool,
+    /// That combination, as [`pad_chord`] writes it (`LB+RB`), or empty (`LARP_PAD_MENU_CHORD`).
+    pub pad_menu_chord: String,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
@@ -184,6 +188,11 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
     /// The MFG Unlocker makes its pictures with Intel's XeSS ("XeMFG standalone", `xemfg.rs`). Off by default.
     pub xemfg_standalone: bool,
+    /// OptiScaler v10 + `dlssg-to-xefg` + Intel XeSS Multi-Frame Generation (2x–6x) for RTX 20/30 (`optiscaler_xefg.rs`).
+    /// Mutually exclusive with MFG-Unlocker and XeMFG standalone. Off by default.
+    pub optiscaler_xefg: bool,
+    /// Chosen multiplier for OptiScaler + `dlssg-to-xefg` (2..=6).
+    pub optiscaler_xefg_multiplier: u32,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
     /// One of [`FRAME_CAPS`]. Missing in files from before 0.8.2-rc5: off.
@@ -231,6 +240,23 @@ impl LaunchOptions {
         self.mip_bias
             .map_or_else(|| self.mip_bias_mode.clone(), |v| v.to_string())
     }
+}
+
+/// The buttons a controller combination is made of, in the order it is written.
+const PAD_BUTTONS: [&str; 16] =
+    ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "LS", "RS", "View", "Menu", "Up", "Down", "Left", "Right"];
+
+/// A combination of buttons joined by `+`, in any case, written the one way. Empty stays empty; `None`: not one.
+pub fn pad_chord(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return Some(String::new());
+    }
+    let mut held = [false; PAD_BUTTONS.len()];
+    for name in text.split('+') {
+        held[PAD_BUTTONS.iter().position(|b| b.eq_ignore_ascii_case(name.trim()))?] = true;
+    }
+    let chosen: Vec<_> = PAD_BUTTONS.iter().zip(held).filter_map(|(name, held)| held.then_some(*name)).collect();
+    Some(chosen.join("+"))
 }
 
 /// Quad prewarm doubles the startup quad-mask pipelines. At 32 GiB that
@@ -307,6 +333,8 @@ impl Default for LaunchOptions {
             sharp_shadows: false,
             weather_fix_reviewed: true,
             console_reviewed: true,
+            pad_menu: false,
+            pad_menu_chord: String::new(),
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
@@ -323,6 +351,8 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
             xemfg_standalone: false,
+            optiscaler_xefg: false,
+            optiscaler_xefg_multiplier: crate::optiscaler_xefg::DEFAULT_MULTIPLIER,
             fg_camera: FG_CAMERA_REAL.into(),
             frame_cap: FRAME_CAP_OFF.into(),
             debug_vars: String::new(),
@@ -575,7 +605,33 @@ impl Config {
         {
             backup_unreadable(&path, &original)?;
         }
+        self.keep_pad_menu(&path)?;
         settings::atomic_write(&path, &bytes)
+    }
+
+    fn pad_menu_choice(&self) -> (bool, String) {
+        (self.launch.pad_menu, pad_chord(&self.launch.pad_menu_chord).unwrap_or_default())
+    }
+
+    /// The game's menu keeps the controller combination in settings.ini, and that counts there before the launcher's variable.
+    /// So a change made here goes into the file too. A save that does not change it leaves the file alone.
+    fn keep_pad_menu(&self, saved: &Path) -> Result<()> {
+        let before = fs::read(saved).ok().and_then(|bytes| Self::parse_saved(&bytes).ok());
+        let before = before.map_or((false, String::new()), |config| config.pad_menu_choice());
+        let (on, chord) = self.pad_menu_choice();
+        if before != (on, chord.clone()) && !self.paths.data_dir.as_os_str().is_empty() {
+            settings::keep_pad_menu(&self.paths.data_dir, on, &chord)?;
+        }
+        Ok(())
+    }
+
+    /// Takes over what settings.ini says of the controller combination (it was chosen in the game's menu). Whether that changed anything.
+    pub fn follow_pad_menu(&mut self) -> Result<bool> {
+        let Some((on, chord)) = settings::pad_menu(&self.paths.data_dir)? else { return Ok(false) };
+        let chord = pad_chord(&chord).unwrap_or_default();
+        let changed = self.pad_menu_choice() != (on, chord.clone());
+        (self.launch.pad_menu, self.launch.pad_menu_chord) = (on, chord);
+        Ok(changed)
     }
 
     pub(crate) fn parse_saved(bytes: &[u8]) -> Result<Self> {
@@ -615,6 +671,9 @@ impl Config {
         if !fg_engine_supported(&launch.dlss_int8_fg_engine) {
             launch.dlss_int8_fg_engine = defaults.dlss_int8_fg_engine;
         }
+        if !crate::optiscaler_xefg::valid_multiplier(launch.optiscaler_xefg_multiplier) {
+            launch.optiscaler_xefg_multiplier = defaults.optiscaler_xefg_multiplier;
+        }
         if !prepare_mode_supported(&launch.prepare_mode) {
             launch.prepare_mode = defaults.prepare_mode;
         }
@@ -639,6 +698,7 @@ impl Config {
         if trophy_volume(&launch.trophy_volume).is_none() {
             launch.trophy_volume = defaults.trophy_volume;
         }
+        launch.pad_menu_chord = pad_chord(&launch.pad_menu_chord).unwrap_or_default();
         launch.mip_bias = launch.mip_bias.filter(|value| value.is_finite());
         launch.texture_policy = launch.texture_policy.take().filter(|v| texture_policy_supported(v));
         launch.rain_barriers = launch.rain_barriers.take().filter(|v| rain_barriers_supported(v));
@@ -664,6 +724,10 @@ impl Config {
         ensure!(dlss_int8_supported(&options.dlss_int8), "Choose a supported DLSS INT8 mode");
         ensure!(fg_engine_supported(&options.dlss_int8_fg_engine), "Choose DLSS or XeSS for DLSS INT8 frame generation");
         ensure!(
+            crate::optiscaler_xefg::valid_multiplier(options.optiscaler_xefg_multiplier),
+            "Choose an OptiScaler XeFG multiplier between 2x and 6x"
+        );
+        ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
             "Choose a ray tracing mode"
         );
@@ -684,6 +748,7 @@ impl Config {
         );
         ensure!(fg_camera_supported(&options.fg_camera), "Choose a supported Frame Generation camera");
         ensure!(FRAME_CAPS.contains(&options.frame_cap.as_str()), "Choose a supported total FPS cap");
+        ensure!(pad_chord(&options.pad_menu_chord).is_some(), "Choose controller buttons for the menu combination");
         ensure!(
             TROPHY_SIZES.contains(&options.trophy_size.as_str())
                 && TROPHY_PLACES.contains(&options.trophy_place.as_str())
@@ -1770,5 +1835,37 @@ mod tests {
             assert!(json.contains(&format!(r#""allowDevUpdates":{allow}"#)), "{json}");
             assert_eq!(Config::parse_saved(json.as_bytes()).unwrap(), config);
         }
+    }
+}
+
+#[cfg(test)]
+mod pad_menu_tests {
+    use super::*;
+
+    #[test]
+    fn a_change_in_the_launcher_or_in_the_game_is_not_undone_by_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings::path(dir.path());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "[picture]\nhdr = on # keep\n").unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = dir.path().to_owned();
+        config.save(dir.path()).unwrap();
+        assert_eq!(settings::pad_menu(dir.path()).unwrap(), None);
+
+        (config.launch.pad_menu, config.launch.pad_menu_chord) = (true, "LB+RB".into());
+        config.save(dir.path()).unwrap();
+        assert_eq!(settings::pad_menu(dir.path()).unwrap(), Some((true, "LB+RB".into())));
+        assert!(fs::read_to_string(&file).unwrap().contains("hdr = on # keep"));
+
+        // Chosen in the game: an unrelated save of the launcher's older values leaves it.
+        settings::keep_pad_menu(dir.path(), false, "LS+RS").unwrap();
+        config.launch.skip_intro = !config.launch.skip_intro;
+        config.save(dir.path()).unwrap();
+        assert_eq!(settings::pad_menu(dir.path()).unwrap(), Some((false, "LS+RS".into())));
+
+        assert!(config.follow_pad_menu().unwrap());
+        assert_eq!((config.launch.pad_menu, config.launch.pad_menu_chord.as_str()), (false, "LS+RS"));
+        assert!(!config.follow_pad_menu().unwrap());
     }
 }

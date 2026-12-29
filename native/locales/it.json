@@ -821,6 +821,8 @@
         "look.start.dlc_owned.label": "Contenuti aggiuntivi console posseduti",
         "look.start.dlss_preset.about": "Il modello DLSS: K, J, M o L. Serve un file DLSS recente.",
         "look.start.dlss_preset.label": "Modello DLSS",
+        "look.start.dolby_vision.about": "Con HDR attivo: omette i metadati HDR10 affinch? Windows possa elaborare l?immagine come Dolby Vision. Il gioco continua a produrre HDR (PQ, BT.2020). Auto: solo mentre Windows invia Dolby Vision allo schermo. Non ancora verificato su hardware Dolby Vision. Si applica dopo il riavvio.",
+        "look.start.dolby_vision.label": "COMPATIBILIT? DOLBY VISION DI WINDOWS",
         "look.start.ds_haptics.about": "Invia il sottomix audio PadHaptics del gioco agli attuatori USB del DualSense (canali 3–4; l'altoparlante integrato resta muto). Si attiva e disattiva subito quando è agganciato.",
         "look.start.ds_haptics.label": "Vibrazione USB DualSense",
         "look.start.ds_lightbar.about": "Controlla subito la barra luminosa del DualSense: segue gli effetti di luce dinamici del gioco, usa un colore fisso oppure spegne il LED.",
@@ -1949,10 +1951,14 @@
         "setting.nr_intensity.label": "NR Intensity",
         "setting.nr_passes.about": "Esegue DLSS 5 sul proprio risultato fino a dieci volte. Ogni passaggio richiede tempo GPU e memoria. Cambiare il numero ricarica il modello.",
         "setting.nr_passes.label": "Passaggi NR",
+        "setting.nr_preset.about": "Preset del modello DLSS 5 (da 0 a 3). Quelli non disponibili tornano al valore predefinito della DLL. Ricarica il modello.",
+        "setting.nr_preset.label": "Preset NR",
         "setting.nr_skin.about": "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
         "setting.nr_skin.label": "NR Skin Structure",
         "setting.nr_structure.about": "How much DLSS 5 works on fine detail such as textures, edges and hair. Lower is softer. Skin has its own row.",
         "setting.nr_structure.label": "NR Local Structure",
+        "setting.nr_style.about": "Aspetto DLSS 5: Standard (0), Natural (1), Cinematic (2) o Style 3 (3). Si applica subito.",
+        "setting.nr_style.label": "Stile NR",
         "setting.nr_tone.about": "How much DLSS 5 lightens and darkens parts of the picture. 0% leaves that to the game's own lighting.",
         "setting.nr_tone.label": "NR Local Tone",
         "setting.nvapi_cvv.about": "VRAM visibile dalla CPU tramite NVIDIA NVAPI (opzionale) per le GPU NVIDIA con Resizable BAR / BAR1 esteso (> 256 MiB) quando D3D12 GPU_UPLOAD non è disponibile (ad es. RTX 20 Turing o Windows 10 / RTX 30/40/50 precedenti alla 24H2). Disattivato per impostazione predefinita; ha effetto al prossimo avvio.",
@@ -2575,6 +2581,11 @@
         "trainer.wetness.pick3": "vestiti",
         "trainer.wetness.pick4": "asciuga",
         "trainer.wind.about": "How strong the wind blows at least, from a breeze on the left to a storm on the right; far left leaves each weather its own wind.",
-        "trainer.wind.label": "Wind"
+        "trainer.wind.label": "Wind",
+        "exit_game.row": "Esci dal gioco",
+        "exit_game.question": "Uscire dal gioco?",
+        "exit_game.warning": "I progressi non salvati andranno persi.",
+        "exit_game.cancel": "Annulla",
+        "look.reset_all.kept": "Il settings.ini di prima è conservato: “Ripristina impostazioni precedenti” nel launcher lo rimette a posto."
     }
 }

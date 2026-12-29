@@ -307,12 +307,13 @@ fn native_ray_tracing() -> [FileSetting; 11] {
 }
 
 /// HDR, color, effects & weather rows that only the native version keeps.
-fn native_picture_and_effects() -> [FileSetting; 7] {
+fn native_picture_and_effects() -> [FileSetting; 8] {
     use title::Choice;
     const fn c(text: &'static str, value: f64) -> Choice {
         Choice { text, value }
     }
     const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+    const DOLBY_VISION: &[Choice] = &[c("off", 0.0), c("auto", 1.0), c("on", 2.0)];
     const WEATHER: &[Choice] = &[c("game", 0.0), c("rain", 1.0), c("varied", 2.0)];
     const HDR_BRIGHTNESS_MULT: &[Choice] = &[
         c("0.25x", 0.25), c("0.50x", 0.5), c("0.75x", 0.75), c("0.875x", 0.875),
@@ -340,6 +341,13 @@ fn native_picture_and_effects() -> [FileSetting; 7] {
             "The brightest the game makes its HDR picture for. Display follows the peak the screen reports. Applies at the next launch.",
             HDR_PEAK_NITS,
             "Display",
+        ),
+        native(
+            "dolby_vision",
+            "Windows Dolby Vision compatibility",
+            "Leaves out HDR10 metadata on the swap chain so Windows handles Dolby Vision processing (output stays PQ/BT.2020). Auto engages only when Windows reports Dolby Vision output. Applies at the next launch.",
+            DOLBY_VISION,
+            "off",
         ),
         native(
             "color_temperature",
@@ -380,7 +388,7 @@ fn native_picture_and_effects() -> [FileSetting; 7] {
 }
 
 /// Display, camera, overlay, world & system rows that only the native version keeps.
-fn native_display_and_system() -> [FileSetting; 24] {
+fn native_display_and_system() -> [FileSetting; 25] {
     use title::Choice;
     const fn c(text: &'static str, value: f64) -> Choice {
         Choice { text, value }
@@ -580,6 +588,13 @@ fn native_display_and_system() -> [FileSetting; 24] {
             "Show First person or Third person when switching views with F7 or the controller shortcut.",
             SWITCH,
             "on",
+        ),
+        native(
+            "first_person_prompt",
+            "In-game 1P/3P prompt",
+            "Adds the game's own button prompt to switch between first and third person and suppresses redundant first-person blinks. Applies at the next launch.",
+            SWITCH,
+            "off",
         ),
     ]
 }
@@ -878,6 +893,36 @@ pub fn load(data_dir: &Path) -> Result<Values> {
     Ok(parse(&read_optional(&path(data_dir))?))
 }
 
+/// The controller combination for the game's menu as settings.ini has it (`pad_menu`, `pad_menu_chord`); none without a `pad_menu` line.
+pub fn pad_menu(data_dir: &Path) -> Result<Option<(bool, String)>> {
+    let text = read_optional(&path(data_dir))?;
+    let last = |name: &str| {
+        let lines = text.trim_start_matches('\u{feff}').lines().filter_map(entry);
+        lines.filter(|(key, _)| *key == name).last().map(|(_, value)| value.to_owned())
+    };
+    Ok(last("pad_menu").map(|on| (on.eq_ignore_ascii_case("on"), last("pad_menu_chord").unwrap_or_default())))
+}
+
+/// Writes those two lines; every other line stays.
+pub fn keep_pad_menu(data_dir: &Path, on: bool, chord: &str) -> Result<()> {
+    let file = path(data_dir);
+    let before = read_optional(&file)?;
+    let newline = if before.contains("\r\n") || before.is_empty() { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = before.lines().map(str::to_owned).collect();
+    for (name, value) in [("pad_menu", if on { "on" } else { "off" }), ("pad_menu_chord", chord)] {
+        let line = format!("{name} = {value}");
+        let is = |line: &str| entry(line.trim_start_matches('\u{feff}')).is_some_and(|(key, _)| key == name);
+        if let Some(at) = lines.iter().rposition(|line| is(line)) {
+            lines[at] = line;
+        } else if let Some(at) = lines.iter().position(|line| line.trim_start_matches('\u{feff}').trim() == "[controls]") {
+            lines.insert(at + 1, line);
+        } else {
+            lines.extend(["[controls]".to_owned(), line]);
+        }
+    }
+    atomic_write(&file, (lines.join(newline) + newline).as_bytes())
+}
+
 fn backup_path(data_dir: &Path) -> std::path::PathBuf {
     path(data_dir).with_file_name("settings-old.ini")
 }
@@ -1130,6 +1175,14 @@ pub fn valid_choice(key: &str, value: &str) -> bool {
 /// like [`save`] (other lines of the file are kept).
 pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
     backup_and_write(data_dir, |text| rewrite(text, changes))
+}
+
+/// Saves the current settings.ini to settings-old.ini, then puts every option the launcher or the native version's menu
+/// writes there back to its default. Other lines of the file are kept.
+pub fn reset(data_dir: &Path) -> Result<Values> {
+    let values: Values =
+        file_settings().filter(|def| !def.at_launch).map(|def| (def.key.into(), DEFAULT.into())).collect();
+    backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
 }
 
 fn backup_and_write(data_dir: &Path, new: impl FnOnce(&str) -> Result<String>) -> Result<Values> {
@@ -1669,6 +1722,17 @@ mod tests {
         }
         assert!(valid_choice("ray_reconstruction", RR_FORCE));
         assert!(valid_choice("neural_rendering", NR_FORCE));
+        for value in ["standard", "natural", "cinematic", "3"] {
+            assert!(valid_choice("nr_style", value), "{value}");
+        }
+        for value in ["0", "1", "2", "3"] {
+            assert!(valid_choice("nr_preset", value), "{value}");
+        }
+        let parsed = parse("[picture]\nnr_style = 2\nnr_preset = 1\n");
+        assert_eq!(parsed.get("nr_style").map(String::as_str), Some("cinematic"));
+        assert_eq!(parsed.get("nr_preset").map(String::as_str), Some("1"));
+        let parsed = parse("[picture]\nnr_style = Style 3\n");
+        assert_eq!(parsed.get("nr_style").map(String::as_str), Some("3"));
     }
 
     #[test]
@@ -1823,6 +1887,31 @@ mod tests {
         fs::create_dir(backup_path(dir)).unwrap();
         assert!(apply_ps5_pro_preset(dir).is_err());
         assert_eq!(fs::read(path(dir)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn a_reset_leaves_no_option_set_and_restore_brings_all_of_them_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let own = concat!(
+            "; mine\r\n[picture]\r\nhdr = on ; keep this\r\nframe_rate = 30\r\nrr_preset = f\r\n",
+            "[untested]\r\nalpha_transmission = ultra\r\nunknown_key = untouched\r\n",
+        );
+        atomic_write(&path(dir), own.as_bytes()).unwrap();
+        assert!(reset(dir).unwrap().values().all(|value| value == DEFAULT));
+        let text = fs::read_to_string(path(dir)).unwrap();
+        assert!(load(dir).unwrap().values().all(|value| value == DEFAULT), "{text}");
+        assert!(!text.contains("rr_preset"), "{text}");
+        for line in ["; mine", "; keep this", "unknown_key = untouched"] {
+            assert!(text.contains(line), "{line}");
+        }
+        restore_settings_backup(dir).unwrap();
+        assert_eq!(fs::read_to_string(path(dir)).unwrap(), own);
+        // Without a file there is nothing to put back.
+        fs::remove_file(path(dir)).unwrap();
+        assert!(reset(dir).unwrap().values().all(|value| value == DEFAULT));
+        restore_settings_backup(dir).unwrap();
+        assert!(load(dir).unwrap().is_empty());
     }
 
     #[test]

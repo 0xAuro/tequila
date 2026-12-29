@@ -1579,6 +1579,102 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+/// Minimum Native `pipelines.bin` size before checking Windows `D3DSCache` size ratio.
+const MIN_PIPELINE_CACHE_FOR_D3DS_CHECK: u64 = 512 << 20;
+
+fn format_cache_size(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MiB", bytes >> 20)
+    }
+}
+
+/// Largest `*_VEN_*.dxcache` file under `%LOCALAPPDATA%\D3DSCache\*\`.
+fn largest_d3ds_cache_bytes(local_appdata: &Path) -> Option<u64> {
+    let root = local_appdata.join("D3DSCache");
+    let mut best = None;
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(dir) else { continue };
+        for file in files.flatten() {
+            let path = file.path();
+            let is_dxcache = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dxcache"));
+            let is_card_cache = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_uppercase().contains("_VEN_"));
+            if is_dxcache
+                && is_card_cache
+                && let Ok(meta) = fs::metadata(&path)
+            {
+                let len = meta.len();
+                if best.is_none_or(|prev| len > prev) {
+                    best = Some(len);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn check_d3ds_cache(facts: &Facts, cache_dir: &Path, local_appdata: Option<&Path>) -> Option<Check> {
+    if cache_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let code_bytes = fs::metadata(cache_dir.join("pipelines").join("pc").join("pipelines.bin")).ok()?.len();
+    if code_bytes < MIN_PIPELINE_CACHE_FOR_D3DS_CHECK {
+        return None;
+    }
+    let local = local_appdata?;
+    let title = "Direct3D shader cache";
+    let nvidia_tip = if facts.vendor == 0x10de {
+        " In NVIDIA Control Panel → Manage 3D settings, set Shader Cache Size to 10 GB (or Unlimited) to prevent mid-game and cutscene shader stutters."
+    } else {
+        " Make sure disk cleanup or driver settings are not capping or clearing Windows' Direct3D shader cache."
+    };
+    let Some(cache_bytes) = largest_d3ds_cache_bytes(local) else {
+        return Some(Check::new(
+            "d3dscache",
+            title,
+            Status::Warn,
+            format!(
+                "No Windows D3DSCache file found yet for your {} pipeline cache.{nvidia_tip}",
+                format_cache_size(code_bytes)
+            ),
+        ));
+    };
+    if cache_bytes < code_bytes / 4 {
+        Some(Check::new(
+            "d3dscache",
+            title,
+            Status::Warn,
+            format!(
+                "Windows D3DSCache is only {} for a {} pipeline cache — it may be capped or pruned.{nvidia_tip}",
+                format_cache_size(cache_bytes),
+                format_cache_size(code_bytes)
+            ),
+        ))
+    } else {
+        Some(Check::new(
+            "d3dscache",
+            title,
+            Status::Ok,
+            format!(
+                "{} cached for a {} pipeline cache.",
+                format_cache_size(cache_bytes),
+                format_cache_size(code_bytes)
+            ),
+        ))
+    }
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(
     config: &Config,
@@ -1621,6 +1717,10 @@ pub fn quiet_checks(
     checks.push(check_memory(&facts, &config.paths.cache_dir));
     checks.extend(check_native(config));
     checks.extend(check_rebar(&facts, crate::native::chosen(config)));
+    if crate::native::chosen(config) {
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        checks.extend(check_d3ds_cache(&facts, &config.paths.cache_dir, local.as_deref()));
+    }
     checks
 }
 
@@ -2321,5 +2421,50 @@ mod tests {
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
+    }
+
+    #[test]
+    fn d3ds_cache_check_warns_when_missing_or_small_and_passes_when_healthy() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let local = temp.path().join("local");
+        let pc_dir = cache_dir.join("pipelines").join("pc");
+        let d3ds_dir = local.join("D3DSCache").join("abc123");
+        fs::create_dir_all(&pc_dir).unwrap();
+        fs::create_dir_all(&d3ds_dir).unwrap();
+
+        let nvidia = Facts { vendor: 0x10de, ..Facts::default() };
+        let amd = Facts { vendor: 0x1002, ..Facts::default() };
+
+        // Below threshold: no check shown.
+        let small = pc_dir.join("pipelines.bin");
+        fs::File::create(&small).unwrap().set_len(256 << 20).unwrap();
+        assert!(check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).is_none());
+
+        // Above threshold, no D3DSCache file yet: warns with NVIDIA guidance.
+        fs::File::create(&small).unwrap().set_len(1024 << 20).unwrap();
+        let missing = check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).unwrap();
+        assert_eq!(missing.id, "d3dscache");
+        assert_eq!(missing.status, Status::Warn);
+        assert!(missing.fix.is_none());
+        assert!(missing.detail.contains("NVIDIA Control Panel"));
+        assert!(missing.detail.contains("Shader Cache Size"));
+
+        // Capped/small D3DSCache file (< 1/4 of pipelines.bin): warns.
+        let dxcache = d3ds_dir.join("card_VEN_10DE.dxcache");
+        fs::File::create(&dxcache).unwrap().set_len(100 << 20).unwrap();
+        let capped = check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).unwrap();
+        assert_eq!(capped.status, Status::Warn);
+        assert!(capped.detail.contains("100 MiB"));
+        assert!(capped.detail.contains("1.0 GB"));
+        let amd_capped = check_d3ds_cache(&amd, &cache_dir, Some(&local)).unwrap();
+        assert_eq!(amd_capped.status, Status::Warn);
+        assert!(!amd_capped.detail.contains("NVIDIA Control Panel"));
+
+        // Healthy D3DSCache file (>= 1/4 of pipelines.bin): Ok.
+        fs::File::create(&dxcache).unwrap().set_len(512 << 20).unwrap();
+        let healthy = check_d3ds_cache(&nvidia, &cache_dir, Some(&local)).unwrap();
+        assert_eq!(healthy.status, Status::Ok);
+        assert!(healthy.detail.contains("512 MiB"));
     }
 }

@@ -61,6 +61,10 @@ pub enum Target {
     NeuralRenderingScale,
     /// How DLSS 5's model works on the picture, each 0 to 1.
     NrLevel(NrLevel),
+    /// Which of DLSS 5's neural models (`DLSSNR.Hint.Render.Preset`): 0 to 3.
+    NrPreset,
+    /// Which look DLSS 5 applies (`DLSSNR.Style`): 0 standard, 1 natural, 2 cinematic, 3.
+    NrStyle,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -130,6 +134,8 @@ impl Target {
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::NrLevel(of) => Some(of.usual()),
+            Target::NrPreset => Some("0"),
+            Target::NrStyle => Some("standard"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -169,6 +175,8 @@ impl Target {
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NrLevel(_)
+            | Target::NrPreset
+            | Target::NrStyle
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -432,6 +440,10 @@ impl Setting {
     /// The choice another word for it means: `hdr` takes `hdr10` for `on`,
     /// and the usual words of a switch. Any other value as it is.
     pub fn choice_word<'a>(&self, value: &'a str) -> &'a str {
+        if self.target == Target::NrStyle {
+            let v = value.trim();
+            return if v.eq_ignore_ascii_case("style 3") { "3" } else { v };
+        }
         if self.target != Target::Hdr {
             return value;
         }
@@ -1047,6 +1059,26 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "nr_preset",
+        page: Page::Picture,
+        label: "NR Preset",
+        about: "DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default. Reloads the model.",
+        target: Target::NrPreset,
+        choices: TitleChoices::Fixed(&[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)]),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_style",
+        page: Page::Picture,
+        label: "NR Style",
+        about: "DLSS 5 look: Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.",
+        target: Target::NrStyle,
+        choices: TitleChoices::Fixed(&[c("standard", 0.0), c("natural", 1.0), c("cinematic", 2.0), c("3", 3.0)]),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
@@ -1588,6 +1620,15 @@ mod tests {
             assert!(s.choices.iter().all(|c| (0.0..=1.0).contains(&c.value) || (key == "nr_skin" && c.text == "auto")), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
         }
+        let preset = SETTINGS.iter().find(|s| s.key == "nr_preset").unwrap();
+        assert_eq!((preset.target, preset.target.layer_default(), preset.when), (Target::NrPreset, Some("0"), When::Now));
+        assert_eq!(preset.choices.all(), &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)]);
+        assert!(lines(preset.about, 74) <= 2, "{}", preset.about);
+        let style = SETTINGS.iter().find(|s| s.key == "nr_style").unwrap();
+        assert_eq!((style.target, style.target.layer_default(), style.when), (Target::NrStyle, Some("standard"), When::Now));
+        assert_eq!(style.choices.all(), &[c("standard", 0.0), c("natural", 1.0), c("cinematic", 2.0), c("3", 3.0)]);
+        assert_eq!(style.choice_word("style 3"), "3");
+        assert!(lines(style.about, 74) <= 2, "{}", style.about);
     }
 
     #[test]

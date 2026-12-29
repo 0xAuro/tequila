@@ -820,6 +820,8 @@
         "look.start.dlc_owned.label": "Đã sở hữu DLC trên console",
         "look.start.dlss_preset.about": "Preset model DLSS: K, J, M hoặc L. Cần tệp DLSS đời mới.",
         "look.start.dlss_preset.label": "Model DLSS",
+        "look.start.dolby_vision.about": "Khi b?t HDR: b? si?u d? li?u HDR10 ?? Windows c? th? x? l? h?nh ?nh d??i d?ng Dolby Vision. Tr? ch?i v?n xu?t HDR (PQ, BT.2020). T? ??ng: ch? khi Windows g?i Dolby Vision t?i m?n h?nh. Ch?a ???c ki?m ch?ng tr?n ph?n c?ng Dolby Vision. C? hi?u l?c sau khi kh?i ??ng l?i.",
+        "look.start.dolby_vision.label": "T??NG TH?CH DOLBY VISION C?A WINDOWS",
         "look.start.ds_haptics.about": "Đưa luồng âm thanh PadHaptics của game tới bộ rung USB của DualSense (kênh 3–4; loa trong tay cầm vẫn im). Bật/tắt được ngay khi đã hook.",
         "look.start.ds_haptics.label": "HAPTIC DUALSENSE",
         "look.start.ds_lightbar.about": "Điều khiển dải đèn LED của DualSense ngay lập tức: theo hiệu ứng ánh sáng của game, chọn một màu cố định hoặc tắt đèn.",
@@ -1948,10 +1950,14 @@
         "setting.nr_intensity.label": "NR Intensity",
         "setting.nr_passes.about": "Chạy DLSS 5 trên chính kết quả của nó tối đa mười lần. Mỗi lượt tốn thời gian GPU và bộ nhớ. Đổi số lượt sẽ nạp lại model.",
         "setting.nr_passes.label": "Số lượt NR",
+        "setting.nr_preset.about": "Preset mô hình DLSS 5 (0 đến 3). Preset không khả dụng sẽ quay về mặc định của DLL. Tải lại mô hình.",
+        "setting.nr_preset.label": "Preset NR",
         "setting.nr_skin.about": "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
         "setting.nr_skin.label": "NR Skin Structure",
         "setting.nr_structure.about": "How much DLSS 5 works on fine detail such as textures, edges and hair. Lower is softer. Skin has its own row.",
         "setting.nr_structure.label": "NR Local Structure",
+        "setting.nr_style.about": "Giao diện DLSS 5: Standard (0), Natural (1), Cinematic (2) hoặc Style 3 (3). Áp dụng ngay.",
+        "setting.nr_style.label": "Phong cách NR",
         "setting.nr_tone.about": "How much DLSS 5 lightens and darkens parts of the picture. 0% leaves that to the game's own lighting.",
         "setting.nr_tone.label": "NR Local Tone",
         "setting.nvapi_cvv.about": "Tùy chọn dùng VRAM mà CPU truy cập được qua NVIDIA NVAPI, cho GPU NVIDIA có Resizable BAR / BAR1 mở rộng (> 256 MiB) khi không có D3D12 GPU_UPLOAD (ví dụ RTX 20 Turing, hoặc RTX 30/40/50 trên Windows 10 / trước 24H2). Mặc định tắt; có hiệu lực từ lần khởi động sau.",
@@ -2574,6 +2580,11 @@
         "trainer.wetness.pick3": "quần áo",
         "trainer.wetness.pick4": "làm khô",
         "trainer.wind.about": "Sức gió tối thiểu, từ gió nhẹ bên trái đến bão bên phải; tận cùng bên trái để gió theo từng thời tiết.",
-        "trainer.wind.label": "Gió"
+        "trainer.wind.label": "Gió",
+        "exit_game.row": "Thoát game",
+        "exit_game.question": "Thoát game?",
+        "exit_game.warning": "Tiến trình chưa lưu sẽ bị mất.",
+        "exit_game.cancel": "Hủy",
+        "look.reset_all.kept": "Tệp settings.ini trước đó được giữ lại: “Khôi phục cài đặt trước đó” trong trình khởi chạy sẽ đưa nó trở lại."
     }
 }

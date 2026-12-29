@@ -16,6 +16,7 @@ mod marketplace;
 mod migrate;
 mod mods;
 mod native;
+mod optiscaler_xefg;
 mod pcinfo;
 mod pcsetup;
 #[cfg(windows)]
@@ -89,6 +90,12 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     let _lock = state.settings_io.lock().unwrap();
     let (config, notice) = match Config::load(&state.base) {
         Ok(mut config) => {
+            // The choice made in the game's menu is shown, and saved, so that the next save is no change of it.
+            if config.follow_pad_menu().unwrap_or(false)
+                && let Err(error) = config.save(&state.base)
+            {
+                eprintln!("launcher: the controller combination could not be saved: {error:#}");
+            }
             // (Left as it is where the settings cannot be written: the game still gets the variable.)
             let moved = config::data_dir(&config.paths.data_dir)
                 .and_then(|dir| settings::take_over_rr_force(&dir, &mut config.launch));
@@ -151,8 +158,25 @@ fn read_debug_vars(text: String) -> debug_vars::Read {
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config.save(&state.base))?;
+    if let Ok(root) = process::runtime_dir(&config.paths.larp_exe) {
+        if let Some(warning) = process::sync_optiscaler_xefg(&root, &config) {
+            eprintln!("OptiScaler XeFG: {warning}");
+        }
+    }
     state.discord.update_config(config.discord);
     Ok(())
+}
+
+/// The controller combination as it is now, after the game's menu may have changed it: `(on, combination)`, or nothing new.
+#[tauri::command(async)]
+fn sync_pad_menu(state: State<'_, Launcher>) -> Reply<Option<(bool, String)>> {
+    let _lock = state.settings_io.lock().unwrap();
+    let mut config = reply(Config::load(&state.base))?;
+    if !reply(config.follow_pad_menu())? {
+        return Ok(None);
+    }
+    reply(config.save(&state.base))?;
+    Ok(Some((config.launch.pad_menu, config.launch.pad_menu_chord)))
 }
 
 #[tauri::command]
@@ -168,15 +192,7 @@ fn open_discord_regions(state: State<'_, Launcher>) -> Reply<()> {
             let template = "[\n  {\n    \"name\": \"Example District\",\n    \"parent\": \"Vice City\",\n    \"rect\": [-500.0, -500.0, 500.0, 500.0]\n  }\n]\n";
             fs::write(&path, template).context("Creating discord-regions.json")?;
         }
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(format!("/select,{}", path.display()))
-            .spawn()
-            .context("Opening discord-regions.json")?;
-        Ok(())
+        process::show_in_folder(&path).context("Opening discord-regions.json")
     })())
 }
 
@@ -230,6 +246,12 @@ fn apply_ps5_pro_preset(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<
 fn apply_console_preset(state: State<'_, Launcher>, data_dir: PathBuf, console: String) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::apply_console_preset(&dir, &console)))
+}
+
+#[tauri::command(async)]
+fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset(&dir)))
 }
 
 #[tauri::command(async)]
@@ -321,7 +343,13 @@ fn runtime_operation(
     let root = process::runtime_dir(exe)?;
     action(&root)?;
     if let Ok(config) = Config::load(&state.base) {
-        process::renew_xemfg_pair(&root, &config);
+        if config.launch.optiscaler_xefg {
+            if let Some(warning) = process::sync_optiscaler_xefg(&root, &config) {
+                eprintln!("OptiScaler XeFG: {warning}");
+            }
+        } else {
+            process::renew_xemfg_pair(&root, &config);
+        }
     }
     Ok(runtimes::list(Some(&root)))
 }
@@ -335,8 +363,10 @@ async fn install_runtimes(
 ) -> Reply<Vec<runtimes::Status>> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
+        let optiscaler_xefg_active = Config::load(&state.base)
+            .is_ok_and(|config| config.launch.optiscaler_xefg);
         reply(runtime_operation(&state, &larp_exe, |root| {
-            runtimes::install(&app, root, id.as_deref())
+            runtimes::install(&app, root, id.as_deref(), optiscaler_xefg_active)
         }))
     })
     .await
@@ -1049,6 +1079,7 @@ fn main() {
             check_path,
             read_debug_vars,
             save_config,
+            sync_pad_menu,
             load_settings,
             save_settings,
             export_settings,
@@ -1057,6 +1088,7 @@ fn main() {
             has_settings_backup,
             apply_ps5_pro_preset,
             apply_console_preset,
+            reset_settings,
             restore_settings_backup,
             load_bindings,
             save_bindings,
@@ -1120,6 +1152,7 @@ fn main() {
             marketplace::marketplace_list_sources,
             marketplace::marketplace_probe_source,
             marketplace::marketplace_add_source,
+            marketplace::marketplace_add_default_sources,
             marketplace::marketplace_edit_source,
             marketplace::marketplace_enable_source,
             marketplace::marketplace_remove_source,

@@ -46,6 +46,8 @@ struct Library {
     /// Compatibility warnings the player has dismissed, by their text: another
     /// conflict reads differently and is shown.
     ignored: Set<String>,
+    /// Packages Play switched off because some of their mod files were deleted.
+    broken: Set<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Release {
@@ -84,6 +86,12 @@ pub(crate) struct Overview {
     configurable: Set<String>,
     /// The packages whose own settings say `enabled=0`.
     off_inside: Set<String>,
+    /// The files of an enabled package that were deleted outside the manager.
+    deleted: Map<String, Vec<String>>,
+    /// The enabled packages with no mod file left.
+    gone: Set<String>,
+    /// Switched off by Play for that reason.
+    broken: Set<String>,
     /// What undo would take back.
     undo: Option<String>,
     /// Installed and managed by Marketplace; shown here, changed there.
@@ -99,7 +107,11 @@ fn root_of(dir: &Path) -> Result<&Path> {
 fn check(root: &Path, rel: &str) -> Result<PathBuf> {
     ensure!(install::safe_path(rel)? == rel, "Invalid relative path");
     let mut path = root.to_path_buf();
-    for part in rel.split('/') {
+    for (depth, part) in rel.split('/').enumerate() {
+        if depth == 0 && install::linked_content_folder(root, part)? {
+            path.push(part);
+            continue;
+        }
         path.push(part);
         match path.symlink_metadata() {
             Ok(meta) => {
@@ -401,9 +413,91 @@ fn current(root: &Path) -> Result<Library> {
     let mut l = read(root)?;
     let claimed = claimed(&installer::claims(root));
     release(&mut l, &claimed);
-    l.packages.retain(|_, p| !p.manual || !p.enabled);
+    // A manual package that is off waits in the library. With neither its file
+    // nor that copy there is nothing left to switch on.
+    let kept = |rel: &str, h: &str| {
+        !absent(root, rel) || blob(root, h).is_ok_and(|b| b.is_file())
+    };
+    l.packages
+        .retain(|_, p| !p.manual || !p.enabled && p.files.iter().any(|(r, h)| kept(r, h)));
     discover(root, &mut l, &claimed)?;
     Ok(l)
+}
+/// Certainly not there, as opposed to unreadable.
+fn absent(root: &Path, rel: &str) -> bool {
+    check(root, rel).is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
+}
+/// The files of the managed package `p` that should be in place and were deleted.
+fn deleted(root: &Path, p: &Package) -> Vec<String> {
+    if p.manual {
+        return Vec::new();
+    }
+    placements(&Map::from([(p.id.clone(), p.clone())]))
+        .unwrap_or_default()
+        .into_values()
+        .map(|(rel, _)| rel)
+        .filter(|rel| absent(root, rel))
+        .collect()
+}
+/// Whether nothing of `p` is left but, possibly, its settings.
+fn gone(root: &Path, p: &Package) -> bool {
+    let all_settings = p.files.keys().all(|r| config_file(r));
+    let mut own = p
+        .files
+        .keys()
+        .filter(|r| all_settings || !config_file(r))
+        .peekable();
+    !p.manual && own.peek().is_some() && own.all(|r| absent(root, r))
+}
+/// Catches the library up with mod files deleted by hand. A package with none
+/// left is removed, and can be restored like any removed one. Before Play, one
+/// that lost a mod file is switched off, so that half a mod is never loaded.
+fn heal(root: &Path, before_play: bool) -> Result<Vec<String>> {
+    let hurt = |p: &Package| {
+        p.enabled
+            && (gone(root, p) || before_play && deleted(root, p).iter().any(|r| entrypoint(r)))
+    };
+    // Most often nothing is, and then the folders are not looked through.
+    let mut seen = read(root)?;
+    release(&mut seen, &claimed(&installer::claims(root)));
+    if !seen.packages.values().any(hurt) {
+        return Ok(Vec::new());
+    }
+    let mut lib = current(root)?;
+    let mut notes = Vec::new();
+    let ids: Vec<_> = lib.packages.keys().cloned().collect();
+    for id in ids {
+        let p = &lib.packages[&id];
+        if !hurt(p) {
+            continue;
+        }
+        let removed = gone(root, p);
+        let title = p.title.clone();
+        let mut next = lib.clone();
+        if removed {
+            let p = next.packages.remove(&id).context("Not installed")?;
+            next.previous.insert(id, p);
+            notes.push(format!(
+                "{title}: its files were deleted, so it was removed. Restore it from Updates, Version history."
+            ));
+        } else {
+            next.packages.get_mut(&id).context("Not installed")?.enabled = false;
+            next.broken.insert(id);
+            notes.push(format!(
+                "{title}: some of its files were deleted, so it was turned off. Turn it on to restore them."
+            ));
+        }
+        if next.active != "Vanilla" {
+            next.active = String::new();
+        }
+        install::check_writable(&root.join("mods"))?;
+        apply(root, &lib, &mut next, &Set::new())
+            .with_context(|| format!("{title} is incomplete"))?;
+        // Undo would bring back a package without its files.
+        history::clear(root);
+        lib = next;
+    }
+    Ok(notes)
 }
 fn placements(pkg: &Map<String, Package>) -> Result<Map<String, (String, String)>> {
     let mut files = Map::new();
@@ -440,7 +534,8 @@ fn config_file(rel: &str) -> bool {
     install::has_extension(rel, install::SETTINGS)
 }
 /// `merged` are settings whose new content is to be written over the player's
-/// file, which every other settings file is safe from.
+/// file, which every other settings file is safe from, and deleted files to put
+/// back. A file that was deleted by hand stops no change.
 /// Returns the hashes of the files it changed, before and after.
 fn apply(
     root: &Path,
@@ -501,7 +596,7 @@ fn apply(
             String::new()
         };
         if let Some((_, h)) = a {
-            if !h.is_empty() && *h != actual && !config_file(rel) {
+            if !h.is_empty() && !actual.is_empty() && *h != actual && !config_file(rel) {
                 bail!("{rel} changed outside Mod Manager. No files replaced.")
             }
             if actual.is_empty() && h.is_empty() {
@@ -1200,9 +1295,14 @@ fn admit(
     p: &Package,
 ) -> Result<()> {
     if let Some(prev) = old.packages.get(&p.id) {
+        let way = if prev.enabled {
+            "Import it, or turn it off and remove it"
+        } else {
+            "Remove the original first"
+        };
         ensure!(
             !prev.manual,
-            "{} is installed manually. Disable or remove the original first. No files replaced.",
+            "{} is installed manually. {way}. No files replaced.",
             p.title
         );
     }
@@ -1266,11 +1366,15 @@ pub(crate) fn add(
                 keep_settings(root, prev, &mut p, &mut merged)?;
                 new.previous.insert(p.id.clone(), prev.clone());
             }
-        } else {
+        } else if !new.previous.get(&p.id).is_some_and(|x| x.manual) {
+            // (A removed manual mod may have no other copy, so it stays restorable.)
             new.previous.remove(&p.id);
         }
         drop_provided(root, &old, &new, &claimed, &mut p, &mut out.notes)?;
         admit(root, &old, &new, &claimed, &p)?;
+        // Installing again also puts back what was deleted.
+        merged.extend(deleted(root, &p).iter().map(|r| filekey(r)));
+        new.broken.remove(&p.id);
         out.installed.push(p.title.clone());
         new.last = p.id.clone();
         new.packages.insert(p.id.clone(), p);
@@ -1392,7 +1496,7 @@ pub(crate) fn preview(root: &Path, sources: &[PathBuf]) -> Result<Preview> {
             };
             match a {
                 _ if a == b => {}
-                Some((_, h)) if *h != actual && !config_file(rel) => out.blockers.push(format!(
+                Some((_, h)) if !actual.is_empty() && *h != actual && !config_file(rel) => out.blockers.push(format!(
                     "{rel} changed outside Mod Manager. No files replaced."
                 )),
                 None if !actual.is_empty()
@@ -1673,6 +1777,7 @@ fn describe(dir: &Path) -> Result<Overview> {
         serial: l.serial,
         releases: releases(&l),
         ignored: l.ignored.clone(),
+        broken: l.broken.clone(),
         undo: history::latest(root),
         ..Default::default()
     };
@@ -1701,6 +1806,17 @@ fn describe(dir: &Path) -> Result<Overview> {
             .push((row[0].into(), row[1].into(), row[2].into()));
     }
     for p in &mut v.packages {
+        if p.enabled {
+            // (A missing settings file is one the mod writes again.)
+            let mut lost = deleted(root, p);
+            lost.retain(|rel| !config_file(rel));
+            if gone(root, p) {
+                v.gone.insert(p.id.clone());
+            }
+            if !lost.is_empty() {
+                v.deleted.insert(p.id.clone(), lost);
+            }
+        }
         // (Settings that cannot be read only lose the button.)
         if !p.manual
             && let Ok(files) = settings::files(root, p)
@@ -1884,6 +2000,11 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
             return Ok(vec!["Imported in place. No live files moved.".into()]);
         }
         "recover" => return Ok(vec!["Library checked".into()]),
+        "tidy" => return heal(root, false),
+        "repair" => ensure!(
+            next.packages.get(id).is_some_and(|p| p.enabled && !p.manual),
+            "Not installed"
+        ),
         "undo" => return Ok(vec![format!("Undone: {}", history::undo(root)?)]),
         "ignore" => {
             // Only the list of dismissed warnings changes, so no file is looked at.
@@ -1947,7 +2068,8 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
             let good = old.good.clone().context("No successful session yet")?;
             for (id, p) in &mut next.packages {
                 if let Some(g) = good.get(id) {
-                    if p.manual {
+                    // A package installed since in place of a manual mod stays.
+                    if p.manual || g.manual {
                         p.enabled = g.enabled
                     } else {
                         *p = g.clone()
@@ -1977,7 +2099,8 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
         }
         "remove" => {
             let p = next.packages.remove(id).context("Not installed")?;
-            ensure!(!p.manual, "Manual files can only be switched off here");
+            // One that is on is a live file, placed by hand.
+            ensure!(!p.manual || !p.enabled, "Turn this mod off before removing it");
             next.previous.insert(id.into(), p);
         }
         "rollback" => {
@@ -1987,6 +2110,16 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
             }
         }
         _ => bail!("Unknown operation"),
+    }
+    // Switching a package on, rolling it back or repairing it puts back the
+    // files that were deleted.
+    for p in next.packages.values().filter(|p| p.enabled) {
+        if matches!(op, "repair" | "rollback") && p.id == id
+            || !old.packages.get(&p.id).is_some_and(|o| o.enabled)
+        {
+            merged.extend(deleted(root, p).iter().map(|r| filekey(r)));
+            next.broken.remove(&p.id);
+        }
     }
     let changed = apply(root, &old, &mut next, &merged)?;
     let title = match op {
@@ -2018,16 +2151,8 @@ pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()
         cmd.env("LARP_NO_MODS", "1");
         return Ok(());
     }
-    for p in l.packages.values().filter(|p| !p.manual && p.enabled) {
-        for rel in p.files.keys() {
-            if entrypoint(rel) {
-                ensure!(
-                    check(root, rel)?.is_file(),
-                    "{} is incomplete ({rel}). Disable it or reinstall it.",
-                    p.title
-                );
-            }
-        }
+    if !heal(root, true)?.is_empty() {
+        l = read(root)?;
     }
     // Backfill managed packages installed before Native asset support, or
     // before VISE itself. Never change the library from the read-only overview.
@@ -2139,6 +2264,56 @@ mod tests {
         fs::write(dir.join("pack/bin/plugins/sample.ini"), "preset").unwrap();
         fs::write(dir.join("pack/installer.cmd"), "skip").unwrap();
         dir
+    }
+    #[cfg(windows)]
+    #[test]
+    fn content_folders_linked_from_elsewhere_are_used() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let (root, shared) = (t.path().join("tequila"), t.path().join("shared"));
+        for name in ["mods", "plugins", "scripts"] {
+            install::junction(&root.join(name), &shared.join(name));
+        }
+        add(&root, &[sample(t.path(), "one")], false, None)?;
+        let lib = read(&root)?;
+        let files: Vec<_> = lib.packages[&lib.last].files.keys().cloned().collect();
+        assert!(files.iter().any(|rel| rel.starts_with("scripts/")));
+        assert!(files.iter().all(|rel| shared.join(rel).is_file()));
+        assert_eq!(overview(&root.join("mods")).error, "");
+        action(&root, "toggle", &lib.last, "")?;
+        assert!(!shared.join("scripts/example.luau").exists());
+        action(&root, "toggle", &lib.last, "")?;
+        assert!(files.iter().all(|rel| shared.join(rel).is_file()));
+        for name in ["mods", "plugins", "scripts"] {
+            assert!(root.join(name).symlink_metadata()?.file_type().is_symlink());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn links_below_a_content_folder_or_into_the_game_are_refused() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("tequila");
+        let game = t.path().join("game");
+        fs::create_dir_all(&game)?;
+        fs::write(game.join(larp_modman::GAME_EXE), b"game")?;
+        install::junction(
+            &root.join("plugins").join("sub"),
+            &t.path().join("elsewhere"),
+        );
+        install::junction(&root.join("scripts"), &game.join("scripts"));
+        install::junction(&root.join("mods"), &t.path().join("gone"));
+        fs::remove_dir(t.path().join("gone"))?;
+        install::junction(&root.join("native"), &t.path().join("native"));
+        for rel in [
+            "plugins/sub/a.ini",
+            "scripts/a.luau",
+            "mods/a.asi",
+            "native/mods/a.asi",
+        ] {
+            assert!(check(&root, rel).is_err(), "{rel}");
+            assert!(install::installed_target(&root, rel).is_err(), "{rel}");
+        }
+        Ok(())
     }
     #[test]
     fn auto_vise_routes_by_export_and_keeps_settings() -> Result<()> {
@@ -2475,10 +2650,12 @@ mod tests {
         fs::write(root.join("scripts/example.luau"), "edited by hand")?;
         assert!(preview(root, &[b.clone()])?.blockers[0].contains("changed outside"));
         assert!(add(root, &[b.clone()], true, None).is_err());
-        // Deleted by hand: the install would be refused, so the preview says so.
+        // Deleted by hand: there is nothing to protect, so it installs again.
         fs::remove_file(root.join("scripts/example.luau"))?;
-        assert!(preview(root, &[b.clone()])?.blockers[0].contains("changed outside"));
-        assert!(add(root, &[b], true, None).is_err());
+        let again = preview(root, &[b.clone()])?;
+        assert!(again.blockers.is_empty());
+        add(root, &[b], true, None)?;
+        assert_eq!(fs::read_to_string(root.join("scripts/example.luau"))?, "v2");
         // A file in the way of a new package is a blocker, not a failure.
         let other = tempfile::tempdir()?;
         fs::create_dir_all(other.path().join("plugins"))?;
@@ -2512,6 +2689,274 @@ mod tests {
         assert!(describe(&root.join("mods"))?.ignored.is_empty());
         Ok(())
     }
+    const SCRIPT: &str = "scripts/example.luau";
+    const PLUGIN: &str = "plugins/sample.asi";
+    /// One installed package of a plugin, a script and a settings file.
+    fn installed(root: &Path) -> Result<String> {
+        add(root, &[sample(root, "v1")], false, None)?;
+        Ok(read(root)?.last)
+    }
+    fn play(root: &Path) -> Result<()> {
+        prepare(&mut std::process::Command::new("unused"), root)
+    }
+
+    #[test]
+    fn a_fully_deleted_package_is_removed_and_can_be_restored() -> Result<()> {
+        for tidy in [false, true] {
+            let t = tempfile::tempdir()?;
+            let root = t.path();
+            let id = installed(root)?;
+            fs::write(root.join("plugins/sample.ini"), "mine")?;
+            fs::remove_dir_all(root.join("scripts"))?;
+            fs::remove_file(root.join(PLUGIN))?;
+            let before = fs::read(root.join(STATE))?;
+            let view = describe(&root.join("mods"))?;
+            assert!(view.gone.contains(&id) && view.deleted[&id].len() == 2);
+            // Looking changes nothing.
+            assert_eq!(fs::read(root.join(STATE))?, before);
+            if tidy {
+                assert_eq!(action(root, "tidy", "", "")?.len(), 1);
+            } else {
+                play(root)?;
+            }
+            let lib = read(root)?;
+            assert!(lib.packages.is_empty() && lib.previous.contains_key(&id));
+            assert!(!root.join("plugins/sample.ini").exists());
+            assert!(history::latest(root).is_none());
+            action(root, "rollback", &id, "")?;
+            assert!(root.join(SCRIPT).is_file() && root.join(PLUGIN).is_file());
+            assert_eq!(fs::read_to_string(root.join("plugins/sample.ini"))?, "mine");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_partly_deleted_package_is_switched_off_for_play_and_restored() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let id = installed(root)?;
+        fs::remove_file(root.join(PLUGIN))?;
+        // Opening the page only forgets packages with nothing left.
+        assert!(action(root, "tidy", "", "")?.is_empty());
+        let view = describe(&root.join("mods"))?;
+        assert!(!view.gone.contains(&id));
+        assert_eq!(view.deleted[&id], [PLUGIN]);
+        play(root)?;
+        let lib = read(root)?;
+        assert!(!lib.packages[&id].enabled && lib.broken.contains(&id));
+        assert!(!root.join(SCRIPT).exists());
+        play(root)?;
+        action(root, "toggle", &id, "")?;
+        assert!(root.join(SCRIPT).is_file() && root.join(PLUGIN).is_file());
+        assert!(read(root)?.broken.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_files_stop_no_change() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let id = installed(root)?;
+        let lose = || fs::remove_file(root.join(PLUGIN));
+        lose()?;
+        action(root, "repair", &id, "")?;
+        assert!(root.join(PLUGIN).is_file());
+        lose()?;
+        add(root, &[root.join("v1")], true, None)?;
+        assert!(root.join(PLUGIN).is_file());
+        lose()?;
+        action(root, "toggle", &id, "")?;
+        assert!(!root.join(SCRIPT).exists());
+        action(root, "toggle", &id, "")?;
+        assert!(root.join(PLUGIN).is_file());
+        lose()?;
+        action(root, "remove", &id, "")?;
+        assert!(!root.join(SCRIPT).exists() && read(root)?.packages.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_file_beside_a_deleted_one_is_still_protected() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let id = installed(root)?;
+        fs::remove_file(root.join(PLUGIN))?;
+        fs::write(root.join(SCRIPT), "edited by hand")?;
+        for op in ["remove", "toggle"] {
+            let error = action(root, op, &id, "").unwrap_err().to_string();
+            assert!(error.contains("changed outside"), "{error}");
+        }
+        let error = format!("{:#}", play(root).unwrap_err());
+        assert!(error.contains(SCRIPT), "{error}");
+        assert_eq!(fs::read_to_string(root.join(SCRIPT))?, "edited by hand");
+        // Repair puts back what is gone and leaves the edit, and Play works.
+        action(root, "repair", &id, "")?;
+        assert!(root.join(PLUGIN).is_file());
+        assert_eq!(fs::read_to_string(root.join(SCRIPT))?, "edited by hand");
+        play(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_manual_mod_that_is_off_is_kept_while_its_copy_is() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::create_dir_all(root.join("plugins"))?;
+        fs::write(root.join(PLUGIN), pe::sample::dll(&[]))?;
+        action(root, "toggle", "sample.asi", "")?;
+        assert!(!root.join(PLUGIN).exists());
+        assert!(current(root)?.packages.contains_key("sample.asi"));
+        fs::remove_dir_all(root.join("ModLibrary/objects"))?;
+        assert!(current(root)?.packages.is_empty());
+        action(root, "tidy", "", "")?;
+        play(root)?;
+        Ok(())
+    }
+
+    /// A plugin placed by hand, then switched off.
+    fn manual_off(root: &Path) -> Result<Vec<u8>> {
+        fs::create_dir_all(root.join("plugins"))?;
+        let mut bytes = pe::sample::dll(&[]);
+        bytes.extend(b"by hand");
+        fs::write(root.join(PLUGIN), &bytes)?;
+        action(root, "toggle", "sample.asi", "")?;
+        Ok(bytes)
+    }
+    /// A package with the id and file of that plugin.
+    fn same_id(root: &Path) -> Result<PathBuf> {
+        let dir = root.join("new");
+        fs::create_dir_all(dir.join("bin/plugins"))?;
+        fs::write(dir.join("bin/plugins/sample.asi"), pe::sample::dll(&[]))?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn a_manual_mod_that_is_off_can_be_removed_restored_and_undone() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let bytes = manual_off(root)?;
+        action(root, "remove", "sample.asi", "")?;
+        assert!(!root.join(PLUGIN).exists());
+        assert!(current(root)?.packages.is_empty());
+        let view = describe(&root.join("mods"))?;
+        assert_eq!(view.rollback, ["sample.asi"]);
+        // Restore brings it back switched off, and it switches on as it was.
+        action(root, "rollback", "sample.asi", "")?;
+        assert!(!current(root)?.packages["sample.asi"].enabled);
+        assert!(!root.join(PLUGIN).exists());
+        action(root, "toggle", "sample.asi", "")?;
+        assert_eq!(fs::read(root.join(PLUGIN))?, bytes);
+        action(root, "toggle", "sample.asi", "")?;
+        action(root, "remove", "sample.asi", "")?;
+        action(root, "undo", "", "")?;
+        let lib = current(root)?;
+        assert!(!lib.packages["sample.asi"].enabled && lib.previous.is_empty());
+        assert!(!root.join(PLUGIN).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_manual_mod_lets_the_same_mod_be_installed() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let bytes = manual_off(root)?;
+        let new = same_id(root)?;
+        let error = add(root, &[new.clone()], true, None).unwrap_err().to_string();
+        assert!(error.contains("Remove the original first"), "{error}");
+        assert!(preview(root, &[new.clone()])?.blockers[0].contains("installed manually"));
+        action(root, "remove", "sample.asi", "")?;
+        let shown = preview(root, &[new.clone()])?;
+        assert!(shown.blockers.is_empty(), "{:?}", shown.blockers);
+        assert!(shown.packages[0].installed.is_none() && shown.packages[0].enabled);
+        add(root, &[new.clone()], false, None)?;
+        let lib = current(root)?;
+        let p = &lib.packages["sample.asi"];
+        assert!(p.enabled && !p.manual);
+        assert_eq!(fs::read(root.join(PLUGIN))?, pe::sample::dll(&[]));
+        // The hand-placed copy can still be had, and swapped back.
+        assert!(lib.previous["sample.asi"].manual);
+        action(root, "rollback", "sample.asi", "")?;
+        assert!(!root.join(PLUGIN).exists());
+        action(root, "toggle", "sample.asi", "")?;
+        assert_eq!(fs::read(root.join(PLUGIN))?, bytes);
+        // Undo walks back to before the install.
+        for _ in 0..3 {
+            action(root, "undo", "", "")?;
+        }
+        let lib = current(root)?;
+        assert!(lib.packages.is_empty() && lib.previous["sample.asi"].manual);
+        assert!(!root.join(PLUGIN).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_manual_mod_that_is_on_cannot_be_removed() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        fs::create_dir_all(root.join("plugins"))?;
+        fs::write(root.join(PLUGIN), pe::sample::dll(&[]))?;
+        let error = action(root, "remove", "sample.asi", "").unwrap_err().to_string();
+        assert!(error.contains("Turn this mod off"), "{error}");
+        assert!(root.join(PLUGIN).is_file() && !root.join(STATE).exists());
+        let new = same_id(root)?;
+        let error = add(root, &[new], true, None).unwrap_err().to_string();
+        assert!(error.contains("turn it off and remove it"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_manual_mod_never_touches_a_file_put_back_by_hand() -> Result<()> {
+        for objects in [true, false] {
+            let t = tempfile::tempdir()?;
+            let root = t.path();
+            manual_off(root)?;
+            fs::write(root.join(PLUGIN), b"put back")?;
+            if !objects {
+                fs::remove_dir_all(root.join("ModLibrary/objects"))?;
+            }
+            action(root, "remove", "sample.asi", "")?;
+            assert_eq!(fs::read(root.join(PLUGIN))?, b"put back");
+            // It is on disk, so it is listed again, as on.
+            assert!(current(root)?.packages["sample.asi"].enabled);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_manual_mod_without_its_copy_has_nothing_to_remove() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        manual_off(root)?;
+        fs::remove_dir_all(root.join("ModLibrary/objects"))?;
+        assert!(action(root, "remove", "sample.asi", "").is_err());
+        add(root, &[same_id(root)?], false, None)?;
+        assert!(root.join(PLUGIN).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn last_good_session_keeps_a_package_that_replaced_a_manual_mod() -> Result<()> {
+        for on in [false, true] {
+            let t = tempfile::tempdir()?;
+            let root = t.path();
+            manual_off(root)?;
+            if on {
+                action(root, "toggle", "sample.asi", "")?;
+            }
+            session(root, true)?;
+            if on {
+                action(root, "toggle", "sample.asi", "")?;
+            }
+            action(root, "remove", "sample.asi", "")?;
+            add(root, &[same_id(root)?], false, None)?;
+            action(root, "good", "", "")?;
+            let p = &current(root)?.packages["sample.asi"];
+            assert!(!p.manual && p.enabled == on);
+            assert_eq!(root.join(PLUGIN).is_file(), on);
+        }
+        Ok(())
+    }
+
     #[test]
     fn legacy() -> Result<()> {
         let t = tempfile::tempdir()?;

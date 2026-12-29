@@ -821,6 +821,8 @@
         "look.start.dlc_owned.label": "Konsolda sahip olunan eklentiler",
         "look.start.dlss_preset.about": "DLSS modeli: K, J, M veya L. Güncel bir DLSS dosyası gerekir.",
         "look.start.dlss_preset.label": "DLSS modeli",
+        "look.start.dolby_vision.about": "HDR a??kken: Windows g?r?nt?y? Dolby Vision olarak i?leyebilsin diye HDR10 ?st verisini g?ndermez. Oyun yine HDR (PQ, BT.2020) ??k??? verir. Otomatik: yaln?zca Windows ekrana Dolby Vision g?nderirken. Dolby Vision donan?m?nda hen?z do?rulanmad?. Yeniden ba?lat?nca ge?erli olur.",
+        "look.start.dolby_vision.label": "WINDOWS DOLBY VISION UYUMLULU?U",
         "look.start.ds_haptics.about": "Oyunun PadHaptics ses alt karışımını DualSense USB aktüatörlerine (3–4. kanallar; dahili hoparlör sessiz kalır) yönlendirir. Canlı açılıp kapatılabilir.",
         "look.start.ds_haptics.label": "DualSense USB haptics",
         "look.start.ds_lightbar.about": "DualSense LED ışık barını canlı ayarlar: oyunun dinamik ışık efektlerini takip eder, sabit renk seçer veya LED’i kapatır.",
@@ -1949,10 +1951,14 @@
         "setting.nr_intensity.label": "NR Intensity",
         "setting.nr_passes.about": "DLSS 5'i kendi sonucu üzerinde en fazla on kez çalıştırır. Her geçiş GPU süresi ve bellek harcar. Sayıyı değiştirmek modeli yeniden yükler.",
         "setting.nr_passes.label": "NR Geçişleri",
+        "setting.nr_preset.about": "DLSS 5 model ön ayarı (0 ile 3 arası). Kullanılamayan ön ayarlar DLL varsayılanına döner. Modeli yeniden yükler.",
+        "setting.nr_preset.label": "NR Ön Ayarı",
         "setting.nr_skin.about": "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
         "setting.nr_skin.label": "NR Skin Structure",
         "setting.nr_structure.about": "How much DLSS 5 works on fine detail such as textures, edges and hair. Lower is softer. Skin has its own row.",
         "setting.nr_structure.label": "NR Local Structure",
+        "setting.nr_style.about": "DLSS 5 görünümü: Standard (0), Natural (1), Cinematic (2) veya Style 3 (3). Anında uygulanır.",
+        "setting.nr_style.label": "NR Stili",
         "setting.nr_tone.about": "How much DLSS 5 lightens and darkens parts of the picture. 0% leaves that to the game's own lighting.",
         "setting.nr_tone.label": "NR Local Tone",
         "setting.nvapi_cvv.about": "D3D12 GPU_UPLOAD bulunmayan ancak Resizable BAR / genişletilmiş BAR1 (> 256 MiB) sahibi NVIDIA GPU'lar (ör. RTX 20 Turing veya Windows 10 / 24H2 öncesi Win11'de RTX 30/40/50) için isteğe bağlı NVAPI CPU-görünür VRAM. Varsayılan kapalı; sonraki başlatmada geçerlidir.",
@@ -2575,6 +2581,11 @@
         "trainer.wetness.pick3": "kıyafet",
         "trainer.wetness.pick4": "kurula",
         "trainer.wind.about": "How strong the wind blows at least, from a breeze on the left to a storm on the right; far left leaves each weather its own wind.",
-        "trainer.wind.label": "Wind"
+        "trainer.wind.label": "Wind",
+        "exit_game.row": "Oyundan çık",
+        "exit_game.question": "Oyundan çıkılsın mı?",
+        "exit_game.warning": "Kaydedilmemiş ilerleme kaybolacak.",
+        "exit_game.cancel": "İptal",
+        "look.reset_all.kept": "Önceki settings.ini saklanır: başlatıcıdaki “Önceki ayarları geri yükle” onu geri getirir."
     }
 }

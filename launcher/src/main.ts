@@ -13,6 +13,7 @@ import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
 import { hasReleaseNotes } from './release-notes'
 import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
+import { askBeforeReset } from './reset-dialog'
 import { allowsNative, recommendedPresetFor, upscalerModeChoices } from './preset'
 import { playSignatureSplash } from './splash'
 import {
@@ -60,6 +61,7 @@ import {
   type LaunchOptions,
   type SegmentedOption,
 } from './controls'
+import { PAD_BUTTONS, chordProblem, createChordCapture, heldButtons, parseChord, toggleChordButton } from './pad-chord'
 import {
   applyThemeToDocument,
   buildThemeForPreset,
@@ -215,6 +217,8 @@ let runtimesChecked = false
 let runtimeRequest = 0
 let settingsRequest = 0
 let hasSettingsBackup = false
+/** The launch options as they were before "Reset all", while what it saved is still the last backup. */
+let launchBeforeReset: LaunchOptions | null = null
 let presetBusy = false
 let ps5PresetValues: Values | null = null
 let configQueue: Promise<void> = Promise.resolve()
@@ -401,6 +405,30 @@ function isFieldModified(key: string): boolean {
   return isLaunchModified(key as keyof LaunchOptions)
 }
 
+function optiscalerXefgStackState(): {
+  checked: boolean
+  optiscalerReady: boolean
+  pluginReady: boolean
+  xessReady: boolean
+  missingIds: string[]
+} {
+  if (!runtimesChecked || packages.length === 0) {
+    return { checked: false, optiscalerReady: false, pluginReady: false, xessReady: false, missingIds: [] }
+  }
+  const ok = (id: string) => {
+    const p = packages.find(pkg => pkg.id === id)
+    return !!p && p.status !== 'Missing'
+  }
+  const optiscalerReady = ok('optiscaler')
+  const pluginReady = ok('dlssg-to-xefg')
+  const xessReady = ok('xess')
+  const missingIds: string[] = []
+  if (!optiscalerReady) missingIds.push('optiscaler')
+  if (!pluginReady) missingIds.push('dlssg-to-xefg')
+  if (!xessReady) missingIds.push('xess')
+  return { checked: true, optiscalerReady, pluginReady, xessReady, missingIds }
+}
+
 function dlssFgStackState(): {
   checked: boolean
   dlssReady: boolean
@@ -504,11 +532,21 @@ function getFieldDimState(key: string): DimState {
     if (config.launch.dlssInt8 === 'off') return { disabled: true, offHint: 'Turn on DLSS INT8 Acceleration above to choose its engine.' }
     if (fgOff || gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
+  if (key === 'optiscalerXefg') {
+    if (hardware?.gpu && !isNvidiaGpu()) return { disabled: true, offHint: 'Targeted at NVIDIA RTX 20/30 series GPUs.' }
+  }
+  if (key === 'optiscalerXefgMultiplier') {
+    const opti = getFieldDimState('optiscalerXefg')
+    if (opti.disabled) return opti
+    if (!config.launch.optiscalerXefg) return { disabled: true, offHint: 'Turn on OptiScaler + dlssg-to-xefg MFG above to choose the multiplier.' }
+  }
   if (key === 'xemfgStandalone') {
+    if (config.launch.optiscalerXefg) return { disabled: true, offHint: 'Disabled while OptiScaler + dlssg-to-xefg MFG is active.' }
     if (config.launch.dlssInt8 !== 'off') return { disabled: true, offHint: 'Not together with DLSS INT8. Choose XeSS as its frame generation engine instead.' }
     if (!fgOff && (gen === 'fsr' || gen === 'xess')) return { disabled: true, offHint: 'Turn off FSR or XeSS Frame Generation to use XeMFG.' }
   }
   if (key === 'useMfgUnlocker') {
+    if (config.launch.optiscalerXefg) return { disabled: true, offHint: 'Disabled while OptiScaler + dlssg-to-xefg MFG is active.' }
     // (XeMFG needs no Frame Generation of the game's.)
     if (fgOff && config.launch.xemfgStandalone) return { disabled: false }
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
@@ -1281,7 +1319,7 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
   }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"], [data-action="install-optiscaler-xefg"]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.share-settings button, .ps5-pill, .ps5-undo')) {
@@ -1290,6 +1328,7 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="replay-intro"]')) {
     btn.disabled = gameRuns()
   }
+  updateResetButtons()
 }
 
 /* ============================================================================
@@ -1674,6 +1713,37 @@ function renderMfgUpdateButton(): string {
 
 function renderMfgBannerOnPlay(): string {
   if (!isNvidiaGpu()) return ''
+  if (config.launch.optiscalerXefg) {
+    const opti = optiscalerXefgStackState()
+    if (!opti.checked) return ''
+    const ready = opti.optiscalerReady && opti.pluginReady && opti.xessReady
+    const mult = config.launch.optiscalerXefgMultiplier || 2
+    return `
+      <div class="mfg-inline-bar${ready ? '' : ' is-missing'}">
+        <div class="mfg-inline-info">
+          <span class="dot ${ready ? 'ok' : 'warn'}"></span>
+          <span>
+            <strong>OptiScaler + dlssg-to-xefg (${mult}×)</strong>
+            <span class="mfg-inline-sub">${
+              ready
+                ? 'Active · MFG-Unlocker disabled to avoid conflicts'
+                : 'Install OptiScaler, dlssg-to-xefg, and Intel XeSS runtimes to activate.'
+            }</span>
+          </span>
+        </div>
+        <div class="mfg-inline-actions">
+          ${
+            ready
+              ? ''
+              : `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg">${icons.download}<span>Install OptiScaler XeFG</span></button>`
+          }
+          <label class="switch" title="Toggle OptiScaler + dlssg-to-xefg MFG">
+            <input type="checkbox" data-option="optiscalerXefg" checked>
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>`
+  }
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
@@ -2135,7 +2205,20 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
     const stack = dlssFgStackState()
     if (stack.checked) {
-      if (stack.streamlineReady && stack.mfgReady && !stack.mfgCurrent) {
+      const fg = settingValue('frame_generation')
+      const xemfgOnly = config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled && (fg === 'default' || fg === 'off')
+      if (xemfgOnly) {
+        if (stack.mfgReady && !stack.mfgCurrent) {
+          desc = 'Another MFG-Unlocker version is installed. Update installs v1.8.2.'
+          extraAction = renderMfgUpdateButton()
+        } else if (stack.mfgReady) {
+          desc = 'MFG-Unlocker v1.8.2 verified — ready for XeMFG standalone.'
+        } else {
+          const disabled = !config.paths.larpExe || runtimeBusy || isBusyProcess() || updateInstalling
+          desc = 'Requires the MFG-Unlocker runtime for XeMFG standalone.'
+          extraAction = `<button type="button" class="btn sm primary" data-runtime="mfg"${disabled ? ' disabled' : ''}>${icons.download}<span>Install MFG-Unlocker</span></button>`
+        }
+      } else if (stack.streamlineReady && stack.mfgReady && !stack.mfgCurrent) {
         desc = 'Another MFG-Unlocker version is installed. Update installs v1.8.2.'
         extraAction = renderMfgUpdateButton()
       } else if (stack.streamlineReady && stack.mfgReady) {
@@ -2143,6 +2226,21 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       } else {
         desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
         extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
+      }
+    }
+  }
+
+  if (field.key === 'optiscalerXefg' && !dim.disabled) {
+    const opti = optiscalerXefgStackState()
+    if (opti.checked) {
+      if (opti.optiscalerReady && opti.pluginReady && opti.xessReady) {
+        desc = config.launch.optiscalerXefg
+          ? `OptiScaler v10, dlssg-to-xefg, and Intel XeSS verified — ${config.launch.optiscalerXefgMultiplier}× ready (MFG-Unlocker disabled).`
+          : 'OptiScaler v10, dlssg-to-xefg, and Intel XeSS verified — ready to enable (2×–6×).'
+      } else {
+        const disabled = !config.paths.larpExe || runtimeBusy || isBusyProcess() || updateInstalling
+        desc = 'Requires OptiScaler v10, dlssg-to-xefg, and Intel XeSS runtimes (reuses existing XeSS download).'
+        extraAction = `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg"${disabled ? ' disabled' : ''}>${icons.download}<span>Install OptiScaler XeFG</span></button>`
       }
     }
   }
@@ -2355,6 +2453,27 @@ function renderUpscalingCallout(): string {
       </div>`
   }
 
+  if (config.launch.optiscalerXefg) {
+    const opti = optiscalerXefgStackState()
+    const needsInstall = opti.checked && opti.missingIds.length > 0
+    return `
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.spark}</span>
+          <p class="callout-text">
+            <strong>OptiScaler + dlssg-to-xefg MFG (${config.launch.optiscalerXefgMultiplier}×):</strong> Replaces DLSS Frame Generation with Intel XeSS Multi-Frame Generation (2×–6×) on RTX 20/30. <strong>MFG-Unlocker</strong> stays disabled while this mode is active.
+          </p>
+        </div>
+        <div class="callout-actions">
+          ${
+            needsInstall
+              ? `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg">${icons.download}<span>Install OptiScaler XeFG</span></button>`
+              : ''
+          }
+        </div>
+      </div>`
+  }
+
   const needsInstall = stack.checked && (!stack.streamlineReady || !stack.mfgReady)
   return `
     <div class="callout" role="note">
@@ -2381,7 +2500,8 @@ function renderDlssRuntimeCallouts(): string {
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
-  const xemfg = config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled
+  const optiActive = config.launch.optiscalerXefg && !getFieldDimState('optiscalerXefg').disabled
+  const xemfg = !optiActive && config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled
   const xessEngine = config.launch.dlssInt8FgEngine === 'xess' && !getFieldDimState('dlssInt8FgEngine').disabled
   const nr = isNeuralRenderingOn(settingValue('neural_rendering'))
   const gpu = hardware?.gpu ?? ''
@@ -2389,7 +2509,9 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: 'Reflex 2 Frame Warp' },
     { enabled: nr && /RTX\s*50\d\d/i.test(gpu), id: 'dlss-nr', label: 'signed DLSS 5 Neural Rendering' },
     { enabled: nr && /RTX\s*[234]0\d\d/i.test(gpu), id: 'dlss-nr-compat', label: 'unsigned openNR for DLSS 5' },
-    { enabled: wantsXess || xemfg, id: 'xess', label: 'Intel XeSS 3.0.2' },
+    { enabled: optiActive, id: 'optiscaler', label: 'OptiScaler v10' },
+    { enabled: optiActive, id: 'dlssg-to-xefg', label: 'dlssg-to-xefg' },
+    { enabled: wantsXess || xemfg || optiActive, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: xemfg, id: 'mfg', label: 'MFG-Unlocker 1.8.2' },
     { enabled: dlssAvailable && isRayReconstructionOn(settingValue('ray_reconstruction')), id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
     { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator', extras: xessEngine },
@@ -2786,6 +2908,90 @@ function renderAppearanceSection(): string {
     </div>`
 }
 
+/** The game's menu may have changed the combination. In the save queue, so no older save comes after it. */
+function syncPadMenu(): Promise<void> {
+  configQueue = configQueue.then(async () => {
+    const chosen = await invoke<[boolean, string] | null>('sync_pad_menu')
+    if (!chosen) return
+    ;[config.launch.padMenu, config.launch.padMenuChord] = chosen
+    if (tab === 'Settings' && settingsTab === 'keybinds') refreshSettingsViewPreservingFocus()
+  }).catch(error => setNotice(error, true))
+  return configQueue
+}
+
+/** A capture of the menu's combination from a controller is under way. */
+let padCapturing = false
+let padCaptureFailed = false
+
+function setPadChord(chord: string): void {
+  config.launch.padMenuChord = chord
+  void saveConfig(`Controller button combination: ${chord || 'None'}`).catch(() => undefined)
+  refreshSettingsViewPreservingFocus()
+}
+
+function stopPadCapture(): void {
+  padCapturing = false
+  if (tab === 'Settings' && settingsTab === 'keybinds') refreshSettingsViewPreservingFocus()
+}
+
+function startPadCapture(): void {
+  padCapturing = true
+  padCaptureFailed = false
+  const capture = createChordCapture()
+  const until = performance.now() + 15_000
+  const read = (): void => {
+    if (!padCapturing) return
+    // Leaving the page ends it.
+    if (tab !== 'Settings' || settingsTab !== 'keybinds') return stopPadCapture()
+    const chord = capture(heldButtons(navigator.getGamepads()))
+    if (chord) {
+      padCapturing = false
+      return setPadChord(chord)
+    }
+    if (performance.now() > until) {
+      padCaptureFailed = true
+      return stopPadCapture()
+    }
+    requestAnimationFrame(read)
+  }
+  refreshSettingsViewPreservingFocus()
+  requestAnimationFrame(read)
+}
+
+function renderPadChordRow(): string {
+  const dim = getFieldDimState('padMenu')
+  const off = dim.disabled ? ' disabled' : ''
+  const chord = parseChord(config.launch.padMenuChord)
+  const problem = config.launch.padMenu && !dim.disabled ? chordProblem(config.launch.padMenuChord) : null
+  const chips = PAD_BUTTONS.map(
+    name => `<button type="button" id="pad-chip-${name}" class="btn sm pad-chip" data-pad-button="${name}" data-no-i18n aria-pressed="${chord.includes(name)}"${off}>${name}</button>`,
+  ).join('')
+  const actions = padCapturing
+    ? `<span role="status">Press the buttons on your controller together, then let go.</span>
+       <button type="button" class="btn sm" id="pad-capture" data-pad-capture="stop">Cancel</button>`
+    : `<button type="button" class="btn sm" id="pad-capture" data-pad-capture="start"${off}>Capture from controller</button>
+       <button type="button" class="btn sm ghost" id="pad-clear" data-pad-clear="1"${off || (chord.length ? '' : ' disabled')}>Clear</button>`
+  const warning =
+    problem === 'empty'
+      ? 'Pick at least one button. Until then the controller does not open the menu.'
+      : problem === 'single'
+        ? 'A single button clashes with gameplay. Pick two or more.'
+        : ''
+  return `
+    <div class="setting-row pad-chord-row${dim.disabled ? ' is-dimmed' : ''}" data-row-key="padMenuChord">
+      <div class="setting-info">
+        <div class="setting-label-row"><span class="setting-label">Controller button combination</span></div>
+        <p class="setting-desc">${esc(dim.offHint ?? 'Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.')}</p>
+        ${warning ? `<p class="pad-chord-warning" role="alert">${warning}</p>` : ''}
+        ${padCaptureFailed ? '<p class="pad-chord-warning" role="alert">No buttons were captured. Click them here instead.</p>' : ''}
+      </div>
+      <div class="pad-chord-editor">
+        <div class="pad-chips">${chips}</div>
+        <div class="pad-chord-actions">${actions}</div>
+      </div>
+    </div>`
+}
+
 function renderKeybindsTab(): string {
   // These launch options are independent of bindings.ini, even if reading the file fails.
   const launchControls = `
@@ -2796,7 +3002,7 @@ function renderKeybindsTab(): string {
 
     <div class="adv-section">
       <h3 class="adv-section-title">Controllers</h3>
-      <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
+      <div class="flat-rows">${renderFieldByKey('padMenu')}${renderPadChordRow()}${dualsenseFields.map(renderFieldByKey).join('')}</div>
     </div>`
 
   if (bindingsLoading && !bindingsState) {
@@ -3107,6 +3313,7 @@ function drawSettingsTabContent(): void {
   if (resetBtn) {
     resetBtn.hidden = settingsTab === 'game' || settingsTab === 'debug'
   }
+  updateResetButtons()
 
   if (settingsTab === 'keybinds' && !bindingsState && !bindingsLoading && !bindingsError) {
     void refreshBindings()
@@ -3405,8 +3612,14 @@ function renderSettings(): string {
         </div>
         <div class="settings-header-right">
           <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>Auto-saved</span></span>
+          <button type="button" class="link-btn quiet" id="undo-reset-btn" data-action="undo-reset" hidden>
+            ${icons.revert}<span>Undo reset</span>
+          </button>
           <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
             ${icons.revert}<span>Reset tab</span>
+          </button>
+          <button type="button" class="link-btn quiet" id="reset-all-btn" data-action="reset-all">
+            ${icons.revert}<span>Reset all</span>
           </button>
         </div>
       </div>
@@ -4513,6 +4726,18 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
+  if (key === 'optiscalerXefg' && value === true) {
+    config.launch.useMfgUnlocker = false
+    config.launch.xemfgStandalone = false
+  }
+  if ((key === 'useMfgUnlocker' || key === 'xemfgStandalone') && value === true && config.launch.optiscalerXefg) {
+    setNotice('Disable OptiScaler + dlssg-to-xefg MFG before enabling MFG-Unlocker.', true)
+    refreshSettingsViewPreservingFocus()
+    return
+  }
+  if (key === 'xemfgStandalone' && value === true && !config.launch.useMfgUnlocker) {
+    config.launch.useMfgUnlocker = true
+  }
   // The switch counts again, and not the mode the game kept from the last time.
   if (key === 'perfOverlay' && config.paths.dataDir) {
     delete values.overlay_mode
@@ -4553,7 +4778,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   } else if (target instanceof HTMLInputElement) {
     if (target.type === 'checkbox') value = field?.words ? field.words[target.checked ? 1 : 0] : target.checked
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
-  } else if (key === 'subrenderWorkers') {
+  } else if (key === 'subrenderWorkers' || key === 'optiscalerXefgMultiplier') {
     value = Number(target.value)
   } else if (target.value === '') {
     value = null
@@ -4568,19 +4793,23 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_preset' | 'restore_settings_backup', target?: string): Promise<void> {
-  if (presetDisabled()) return
+async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_preset' | 'reset_settings' | 'restore_settings_backup', target?: string): Promise<boolean> {
+  if (presetDisabled()) return false
   const dataDir = config.paths.dataDir
   const applying = command !== 'restore_settings_backup'
   const focusId = document.querySelector<HTMLButtonElement>('.share-settings button:focus')?.id
   presetBusy = true
   updateChrome()
   void flushSettingWrites()
+  let done = false
   await queueSettingsWrite(async previousSaved => {
     if (!previousSaved) return
     values = await invoke<Values>(command, target ? { dataDir, console: target } : { dataDir })
+    done = true
     hasSettingsBackup = applying
-    setNotice(command === 'apply_console_preset'
+    // The backup is another one now, or used up.
+    launchBeforeReset = null
+    setNotice(command === 'reset_settings' ? 'All settings are at their defaults. Undo reset brings yours back.' : command === 'apply_console_preset'
       ? (target === 'series-x'
         ? 'Series X Preset applied (previous settings backed up to settings-old.ini)'
         : 'Series S Preset applied (previous settings backed up to settings-old.ini)')
@@ -4594,6 +4823,47 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_
   if (focusId && document.activeElement === document.body) {
     el(focusId)?.focus({ preventScroll: true })
   }
+  return done
+}
+
+function updateResetButtons(): void {
+  const undo = el<HTMLButtonElement>('undo-reset-btn')
+  if (undo) {
+    undo.hidden = !launchBeforeReset
+    undo.disabled = presetDisabled()
+  }
+  const all = el<HTMLButtonElement>('reset-all-btn')
+  if (all) all.disabled = presetDisabled()
+}
+
+/** Every setting of the file, and the launch options that the tabs show, at their defaults. */
+async function resetAllSettings(): Promise<void> {
+  if (presetDisabled() || !(await askBeforeReset())) return
+  const before = structuredClone(config.launch)
+  if (!(await replaceSettings('reset_settings'))) return
+  launchBeforeReset = before
+  for (const key of [
+    ...graphicsTabFields,
+    ...hdrColorFields,
+    ...postfxFields,
+    ...worldFields,
+    ...cameraFields,
+    ...interfaceOverlayFields,
+    ...upscalingTabFields,
+    ...rayTracingTabFields,
+    ...soundTabFields,
+    ...advancedResetFields(),
+  ]) resetLaunchOption(key)
+  drawSettingsTabContent()
+  await saveConfig('All settings reset').catch(() => undefined)
+}
+
+async function undoReset(): Promise<void> {
+  const before = launchBeforeReset
+  if (!before || !(await replaceSettings('restore_settings_backup'))) return
+  config.launch = before
+  drawSettingsTabContent()
+  await saveConfig('Previous settings restored').catch(() => undefined)
 }
 
 type ImportedSettings = { config: Config; values: Values; launchCount: number; settingsCount: number; tequila: string }
@@ -4647,6 +4917,7 @@ async function importSettings(): Promise<void> {
     config.launch = result.config.launch
     values = result.values
     hasSettingsBackup = true
+    launchBeforeReset = null
     setNotice(`Imported ${result.settingsCount} graphics settings and ${result.launchCount} launch options. Your previous settings were backed up.`)
   })
   presetBusy = false
@@ -4657,8 +4928,10 @@ async function importSettings(): Promise<void> {
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
   if (nvidia) {
-    config.launch.useMfgUnlocker = true
-    void saveConfig('MFG-Unlocker: On').catch(() => undefined)
+    if (!config.launch.optiscalerXefg) {
+      config.launch.useMfgUnlocker = true
+      void saveConfig('MFG-Unlocker: On').catch(() => undefined)
+    }
     pendingSettingWrites.upscaler = 'dlss'
     pendingSettingWrites.upscaler_mode = 'quality'
     pendingSettingWrites.frame_generation = '2x'
@@ -4682,6 +4955,20 @@ function applyBestPreset(): void {
     void flushSettingWrites('FSR Quality + FSR FG 2×')
   }
   refreshSettingsViewPreservingFocus()
+}
+
+const advancedResetFields = (): string[] => [
+  ...advancedEngineFields,
+  ...advancedOverrideFields,
+  ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
+]
+
+/** Puts a launch option back to its default. Whether `key` is one: a setting of the file is not. */
+function resetLaunchOption(key: string): boolean {
+  const def = definitions.get(key)
+  if ((def && !def.launchOnly) || !(key in boot.defaultLaunch)) return false
+  Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
+  return true
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
@@ -4716,17 +5003,11 @@ async function resetActiveSettingsTab(): Promise<void> {
   const resetKeys = (keys: string[]) => {
     let launchChanged = false
     for (const key of keys) {
-      if (key === 'resolution') {
-        config.launch.resolution = boot.defaultLaunch.resolution
-        launchChanged = true
-        continue
-      }
       const def = definitions.get(key)
       if (def && !def.launchOnly) {
         delete values[key]
         pendingSettingWrites[key] = 'default'
-      } else if (key in boot.defaultLaunch) {
-        Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
+      } else if (resetLaunchOption(key)) {
         launchChanged = true
       }
     }
@@ -4759,12 +5040,7 @@ async function resetActiveSettingsTab(): Promise<void> {
     keepAudioDeviceName('default')
   } else if (settingsTab === 'advanced') {
     tabLabel = 'Advanced'
-    const allAdv = [
-      ...advancedEngineFields,
-      ...advancedOverrideFields,
-      ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
-    ]
-    launchChanged = resetKeys(allAdv)
+    launchChanged = resetKeys(advancedResetFields())
   }
 
   drawSettingsTabContent()
@@ -5573,7 +5849,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     case 'restore-settings-backup':
-      await replaceSettings('restore_settings_backup')
+      if (launchBeforeReset) await undoReset()
+      else await replaceSettings('restore_settings_backup')
       break
     case 'export-settings':
       await exportSettings()
@@ -5581,7 +5858,19 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'import-settings':
       await importSettings()
       break
+    case 'install-optiscaler-xefg': {
+      const opti = optiscalerXefgStackState()
+      const toInstall = opti.missingIds.length ? opti.missingIds : ['optiscaler', 'dlssg-to-xefg', 'xess']
+      await installRuntimeIds(toInstall)
+      break
+    }
     case 'install-dlss-fg': {
+      if (config.launch.optiscalerXefg) {
+        const opti = optiscalerXefgStackState()
+        const toInstall = opti.missingIds.length ? opti.missingIds : ['optiscaler', 'dlssg-to-xefg', 'xess']
+        await installRuntimeIds(toInstall)
+        break
+      }
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
       await installRuntimeIds(toInstall)
@@ -5605,6 +5894,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'reset-tab':
       await resetActiveSettingsTab()
+      break
+    case 'reset-all':
+      await resetAllSettings()
+      break
+    case 'undo-reset':
+      await undoReset()
       break
     case 'refresh-runtimes':
       await refreshRuntimes()
@@ -6097,6 +6392,19 @@ function wireEvents(): void {
         }
         await applyUiScale()
         return
+      } else if (button.dataset.padButton) {
+        padCapturing = false
+        padCaptureFailed = false
+        setPadChord(toggleChordButton(config.launch.padMenuChord, button.dataset.padButton))
+        return
+      } else if (button.dataset.padClear) {
+        padCaptureFailed = false
+        setPadChord('')
+        return
+      } else if (button.dataset.padCapture) {
+        if (button.dataset.padCapture === 'start') startPadCapture()
+        else stopPadCapture()
+        return
       } else if (button.dataset.kbCancel) {
         capturingBind = null
         drawSettingsTabContent()
@@ -6175,7 +6483,10 @@ function wireEvents(): void {
           saveTitleSetting(key, val)
           refreshSettingsViewPreservingFocus()
         } else {
-          setLaunchOptionValue(key as keyof LaunchOptions, val)
+          setLaunchOptionValue(
+            key as keyof LaunchOptions,
+            key === 'optiscalerXefgMultiplier' ? Number(val) : val,
+          )
         }
       } else if (button.dataset.revertKind && button.dataset.revertKey) {
         const kind = button.dataset.revertKind
@@ -6467,6 +6778,7 @@ function wireEvents(): void {
   // What may have changed while the launcher was not in front.
   window.addEventListener('focus', () => {
     void refreshSettings()
+    void syncPadMenu()
     void refreshMfgStatus()
     void refreshDevModeTip()
     void lookForGame()

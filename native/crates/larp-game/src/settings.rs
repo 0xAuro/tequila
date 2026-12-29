@@ -80,6 +80,10 @@ pub enum Target {
     NeuralRenderingScale,
     /// How DLSS 5's model works on the picture, each 0 to 1.
     NrLevel(NrLevel),
+    /// Which of DLSS 5's neural models (`DLSSNR.Hint.Render.Preset`): 0 to 3.
+    NrPreset,
+    /// Which look DLSS 5 applies (`DLSSNR.Style`): 0 standard, 1 natural, 2 cinematic, 3.
+    NrStyle,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -147,6 +151,8 @@ pub enum Target {
     /// A key of the program's own, by Windows' number for it (0: none), and which it is unless chosen.
     OverlayKey,
     FirstPersonKey,
+    /// The title's own 1P/3P button prompt: 0 as the title has it (none), 1 offered from the start on.
+    FirstPersonPrompt,
     /// Something of the PC program's own, around the title ([`Ours`]).
     Ours(Ours),
 }
@@ -156,6 +162,8 @@ pub enum Target {
 pub enum Ours {
     /// Session camera shortcut, independent of the saved camera mode.
     PadFirstPerson,
+    /// Windows Dolby Vision compatibility: 0 off, 1 on, 2 while Windows sends the screen Dolby Vision.
+    DolbyVision,
     CameraNotice,
     /// The card to draw with, by its place in the list of them (1 to 4).
     Adapter,
@@ -257,6 +265,8 @@ impl Target {
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::NrLevel(of) => Some(of.usual()),
+            Target::NrPreset => Some("0"),
+            Target::NrStyle => Some("standard"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -280,6 +290,7 @@ impl Target {
             Target::OverlayMode => Some("launcher"),
             Target::OverlayKey => Some("f9"),
             Target::FirstPersonKey => Some("f7"),
+            Target::FirstPersonPrompt => Some("off"),
             Target::BeerRr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
@@ -319,6 +330,8 @@ impl Target {
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NrLevel(_)
+            | Target::NrPreset
+            | Target::NrStyle
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -340,6 +353,7 @@ impl Target {
             | Target::OverlayMode
             | Target::OverlayKey
             | Target::FirstPersonKey
+            | Target::FirstPersonPrompt
             | Target::BeerRr
             | Target::HdrPaperWhite
             | Target::RainFix
@@ -355,6 +369,7 @@ impl Ours {
     /// What it is if nothing is chosen.
     pub const fn usual(self) -> &'static str {
         match self {
+            Self::DolbyVision => "off",
             Ours::PadFirstPerson => "off",
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
@@ -843,7 +858,7 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 131;
+pub const TEQUILAS: usize = 133;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -1191,6 +1206,26 @@ pub const SETTINGS: &[Setting] = &[
         about: "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
         target: Target::NrLevel(NrLevel::Skin),
         choices: NR_SKIN,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_preset",
+        page: Page::Picture,
+        label: "NR Preset",
+        about: "DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default. Reloads the model.",
+        target: Target::NrPreset,
+        choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_style",
+        page: Page::Picture,
+        label: "NR Style",
+        about: "DLSS 5 look: Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.",
+        target: Target::NrStyle,
+        choices: &[c("standard", 0.0), c("natural", 1.0), c("cinematic", 2.0), c("3", 3.0)],
         when: When::Now,
         env: None,
     },
@@ -1956,6 +1991,16 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_FIRST_PERSON_KEY"),
     },
+    Setting {
+        key: "first_person_prompt",
+        page: Page::Picture,
+        label: "1P/3P button prompt",
+        about: "The game's own prompt switches first and third person. Next start.",
+        target: Target::FirstPersonPrompt,
+        choices: SWITCH,
+        when: When::Start("the title's prompt is put in at the start"),
+        env: Some("LARP_FIRST_PERSON_PROMPT"),
+    },
     // (Tequila has these two in its menu only, for as long as the game runs.)
     ours(
         "hdr_brightness_multiplier",
@@ -2006,6 +2051,15 @@ pub const SETTINGS: &[Setting] = &[
         ],
         When::Start("the title is told of the screen once"),
         Some("LARP_HDR_PEAK_NITS"),
+    ),
+    ours(
+        "dolby_vision",
+        "Windows Dolby Vision compatibility",
+        "With HDR on: leave out HDR10 metadata so Windows can process the picture as Dolby Vision. Auto: only when Windows sends Dolby Vision.",
+        Ours::DolbyVision,
+        &[c("off", 0.0), c("auto", 2.0), c("on", 1.0)],
+        When::Start("the window's HDR is set up as it was chosen at the start"),
+        Some("LARP_DOLBY_VISION"),
     ),
     ours(
         "adapter",

@@ -255,6 +255,10 @@ extern "system" fn create(
     instance: *mut c_void,
     _own: *const c_void,
 ) -> HWND {
+    // (What of ours has to go in front of a title watcher goes in now.)
+    // (First the mods that stood aside for it, then the pause menu's in front of all.)
+    crate::mods::title_watch::lookup::rejoin();
+    crate::achievements::pause::window_coming();
     shows(crate::render::meant_for([width as u32, height as u32]));
     let whole = BEGINS_WHOLE.load(Acquire);
     let at = if whole { screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1 } else { ordinary_place(std::ptr::null_mut()) };
