@@ -902,12 +902,7 @@ fn last_value(text: &str, name: &str) -> Option<String> {
 
 /// Steady Indirect Light as settings.ini has it, where the game's menu keeps it; none without a line that says so.
 pub fn steady_light(data_dir: &Path) -> Result<Option<bool>> {
-    let said = last_value(&read_optional(&path(data_dir))?, "steady_indirect_light");
-    Ok(said.and_then(|said| match said.to_ascii_lowercase().as_str() {
-        "on" => Some(true),
-        "off" => Some(false),
-        _ => None,
-    }))
+    Ok(load(data_dir)?.get("steady_indirect_light").map(|value| value == "on"))
 }
 
 /// Writes that line; every other line stays.

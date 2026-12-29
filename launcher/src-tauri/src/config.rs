@@ -648,7 +648,10 @@ impl Config {
     fn keep_steady_light(&self, saved: &Path) -> Result<()> {
         let before = fs::read(saved).ok().and_then(|bytes| Self::parse_saved(&bytes).ok());
         let on = self.launch.steady_light;
-        if before.is_some_and(|before| before.launch.steady_light != on) && !self.paths.data_dir.as_os_str().is_empty() {
+        if before.is_some_and(|before| before.launch.steady_light != on)
+            && !self.paths.data_dir.as_os_str().is_empty()
+            && settings::steady_light(&self.paths.data_dir)? != Some(on)
+        {
             settings::keep_steady_light(&self.paths.data_dir, on)?;
         }
         Ok(())
@@ -1933,6 +1936,23 @@ mod pad_menu_tests {
         assert_eq!(said(), Some(true));
         let text = fs::read_to_string(&file).unwrap();
         assert!(text.contains("hdr = on # keep") && text.matches("steady_indirect_light").count() == 1);
+    }
+
+    #[test]
+    fn steady_light_follows_numeric_settings_without_rewriting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = settings::path(dir.path());
+        let mut config = Config::default();
+        config.paths.data_dir = dir.path().to_owned();
+        config.launch.steady_light = true;
+        config.save(dir.path()).unwrap();
+
+        let original = b"[picture]\nsteady_indirect_light = 0.0 # off\nsteady_indirect_light = invalid\n";
+        settings::atomic_write(&file, original).unwrap();
+        assert!(config.follow_steady_light().unwrap());
+        assert!(!config.launch.steady_light);
+        config.save(dir.path()).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original);
     }
 
     #[test]
