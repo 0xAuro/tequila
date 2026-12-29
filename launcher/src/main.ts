@@ -405,6 +405,30 @@ function isFieldModified(key: string): boolean {
   return isLaunchModified(key as keyof LaunchOptions)
 }
 
+function optiscalerXefgStackState(): {
+  checked: boolean
+  optiscalerReady: boolean
+  pluginReady: boolean
+  xessReady: boolean
+  missingIds: string[]
+} {
+  if (!runtimesChecked || packages.length === 0) {
+    return { checked: false, optiscalerReady: false, pluginReady: false, xessReady: false, missingIds: [] }
+  }
+  const ok = (id: string) => {
+    const p = packages.find(pkg => pkg.id === id)
+    return !!p && p.status !== 'Missing'
+  }
+  const optiscalerReady = ok('optiscaler')
+  const pluginReady = ok('dlssg-to-xefg')
+  const xessReady = ok('xess')
+  const missingIds: string[] = []
+  if (!optiscalerReady) missingIds.push('optiscaler')
+  if (!pluginReady) missingIds.push('dlssg-to-xefg')
+  if (!xessReady) missingIds.push('xess')
+  return { checked: true, optiscalerReady, pluginReady, xessReady, missingIds }
+}
+
 function dlssFgStackState(): {
   checked: boolean
   dlssReady: boolean
@@ -508,11 +532,21 @@ function getFieldDimState(key: string): DimState {
     if (config.launch.dlssInt8 === 'off') return { disabled: true, offHint: 'Turn on DLSS INT8 Acceleration above to choose its engine.' }
     if (fgOff || gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
+  if (key === 'optiscalerXefg') {
+    if (hardware?.gpu && !isNvidiaGpu()) return { disabled: true, offHint: 'Targeted at NVIDIA RTX 20/30 series GPUs.' }
+  }
+  if (key === 'optiscalerXefgMultiplier') {
+    const opti = getFieldDimState('optiscalerXefg')
+    if (opti.disabled) return opti
+    if (!config.launch.optiscalerXefg) return { disabled: true, offHint: 'Turn on OptiScaler + dlssg-to-xefg MFG above to choose the multiplier.' }
+  }
   if (key === 'xemfgStandalone') {
+    if (config.launch.optiscalerXefg) return { disabled: true, offHint: 'Disabled while OptiScaler + dlssg-to-xefg MFG is active.' }
     if (config.launch.dlssInt8 !== 'off') return { disabled: true, offHint: 'Not together with DLSS INT8. Choose XeSS as its frame generation engine instead.' }
     if (!fgOff && (gen === 'fsr' || gen === 'xess')) return { disabled: true, offHint: 'Turn off FSR or XeSS Frame Generation to use XeMFG.' }
   }
   if (key === 'useMfgUnlocker') {
+    if (config.launch.optiscalerXefg) return { disabled: true, offHint: 'Disabled while OptiScaler + dlssg-to-xefg MFG is active.' }
     // (XeMFG needs no Frame Generation of the game's.)
     if (fgOff && config.launch.xemfgStandalone) return { disabled: false }
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
@@ -1285,7 +1319,7 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
   }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"], [data-action="install-optiscaler-xefg"]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.share-settings button, .ps5-pill, .ps5-undo')) {
@@ -1679,6 +1713,37 @@ function renderMfgUpdateButton(): string {
 
 function renderMfgBannerOnPlay(): string {
   if (!isNvidiaGpu()) return ''
+  if (config.launch.optiscalerXefg) {
+    const opti = optiscalerXefgStackState()
+    if (!opti.checked) return ''
+    const ready = opti.optiscalerReady && opti.pluginReady && opti.xessReady
+    const mult = config.launch.optiscalerXefgMultiplier || 2
+    return `
+      <div class="mfg-inline-bar${ready ? '' : ' is-missing'}">
+        <div class="mfg-inline-info">
+          <span class="dot ${ready ? 'ok' : 'warn'}"></span>
+          <span>
+            <strong>OptiScaler + dlssg-to-xefg (${mult}×)</strong>
+            <span class="mfg-inline-sub">${
+              ready
+                ? 'Active · MFG-Unlocker disabled to avoid conflicts'
+                : 'Install OptiScaler, dlssg-to-xefg, and Intel XeSS runtimes to activate.'
+            }</span>
+          </span>
+        </div>
+        <div class="mfg-inline-actions">
+          ${
+            ready
+              ? ''
+              : `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg">${icons.download}<span>Install OptiScaler XeFG</span></button>`
+          }
+          <label class="switch" title="Toggle OptiScaler + dlssg-to-xefg MFG">
+            <input type="checkbox" data-option="optiscalerXefg" checked>
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>`
+  }
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
@@ -2165,6 +2230,21 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     }
   }
 
+  if (field.key === 'optiscalerXefg' && !dim.disabled) {
+    const opti = optiscalerXefgStackState()
+    if (opti.checked) {
+      if (opti.optiscalerReady && opti.pluginReady && opti.xessReady) {
+        desc = config.launch.optiscalerXefg
+          ? `OptiScaler v10, dlssg-to-xefg, and Intel XeSS verified — ${config.launch.optiscalerXefgMultiplier}× ready (MFG-Unlocker disabled).`
+          : 'OptiScaler v10, dlssg-to-xefg, and Intel XeSS verified — ready to enable (2×–6×).'
+      } else {
+        const disabled = !config.paths.larpExe || runtimeBusy || isBusyProcess() || updateInstalling
+        desc = 'Requires OptiScaler v10, dlssg-to-xefg, and Intel XeSS runtimes (reuses existing XeSS download).'
+        extraAction = `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg"${disabled ? ' disabled' : ''}>${icons.download}<span>Install OptiScaler XeFG</span></button>`
+      }
+    }
+  }
+
   if (field.key === 'xemfgStandalone' && !dim.disabled && config.launch.xemfgStandalone && !config.launch.useMfgUnlocker) {
     desc = 'Turn on Built-in MFG-Unlocker above to use XeMFG.'
   }
@@ -2373,6 +2453,27 @@ function renderUpscalingCallout(): string {
       </div>`
   }
 
+  if (config.launch.optiscalerXefg) {
+    const opti = optiscalerXefgStackState()
+    const needsInstall = opti.checked && opti.missingIds.length > 0
+    return `
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.spark}</span>
+          <p class="callout-text">
+            <strong>OptiScaler + dlssg-to-xefg MFG (${config.launch.optiscalerXefgMultiplier}×):</strong> Replaces DLSS Frame Generation with Intel XeSS Multi-Frame Generation (2×–6×) on RTX 20/30. <strong>MFG-Unlocker</strong> stays disabled while this mode is active.
+          </p>
+        </div>
+        <div class="callout-actions">
+          ${
+            needsInstall
+              ? `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg">${icons.download}<span>Install OptiScaler XeFG</span></button>`
+              : ''
+          }
+        </div>
+      </div>`
+  }
+
   const needsInstall = stack.checked && (!stack.streamlineReady || !stack.mfgReady)
   return `
     <div class="callout" role="note">
@@ -2399,7 +2500,8 @@ function renderDlssRuntimeCallouts(): string {
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
-  const xemfg = config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled
+  const optiActive = config.launch.optiscalerXefg && !getFieldDimState('optiscalerXefg').disabled
+  const xemfg = !optiActive && config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled
   const xessEngine = config.launch.dlssInt8FgEngine === 'xess' && !getFieldDimState('dlssInt8FgEngine').disabled
   const nr = isNeuralRenderingOn(settingValue('neural_rendering'))
   const gpu = hardware?.gpu ?? ''
@@ -2407,7 +2509,9 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: 'Reflex 2 Frame Warp' },
     { enabled: nr && /RTX\s*50\d\d/i.test(gpu), id: 'dlss-nr', label: 'signed DLSS 5 Neural Rendering' },
     { enabled: nr && /RTX\s*[234]0\d\d/i.test(gpu), id: 'dlss-nr-compat', label: 'unsigned openNR for DLSS 5' },
-    { enabled: wantsXess || xemfg, id: 'xess', label: 'Intel XeSS 3.0.2' },
+    { enabled: optiActive, id: 'optiscaler', label: 'OptiScaler v10' },
+    { enabled: optiActive, id: 'dlssg-to-xefg', label: 'dlssg-to-xefg' },
+    { enabled: wantsXess || xemfg || optiActive, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: xemfg, id: 'mfg', label: 'MFG-Unlocker 1.8.2' },
     { enabled: dlssAvailable && isRayReconstructionOn(settingValue('ray_reconstruction')), id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
     { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator', extras: xessEngine },
@@ -4622,6 +4726,15 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
+  if (key === 'optiscalerXefg' && value === true) {
+    config.launch.useMfgUnlocker = false
+    config.launch.xemfgStandalone = false
+  }
+  if ((key === 'useMfgUnlocker' || key === 'xemfgStandalone') && value === true && config.launch.optiscalerXefg) {
+    setNotice('Disable OptiScaler + dlssg-to-xefg MFG before enabling MFG-Unlocker.', true)
+    refreshSettingsViewPreservingFocus()
+    return
+  }
   if (key === 'xemfgStandalone' && value === true && !config.launch.useMfgUnlocker) {
     config.launch.useMfgUnlocker = true
   }
@@ -4665,7 +4778,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   } else if (target instanceof HTMLInputElement) {
     if (target.type === 'checkbox') value = field?.words ? field.words[target.checked ? 1 : 0] : target.checked
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
-  } else if (key === 'subrenderWorkers') {
+  } else if (key === 'subrenderWorkers' || key === 'optiscalerXefgMultiplier') {
     value = Number(target.value)
   } else if (target.value === '') {
     value = null
@@ -4815,8 +4928,10 @@ async function importSettings(): Promise<void> {
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
   if (nvidia) {
-    config.launch.useMfgUnlocker = true
-    void saveConfig('MFG-Unlocker: On').catch(() => undefined)
+    if (!config.launch.optiscalerXefg) {
+      config.launch.useMfgUnlocker = true
+      void saveConfig('MFG-Unlocker: On').catch(() => undefined)
+    }
     pendingSettingWrites.upscaler = 'dlss'
     pendingSettingWrites.upscaler_mode = 'quality'
     pendingSettingWrites.frame_generation = '2x'
@@ -5743,7 +5858,19 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'import-settings':
       await importSettings()
       break
+    case 'install-optiscaler-xefg': {
+      const opti = optiscalerXefgStackState()
+      const toInstall = opti.missingIds.length ? opti.missingIds : ['optiscaler', 'dlssg-to-xefg', 'xess']
+      await installRuntimeIds(toInstall)
+      break
+    }
     case 'install-dlss-fg': {
+      if (config.launch.optiscalerXefg) {
+        const opti = optiscalerXefgStackState()
+        const toInstall = opti.missingIds.length ? opti.missingIds : ['optiscaler', 'dlssg-to-xefg', 'xess']
+        await installRuntimeIds(toInstall)
+        break
+      }
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
       await installRuntimeIds(toInstall)
@@ -6356,7 +6483,10 @@ function wireEvents(): void {
           saveTitleSetting(key, val)
           refreshSettingsViewPreservingFocus()
         } else {
-          setLaunchOptionValue(key as keyof LaunchOptions, val)
+          setLaunchOptionValue(
+            key as keyof LaunchOptions,
+            key === 'optiscalerXefgMultiplier' ? Number(val) : val,
+          )
         }
       } else if (button.dataset.revertKind && button.dataset.revertKey) {
         const kind = button.dataset.revertKind

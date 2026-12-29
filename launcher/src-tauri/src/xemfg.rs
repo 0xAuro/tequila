@@ -44,7 +44,7 @@ pub fn wanted(launch: &LaunchOptions, settings: &Values) -> bool {
     let value = |key: &str| settings.get(key).map(|v| v.trim().to_ascii_lowercase());
     let generates = !matches!(value("frame_generation").as_deref(), None | Some("off" | "default"));
     let other = matches!(value("frame_generator").as_deref(), Some("fsr" | "xess"));
-    launch.xemfg_standalone && launch.use_mfg_unlocker && launch.dlss_int8 == "off" && !(generates && other)
+    !launch.optiscaler_xefg && launch.xemfg_standalone && launch.use_mfg_unlocker && launch.dlss_int8 == "off" && !(generates && other)
 }
 
 /// How many times the frames the player asks for in Frame Generation, for a first start with it.
@@ -734,6 +734,10 @@ mod tests {
         launch.dlss_int8 = "off".into();
         launch.use_mfg_unlocker = false;
         assert!(!wanted(&launch, &dlss));
+        launch.use_mfg_unlocker = true;
+        launch.optiscaler_xefg = true;
+        assert!(!wanted(&launch, &dlss), "OptiScaler XeFG suppresses MFG Unlocker XeMFG");
+        launch.optiscaler_xefg = false;
         assert_eq!((multiplier(&dlss), multiplier(&Values::new())), (Some(3), None));
         assert_eq!(multiplier(&values(&[("frame_generation", "off")])), None);
         // Case-insensitive and trimmed values from settings.ini.
