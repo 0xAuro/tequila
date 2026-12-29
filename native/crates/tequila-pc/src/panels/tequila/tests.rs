@@ -237,6 +237,8 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
     press(&mut menu, menu::DOWN);
     assert_eq!(menu.rows()[menu.cursor[menu.page]], "first_person_key");
     press(&mut menu, menu::DOWN);
+    assert_eq!(menu.rows()[menu.cursor[menu.page]], "first_person_prompt");
+    press(&mut menu, menu::DOWN);
     assert_eq!(menu.rows()[menu.cursor[menu.page]], "camera_notice");
     press(&mut menu, menu::CONFIRM);
     press(&mut menu, menu::RIGHT);
