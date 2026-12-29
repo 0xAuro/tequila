@@ -1647,8 +1647,9 @@ fn dir_file_bytes(root: &Path) -> Option<u64> {
 
 /// Combined shader cache bytes visible to the GPU driver:
 /// - Largest `*_VEN_*.dxcache` file under `%LOCALAPPDATA%\D3DSCache\*\`
-/// - On NVIDIA (`vendor == 0x10de`), also sums `%LOCALAPPDATA%\NVIDIA\DXCache`
-///   and `..\LocalLow\NVIDIA\PerDriverVersion\DXCache` when present.
+/// - On NVIDIA (`vendor == 0x10de`), also sums `%LOCALAPPDATA%\NVIDIA\DXCache`,
+///   `..\LocalLow\NVIDIA\PerDriverVersion\DXCache`, and Tequila's redirected
+///   `%LOCALAPPDATA%\larp\dxcache` (`driver_profile.rs`) when present.
 fn shader_cache_bytes(vendor: u32, local_appdata: &Path) -> Option<u64> {
     let mut total = largest_d3ds_cache_bytes(local_appdata);
     if vendor == 0x10de {
@@ -1656,7 +1657,8 @@ fn shader_cache_bytes(vendor: u32, local_appdata: &Path) -> Option<u64> {
         let nv_locallow = local_appdata
             .parent()
             .map(|p| p.join("LocalLow").join("NVIDIA").join("PerDriverVersion").join("DXCache"));
-        for dir in [Some(nv_local), nv_locallow].into_iter().flatten() {
+        let larp_dxcache = local_appdata.join("larp").join("dxcache");
+        for dir in [Some(nv_local), nv_locallow, Some(larp_dxcache)].into_iter().flatten() {
             if let Some(bytes) = dir_file_bytes(&dir) {
                 total = Some(total.unwrap_or(0).saturating_add(bytes));
             }
