@@ -24,8 +24,8 @@
 // The group is the title's, 8x4: the native version dispatches it as the title does.
 //
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82.dxil
-// Short-history variant for LARP_PC_RENDER_SWAP, without the steady floor, search or hold:
-// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D SHORT_HISTORY=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82.compute.dxil
+// Short-history variant used with Max Ray Tracing when Steady Indirect Light is off (probe_weights without the long GI hold):
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D SHORT_HISTORY=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_short.dxil
 
 #ifndef SHORT_HISTORY
 #define SHORT_HISTORY 0
@@ -687,6 +687,34 @@ void hold_taps(Texture2D<float4> tex, float2 gatherUV, bool spread, int4 x, int4
         g = tex.GatherGreen(s1, gatherUV);
         b = tex.GatherBlue(s1, gatherUV);
     }
+}
+
+// Adapted from luoshengjin's Darner #1161 (1ceb03e0) via Fidelity v1.7.0 (cb003eb0, GPL-3.0-or-later).
+// The sign written into uavTab1_512 is negative only for the probe route. Preserve the original
+// geometric weights when all taps are probes. Never mix previous raw/RT ray color into a probe,
+// even if both belong to the same surface.
+float4 probe_weights(float4 w, float4 signedDepth)
+{
+    bool4 keep = signedDepth < 0.0f;
+    if (all(keep)) return w;
+    float4 valid = select(keep, w, 0.0f);
+    float sum = valid.x + valid.y + valid.z + valid.w;
+    return valid / (sum > 0.0f ? sum : 1.0f);
+}
+
+// Signed previous depth at the exact same footprint and sampler as hold_taps.
+float4 hold_signed_depths(Texture2D<float4> tex, float2 gatherUV, bool spread, int4 x, int4 y)
+{
+    [branch]
+    if (spread)
+    {
+        return float4(
+            tex.Load(int3(x.x, y.x, 0)).x,
+            tex.Load(int3(x.y, y.y, 0)).x,
+            tex.Load(int3(x.z, y.z, 0)).x,
+            tex.Load(int3(x.w, y.w, 0)).x);
+    }
+    return tex.GatherRed(s1, gatherUV);
 }
 
 // The like neighbours the guard looks at, two pixels away: the four corners first, then the four sides.
@@ -1523,15 +1551,20 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gSpecG;
             float4 gSpecB;
             hold_taps(prevSpecTex, gatherUV, holdSpread, holdX, holdY, gSpecR, gSpecG, gSpecB);
-            float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
-            float3 tmPrevSpec = finite_or(tonemap_fwd(prevSpec, tonemapScale), tmSpec);
-            // The matte light's own length, not cut by the title's factor for the glossy history.
-            float specKeep = (select(secondaryReset > 0, blendFactor, holdBlend) * specHistFactor) * viewAlign;
-            // Under a wide lobe as long as the matte light, else until the view has turned by HOLD_LAG.
-            float glossFrames = clamp(HOLD_LAG / max(viewTurn, 0.0000099999997f), 1.0f, (float)HOLD_MOVING_FRAMES);
-            float glossKeep = select(rough4 >= HOLD_ROUGH, blendFactor, min(blendFactor, 1.0f - 1.0f / glossFrames));
-            specKeep = select(holdGloss & !besideFast, max(specKeep, glossKeep * viewAlign), specKeep);
-            tmSpec = lerp(tmSpec, tmPrevSpec, specKeep);
+            float4 specW = probe_weights(reprojW, hold_signed_depths(prevDepthTex, gatherUV, holdSpread, holdX, holdY));
+            // With no compatible probe history leave the current probe intact.
+            if (any(specW > 0.0f))
+            {
+                float3 prevSpec = weighted_gather_rgb(specW, gSpecR, gSpecG, gSpecB) * prevExp;
+                float3 tmPrevSpec = finite_or(tonemap_fwd(prevSpec, tonemapScale), tmSpec);
+                // The matte light's own length, not cut by the title's factor for the glossy history.
+                float specKeep = (select(secondaryReset > 0, blendFactor, holdBlend) * specHistFactor) * viewAlign;
+                // Under a wide lobe as long as the matte light, else until the view has turned by HOLD_LAG.
+                float glossFrames = clamp(HOLD_LAG / max(viewTurn, 0.0000099999997f), 1.0f, (float)HOLD_MOVING_FRAMES);
+                float glossKeep = select(rough4 >= HOLD_ROUGH, blendFactor, min(blendFactor, 1.0f - 1.0f / glossFrames));
+                specKeep = select(holdGloss & !besideFast, max(specKeep, glossKeep * viewAlign), specKeep);
+                tmSpec = lerp(tmSpec, tmPrevSpec, specKeep);
+            }
         }
 
         float3 specFinal = finite_radiance(tonemap_inv(tmSpec, tonemapScale) * expCur.y);

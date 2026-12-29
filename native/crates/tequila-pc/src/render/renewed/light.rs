@@ -558,6 +558,49 @@ fn left_behind(gpu: &Gpu, code: &[u8], group: u32, speed: f32, step: f32, times:
         .collect()
 }
 
+/// Darner #1161 / Fidelity `cb003eb0`: a probe pixel (`hasSpec`) must never inherit compensated ray color
+/// from a previous frame's ray pixel (`prevDepth > 0`). Valid probe taps (`prevDepth < 0`) still blend.
+#[test]
+fn probe_specular_history_ignores_previous_ray_pixels() {
+    let Some(gpu) = card() else { return };
+    for (name, code) in [("steady", ours()), ("short", super::LIGHT_SHORT)] {
+        let mut wall = Wall::new(&gpu, code, 4, 0.0);
+        let pixels = (SIZE[0] * SIZE[1]) as usize;
+        // Frame 0: establish valid normal/meta/history state at level 1.0.
+        let base = lit(SIZE, |_, _| 1.0);
+        let _ = wall.draw(&base);
+        // Frame 1 reads written[0]: mark left half as RT ray pixels (+FAR, bright 100.0 specular),
+        // right half as probe pixels (-FAR, 4.0 specular).
+        let signed_depth: Vec<Texel> = (0..SIZE[1])
+            .flat_map(|_| (0..SIZE[0]).map(|x| f([if x < SIZE[0] / 2 { FAR } else { -FAR }; 4])))
+            .collect();
+        let prev_spec: Vec<Texel> = (0..SIZE[1])
+            .flat_map(|_| (0..SIZE[0]).map(|x| f([if x < SIZE[0] / 2 { 100.0 } else { 4.0 }; 4])))
+            .collect();
+        let prev_turn = ((wall.frame - 1) % 2) as usize;
+        fill(&gpu, SIZE, &wall.written[prev_turn][0], WHOLE_WRITES.contains(&0), &signed_depth);
+        fill(&gpu, SIZE, &wall.written[prev_turn][9], WHOLE_WRITES.contains(&9), &prev_spec);
+        assert_eq!(pixels, signed_depth.len());
+        let lights = wall.draw(&base);
+        let spec = &lights[1]; // LIGHTS[1] = 9 (prevSpec/outSpec)
+        let w = SIZE[0] as usize;
+        let h = SIZE[1] as usize;
+        let ray_side_max = (4..h - 4)
+            .flat_map(|y| (4..w / 2 - 4).map(move |x| spec[y * w + x]))
+            .fold(0.0f32, f32::max);
+        let edge_max = (4..h - 4)
+            .flat_map(|y| (w / 2 - 4..w / 2 + 4).map(move |x| spec[y * w + x]))
+            .fold(0.0f32, f32::max);
+        let probe_side_mean: f32 = (4..h - 4)
+            .flat_map(|y| (w / 2 + 4..w - 4).map(move |x| spec[y * w + x]))
+            .sum::<f32>()
+            / ((h - 8) * (w / 2 - 8)) as f32;
+        assert!(ray_side_max <= 1.01, "{name}: ray pixel leaked into probe history: max={ray_side_max}");
+        assert!(edge_max <= 4.01, "{name}: boundary leaked ray color into probe history: max={edge_max}");
+        assert!(probe_side_mean > 1.05, "{name}: valid probe history was dropped: mean={probe_side_mean}");
+    }
+}
+
 /// The pack's own leaves 0.05 of it after four frames, 0.003 after eight and nothing after sixteen (`what_a_vehicle_leaves_beside_the_packs_own`).
 #[test]
 fn a_vehicle_leaves_no_trail_of_shade_or_light() {
