@@ -253,6 +253,7 @@ export interface Hardware {
   displayHeight: number | null
   monitors: MonitorInfo[]
   gpu: string | null
+  vendorId: number | null
   vramBytes: number | null
   vramBudgetBytes: number | null
   ramBytes: number | null
