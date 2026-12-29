@@ -81,6 +81,7 @@ pub(crate) mod fsr;
 mod fsrfg;
 pub(crate) mod handles;
 pub(crate) mod hdr;
+mod hdr_hooks;
 mod hooks;
 pub use hooks::{handset_geometry, handset_texture};
 pub(crate) mod kept;
