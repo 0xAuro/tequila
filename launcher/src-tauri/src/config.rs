@@ -90,6 +90,7 @@ pub struct LaunchOptions {
     pub rdna2_shadow_fix: bool,
     /// Experimental Native features, validated only on a Radeon RX 6800.
     pub fsr_fg_motion: bool,
+    /// Off by default: it turns off async compute, which can cost frames.
     pub water_sparkles: bool,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
@@ -304,7 +305,7 @@ impl Default for LaunchOptions {
             amd_foliage_fix: false,
             rdna2_shadow_fix: true,
             fsr_fg_motion: amd,
-            water_sparkles: amd,
+            water_sparkles: false,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
@@ -1823,7 +1824,7 @@ mod tests {
     fn experimental_native_defaults_and_independent_opt_out() {
         let amd = crate::settings::amd_gpu();
         let old = Config::parse_saved(br#"{"launch":{}}"#).unwrap();
-        assert_eq!((old.launch.fsr_fg_motion, old.launch.water_sparkles), (amd, amd));
+        assert_eq!((old.launch.fsr_fg_motion, old.launch.water_sparkles), (amd, false));
         for (motion, water) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut cfg = Config::default();
             cfg.launch.fsr_fg_motion = motion;

@@ -240,7 +240,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'waterSparkles',
     label: 'Water sparkle workaround',
-    description: 'On by default on AMD. Disables async compute during Native play and shader preparation to prevent flashing water reflections. May reduce performance. Tested on RX6000 series.',
+    description: 'Off by default. Disables async compute during Native play and shader preparation to prevent flashing water reflections. May reduce performance. Tested on RX6000 series.',
     control: 'toggle',
   },
   {

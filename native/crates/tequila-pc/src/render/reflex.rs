@@ -168,7 +168,7 @@ fn driver_paces(each: u32, fix: bool, refused: bool, capped: bool, unlocked: imp
 /// DLSS's pictures go through Streamline and are made by MFG Unlocker with Intel's XeSS. The driver's sleep then holds all that is shown to 60 a
 /// second: an RTX 4080 SUPER with three pictures to a frame had 34 to 40 fps with our hold and 19.7 with the driver's, 33 ms of sleep before each tick,
 /// the card without work for 27 of 51 ms. Presents also stand there as soon as the pictures reach the frame limit (40 fps, 120 shown), which must not
-/// make the hold give up. `LARP_PC_REFLEX_FG_FIX=0` and `LARP_SL_REFLEX_SLEEP=1` leave the ticks to the driver all the same.
+/// make the hold give up. `LARP_PC_REFLEX_FG_FIX=0` leaves the ticks to the driver all the same, as does `1` for `LARP_SL_REFLEX_SLEEP`.
 pub(super) fn xemfg() -> bool {
     fg_fix() && !FG_REFUSED.load(Relaxed) && super::generate::by_xemfg() && super::streamline::active()
 }
