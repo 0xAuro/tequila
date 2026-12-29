@@ -247,6 +247,8 @@ struct Reader {
     create_is_view: bool,
     /// A combination of the pad opens our menu. (One that is open it always closes.)
     opens: bool,
+    /// The menu waits for a combination.
+    captures: &'static AtomicBool,
     buttons: Kept,
     keys: Kept,
     /// Something of ours had the input in the frame before.
@@ -287,6 +289,7 @@ impl Reader {
             create: CreateTap::default(),
             create_is_view: crate::create_tap::wanted(),
             opens: crate::chord_gate::wanted(),
+            captures: &crate::hotkeys::CAPTURING,
             buttons: Kept::default(),
             keys: Kept::default(),
             out: false,
@@ -347,6 +350,12 @@ impl Reader {
     /// What the pads' buttons do that is not the game's, and what is left of them for it or for a panel of ours (`out`).
     fn asks(&mut self, out: bool, mut pad: PadState, now: Instant) -> (PadState, Vec<Asked>) {
         let mut asked = Vec::new();
+        // (The pad goes to our menu as it is; the game has nothing of it while the menu is open.)
+        if self.captures.load(Relaxed) {
+            self.hotkeys.pass(&pad);
+            (self.bound, self.gate) = (Router::default(), Gate::default());
+            return (pad, asked);
+        }
         let raw = pad.buttons;
         self.hotkeys.step(&mut pad, &mut asked);
         self.bound.turn(&mut pad, out, now, &mut asked);
