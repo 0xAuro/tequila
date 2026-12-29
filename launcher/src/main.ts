@@ -1479,12 +1479,10 @@ function isPresetResolution(value: string): boolean {
 }
 
 function currentCustomResInputs(current: string): [string, string] {
-  if (customResDraftW !== null || customResDraftH !== null) {
-    return [customResDraftW ?? '', customResDraftH ?? '']
-  }
   const match = /^(\d+)x(\d+)$/.exec(current)
-  if (match) return [match[1], match[2]]
-  return [String(hardware?.displayWidth ?? 1920), String(hardware?.displayHeight ?? 1080)]
+  const baseW = match ? match[1] : String(hardware?.displayWidth ?? 1920)
+  const baseH = match ? match[2] : String(hardware?.displayHeight ?? 1080)
+  return [customResDraftW ?? baseW, customResDraftH ?? baseH]
 }
 
 function renderCustomResolutionControlsHtml(current: string, disabled = false): string {

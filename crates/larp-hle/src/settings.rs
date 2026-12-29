@@ -383,8 +383,11 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } | Target::HudPlacement => {
+        // Any even custom resolution accepted by the launcher/engine (`3200x1350`).
+        Target::OutputSize { .. } => {
+            larp_game::settings::output_choice(text).map(|(w, h)| larp_game::settings::size(w, h))
+        }
+        Target::HudPlacement => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
@@ -2695,6 +2698,18 @@ mod tests {
         press(TOGGLE);
         assert_eq!(first_person_fov(), Some(91.0));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn env_value_accepts_unlisted_even_output_resolution_and_rejects_invalid() {
+        let def = larp_game::settings::find("resolution").expect("resolution setting");
+        assert_eq!(
+            env_value(def, " 3200x1350 "),
+            Some(larp_game::settings::size(3200, 1350))
+        );
+        assert_eq!(env_value(def, "3201x1350"), None);
+        assert_eq!(env_value(def, "320x240"), None);
+        assert_eq!(env_value(def, "not-a-size"), None);
     }
 
     #[test]
