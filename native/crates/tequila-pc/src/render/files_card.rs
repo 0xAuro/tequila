@@ -79,6 +79,10 @@ const UPLOADS_PER_LIST: usize = 64;
 /// Bytes of rows the card gets in one frame for textures that are shown already and become finer: what Classic lets go (`PACE_BUDGET_MB` in
 /// `larp_gpu::mips`). However many of them the engine asks for in a frame (`max_tex_upgrades_per_frame`), they do not all come in one.
 const FINER_A_FRAME: u64 = 48 << 20;
+/// Milliseconds of brand-new streamed texture creation (`CreatePlacedResource2`) the card gets in one frame once in-world.
+/// Prevents looking-back / camera-flip hitches (e.g. 600–800 new textures = 45 ms in a single frame) while leaving initial
+/// loading screens unlimited. Set `LARP_PC_FILE_NEW_MS=0` or `off` to restore unlimited behavior.
+const NEW_A_FRAME_MS: u64 = 4;
 /// When none begins for so long, as while the game loads, the next frame is taken to have begun.
 const FRAME_MOST: Duration = Duration::from_millis(250);
 /// Where the card wants a level's rows to begin.
@@ -109,6 +113,30 @@ struct Options {
     trim: bool,
     /// Rollback `LARP_PC_DEFRAG_PACE_OPT`: moves share a frame's budget, and compaction does not chase heaps that come straight back.
     pace: bool,
+    /// Per-frame creation budget for brand-new streamed textures once in-world (`LARP_PC_FILE_NEW_MS`, `0`/`off` disables).
+    new_budget: Option<Duration>,
+    #[cfg(test)]
+    in_world_override: Option<bool>,
+}
+
+/// Parses `LARP_PC_FILE_NEW_MS`: unset/empty uses [`NEW_A_FRAME_MS`], `0`/`off`/`false`/`no` disables pacing.
+fn parse_new_budget(value: Option<&str>) -> Option<Duration> {
+    let Some(raw) = value else { return Some(Duration::from_millis(NEW_A_FRAME_MS)) };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(Duration::from_millis(NEW_A_FRAME_MS));
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return None;
+    }
+    match trimmed.parse::<f64>() {
+        Ok(0.0) => None,
+        Ok(ms) if ms.is_finite() && ms > 0.0 => Some(Duration::from_secs_f64(ms.clamp(0.1, 100.0) / 1000.0)),
+        _ => {
+            tracing::warn!("PC renderer: LARP_PC_FILE_NEW_MS={raw:?} is invalid; using {NEW_A_FRAME_MS} ms");
+            Some(Duration::from_millis(NEW_A_FRAME_MS))
+        }
+    }
 }
 
 impl Options {
@@ -126,6 +154,9 @@ impl Options {
             allocation_size: on("LARP_PC_FILES_CARD_ALLOCATION_SIZE"),
             trim: on("LARP_PC_FILES_CARD_TRIM"),
             pace: on("LARP_PC_DEFRAG_PACE_OPT"),
+            new_budget: parse_new_budget(std::env::var("LARP_PC_FILE_NEW_MS").ok().as_deref()),
+            #[cfg(test)]
+            in_world_override: None,
         }
     }
 }
@@ -1282,9 +1313,22 @@ impl Card {
         let _ = unsafe { SetEvent(self.woken[0].0) };
     }
 
-    /// Brings `pace` up to date: the frame, and whose jobs somebody waits for.
+    fn in_world(&self) -> bool {
+        #[cfg(test)]
+        if let Some(in_world) = self.options.in_world_override {
+            return in_world;
+        }
+        super::frames::world_drawn()
+    }
+
+    fn new_budget(&self) -> Option<Duration> {
+        self.options.new_budget.filter(|_| self.in_world())
+    }
+
+    /// Brings `pace` up to date: the frame, the new-texture budget, and whose jobs somebody waits for.
     fn look(&self, pace: &mut Pace, jobs: &VecDeque<Job>) {
         pace.turn(self.frames.load(Relaxed), Instant::now());
+        pace.new_budget = self.new_budget();
         pace.hurried.clone_from(&lock(&self.hurried));
         if self.options.skip_empty && !pace.hurried.is_empty() {
             // A waiter for a cache hit also waits for its producer, possibly on another handle.
@@ -1317,17 +1361,28 @@ impl Card {
         }
         self.look(pace, jobs);
         let (mut waiting, mut unfilled) = (HashSet::default(), HashSet::default());
-        let (mut bytes, mut before, mut gains) = (0, 0, false);
+        let (mut bytes, mut before, mut gains, mut new_picked) = (0, 0, false, 0usize);
         let mut goes = Vec::with_capacity(jobs.len());
         for j in &*jobs {
             if bytes >= AT_ONCE {
                 break;
             }
             let hit = j.cache_hit();
-            let go = (j.kept.is_none() || pace.hurried.contains(&j.handle)) && !waiting.contains(&j.handle) && !(hit && unfilled.contains(&Arc::as_ptr(&j.into)));
+            let hurried = pace.hurried.contains(&j.handle);
+            let new_blocked = j.kept.is_none()
+                && !hit
+                && !hurried
+                && (pace.new_full() || (pace.new_budget.is_some() && new_picked >= UPLOADS_PER_LIST));
+            let go = (j.kept.is_none() || hurried)
+                && !new_blocked
+                && !waiting.contains(&j.handle)
+                && !(hit && unfilled.contains(&Arc::as_ptr(&j.into)));
             if go {
                 bytes += j.bytes();
                 gains |= !hit && before >= AHEAD;
+                if j.kept.is_none() && !hit && !hurried {
+                    new_picked += 1;
+                }
             } else {
                 before += j.bytes();
                 waiting.insert(j.handle);
@@ -1377,7 +1432,7 @@ impl Card {
                 batch.waiting.insert(j.handle);
                 return false;
             }
-            let goes = batch.pick(pace, j.handle, j.kept.is_some(), j.bytes());
+            let goes = batch.pick_job(pace, j.handle, j.kept.is_some(), j.cache_hit(), j.bytes());
             if self.options.skip_empty && !goes && !j.cache_hit() && batch.bytes < AT_ONCE {
                 deferred.insert(Arc::as_ptr(&j.into));
             }
@@ -1443,7 +1498,10 @@ impl Card {
         while room > 0 && jobs.len() - was < 8 && jobs.len() < limit {
             let fits = |next: &mut Job| {
                 let bytes = next.bytes();
-                bytes <= room && (next.kept.is_none() || bytes == 0 || pace.spent + bytes <= FINER_A_FRAME)
+                let hit = next.cache_hit();
+                let finer = next.kept.is_some();
+                let new_ok = finer || hit || !pace.new_full();
+                bytes <= room && new_ok && (!finer || bytes == 0 || pace.spent + bytes <= FINER_A_FRAME)
             };
             let Some(next) = pending.jobs.pop_front_if(fits) else { break };
             let bytes = next.bytes();
@@ -1629,21 +1687,34 @@ struct Flight {
 type Recorded = (ID3D12CommandAllocator, ID3D12GraphicsCommandList7);
 
 /// Records the copies of some jobs; `held`: what lists that name it need to live.
-fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) -> bool {
+/// Returns `(copied, new_spent, new_made)` where `new_spent` and `new_made` count brand-new texture creations.
+fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) -> (bool, Duration, usize) {
     let c = &card.counts;
     let mut copied = false;
+    let mut new_spent = Duration::ZERO;
+    let mut new_made = 0usize;
     held.reserve(jobs.len());
     for job in jobs {
         // A hit in a mixed list has no GPU references to hold. Leave unallocated destinations on the normal path.
         if card.options.skip_empty && job.cache_hit() && job.into.allocated().is_some() {
             continue;
         }
+        let is_new = job.kept.is_none() && !job.cache_hit() && job.into.allocated().is_none();
+        let began = is_new.then(Instant::now);
         let Some(into) = job.into.there() else {
+            if let Some(began) = began {
+                new_spent += began.elapsed();
+                new_made += 1;
+            }
             if !job.cache_hit() {
                 job.into.fail_upload();
             }
             continue;
         };
+        if let Some(began) = began {
+            new_spent += began.elapsed();
+            new_made += 1;
+        }
         let kept = job.kept.as_ref().filter(|(_, parts)| !card.options.skip_empty || !parts.is_empty()).map(|(old, parts)| (old.there(), parts));
         if kept.as_ref().is_some_and(|(old, parts)| old.is_none() && !parts.is_empty()) {
             // A failed predecessor cannot supply the levels the new texture needs.
@@ -1683,7 +1754,7 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
         }
         held.push(into);
     }
-    copied
+    (copied, new_spent, new_made)
 }
 
 /// See [`Card::hurry`].
@@ -1698,12 +1769,18 @@ impl Drop for Hurry<'_> {
     }
 }
 
-/// How many of a frame's bytes for finer levels are spent ([`FINER_A_FRAME`]).
+/// How many of a frame's bytes for finer levels are spent ([`FINER_A_FRAME`]), and how much time went into
+/// brand-new streamed texture creation ([`NEW_A_FRAME_MS`]).
 #[derive(Default)]
 struct Pace {
     frame: u64,
     since: Option<Instant>,
     spent: u64,
+    /// Time spent creating brand-new textures (`CreatePlacedResource2`) in this frame, and how many were created.
+    new_spent: Duration,
+    new_made: usize,
+    /// Per-frame creation budget for brand-new textures (`None` when disabled or while loading).
+    new_budget: Option<Duration>,
     /// Handles nothing is held of ([`Card::hurry`]).
     hurried: Vec<u64>,
 }
@@ -1713,7 +1790,17 @@ impl Pace {
     fn turn(&mut self, frame: u64, now: Instant) {
         if self.frame != frame || self.since.is_none_or(|t| now.duration_since(t) >= FRAME_MOST) {
             (self.frame, self.since, self.spent) = (frame, Some(now), 0);
+            (self.new_spent, self.new_made) = (Duration::ZERO, 0);
         }
+    }
+
+    fn new_full(&self) -> bool {
+        self.new_budget.is_some_and(|limit| self.new_made > 0 && self.new_spent >= limit)
+    }
+
+    fn record_new(&mut self, elapsed: Duration, count: usize) {
+        self.new_spent += elapsed;
+        self.new_made += count;
     }
 
     #[cfg(test)]
@@ -1749,21 +1836,41 @@ impl MovePace {
 #[derive(Default)]
 struct Batch {
     bytes: u64,
+    new_picked: usize,
     waiting: HashSet<u64>,
 }
 
 impl Batch {
-    /// A first view always goes unless an earlier job for its handle waits. Finer levels share the frame's budget,
-    /// except for the first and for handles somebody waits for ([`Card::hurry`]).
+    /// A first view goes unless an earlier job for its handle waits or the in-world brand-new creation budget
+    /// (`LARP_PC_FILE_NEW_MS`) is spent. Finer levels share [`FINER_A_FRAME`]. Handles somebody waits for
+    /// ([`Card::hurry`]) bypass both budgets immediately.
+    #[cfg(test)]
     fn pick(&mut self, pace: &mut Pace, handle: u64, finer: bool, bytes: u64) -> bool {
+        self.pick_job(pace, handle, finer, false, bytes)
+    }
+
+    fn pick_job(&mut self, pace: &mut Pace, handle: u64, finer: bool, hit: bool, bytes: u64) -> bool {
         if self.bytes >= AT_ONCE || self.waiting.contains(&handle) {
             return false;
         }
-        if finer && bytes > 0 && pace.spent > 0 && pace.spent + bytes > FINER_A_FRAME && !pace.hurried.contains(&handle) {
+        let hurried = pace.hurried.contains(&handle);
+        if finer && bytes > 0 && pace.spent > 0 && pace.spent + bytes > FINER_A_FRAME && !hurried {
             self.waiting.insert(handle);
             return false;
         }
-        pace.spent += if finer { bytes } else { 0 };
+        if !finer
+            && !hit
+            && !hurried
+            && (pace.new_full() || (pace.new_budget.is_some() && self.new_picked >= UPLOADS_PER_LIST))
+        {
+            self.waiting.insert(handle);
+            return false;
+        }
+        if finer {
+            pace.spent += bytes;
+        } else if !hit && !hurried {
+            self.new_picked += 1;
+        }
         self.bytes += bytes;
         true
     }
@@ -1916,11 +2023,14 @@ impl Worker {
             Ok(None)
         } else {
             self.record(card, |list, pace| {
-                copied = fill(card, list, &jobs, &mut held);
+                let (did, new_spent, new_made) = fill(card, list, &jobs, &mut held);
+                copied = did;
+                pace.record_new(new_spent, new_made);
                 let first = jobs.len();
                 if top_up && card.options.batch && copied {
                     card.top_up(pace, &mut jobs);
-                    fill(card, list, &jobs[first..], &mut held);
+                    let (_, extra_spent, extra_made) = fill(card, list, &jobs[first..], &mut held);
+                    pace.record_new(extra_spent, extra_made);
                 }
                 copied
             })
@@ -2711,6 +2821,111 @@ mod tests {
         assert_eq!(pace.picks([(1, true, 1 << 20), (2, true, 85 << 20)].into_iter()), [true, false]);
         pace.turn(2, now);
         assert_eq!(pace.picks([(2, true, 85 << 20), (3, true, 1 << 20)].into_iter()), [true, false]);
+    }
+
+    #[test]
+    fn parse_new_budget_handles_default_disable_and_custom_ms() {
+        assert_eq!(parse_new_budget(None), Some(Duration::from_millis(NEW_A_FRAME_MS)));
+        assert_eq!(parse_new_budget(Some("")), Some(Duration::from_millis(NEW_A_FRAME_MS)));
+        for off in ["0", " 0 ", "0.0", "off", "OFF", "false", "no"] {
+            assert_eq!(parse_new_budget(Some(off)), None, "{off}");
+        }
+        assert_eq!(parse_new_budget(Some("2")), Some(Duration::from_millis(2)));
+        assert_eq!(parse_new_budget(Some("2.5")), Some(Duration::from_micros(2500)));
+        assert_eq!(parse_new_budget(Some("bogus")), Some(Duration::from_millis(NEW_A_FRAME_MS)));
+    }
+
+    #[test]
+    fn brand_new_textures_pause_when_budget_is_spent_and_resume_next_frame() {
+        let (now, mut pace) = (Instant::now(), Pace::default());
+        pace.new_budget = Some(Duration::from_millis(4));
+        pace.turn(1, now);
+        // At least one brand-new texture always progresses when nothing has been made yet this frame.
+        let mut batch = Batch::default();
+        assert!(batch.pick_job(&mut pace, 1, false, false, 1 << 20));
+        // Once the creation time budget is spent, non-hurried brand-new textures wait (and block later jobs on that handle).
+        pace.record_new(Duration::from_millis(4), 1);
+        assert!(!batch.pick_job(&mut pace, 2, false, false, 1 << 20));
+        assert!(!batch.pick_job(&mut pace, 2, true, false, 1 << 20));
+        // Cache hits that allocate nothing are not paused by the creation budget.
+        assert!(batch.pick_job(&mut pace, 3, false, true, 0));
+        // Next frame resets the budget and lets deferred brand-new textures proceed.
+        pace.turn(2, now + Duration::from_millis(16));
+        assert!(!pace.new_full());
+        let mut next_batch = Batch::default();
+        assert!(next_batch.pick_job(&mut pace, 2, false, false, 1 << 20));
+        // A long stall without frame turns also resets the budget.
+        pace.record_new(Duration::from_millis(5), 1);
+        assert!(pace.new_full());
+        pace.turn(2, now + Duration::from_millis(16) + FRAME_MOST);
+        assert!(!pace.new_full());
+    }
+
+    #[test]
+    fn hurried_brand_new_textures_bypass_the_creation_budget() {
+        let (now, mut pace) = (Instant::now(), Pace::default());
+        pace.new_budget = Some(Duration::from_millis(4));
+        pace.hurried = vec![20];
+        pace.turn(1, now);
+        pace.record_new(Duration::from_millis(10), 10);
+        let mut batch = Batch::default();
+        assert!(!batch.pick_job(&mut pace, 10, false, false, 1 << 20));
+        assert!(batch.pick_job(&mut pace, 20, false, false, 1 << 20));
+        assert!(!batch.pick_job(&mut pace, 30, false, false, 1 << 20));
+    }
+
+    #[test]
+    fn disabled_new_budget_or_loading_screen_allows_unlimited_new_textures() {
+        let Some(gpu) = Gpu::get() else { return };
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let make_card = |new_budget, in_world| {
+            Card::with(
+                &gpu.device,
+                Options { new_budget, in_world_override: Some(in_world), queue: true, skip_empty: true, ..Options::new() },
+            )
+            .unwrap()
+        };
+        let queue_many = |card: &Arc<Card>, count: u64| {
+            let chunk = card.room(16, true).unwrap().0;
+            for h in 0..count {
+                let tex = Tex::new(card, &key, &layout, 0);
+                card.send(Job {
+                    handle: h,
+                    into: tex,
+                    uploads: vec![Upload { chunk: chunk.clone(), parts: vec![(0, Default::default())], bytes: 64 }],
+                    kept: None,
+                    since: Instant::now(),
+                });
+            }
+        };
+        // Unlimited when disabled (LARP_PC_FILE_NEW_MS=0/off) even while in-world and over time.
+        let unlimited = make_card(None, true);
+        queue_many(&unlimited, UPLOADS_PER_LIST as u64 + 10);
+        let mut pace = Pace { new_spent: Duration::from_secs(1), new_made: 500, ..Pace::default() };
+        assert_eq!(unlimited.next(&mut pace).len(), UPLOADS_PER_LIST + 10);
+
+        // Unlimited on loading screens (in_world == false) even with a tight budget.
+        let loading = make_card(Some(Duration::from_millis(1)), false);
+        queue_many(&loading, UPLOADS_PER_LIST as u64 + 10);
+        let mut pace = Pace { new_spent: Duration::from_secs(1), new_made: 500, ..Pace::default() };
+        assert_eq!(loading.next(&mut pace).len(), UPLOADS_PER_LIST + 10);
+
+        // In-world with a tight budget caps each batch and pauses once spent, while letting hurried jobs through.
+        let paced = make_card(Some(Duration::from_millis(1)), true);
+        queue_many(&paced, UPLOADS_PER_LIST as u64 + 10);
+        let mut pace = Pace::default();
+        let first = paced.next(&mut pace);
+        assert_eq!(first.len(), UPLOADS_PER_LIST);
+        assert_eq!(lock(&paced.pending).jobs.len(), 10);
+        pace.record_new(Duration::from_millis(2), first.len());
+        assert!(paced.next(&mut pace).is_empty());
+        let _hurry = paced.hurry(UPLOADS_PER_LIST as u64 + 5);
+        let rushed = paced.next(&mut pace);
+        assert_eq!(rushed.iter().map(|j| j.handle).collect::<Vec<_>>(), vec![UPLOADS_PER_LIST as u64 + 5]);
+        drop(_hurry);
+        paced.frames.fetch_add(1, Relaxed);
+        assert_eq!(paced.next(&mut pace).len(), 9);
     }
 
     fn settle(card: &Card, worker: &mut Worker) -> Vec<u64> {
