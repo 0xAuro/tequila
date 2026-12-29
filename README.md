@@ -133,13 +133,53 @@ The native version comes from Hustler, Darner and LarpSandwich Native; see [ATTR
 
 ## Building from Source (Windows x64)
 
-Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
+Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, LLVM/Clang, Windows SDK (`dxc.exe`), WebView2 Runtime, and Node.js 22+ (with `npm` or `pnpm`).
+
+### Launcher (`tequila-launcher.exe`)
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "0.8.0"
+cd launcher
+npm ci
+npm run build
+cargo build --release --locked --manifest-path src-tauri\Cargo.toml
+```
+
+The built launcher is output to `launcher\src-tauri\target\release\tequila-launcher.exe`.
+
+For live UI development (hot-reloading the frontend inside the Tauri window) or running tests:
+
+```powershell
+cd launcher
+npm run tauri dev                                  # live dev window
+npm test                                           # frontend unit tests
+cargo test --manifest-path src-tauri\Cargo.toml    # Rust backend tests
+```
+
+### Native PC Renderer (`native/`)
+
+```powershell
+cd native
+cargo build --release --locked -p tequila-game --lib
+cargo build --release --locked -p tequila-native --bin tequila-native
+```
+
+Outputs `native\target\release\tequila_native.dll` and `native\target\release\tequila-native.exe`.
+
+### Classic Engine (`tequila.exe`)
+
+```powershell
+$env:TEQUILA_BUILD_ID = "local"
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
 cargo build --release --locked -p larp --bin tequila
 ```
-portwatch-verify-rdcogir2tawp
 
-The compiled engine binary is output to `target\release\tequila.exe`. It has the classic version alone; `scripts\build-release.ps1` builds the whole package with the native version (`native/`, a workspace of its own).
+Outputs `target\release\tequila.exe` (classic engine alone).
+
+### Full Portable Package
+
+`scripts\build-release.ps1` builds `tequila.exe`, `tequila-launcher.exe`, and the `native/` workspace together and packages `dist\tequila-win64.zip`:
+
+```powershell
+.\scripts\build-release.ps1 -Lto thin -SkipInstaller -AllowDirty   # fast local test build
+.\scripts\build-release.ps1 -Lto fat                               # full release build (clean tree)
+```
