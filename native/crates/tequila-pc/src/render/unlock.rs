@@ -232,6 +232,13 @@ fn metering(ini: &str) -> Option<&str> {
     of_section.filter_map(|line| line.split_once('=')).find(|(key, _)| key.trim().eq_ignore_ascii_case("Rtx30FlipMetering")).map(|(_, value)| value.trim())
 }
 
+fn json_u32(json: &str, key: &str) -> Option<u32> {
+    let quoted = format!("\"{key}\"");
+    let after = json[json.find(&quoted)? + quoted.len()..].trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
 /// How many times the frames the unlocker makes whatever the game asks for, by its `RTXMFG-Universal.json`. `None`: it follows the game.
 fn held_at(json: &str) -> Option<u32> {
     let after = |key: &str| Some(json[json.find(key)? + key.len()..].trim_start().strip_prefix(':')?.trim_start());
@@ -239,8 +246,39 @@ fn held_at(json: &str) -> Option<u32> {
     if after("\"followGame\"").is_some_and(|v| v.starts_with("true") || v.starts_with('1')) {
         return None;
     }
-    let digits: String = after("\"multiplier\"")?.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+    json_u32(json, "multiplier")
+}
+
+/// Diagnostic status for XeMFG standalone: whether `xemfgStandalone=1` is set in `RTXMFG-Universal.json` and where
+/// Intel's `libxess_fg.dll` + `libxell.dll` pair sits. Returns `(ready, message)`.
+fn xemfg_status(program: &Path, unlocker: &Path) -> (bool, String) {
+    let pair = |dir: &Path| dir.join("libxess_fg.dll").is_file() && dir.join("libxell.dll").is_file();
+    let pair_dir = [unlocker.with_file_name("RTXMFG-XeSS"), unlocker.parent().unwrap_or(program).to_owned(), program.to_owned()]
+        .into_iter()
+        .find(|dir| pair(dir));
+    let configs = [program.to_owned(), program.join(FOLDER)];
+    let config = configs
+        .iter()
+        .find_map(|dir| std::fs::read(dir.join(CONTROL)).ok().map(|b| (dir.join(CONTROL), String::from_utf8_lossy(&b).into_owned())));
+    let switched_on = config.as_ref().is_some_and(|(_, text)| json_u32(text, "xemfgStandalone") == Some(1));
+    let has_multiplier = config.as_ref().is_some_and(|(_, text)| json_u32(text, "multiplier").is_some());
+    match (switched_on && has_multiplier, pair_dir) {
+        (true, Some(dir)) => (true, format!("XeMFG standalone is on (xemfgStandalone=1); Intel XeSS FG pair in {}", dir.display())),
+        (false, _) => (
+            false,
+            format!(
+                "XeMFG standalone requested (LARP_XEMFG=1), but {CONTROL} in {} has no xemfgStandalone=1 with multiplier",
+                program.join(FOLDER).display()
+            ),
+        ),
+        (true, None) => (
+            false,
+            format!(
+                "XeMFG standalone is on, but libxess_fg.dll and libxell.dll were not found together in {}",
+                unlocker.with_file_name("RTXMFG-XeSS").display()
+            ),
+        ),
+    }
 }
 
 /// What decides on an RTX 20 or 30 whether there is more than 2x, for the log: `program` is the folder of the program. What lies beside the program goes
@@ -335,7 +373,16 @@ pub(super) fn before_the_device() {
                     UNLOCKER.store(true, Relaxed);
                     tracing::info!("MFG Unlocker: loaded ({})", path.display());
                     if let Some(program) = &program {
-                        tracing::info!("MFG Unlocker: {}", settings_in(program));
+                        if xemfg_wanted() {
+                            let (ok, message) = xemfg_status(program, &path);
+                            if ok {
+                                tracing::info!("MFG Unlocker: {message}");
+                            } else {
+                                tracing::warn!("MFG Unlocker: {message}");
+                            }
+                        } else {
+                            tracing::info!("MFG Unlocker: {}", settings_in(program));
+                        }
                     }
                 }
                 Err(why) => tracing::warn!("MFG Unlocker: not loaded: {why}"),
@@ -537,5 +584,29 @@ mod tests {
         for otherwise in [false, true] {
             assert_eq!((makes(None, otherwise), makes(Some("1"), otherwise), makes(Some("0"), otherwise)), (otherwise, true, false));
         }
+    }
+
+    #[test]
+    fn xemfg_status_reports_missing_pair_and_config() {
+        let base = std::env::temp_dir().join(format!("tequila-xemfg-{}", std::process::id()));
+        let program = base.join("native");
+        let own = program.join(FOLDER);
+        let unlocker = base.join("mfg").join("MFGUnlocker.dll");
+        let pair = unlocker.with_file_name("RTXMFG-XeSS");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(unlocker.parent().unwrap()).unwrap();
+        assert!(!xemfg_status(&program, &unlocker).0);
+        std::fs::write(own.join(CONTROL), r#"{"xemfgStandalone":1}"#).unwrap();
+        assert!(!xemfg_status(&program, &unlocker).0, "missing multiplier");
+        std::fs::write(own.join(CONTROL), r#"{"multiplier":2,"xemfgStandalone":1}"#).unwrap();
+        let (ok, msg) = xemfg_status(&program, &unlocker);
+        assert!(!ok && msg.contains("RTXMFG-XeSS"), "{msg}");
+        std::fs::create_dir_all(&pair).unwrap();
+        std::fs::write(pair.join("libxess_fg.dll"), b"fg").unwrap();
+        assert!(!xemfg_status(&program, &unlocker).0, "half a pair");
+        std::fs::write(pair.join("libxell.dll"), b"xell").unwrap();
+        let (ok, msg) = xemfg_status(&program, &unlocker);
+        assert!(ok && msg.contains("xemfgStandalone=1"), "{msg}");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

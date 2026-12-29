@@ -2135,7 +2135,20 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
     const stack = dlssFgStackState()
     if (stack.checked) {
-      if (stack.streamlineReady && stack.mfgReady && !stack.mfgCurrent) {
+      const fg = settingValue('frame_generation')
+      const xemfgOnly = config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled && (fg === 'default' || fg === 'off')
+      if (xemfgOnly) {
+        if (stack.mfgReady && !stack.mfgCurrent) {
+          desc = 'Another MFG-Unlocker version is installed. Update installs v1.8.2.'
+          extraAction = renderMfgUpdateButton()
+        } else if (stack.mfgReady) {
+          desc = 'MFG-Unlocker v1.8.2 verified — ready for XeMFG standalone.'
+        } else {
+          const disabled = !config.paths.larpExe || runtimeBusy || isBusyProcess() || updateInstalling
+          desc = 'Requires the MFG-Unlocker runtime for XeMFG standalone.'
+          extraAction = `<button type="button" class="btn sm primary" data-runtime="mfg"${disabled ? ' disabled' : ''}>${icons.download}<span>Install MFG-Unlocker</span></button>`
+        }
+      } else if (stack.streamlineReady && stack.mfgReady && !stack.mfgCurrent) {
         desc = 'Another MFG-Unlocker version is installed. Update installs v1.8.2.'
         extraAction = renderMfgUpdateButton()
       } else if (stack.streamlineReady && stack.mfgReady) {
@@ -4513,6 +4526,9 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
+  if (key === 'xemfgStandalone' && value === true && !config.launch.useMfgUnlocker) {
+    config.launch.useMfgUnlocker = true
+  }
   // The switch counts again, and not the mode the game kept from the last time.
   if (key === 'perfOverlay' && config.paths.dataDir) {
     delete values.overlay_mode
