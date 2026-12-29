@@ -157,7 +157,7 @@ fn rt_scratch_trim_preserves_a_warm_bench_and_rechecks_its_return_time() {
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
 
-fn structures_opt() -> bool {
+pub(super) fn structures_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_PC_STRUCTURES_OPT").map_or(true, |v| rays::enabled(&v)))
 }
@@ -1086,13 +1086,21 @@ impl Recorder {
         let geometries = &geometries[..];
         let sum = job.of.sum(geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
-        // (Asked now: what the engine was told once may have been for fewer instances.)
-        let ask = || all.sizes(&job.of, geometries);
-        let sizes = if structures_opt() { self.spare.sizes.get(self.spare.opt2, &job.of, geometries, sum, ask) } else { ask() };
-        if !again && sizes[0] > room {
-            return Err("a structure that takes more than its memory".into());
-        }
-        let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
+        // Skip `GetRaytracingAccelerationStructurePrebuildInfo` on identical bottom-level `PERFORM_UPDATE` refits:
+        // for `!top`, `before.sum == sum` guarantees geometry count, flags, formats, and vertex/index counts match.
+        // (`top` ignores `job.of.count` in `Inputs::sum`, so it always re-queries.)
+        let cached_scratch = if !top && again { all.update_scratch(job.to) } else { 0 };
+        let (update_scratch, notes) = if cached_scratch != 0 {
+            (cached_scratch, cached_scratch.max(256).next_multiple_of(256))
+        } else {
+            // (Asked now: what the engine was told once may have been for fewer instances.)
+            let ask = || all.sizes(&job.of, geometries);
+            let sizes = if structures_opt() { self.spare.sizes.get(self.spare.opt2, &job.of, geometries, sum, ask) } else { ask() };
+            if !again && sizes[0] > room {
+                return Err("a structure that takes more than its memory".into());
+            }
+            (if top { 0 } else { sizes[2] }, sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256))
+        };
 
         // Where everything is, before anything is written down of it.
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
@@ -1153,18 +1161,38 @@ impl Recorder {
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         let same = before == Some(is);
         let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
+        all.set_update_scratch(job.to, update_scratch);
+        // A structure that may be brought up to date keeps its unpacked indices: they do not change between refits.
+        let use_ib_cache = !top && (is.flags & ALLOW_UPDATE) != 0;
+        if !top && (!again || !use_ib_cache) {
+            all.clear_cached_ibs(job.to);
+        }
 
         let mut first = 0;
         for (i, g) in geometries.iter().enumerate() {
             let [mut numbers_at, mut corners_at] = batch.places[i];
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let (from, at) = split(numbers_at);
-                let end = Self::end_of(&r.space, g.numbers_at(), at);
-                let words = [g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                let (output, shared) = self.spare.decodes.output(&mut batch.unpacking, Step::Triangles, from, words, || bench.reserve(numbers), opt);
-                numbers_at = output;
-                batch.indices_reused[usize::from(again)] += u64::from(shared);
+                let key = (g.numbers_at(), g.triangles(), g.counts().1, g.turned());
+                let hit = (use_ib_cache && again).then(|| all.cached_ib_hit(job.to, i, key, numbers, self.number)).flatten();
+                if let Some(va) = hit {
+                    numbers_at = va;
+                } else {
+                    let (from, at) = split(numbers_at);
+                    let end = Self::end_of(&r.space, g.numbers_at(), at);
+                    let words = [g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                    // Its own place is taken only when the batch has no output of the same numbers to share.
+                    let reserve = || {
+                        let own = use_ib_cache.then(|| all.cached_ib(job.to, i, key, numbers, false, self.number)).flatten();
+                        own.map_or_else(|| bench.reserve(numbers), |(va, _)| va)
+                    };
+                    let (output, shared) = self.spare.decodes.output(&mut batch.unpacking, Step::Triangles, from, words, reserve, opt);
+                    if shared && use_ib_cache {
+                        all.forget_cached_ib(job.to, i);
+                    }
+                    numbers_at = output;
+                    batch.indices_reused[usize::from(again)] += u64::from(shared);
+                }
             } else {
                 if g.turned() {
                     r.why("a geometry whose triangles are turned and not packed");
@@ -1500,7 +1528,11 @@ impl Recorder {
                 if together {
                     rays::build_barrier(&list, Edge::BeforeBuild, self.compute_queue);
                 } else if !reuse_list || !batch.beside.is_empty() {
-                    rays::build_barrier(&list, Edge::Unpacked { dispatch, copy }, self.compute_queue);
+                    if dispatch && !copy {
+                        rays::barrier_after_unpack(&list);
+                    } else {
+                        rays::build_barrier(&list, Edge::Unpacked { dispatch, copy }, self.compute_queue);
+                    }
                 }
                 let unpacked = if batched && !has_top {
                     batch.unpacking.len()
