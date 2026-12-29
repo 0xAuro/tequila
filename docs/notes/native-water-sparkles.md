@@ -1,4 +1,4 @@
-# Native: water sparkles on AMD (open, for neon)
+# Native: water sparkles on AMD (open)
 
 Status on 2026-12-29: there is a workaround, off by default as zadyma asked. The cause is not known.
 
