@@ -6072,7 +6072,7 @@ function wireEvents(): void {
       void setLanguage(target.value)
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
-    } else if (target.dataset.modToggle || target.dataset.modProfile || target.dataset.vtoggle) {
+    } else if (target.dataset.modToggle || target.dataset.modProfile || target.dataset.vtoggle || target.dataset.vise !== undefined) {
       modsPage.change(target)
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
