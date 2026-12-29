@@ -56,18 +56,19 @@ pub(super) const MODS_PAGE: usize = 10;
 pub(super) const PAGE_COUNT: usize = 11;
 
 pub(super) fn page_names() -> [&'static str; PAGE_COUNT] {
+    let t = larp_core::i18n::text;
     [
-        "Display",
-        "Upscaling",
-        "Ray Tracing",
-        "HDR & FX",
-        "Camera & World",
-        "Quality",
-        "Textures & LOD",
-        "Audio",
-        "Interface",
-        "Controls",
-        larp_core::i18n::text("menu.f10.mods.tab"),
+        t("menu.f10.tab.display"),
+        t("menu.f10.tab.upscaling"),
+        t("menu.f10.tab.ray_tracing"),
+        t("menu.f10.tab.hdr_fx"),
+        t("menu.f10.tab.camera_world"),
+        t("menu.f10.tab.quality"),
+        t("menu.f10.tab.textures_lod"),
+        t("menu.f10.tab.audio"),
+        t("menu.f10.tab.interface"),
+        t("menu.f10.tab.controls"),
+        t("menu.f10.mods.tab"),
     ]
 }
 
@@ -258,10 +259,19 @@ fn pick(index: usize) -> Pick {
 }
 
 fn label(def: &Setting) -> &'static str {
+    let key = format!("setting.{}.label", def.key);
+    if let Some(translated) = larp_core::i18n::lookup(&key) {
+        return translated;
+    }
     match def.key {
         "rr_preset" => "RR Preset",
         _ => def.label,
     }
+}
+
+fn about_text(def: &Setting) -> &'static str {
+    let key = format!("setting.{}.about", def.key);
+    larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
 fn default_is_off(def: &Setting) -> bool {
@@ -377,9 +387,9 @@ fn when_text(when: When) -> (&'static str, Tone) {
 
 fn when_said(when: When) -> String {
     match when {
-        When::Now => "Takes effect at once.".into(),
-        When::Reset => "Takes effect at once: the title makes its renderer's resources again.".into(),
-        When::Start(why) => format!("Takes effect at the next start ({why})."),
+        When::Now => larp_core::i18n::text("menu.effect.now").to_owned(),
+        When::Reset => larp_core::i18n::text("menu.effect.reset").to_owned(),
+        When::Start(why) => larp_core::i18n::format("menu.effect.start", &[&why]),
     }
 }
 
@@ -425,14 +435,15 @@ impl MaxRt {
     }
 
     fn effect(self) -> &'static str {
-        match self {
-            Self::Pending => "Change saved for the next launch. The current session is unchanged.",
-            Self::Off => "Max Ray Tracing is off.",
-            Self::Active => "Max Ray Tracing is active in this session.",
-            Self::Ready => "Max Ray Tracing is ready when the scene uses it.",
-            Self::Paused => "Max Ray Tracing resumes automatically when Ray Reconstruction has enough VRAM.",
-            Self::Inactive => "Your preference is saved. Max Ray Tracing needs DLSS and Ray Reconstruction.",
-        }
+        let key = match self {
+            Self::Pending => "menu.f10.max_rt.pending",
+            Self::Off => "menu.f10.max_rt.off",
+            Self::Active => "menu.f10.max_rt.active",
+            Self::Ready => "menu.f10.max_rt.ready",
+            Self::Paused => "menu.f10.max_rt.paused",
+            Self::Inactive => "menu.f10.max_rt.inactive",
+        };
+        larp_core::i18n::text(key)
     }
 }
 
@@ -440,7 +451,7 @@ impl MaxRt {
 fn status(o: &Shown) -> String {
     let def = o.def;
     if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "hdr_brightness_multiplier" | "hdr_peak_nits") && !render::hdr::on() {
-        return "No effect while HDR10 is inactive.".into();
+        return larp_core::i18n::text("menu.f10.hdr_inactive").to_owned();
     }
     match def.target {
         Target::Hdr => render::hdr::status(),
@@ -496,19 +507,36 @@ pub(super) fn limiter_row() -> Row {
     row(Band::Plain, vec![span(1, "Limiter:", Tone::Dim), span(10, text, tone)])
 }
 
-/// So many rows of text, no more and no less.
+/// So many rows of text, no more and no less. UTF-8 / CJK width-aware.
 pub(super) fn wrapped(text: &str, rows: usize, tone: Tone) -> Vec<Row> {
     let width = usize::from(COLUMNS - 2);
     let mut lines = vec![String::new()];
     for word in text.split_whitespace() {
+        let word_w = larp_core::i18n::display_width(word);
         let line = lines.last_mut().expect("one line at least");
-        if !line.is_empty() && line.len() + 1 + word.len() > width {
-            lines.push(word.to_owned());
-        } else {
-            if !line.is_empty() {
-                line.push(' ');
-            }
+        let line_w = larp_core::i18n::display_width(line);
+        if !line.is_empty() && line_w + 1 + word_w <= width {
+            line.push(' ');
             line.push_str(word);
+        } else if word_w <= width {
+            if !line.is_empty() {
+                lines.push(word.to_owned());
+            } else {
+                line.push_str(word);
+            }
+        } else {
+            // Break long space-less tokens (e.g. Chinese sentences) on character boundaries.
+            if !line.is_empty() {
+                lines.push(String::new());
+            }
+            for ch in word.chars() {
+                let cw = larp_core::i18n::char_width(ch);
+                let cur = lines.last_mut().expect("one line at least");
+                if !cur.is_empty() && larp_core::i18n::display_width(cur) + cw > width {
+                    lines.push(String::new());
+                }
+                lines.last_mut().expect("one line at least").push(ch);
+            }
         }
     }
     lines.resize(rows, String::new());
@@ -680,7 +708,7 @@ impl Menu {
         }
         if act & CONFIRM != 0 {
             match &o.fixed {
-                Some((_, by)) => self.note = Some(format!("Fixed by {by} in the environment: not changed here.")),
+                Some((_, by)) => self.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[by])),
                 None => self.edit = Some(begins_at(o)),
             }
         } else if act & BACK != 0 {
@@ -760,7 +788,7 @@ impl Menu {
         if let Err(why) = settings::choose(o.def.key, to) {
             tracing::warn!("menu: {}: {why}", o.def.key);
             _ = settings::try_pick(o.def.key, was);
-            self.note = Some("Could not save settings.ini. Check file access and try again.".into());
+            self.note = Some(larp_core::i18n::text("menu.f10.save_failed").to_owned());
         }
     }
 
@@ -886,15 +914,15 @@ impl Menu {
         let paused = self.rr_paused || raw_status == render::raw::LOW_VRAM;
         let top = self.top[self.page].min(at);
         let about = match self.page {
-            DISPLAY_PAGE => "Window mode, frame rate, scaling, and startup behavior.",
-            UPSCALING_PAGE => "Upscalers, frame generation, latency, and neural rendering.",
-            RAY_TRACING_PAGE => "Ray tracing, path tracing, and reconstruction controls.",
-            HDR_FX_PAGE => "HDR tone mapping, color grading, and screen effects.",
-            CAMERA_WORLD_PAGE => "First-person camera, draw distance, and world density.",
-            QUALITY_PAGE => "Engine lighting, shadows, reflections, water, and volumetrics.",
-            TEXTURES_LOD_PAGE => "Texture streaming, LOD scales, and per-asset limits.",
-            AUDIO_PAGE => "Output device, volume, speakers, and audio scheduling.",
-            INTERFACE_PAGE => "F10 menu style, performance overlay, and HUD layout.",
+            DISPLAY_PAGE => larp_core::i18n::text("menu.f10.about.display"),
+            UPSCALING_PAGE => larp_core::i18n::text("menu.f10.about.upscaling"),
+            RAY_TRACING_PAGE => larp_core::i18n::text("menu.f10.about.ray_tracing"),
+            HDR_FX_PAGE => larp_core::i18n::text("menu.f10.about.hdr_fx"),
+            CAMERA_WORLD_PAGE => larp_core::i18n::text("menu.f10.about.camera_world"),
+            QUALITY_PAGE => larp_core::i18n::text("menu.f10.about.quality"),
+            TEXTURES_LOD_PAGE => larp_core::i18n::text("menu.f10.about.textures_lod"),
+            AUDIO_PAGE => larp_core::i18n::text("menu.f10.about.audio"),
+            INTERFACE_PAGE => larp_core::i18n::text("menu.f10.about.interface"),
             _ => "",
         };
         let count = span(WHEN_AT + 6, format!("{}/{}", (at + 1).min(all), all), Tone::Dim);
@@ -902,8 +930,8 @@ impl Menu {
         for slot in 0..VISIBLE {
             let selected = top + slot == at;
             if self.page == INTERFACE_PAGE && top + slot == list.len() {
-                let value = if self.exit_pending { "Confirm exit?" } else { "To desktop" };
-                let spans = vec![span(LABEL_AT, "Exit Game", if selected { Tone::Heading } else { Tone::Text }), span(VALUE_AT, value, Tone::Later)];
+                let value = larp_core::i18n::text(if self.exit_pending { "menu.f10.exit.confirm" } else { "menu.f10.exit.value" });
+                let spans = vec![span(LABEL_AT, larp_core::i18n::text("menu.f10.exit.label"), if selected { Tone::Heading } else { Tone::Text }), span(VALUE_AT, value, Tone::Later)];
                 rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
                 continue;
             }
@@ -939,7 +967,7 @@ impl Menu {
         }
         rows.push(rule());
         let selected = list.get(at);
-        let about = if exit { "Close the game and return to the desktop. Unsaved progress may be lost." } else { selected.map_or("", |o| o.def.about) };
+        let about = if exit { larp_core::i18n::text("menu.f10.exit.about") } else { selected.map_or("", |o| about_text(o.def)) };
         rows.extend(wrapped(about, ABOUT_ROWS, Tone::Text));
         let (effect, tone, state) = match selected {
             Some(o) if matches!(o.def.target, Target::PathTracing | Target::StandaloneRtao) => {
@@ -948,30 +976,34 @@ impl Menu {
                 } else {
                     render::pt::rtao_held()
                 };
-                let detail = if render::pt::switch_pending() { "Waiting for the next frame reset." } else { reason.unwrap_or("Changes apply at the next frame reset.") };
-                (detail.into(), if reason.is_some() { Tone::Later } else { Tone::Now }, status(o))
+                let detail = if render::pt::switch_pending() {
+                    larp_core::i18n::text("menu.f10.pt_waiting")
+                } else {
+                    reason.unwrap_or_else(|| larp_core::i18n::text("menu.f10.pt_next_reset"))
+                };
+                (detail.to_owned(), if reason.is_some() { Tone::Later } else { Tone::Now }, status(o))
             }
             Some(o) if o.def.target == Target::RayReconstruction && paused => (
-                "Super Resolution is in use until enough VRAM is available.".into(), Tone::Later, render::raw::LOW_VRAM.into()
+                larp_core::i18n::text("menu.f10.rr_paused").to_owned(), Tone::Later, render::raw::LOW_VRAM.into()
             ),
             Some(o) => match (&o.fixed, when_of(o.def)) {
                 (Some((value, by)), _) => {
                     let state = if o.def.target == Target::BeerRr { raw_status } else { "" };
-                    (format!("Fixed by {by}={value} in the environment; the file's value is not used."), Tone::Fixed, state.into())
+                    (larp_core::i18n::format("menu.effect.env", &[by, value]), Tone::Fixed, state.into())
                 }
                 (None, _) if o.def.target == Target::BeerRr => {
                     let rt = MaxRt::of(o, raw_status);
                     (rt.effect().into(), rt.badge().1, raw_status.into())
                 }
-                (None, _) if previews(o.def) => ("Preview live. Confirm to save to settings.ini.".into(), Tone::Now, status(o)),
+                (None, _) if previews(o.def) => (larp_core::i18n::text("menu.f10.preview_live").to_owned(), Tone::Now, status(o)),
                 (None, when @ When::Start(_)) if o.running != o.pick => {
-                    (when_said(when), Tone::Later, format!("This run: {}.", text(o, o.running)))
+                    (when_said(when), Tone::Later, larp_core::i18n::format("menu.f10.this_run", &[&text(o, o.running)]))
                 }
                 (None, when) => (when_said(when), when_text(when).1, status(o)),
             },
             None if exit => {
-                let effect = if self.exit_pending { "Press A or Enter again to exit. Press B or Esc to cancel." } else { "Press A or Enter to review the exit confirmation." };
-                (effect.into(), Tone::Later, String::new())
+                let effect = larp_core::i18n::text(if self.exit_pending { "menu.f10.exit.effect_confirm" } else { "menu.f10.exit.effect_prompt" });
+                (effect.to_owned(), Tone::Later, String::new())
             }
             None => (String::new(), Tone::Dim, String::new()),
         };
@@ -998,7 +1030,7 @@ fn track(o: &Shown, selected: bool, edit: Option<usize>) -> Row {
     let at = track_index(o, index(value)).saturating_sub(first);
     let mark = (at * usize::from(u16::MAX) / (last - first)) as u16;
     let spans = vec![
-        span(LABEL_AT, o.def.label, if selected { Tone::Heading } else { Tone::Text }),
+        span(LABEL_AT, label(o.def), if selected { Tone::Heading } else { Tone::Text }),
         span(if o.def.target == Target::FirstPersonFov { 21 } else { 28 }, text(o, value), Tone::Value),
         span(WHEN_AT, RESET, if value.is_some() { Tone::Text } else { Tone::Dim }),
         span(WHEN_AT + 10, "now", Tone::Now),

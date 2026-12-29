@@ -508,61 +508,62 @@ fn classify_row_control(val_text: &str, val_tone: Tone, when_text: &str) -> RowC
 }
 
 fn parse_hints(raw: &str) -> Vec<HintItem> {
+    let tr = super::tr;
     let lower = raw.to_ascii_lowercase();
     if lower.contains("mouse1") || lower.contains("delete clear") {
         return vec![
-            HintItem { key: "Key / Mouse".into(), action: "Bind".into() },
-            HintItem { key: "Del".into(), action: "Clear".into() },
-            HintItem { key: "Esc".into(), action: "Cancel".into() },
+            HintItem { key: tr("menu.f10.key.key_mouse", "Key / Mouse").into(), action: tr("menu.f10.hint.bind", "Bind").into() },
+            HintItem { key: "Del".into(), action: tr("menu.f10.hint.clear", "Clear").into() },
+            HintItem { key: "Esc".into(), action: tr("menu.f10.hint.cancel", "Cancel").into() },
         ];
     }
     if lower.contains("down reset") {
         return vec![
-            HintItem { key: "Left/Right".into(), action: "Adjust".into() },
-            HintItem { key: "Down".into(), action: "Reset".into() },
-            HintItem { key: "Enter / A".into(), action: "Save".into() },
-            HintItem { key: "Esc / B".into(), action: "Cancel".into() },
+            HintItem { key: "Left/Right".into(), action: tr("menu.f10.hint.adjust", "Adjust").into() },
+            HintItem { key: "Down".into(), action: tr("menu.f10.hint.reset", "Reset").into() },
+            HintItem { key: "Enter / A".into(), action: tr("menu.f10.hint.save", "Save").into() },
+            HintItem { key: "Esc / B".into(), action: tr("menu.f10.hint.cancel", "Cancel").into() },
         ];
     }
     if lower.contains("preview") && lower.contains("cancel") {
         return vec![
             HintItem {
                 key: "Left/Right".into(),
-                action: "Preview".into(),
+                action: tr("menu.f10.hint.preview", "Preview").into(),
             },
             HintItem {
                 key: "Enter / A".into(),
-                action: "Keep".into(),
+                action: tr("menu.f10.hint.keep", "Keep").into(),
             },
             HintItem {
                 key: "Esc / B".into(),
-                action: "Cancel".into(),
+                action: tr("menu.f10.hint.cancel", "Cancel").into(),
             },
         ];
     }
     if lower.contains("choose") && lower.contains("cancel") {
         return vec![
-            HintItem { key: "Left/Right".into(), action: "Choose".into() },
-            HintItem { key: "Enter / A".into(), action: "Apply".into() },
-            HintItem { key: "Esc / B".into(), action: "Cancel".into() },
+            HintItem { key: "Left/Right".into(), action: tr("menu.f10.hint.choose", "Choose").into() },
+            HintItem { key: "Enter / A".into(), action: tr("menu.f10.hint.apply", "Apply").into() },
+            HintItem { key: "Esc / B".into(), action: tr("menu.f10.hint.cancel", "Cancel").into() },
         ];
     }
     // The page "Mods" of Tequila Native: nothing there is changed.
     if lower.contains("filter/refresh") {
         return vec![
-            HintItem { key: "Arrows / D-Pad".into(), action: "Navigate".into() },
-            HintItem { key: "Left/Right".into(), action: "Tab".into() },
-            HintItem { key: "Enter / A".into(), action: "Filter / Refresh".into() },
-            HintItem { key: "Esc / B".into(), action: "Close".into() },
-            HintItem { key: "F10".into(), action: "Hide".into() },
+            HintItem { key: "Arrows / D-Pad".into(), action: tr("menu.f10.hint.navigate", "Navigate").into() },
+            HintItem { key: "L/R / LB·RB".into(), action: tr("menu.f10.hint.tab", "Tab").into() },
+            HintItem { key: "Enter / A".into(), action: tr("menu.f10.hint.filter_refresh", "Filter / Refresh").into() },
+            HintItem { key: "Esc / B".into(), action: tr("menu.f10.hint.close", "Close").into() },
+            HintItem { key: "F10".into(), action: tr("menu.f10.hint.hide", "Hide").into() },
         ];
     }
     vec![
-        HintItem { key: "Arrows / D-Pad".into(), action: "Navigate".into() },
-        HintItem { key: "L/R / LB·RB".into(), action: "Tab".into() },
-        HintItem { key: "Enter / A".into(), action: "Toggle / Edit".into() },
-        HintItem { key: "Esc / B".into(), action: "Close".into() },
-        HintItem { key: "F10".into(), action: "Hide".into() },
+        HintItem { key: "Arrows / D-Pad".into(), action: tr("menu.f10.hint.navigate", "Navigate").into() },
+        HintItem { key: "L/R / LB·RB".into(), action: tr("menu.f10.hint.tab", "Tab").into() },
+        HintItem { key: "Enter / A".into(), action: tr("menu.f10.hint.toggle_edit", "Toggle / Edit").into() },
+        HintItem { key: "Esc / B".into(), action: tr("menu.f10.hint.close", "Close").into() },
+        HintItem { key: "F10".into(), action: tr("menu.f10.hint.hide", "Hide").into() },
     ]
 }
 
@@ -1132,7 +1133,8 @@ fn paint_category_rail(
     // Eyebrow header
     let head_h = 38.0 * s;
     let eye_font = 10.5 * s;
-    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, "CATEGORIES");
+    let categories_label = super::tr("menu.f10.categories", "CATEGORIES");
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, categories_label);
     canvas.draw_text(
         rail.x + 16.0 * s,
         rail.y + head_h * 0.5 - eh * 0.5,
@@ -1140,7 +1142,7 @@ fn paint_category_rail(
         eye_font,
         rgba(p.fg_subtle, 240),
         TextAlign::Left,
-        "CATEGORIES",
+        categories_label,
     );
     canvas.fill_hline(
         rail.x + 10.0 * s,
@@ -1211,7 +1213,8 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
         let sep_x = logo_rect.right() + 18.0 * s;
         canvas.fill_hline(sep_x, cy - 11.0 * s, 1.0, 22.0 * s, theme.divider);
         let crumb_font = 11.0 * s;
-        let (_, ch) = Canvas::measure_text(FontStyle::UiBold, crumb_font, "SETTINGS");
+        let settings_label = super::tr("menu.f10.settings_upper", "SETTINGS");
+        let (_, ch) = Canvas::measure_text(FontStyle::UiBold, crumb_font, settings_label);
         canvas.draw_text(
             sep_x + 16.0 * s,
             cy - ch - 1.5 * s,
@@ -1219,10 +1222,10 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
             crumb_font,
             rgba(p.fg_subtle, 235),
             TextAlign::Left,
-            "SETTINGS",
+            settings_label,
         );
         let active_font = 16.5 * s;
-        let active_upper = active_name.to_ascii_uppercase();
+        let active_upper = active_name.to_uppercase();
         let (_, ah) = Canvas::measure_text(FontStyle::Display, active_font, &active_upper);
         canvas.draw_text(
             sep_x + 16.0 * s,
@@ -1255,8 +1258,9 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
             canvas.draw_text(unit_x - 5.0 * s, fps_y, FontStyle::Numeric, fps_font, rgba(p.fg, 255), TextAlign::Right, &fps_txt);
         }
         _ => {
-            let (_, th) = Canvas::measure_text(FontStyle::UiSemi, 12.0 * s, "Settings");
-            canvas.draw_text(right, cy - th * 0.5, FontStyle::UiSemi, 12.0 * s, rgba(p.fg_muted, 240), TextAlign::Right, "Settings");
+            let settings_label = super::tr("menu.f10.title", "Settings");
+            let (_, th) = Canvas::measure_text(FontStyle::UiSemi, 12.0 * s, settings_label);
+            canvas.draw_text(right, cy - th * 0.5, FontStyle::UiSemi, 12.0 * s, rgba(p.fg_muted, 240), TextAlign::Right, settings_label);
         }
     }
 }
@@ -1435,8 +1439,8 @@ fn paint_settings_card(
     let active_name = model
         .tabs
         .get(model.active_tab)
-        .map_or("SETTINGS", String::as_str);
-    let title_upper = active_name.to_ascii_uppercase();
+        .map_or_else(|| super::tr("menu.f10.settings_upper", "SETTINGS"), String::as_str);
+    let title_upper = active_name.to_uppercase();
     let head_font = 11.5 * s;
     let sub_font = 12.0 * s;
     let (_, hh) = Canvas::measure_text(FontStyle::UiBold, head_font, &title_upper);
@@ -1617,7 +1621,8 @@ fn paint_settings_card(
                         rr.h * 0.5,
                         super::tequila_perf::faded(if *reset_enabled { theme.border_card } else { theme.divider }, 0.6),
                     );
-                    let (_, rh) = Canvas::measure_text(FontStyle::UiSemi, 11.0 * s, "Reset");
+                    let reset_label = super::tr("menu.f10.hint.reset", "Reset");
+                    let (_, rh) = Canvas::measure_text(FontStyle::UiSemi, 11.0 * s, reset_label);
                     canvas.draw_text(
                         rr.x + rr.w * 0.5,
                         rr.center_y() - rh * 0.5,
@@ -1625,7 +1630,7 @@ fn paint_settings_card(
                         11.0 * s,
                         rgba(if *reset_enabled { p.fg } else { p.fg_subtle }, 240),
                         TextAlign::Center,
-                        "Reset",
+                        reset_label,
                     );
                 }
             }
@@ -1827,13 +1832,19 @@ fn game_card(canvas: &mut Canvas, rect: Rect, s: f32) {
 }
 
 fn game_when_label<'a>(raw: &'a str) -> &'a str {
+    let tr = super::tr;
     match raw.trim().to_ascii_lowercase().as_str() {
-        "now" => "LIVE",
-        "now, resets" => "RESET",
-        "next start" => "RESTART",
-        "environment" => "ENV",
-        "rebind" => "REBIND",
-        "listening" => "LISTEN",
+        "now" => tr("menu.f10.timing.live_upper", "LIVE"),
+        "now, resets" => tr("menu.f10.timing.reset_upper", "RESET"),
+        "next start" => tr("menu.f10.timing.restart_upper", "RESTART"),
+        "environment" => tr("menu.f10.timing.env_upper", "ENV"),
+        "rebind" => tr("menu.f10.timing.rebind_upper", "REBIND"),
+        "listening" => tr("menu.f10.timing.listen_upper", "LISTEN"),
+        "active" => tr("menu.f10.badge.active", "active"),
+        "ready" => tr("menu.f10.badge.ready", "ready"),
+        "paused" => tr("menu.f10.badge.paused", "paused"),
+        "inactive" => tr("menu.f10.badge.inactive", "inactive"),
+        "off" => tr("menu.f10.badge.off", "off"),
         _ => raw.trim(),
     }
 }
@@ -1857,7 +1868,8 @@ fn paint_game_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout
     let left_x = layout.shell.x + 22.0 * s;
 
     let title_font = 21.0 * s;
-    let (tw, th) = Canvas::measure_text(FontStyle::Display, title_font, "SETTINGS");
+    let settings_label = super::tr("menu.f10.settings_upper", "SETTINGS");
+    let (tw, th) = Canvas::measure_text(FontStyle::Display, title_font, settings_label);
     canvas.draw_text(
         left_x,
         cy - th * 0.5,
@@ -1865,13 +1877,13 @@ fn paint_game_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout
         title_font,
         rgba(GAME_FG, 255),
         TextAlign::Left,
-        "SETTINGS",
+        settings_label,
     );
 
     if let Some(active) = model.tabs.get(model.active_tab) {
         let sep_x = left_x + tw + 16.0 * s;
         canvas.fill_hline(sep_x, cy - 10.0 * s, 1.0, 20.0 * s, GAME_BORDER);
-        let cat_upper = active.to_ascii_uppercase();
+        let cat_upper = active.to_uppercase();
         let cat_font = 13.5 * s;
         let (_, ch) = Canvas::measure_text(FontStyle::UiBold, cat_font, &cat_upper);
         canvas.draw_text(
@@ -1962,7 +1974,8 @@ fn paint_game_category_rail(canvas: &mut Canvas, model: &MenuModel, layout: &Men
     game_card(canvas, rail, s);
 
     let head_h = 38.0 * s;
-    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, 10.5 * s, "CATEGORIES");
+    let categories_label = super::tr("menu.f10.categories", "CATEGORIES");
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, 10.5 * s, categories_label);
     canvas.draw_text(
         rail.x + 14.0 * s,
         rail.y + head_h * 0.5 - eh * 0.5,
@@ -1970,7 +1983,7 @@ fn paint_game_category_rail(canvas: &mut Canvas, model: &MenuModel, layout: &Men
         10.5 * s,
         rgba(GAME_SUBTLE, 255),
         TextAlign::Left,
-        "CATEGORIES",
+        categories_label,
     );
     canvas.fill_hline(rail.x + 1.0, rail.y + head_h, rail.w - 2.0, 1.0, GAME_BORDER);
 
@@ -1987,7 +2000,7 @@ fn paint_game_category_rail(canvas: &mut Canvas, model: &MenuModel, layout: &Men
             canvas.fill_hline(rect.x + 6.0 * s, rect.bottom() + 1.0, rect.w - 12.0 * s, 1.0, GAME_HAIRLINE);
         }
 
-        let upper = name.to_ascii_uppercase();
+        let upper = name.to_uppercase();
         let style = if active { FontStyle::UiBold } else { FontStyle::UiSemi };
         let fg = if active { GAME_BAR_INK } else if hovered { GAME_FG } else { GAME_MUTED };
         let (_, th) = Canvas::measure_text(style, tab_font, &upper);
@@ -2009,8 +2022,8 @@ fn paint_game_settings_list(canvas: &mut Canvas, model: &MenuModel, layout: &Men
     game_card(canvas, card, s);
 
     let head_h = 42.0 * s;
-    let active_name = model.tabs.get(model.active_tab).map_or("SETTINGS", String::as_str);
-    let title_upper = active_name.to_ascii_uppercase();
+    let active_name = model.tabs.get(model.active_tab).map_or_else(|| super::tr("menu.f10.settings_upper", "SETTINGS"), String::as_str);
+    let title_upper = active_name.to_uppercase();
     let (_, hh) = Canvas::measure_text(FontStyle::UiBold, 12.0 * s, &title_upper);
     let title_w = canvas.draw_text(
         card.x + 16.0 * s,
@@ -2164,7 +2177,8 @@ fn paint_game_settings_list(canvas: &mut Canvas, model: &MenuModel, layout: &Men
                     let rr = sl.reset_rect;
                     let reset_border = if sel { rgba(GAME_BAR_INK, 120) } else { GAME_BORDER };
                     canvas.stroke_rounded_rect(rr, 2.0 * s, 1.0, reset_border);
-                    let (_, rh) = Canvas::measure_text(FontStyle::UiBold, 10.0 * s, "RESET");
+                    let reset_label = super::tr("menu.f10.timing.reset_upper", "RESET");
+                    let (_, rh) = Canvas::measure_text(FontStyle::UiBold, 10.0 * s, reset_label);
                     let reset_fg = if *reset_enabled { ink } else { ink_muted };
                     canvas.draw_text(
                         rr.x + rr.w * 0.5,
@@ -2173,7 +2187,7 @@ fn paint_game_settings_list(canvas: &mut Canvas, model: &MenuModel, layout: &Men
                         10.0 * s,
                         rgba(reset_fg, if *reset_enabled { 255 } else { 150 }),
                         TextAlign::Center,
-                        "RESET",
+                        reset_label,
                     );
                 }
             }
@@ -2288,13 +2302,14 @@ fn paint_game_inspector(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLay
     let content_w = card.w - 2.0 * pad_x;
     let mut y = card.y + 16.0 * s;
 
-    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, 10.0 * s, "INSPECTOR");
-    canvas.draw_text(card.x + pad_x, y, FontStyle::UiBold, 10.0 * s, rgba(GAME_SUBTLE, 255), TextAlign::Left, "INSPECTOR");
+    let inspector_label = super::tr("menu.f10.inspector", "INSPECTOR");
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, 10.0 * s, inspector_label);
+    canvas.draw_text(card.x + pad_x, y, FontStyle::UiBold, 10.0 * s, rgba(GAME_SUBTLE, 255), TextAlign::Left, inspector_label);
     y += eh + 8.0 * s;
 
     let Some(sel) = model.selected_row() else { return };
 
-    let title_upper = sel.label.to_ascii_uppercase();
+    let title_upper = sel.label.to_uppercase();
     let title_font = 17.0 * s;
     let (_, th) = Canvas::measure_text(FontStyle::Display, title_font, &title_upper);
     canvas.draw_text_ellipsis(
@@ -2322,11 +2337,15 @@ fn paint_game_inspector(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLay
     let val_str = match &sel.control {
         RowControl::Toggle { on, is_default } => {
             if *is_default {
-                if *on { "DEFAULT (ON)" } else { "DEFAULT (OFF)" }
+                if *on {
+                    super::tr("menu.f10.value.default_on_upper", "DEFAULT (ON)")
+                } else {
+                    super::tr("menu.f10.value.default_off_upper", "DEFAULT (OFF)")
+                }
             } else if *on {
-                "ENABLED"
+                super::tr("menu.f10.value.enabled_upper", "ENABLED")
             } else {
-                "DISABLED"
+                super::tr("menu.f10.value.disabled_upper", "DISABLED")
             }
         }
         RowControl::Choice { value } | RowControl::SegmentedEdit { value } | RowControl::EnvLocked { value } => value,
@@ -2466,15 +2485,17 @@ fn paint_game_status(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout
     if tile_y > y + 4.0 * s {
         let gap = 10.0 * s;
         let tile_w = (content_w - gap) * 0.5;
-        let left_val = model.telemetry.output_label.as_deref().unwrap_or("Auto Display");
+        let left_val = model.telemetry.output_label.as_deref().unwrap_or_else(|| super::tr("menu.f10.auto_display", "Auto Display"));
         let right_val = model
             .telemetry
             .fg_badge
             .as_deref()
             .or(model.telemetry.upscaler_badge.as_deref())
             .or(model.telemetry.hdr_badge.as_deref())
-            .unwrap_or("Standard Pipeline");
-        for (idx, (k, v)) in [("OUTPUT", left_val), ("PIPELINE", right_val)].into_iter().enumerate() {
+            .unwrap_or_else(|| super::tr("menu.f10.standard_pipeline", "Standard Pipeline"));
+        let out_lbl = super::tr("menu.f10.tile.output", "OUTPUT");
+        let pipe_lbl = super::tr("menu.f10.tile.pipeline", "PIPELINE");
+        for (idx, (k, v)) in [(out_lbl, left_val), (pipe_lbl, right_val)].into_iter().enumerate() {
             let rect = Rect::new(card.x + pad_x + idx as f32 * (tile_w + gap), tile_y, tile_w, tile_h);
             canvas.fill_rounded_rect(rect, 2.0 * s, [255, 255, 255, 10]);
             canvas.stroke_rounded_rect(rect, 2.0 * s, 1.0, GAME_HAIRLINE);
@@ -2495,12 +2516,13 @@ fn paint_game_footer(canvas: &mut Canvas, _model: &MenuModel, layout: &MenuLayou
     canvas.draw_text(foot.x + 22.0 * s, cy - sh * 0.5, FontStyle::Numeric, 10.5 * s, rgba(GAME_SUBTLE, 240), TextAlign::Left, &sig);
 
     // Minimalist GTA 6 dark-keycap prompt strip on bottom-right.
+    let tr = super::tr;
     let prompts: [(&str, &str); 5] = [
-        ("ESC", "Back"),
-        ("ENTER", "Select"),
-        ("<-/->", "Change"),
-        ("Q/E", "Category"),
-        ("F10", "Close"),
+        ("ESC", tr("menu.f10.hint.back", "Back")),
+        ("ENTER", tr("menu.f10.hint.select", "Select")),
+        ("<-/->", tr("menu.f10.hint.change", "Change")),
+        ("Q/E · LB/RB", tr("menu.f10.hint.category", "Category")),
+        ("F10", tr("menu.f10.hint.close", "Close")),
     ];
     let key_font = 10.0 * s;
     let act_font = 11.5 * s;
@@ -2534,23 +2556,29 @@ const RESTART_PREFIX: &str = "restart required";
 fn status_heading(note: &str) -> (&'static str, bool) {
     let note = note.trim();
     if note.is_empty() {
-        ("SESSION SNAPSHOT", false)
+        (super::tr("menu.f10.status.session", "SESSION SNAPSHOT"), false)
     } else if note.get(..RESTART_PREFIX.len()).is_some_and(|head| head.eq_ignore_ascii_case(RESTART_PREFIX)) {
-        ("RESTART REQUIRED", true)
+        (super::tr("menu.f10.status.restart", "RESTART REQUIRED"), true)
     } else {
-        ("ENGINE & STATUS", false)
+        (super::tr("menu.f10.status.engine", "ENGINE & STATUS"), false)
     }
 }
 
 fn compact_when<'a>(raw: &'a str, tone: Tone, theme: &GlassTheme) -> (&'a str, [u8; 3]) {
     let p = &theme.palette;
+    let tr = super::tr;
     match raw.trim().to_ascii_lowercase().as_str() {
-        "now" => ("live", p.ok),
-        "now, resets" => ("reset", theme.accent_cool),
-        "next start" => ("restart", p.warn),
-        "environment" => ("env", p.warn),
-        "rebind" => ("rebind", p.fg_muted),
-        "listening" => ("listen", p.warn),
+        "now" => (tr("menu.f10.timing.live", "live"), p.ok),
+        "now, resets" => (tr("menu.f10.timing.reset", "reset"), theme.accent_cool),
+        "next start" => (tr("menu.f10.timing.restart", "restart"), p.warn),
+        "environment" => (tr("menu.f10.timing.env", "env"), p.warn),
+        "rebind" => (tr("menu.f10.timing.rebind", "rebind"), p.fg_muted),
+        "listening" => (tr("menu.f10.timing.listen", "listen"), p.warn),
+        "active" => (tr("menu.f10.badge.active", "active"), p.ok),
+        "ready" => (tr("menu.f10.badge.ready", "ready"), p.ok),
+        "paused" => (tr("menu.f10.badge.paused", "paused"), p.warn),
+        "inactive" => (tr("menu.f10.badge.inactive", "inactive"), p.warn),
+        "off" => (tr("menu.f10.badge.off", "off"), p.fg_muted),
         _ => (raw.trim(), tone_rgb(tone, theme)),
     }
 }
@@ -2586,7 +2614,8 @@ fn paint_inspector_card(
 
     // Eyebrow header
     let eye_font = 10.5 * s;
-    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, "SELECTED SETTING");
+    let selected_label = super::tr("menu.f10.selected_setting", "SELECTED SETTING");
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, selected_label);
     canvas.draw_text(
         card.x + pad_x,
         y,
@@ -2594,7 +2623,7 @@ fn paint_inspector_card(
         eye_font,
         rgba(theme.accent_primary, 240),
         TextAlign::Left,
-        "SELECTED SETTING",
+        selected_label,
     );
     y += eh + 8.0 * s;
 
@@ -2620,11 +2649,15 @@ fn paint_inspector_card(
     let val_str: &str = match &sel.control {
         RowControl::Toggle { on, is_default } => {
             if *is_default {
-                if *on { "Default (ON)" } else { "Default (OFF)" }
+                if *on {
+                    super::tr("menu.f10.value.default_on", "Default (ON)")
+                } else {
+                    super::tr("menu.f10.value.default_off", "Default (OFF)")
+                }
             } else if *on {
-                "Enabled"
+                super::tr("menu.f10.value.enabled", "Enabled")
             } else {
-                "Disabled"
+                super::tr("menu.f10.value.disabled", "Disabled")
             }
         }
         RowControl::Choice { value }
@@ -2647,12 +2680,12 @@ fn paint_inspector_card(
     );
     if !sel.when_text.is_empty() {
         let (short_when, dot) = compact_when(&sel.when_text, sel.when_tone, theme);
-        let when_label = match short_when {
-            "live" => "Instant",
-            "reset" => "Instant Reset",
-            "restart" => "Next Launch",
-            "env" => "Env Locked",
-            other => other,
+        let when_label = match sel.when_text.trim().to_ascii_lowercase().as_str() {
+            "now" => super::tr("menu.f10.timing.instant", "Instant"),
+            "now, resets" => super::tr("menu.f10.timing.instant_reset", "Instant Reset"),
+            "next start" => super::tr("menu.f10.timing.next_launch", "Next Launch"),
+            "environment" => super::tr("menu.f10.timing.env_locked", "Env Locked"),
+            _ => short_when,
         };
         let next_x = card.x + pad_x + w1 + 8.0 * s;
         if next_x + 90.0 * s < card.right() - pad_x {
@@ -2671,7 +2704,7 @@ fn paint_inspector_card(
     let max_desc_h = (card.bottom() - 14.0 * s - effect_box_h - 10.0 * s - y).max(line_h);
     let max_desc_lines = (max_desc_h / line_h).floor().clamp(1.0, 4.0) as usize;
     let about_text = if model.selected_about.is_empty() {
-        "Configure this option to tune visual fidelity, latency, or frame pacing."
+        super::tr("menu.f10.default_about", "Configure this option to tune visual fidelity, latency, or frame pacing.")
     } else {
         &model.selected_about
     };
@@ -2929,19 +2962,19 @@ fn paint_status_card(
             .telemetry
             .output_label
             .as_deref()
-            .unwrap_or("Auto Display");
+            .unwrap_or_else(|| super::tr("menu.f10.auto_display", "Auto Display"));
         let right_val = model
             .telemetry
             .fg_badge
             .as_deref()
             .or(model.telemetry.upscaler_badge.as_deref())
             .or(model.telemetry.hdr_badge.as_deref())
-            .unwrap_or("Standard Pipeline");
+            .unwrap_or_else(|| super::tr("menu.f10.standard_pipeline", "Standard Pipeline"));
 
         draw_mini_tile(
             canvas,
             Rect::new(card.x + pad_x, tile_y, tile_w, tile_h),
-            "OUTPUT",
+            super::tr("menu.f10.tile.output", "OUTPUT"),
             left_val,
             s,
             theme,
@@ -2949,7 +2982,7 @@ fn paint_status_card(
         draw_mini_tile(
             canvas,
             Rect::new(card.x + pad_x + tile_w + gap, tile_y, tile_w, tile_h),
-            "PIPELINE",
+            super::tr("menu.f10.tile.pipeline", "PIPELINE"),
             right_val,
             s,
             theme,

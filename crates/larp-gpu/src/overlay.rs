@@ -134,6 +134,27 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
+static TRANSLATOR: OnceLock<fn(&str) -> Option<&'static str>> = OnceLock::new();
+
+/// Registers an optional runtime localization callback for shared overlay panels.
+#[allow(dead_code)]
+pub fn set_translator(f: fn(&str) -> Option<&'static str>) {
+    let _ = TRANSLATOR.set(f);
+}
+
+/// Looks up a UI translation key, falling back to `fallback` when unset or missing.
+#[inline]
+pub(crate) fn tr<'a>(key: &str, fallback: &'a str) -> &'a str {
+    TRANSLATOR.get().and_then(|f| f(key)).unwrap_or(fallback)
+}
+
+/// Drops cached performance HUD and pipeline-progress backdrops (e.g. after a language change).
+#[allow(dead_code)]
+pub fn clear_perf_caches() {
+    tequila_perf::clear_backdrop_cache();
+    tequila_perf::clear_pipeline_backdrop_cache();
+}
+
 static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
