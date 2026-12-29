@@ -70,8 +70,12 @@ pub(super) fn int8_wanted() -> bool {
 }
 
 /// Whether the package makes the pictures between two as well. It and an unlocker do not bear each other, so it does where both are asked for, and
-/// where its engine of Intel's is; `LARP_DLSS_INT8_FG` says otherwise.
+/// where its engine of Intel's is; `LARP_DLSS_INT8_FG` says otherwise. When OptiScaler + `dlssg-to-xefg` is active, frame generation stays off in
+/// `dlssg_sm86.dll` so the two frame-gen hooks never collide.
 fn int8_makes() -> bool {
+    if optiscaler_xefg_active() {
+        return false;
+    }
     makes(var("LARP_DLSS_INT8_FG").as_deref(), unlocker(var("LARP_MFG_UNLOCKER")).is_some() || int8_xess(var("LARP_DLSS_INT8_FG_ENGINE").as_deref()))
 }
 
@@ -117,13 +121,14 @@ fn load_int8(modes: [&str; 2]) -> Result<PathBuf, String> {
     }
     // Without its kernels that engine refuses every picture.
     let kernels = folder.join(r"dlssg_sm86\xefg\xefg_kernels.dll");
-    let asked = int8_xess(var("LARP_DLSS_INT8_FG_ENGINE").as_deref());
+    let fg_on = int8_makes();
+    let asked = fg_on && int8_xess(var("LARP_DLSS_INT8_FG_ENGINE").as_deref());
     let xess = asked && kernels.is_file();
     if asked {
         tracing::info!("DLSS INT8: frame generation by {}", if xess { "XeSS" } else { "DLSS: install the package again for its XeSS engine" });
     }
     let ini = folder.join("dlssg_sm86.ini");
-    std::fs::write(&ini, int8_ini(modes, int8_makes(), xess)).map_err(|e| format!("{}: {e}", ini.display()))?;
+    std::fs::write(&ini, int8_ini(modes, fg_on, xess)).map_err(|e| format!("{}: {e}", ini.display()))?;
     load(&library)
 }
 
