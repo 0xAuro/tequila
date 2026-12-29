@@ -1421,4 +1421,12 @@ export default {
   "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "图形、超分辨率、声音和高级选项将恢复为默认值。按键绑定、文件夹和模组保持不变。",
   "Your current settings are saved first; Undo reset brings them back.": "会先保存当前设置；“撤销重置”可将其恢复。",
   "All settings are at their defaults. Undo reset brings yours back.": "所有设置均已恢复默认。“撤销重置”可恢复您之前的设置。",
+  "NR Preset": "NR 预设",
+  "NR Style": "NR 风格",
+  "Standard": "标准",
+  "Natural": "自然",
+  "Cinematic": "电影",
+  "Style 3": "风格 3",
+  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "选择 DLSS 5 模型预设（0 到 3）。不可用的预设会回退到 DLL 默认值；更改会重新加载模型。",
+  "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "选择 DLSS 5 外观（DLSSNR.Style）：标准（0）、自然（1）、电影（2）或风格 3（3）。实时生效。",
 } satisfies Record<string, string>

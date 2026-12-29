@@ -408,6 +408,8 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::FirstPersonFov
         | Target::NeuralRenderingScale
         | Target::NrLevel(_)
+        | Target::NrPreset
+        | Target::NrStyle
         | Target::RainFix
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(text, 0.20, 1.50),
@@ -477,6 +479,8 @@ fn ours(target: Target, value: Option<f64>) {
             };
             nr::ask_level(of, value);
         }
+        Target::NrPreset => larp_gpu::dlss::nr::ask_preset(value.map(|v| v as u32)),
+        Target::NrStyle => larp_gpu::dlss::nr::ask_style(value.map(|v| v as u32)),
         Target::FrameGenerator => {
             RUNNING_XESS.store(value == Some(XESS), Ordering::Relaxed);
             larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32));
@@ -545,7 +549,7 @@ fn ours_status(def: &Setting) -> String {
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::BeerRr => larp_gpu::rrraw::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPreset | Target::NrStyle => larp_gpu::dlss::nr::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
@@ -1034,6 +1038,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NrLevel(_)
+            | Target::NrPreset
+            | Target::NrStyle
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1084,6 +1090,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NrLevel(_)
+            | Target::NrPreset
+            | Target::NrStyle
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail

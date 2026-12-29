@@ -123,7 +123,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         "upscaler" | "upscaler_mode" | "upscaler_sharpener" | "upscaler_sharpening" | "dlss_preset"
         | "fsr4_int8" | "frame_generation" | "frame_generator" | "reflex" | "frame_warp"
         | "frame_warp_reach" | "neural_rendering" | "neural_rendering_scale" | "nr_passes"
-        | "nr_intensity" | "nr_structure" | "nr_tone" | "nr_skin" | "nr_color_tone" => UPSCALING_PAGE,
+        | "nr_preset" | "nr_style" | "nr_intensity" | "nr_structure" | "nr_tone" | "nr_skin" | "nr_color_tone" => UPSCALING_PAGE,
 
         // 3. Ray Tracing
         "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "path_tracing"
@@ -203,7 +203,7 @@ const UPSCALING_ORDER: &[&str] = &[
     "upscaler", "upscaler_mode", "upscaler_sharpener", "upscaler_sharpening", "dlss_preset",
     "fsr4_int8", "frame_generation", "frame_generator", "reflex", "frame_warp",
     "frame_warp_reach", "neural_rendering", "neural_rendering_scale", "nr_passes",
-    "nr_intensity", "nr_structure", "nr_tone", "nr_skin", "nr_color_tone",
+    "nr_preset", "nr_style", "nr_intensity", "nr_structure", "nr_tone", "nr_skin", "nr_color_tone",
 ];
 const RAY_TRACING_ORDER: &[&str] = &[
     "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "path_tracing",
@@ -344,6 +344,8 @@ fn text(o: &Shown, pick: Pick) -> String {
         Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
         Some(i) if target == Target::Hdr => ["Off", "HDR10", "RenoDX HDR"][i].into(),
+        Some(i) if target == Target::NrStyle => ["Standard", "Natural", "Cinematic", "Style 3"].get(i).copied().unwrap_or(o.def.choices[i].text).into(),
+        None if target == Target::NrStyle => "default (Standard)".into(),
         Some(i) => o.def.choices[i].text.into(),
         None if o.usual.is_empty() => "title".into(),
         None if target.in_block() => format!("title ({})", o.usual),
@@ -460,7 +462,7 @@ fn status(o: &Shown) -> String {
         Target::UpscalerScale => settings::drawn_status(),
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPasses | Target::NrColorTone => render::neural::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPreset | Target::NrStyle | Target::NrPasses | Target::NrColorTone => render::neural::status(),
         Target::PerfAlerts => advisor::status(),
         _ => String::new(),
     }

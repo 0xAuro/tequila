@@ -718,4 +718,12 @@ export default {
   "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "圖形、升頻、音效與進階選項將恢復為預設值。按鍵設定、資料夾與模組維持不變。",
   "Your current settings are saved first; Undo reset brings them back.": "會先儲存目前的設定；「復原重設」可將其還原。",
   "All settings are at their defaults. Undo reset brings yours back.": "所有設定皆已恢復預設。「復原重設」可還原您先前的設定。",
+  "NR Preset": "NR 預設",
+  "NR Style": "NR 風格",
+  "Standard": "標準",
+  "Natural": "自然",
+  "Cinematic": "電影",
+  "Style 3": "風格 3",
+  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "選擇 DLSS 5 模型預設（0 到 3）。無法使用的預設會退回 DLL 預設值；變更會重新載入模型。",
+  "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "選擇 DLSS 5 外觀（DLSSNR.Style）：標準（0）、自然（1）、電影（2）或風格 3（3）。即時生效。",
 } satisfies Record<string, string>

@@ -80,6 +80,10 @@ pub enum Target {
     NeuralRenderingScale,
     /// How DLSS 5's model works on the picture, each 0 to 1.
     NrLevel(NrLevel),
+    /// Which of DLSS 5's neural models (`DLSSNR.Hint.Render.Preset`): 0 to 3.
+    NrPreset,
+    /// Which look DLSS 5 applies (`DLSSNR.Style`): 0 standard, 1 natural, 2 cinematic, 3.
+    NrStyle,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -261,6 +265,8 @@ impl Target {
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::NrLevel(of) => Some(of.usual()),
+            Target::NrPreset => Some("0"),
+            Target::NrStyle => Some("standard"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -324,6 +330,8 @@ impl Target {
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NrLevel(_)
+            | Target::NrPreset
+            | Target::NrStyle
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -850,7 +858,7 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 131;
+pub const TEQUILAS: usize = 133;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -1198,6 +1206,26 @@ pub const SETTINGS: &[Setting] = &[
         about: "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
         target: Target::NrLevel(NrLevel::Skin),
         choices: NR_SKIN,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_preset",
+        page: Page::Picture,
+        label: "NR Preset",
+        about: "DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default. Reloads the model.",
+        target: Target::NrPreset,
+        choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_style",
+        page: Page::Picture,
+        label: "NR Style",
+        about: "DLSS 5 look: Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.",
+        target: Target::NrStyle,
+        choices: &[c("standard", 0.0), c("natural", 1.0), c("cinematic", 2.0), c("3", 3.0)],
         when: When::Now,
         env: None,
     },
