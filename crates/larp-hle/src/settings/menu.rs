@@ -3094,7 +3094,7 @@ mod tests {
         change(&mut s, on, None);
         change(&mut s, scale, None);
         assert!(!nr::asked());
-        assert_eq!(nr::scale(), 1.0);
+        assert_eq!(nr::scale(), 0.7);
         std::fs::remove_file(s.path).unwrap();
     }
 

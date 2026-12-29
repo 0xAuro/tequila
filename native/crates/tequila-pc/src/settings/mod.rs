@@ -614,7 +614,7 @@ fn tell(o: &Opt) {
             crate::render::neural::ask_force(value == Some(2.0));
             crate::render::neural::ask(value.is_some_and(|v| v != 0.0));
         }
-        Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
+        Target::NeuralRenderingScale => crate::render::neural::ask_part(value.map_or(crate::render::neural::USUAL_PART, |part| part as f32)),
         Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
         Target::NrPreset => crate::render::neural::ask_preset(value.map(|v| v as u32)),
         Target::NrStyle => crate::render::neural::ask_style(value.map(|v| v as u32)),
