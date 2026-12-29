@@ -169,7 +169,7 @@ pub fn show_in_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ps_single_quote(text: &str) -> String {
+pub(crate) fn ps_single_quote(text: &str) -> String {
     // PowerShell also ends a '...' string at the typographic quotes, which are
     // legal in Windows folder names. Doubling any of them keeps it literal.
     let mut quoted = String::with_capacity(text.len() + 2);
