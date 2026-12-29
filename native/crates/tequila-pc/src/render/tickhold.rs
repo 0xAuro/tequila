@@ -907,11 +907,23 @@ impl Rests {
     }
 }
 
+/// Whether our own process owns the foreground window. While another app is
+/// in front, DWM/Streamline can pause or throttle presents; counting those
+/// stalls would falsely trigger a 30–60 s driver-pacing backoff after Alt-Tab.
+fn window_focused() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0;
+    // SAFETY: plain Win32 query.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
+}
+
 /// Whether the ticks are the world's: neither a loading screen's nor the front
-/// end's.
+/// end's, nor while another program's window is in front.
 fn of_the_world() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    !*ON.get_or_init(|| by_default("LARP_TICK_HOLD_LOADING")) || super::frames::world_drawn() && !tequila_input::on_loading_screen()
+    !*ON.get_or_init(|| by_default("LARP_TICK_HOLD_LOADING"))
+        || super::frames::world_drawn() && !tequila_input::on_loading_screen() && window_focused()
 }
 
 /// How long the hold gives up for the `n`th time (from 0).
@@ -994,8 +1006,9 @@ pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     } else {
         state.generated(each);
     }
+    let focused = window_focused();
     let at = if keep {
-        if state.stuck() {
+        if focused && state.stuck() {
             give_up();
         }
         state.plan(frame, before)
