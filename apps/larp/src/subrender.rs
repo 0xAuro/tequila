@@ -361,24 +361,25 @@ mod tests {
         // Async compute unset or on: 5 below 24 threads, 8 from there.
         for title in [None, Some(true)] {
             for logical in [8, 12, 14, 15, 16, 20, 23] {
-                assert_eq!(default_workers(8, logical, title), None, "{logical} threads, async {title:?}");
+                assert_eq!(default_workers(8, logical, title, None), None, "{logical} threads, async {title:?}");
             }
-            assert_eq!(default_workers(8, 24, title), Some(8));
-            assert_eq!(default_workers(8, 32, title), Some(8));
-            assert_eq!(default_workers(5, 24, title), None);
+            assert_eq!(default_workers(8, 24, title, None), Some(8));
+            assert_eq!(default_workers(8, 32, title, None), Some(8));
+            assert_eq!(default_workers(5, 24, title, None), None);
         }
     }
 
     #[test]
     fn default_cap_is_eight_from_16_threads_when_async_compute_is_off() {
-        let title = Some(false);
-        for logical in [8, 12, 14, 15] {
-            assert_eq!(default_workers(8, logical, title), None, "{logical} threads");
+        for (title, env) in [(Some(false), None), (None, Some("0")), (Some(true), Some("off"))] {
+            for logical in [8, 12, 14, 15] {
+                assert_eq!(default_workers(8, logical, title, env), None, "{logical} threads, {title:?}, {env:?}");
+            }
+            for logical in [16, 20, 23, 24, 32] {
+                assert_eq!(default_workers(8, logical, title, env), Some(8), "{logical} threads, {title:?}, {env:?}");
+            }
+            assert_eq!(default_workers(5, 16, title, env), None);
         }
-        for logical in [16, 20, 23, 24, 32] {
-            assert_eq!(default_workers(8, logical, title), Some(8), "{logical} threads");
-        }
-        assert_eq!(default_workers(5, 16, title), None);
     }
 
     #[test]
@@ -6986,6 +6987,10 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+fn async_compute_disabled_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// Default recording-thread cap when `LARP_SUBRENDER_WORKERS` is unset or
 /// `auto`:
 /// - `< 16` logical processors (4C/8T, 6C/12T): keep the title's built-in `5`
@@ -6993,12 +6998,13 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// - `16..24` logical processors (8C/16T, 6P+8E 20T): keep the built-in `5` while
 ///   the title's async compute is unset or on, so 8-core CPUs do not saturate
 ///   every physical core and starve background shader compilation. With
-///   `async_compute_enabled = off` in `settings.ini` nothing uses the context
-///   slots that frees, and `5` leaves the graphics card waiting: use `most` (`8`).
+///   `async_compute_enabled = off` in `settings.ini` or `LARP_ASYNC_COMPUTE=0`
+///   from the launcher, nothing uses the context slots that frees, and `5`
+///   leaves the graphics card waiting: use `most` (`8`).
 /// - `>= 24` logical processors (12C/24T, 16C/32T, 24T+ hybrids): use `most`
 ///   (`8`) workers with synchronized `async_compute_enabled = off`.
-fn default_workers(most: usize, logical_processors: usize, title_async: Option<bool>) -> Option<usize> {
-    let from = if title_async == Some(false) { 16 } else { 24 };
+fn default_workers(most: usize, logical_processors: usize, title_async: Option<bool>, async_env: Option<&str>) -> Option<usize> {
+    let from = if title_async == Some(false) || async_compute_disabled_env(async_env) { 16 } else { 24 };
     if most <= BUILT || logical_processors < from {
         return None;
     }
@@ -7076,7 +7082,7 @@ fn asked(most: usize) -> Option<usize> {
     let cap = if explicit {
         most
     } else {
-        default_workers(most, logical, title).unwrap_or(BUILT)
+        default_workers(most, logical, title, async_env.as_deref()).unwrap_or(BUILT)
     };
     asked_with(cap, workers.as_deref(), async_env.as_deref(), one_q.as_deref(), title)
 }
