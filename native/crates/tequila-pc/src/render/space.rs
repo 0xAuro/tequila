@@ -3883,7 +3883,7 @@ mod tests {
         it.look(now + Duration::from_secs(1), card, 0, true, || used(950 * MIB));
         it.look(now + Duration::from_secs(3), card, 0, true, || used(500 * MIB));
         assert_eq!(it.margin(room), 450 * MIB);
-        assert!(it.fits(49 * MIB) && !it.fits(50 * MIB));
+        assert!(it.fits(50 * MIB - HEAP) && !it.fits(50 * MIB));
         // More than what makes the card short is never asked for.
         it.look(now + Duration::from_secs(4), card, 0, true, || used(4000 * MIB));
         it.look(now + Duration::from_secs(5), card, 0, true, || used(768 * MIB + HEAP));
@@ -4234,7 +4234,8 @@ mod tests {
             println!("stock kept: {on}; {at_once} heaps made by the frames, the worst frame {:.2} ms in it", worst.as_secs_f64() * 1e3);
             at_once
         };
-        assert_eq!((play(false), play(true)), (78 - 16, 0));
+        let tight_spare = (16 << 20) / HEAP;
+        assert_eq!((play(false), play(true)), (78 - tight_spare, 0));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
@@ -5194,25 +5195,26 @@ mod tests {
 
     #[test]
     fn tile_pool_packs_partially_used_heaps_before_empty_stock_heaps() {
+        let per = (HEAP / GRANULE) as usize;
         let mut pool: TilePool = TilePool::default();
         pool.deal_heap(0);
         pool.deal_heap(1);
         pool.deal_heap(2);
-        // Drain heap 2 down to 1 free tile (15/16 used) and heap 1 down to 15 free tiles (1/16 used); leave heap 0 untouched (16/16 free).
+        // Drain heap 2 down to 1 free tile and heap 1 down to 15 free tiles; leave heap 0 untouched (full empty stock).
         pool.drop_heap(2);
         assert!(pool.insert((2, 7)));
         pool.drop_heap(1);
         for t in 1..16 {
             assert!(pool.insert((1, t)));
         }
-        assert_eq!(pool.len(), 16 + 15 + 1);
+        assert_eq!(pool.len(), per + 15 + 1);
         // Fullest-fit fills heap 2's single hole before touching heap 1 (sparse) or heap 0 (empty stock).
         assert_eq!(pool.pop_fullest(), Some((2, 7)));
-        // Next allocations fill heap 1 completely while heap 0 stays completely empty (16/16 free).
+        // Next allocations fill heap 1 completely while heap 0 stays completely empty.
         for expected in 1..16 {
             assert_eq!(pool.pop_fullest(), Some((1, expected)));
         }
-        assert_eq!(pool.len(), 16);
+        assert_eq!(pool.len(), per);
         pool.drop_heap(0);
         assert!(pool.is_empty());
     }
