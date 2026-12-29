@@ -571,22 +571,21 @@ fn bar1(text: &str) -> Option<u64> {
     line.split_once(':')?.1.split_whitespace().next()?.parse().ok()
 }
 
-/// With Resizable BAR the window is as large as the memory; without it, 256 MiB.
-fn is_rebar(bar1_mib: u64, vram_mib: Option<u64>) -> bool {
-    vram_mib.map_or(bar1_mib > 256, |vram| bar1_mib > 256 && bar1_mib + 1024 >= vram)
+/// Without Resizable BAR the window is 256 MiB; with it, larger (usually full VRAM, or a larger partial BAR such as 8 GiB on a 16 GiB-modded card).
+fn is_rebar(bar1_mib: u64) -> bool {
+    bar1_mib > 256
 }
 
-/// Whether the processor sees all of an NVIDIA card's memory, as its driver says. `None`: another maker's, or not known.
-fn nvidia_rebar(vendor: u32, vram_mib: Option<u64>) -> Option<bool> {
+/// Whether the processor sees an expanded BAR1 window on an NVIDIA card, as its driver says. `None`: another maker's, or not known.
+fn nvidia_rebar(vendor: u32) -> Option<bool> {
     // (Asked for memory alone: the full list has the card's serial number.)
     let said = (vendor == 0x10de).then(|| run("nvidia-smi.exe", &["-q", "-d", "MEMORY"])).flatten()?;
-    Some(is_rebar(bar1(&said)?, vram_mib))
+    Some(is_rebar(bar1(&said)?))
 }
 
 /// The native version does not start without Resizable BAR.
 fn check_rebar(facts: &Facts, native: bool) -> Option<Check> {
-    let vram_mib = (facts.vram_gb > 0.0).then_some((facts.vram_gb * 1024.0) as u64);
-    native.then(|| nvidia_rebar(facts.vendor, vram_mib)).flatten().map(told_rebar)
+    native.then(|| nvidia_rebar(facts.vendor)).flatten().map(told_rebar)
 }
 
 fn told_rebar(on: bool) -> Check {
@@ -2278,8 +2277,8 @@ mod tests {
         let text = "    FB Memory Usage\n        Total                     : 8188 MiB\n    BAR1 Memory Usage\n        Total                     : 8192 MiB\n        Used                      : 8135 MiB\n";
         assert_eq!(bar1(text), Some(8192));
         assert_eq!(bar1("nothing"), None);
-        assert!(is_rebar(8192, Some(7956)) && is_rebar(16384, Some(15900)));
-        assert!(!is_rebar(256, Some(7956)) && !is_rebar(256, None));
+        assert!(is_rebar(8192) && is_rebar(16384));
+        assert!(!is_rebar(256) && !is_rebar(0));
     }
 
     #[test]
