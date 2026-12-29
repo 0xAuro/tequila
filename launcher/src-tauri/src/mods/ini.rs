@@ -55,7 +55,11 @@ fn parse(bytes: &[u8]) -> Option<Vec<Line<'_>>> {
         let mut key = None;
         if trimmed.is_empty() || matches!(trimmed[0], b';' | b'#') {
         } else if trimmed[0] == b'[' {
-            let close = trimmed.iter().rposition(|&b| b == b']')?;
+            let close = trimmed.iter().position(|&b| b == b']')?;
+            let tail = trimmed[close + 1..].trim_ascii();
+            if !tail.is_empty() && !matches!(tail[0], b';' | b'#') {
+                return None;
+            }
             section = trimmed[1..close].trim_ascii().to_ascii_lowercase();
         } else {
             let equals = text.iter().position(|&b| b == b'=')?;

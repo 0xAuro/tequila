@@ -834,18 +834,6 @@
   margin: 0;
 }
 
-/* Compatibility warnings under the row they belong to */
-.v-warnings { grid-column: 1 / -1; flex-basis: 100%; }
-.v-warnings summary { width: fit-content; cursor: pointer; }
-.v-warning {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 6px;
-}
-.v-warning p { margin: 0; }
-
 /* Settings of a package, under its row */
 .v-ini {
   grid-column: 1 / -1;

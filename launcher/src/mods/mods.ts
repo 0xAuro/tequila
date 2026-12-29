@@ -304,13 +304,20 @@ export function createModsPage(host: ModsHost): ModsPage {
     const body = packages.map(p => {
       const replaced = p.files.filter(f => f[1] === 'replace' || f[1] === 'remove').length
       const version = p.installed === null ? p.version : fill(strings.previewUpdate, p.installed, p.version)
+      const shownFiles = p.files.length > 200
+        ? [
+            ...p.files.filter(f => f[1] === 'replace' || f[1] === 'remove'),
+            ...p.files.filter(f => f[1] !== 'replace' && f[1] !== 'remove'),
+          ].slice(0, 200)
+        : p.files
+      const hiddenFiles = p.files.length - shownFiles.length
       return `<div class="v-preview-package">
         <div class="v-name"><strong data-no-i18n>${esc(p.title)}</strong><span>${esc(version)}</span></div>
         <p><span>${esc(fill(strings.previewFiles, p.files.length))}</span> · <span>${esc(fill(strings.previewReplaced, replaced))}</span></p>
         ${p.enabled ? '' : `<p>${strings.previewDisabled}</p>`}
         ${p.missing.length ? `<p class="mods-problem">${esc(fill(strings.previewMissing, p.missing.join(', ')))}</p>` : ''}
         <details class="modkit-fold" ${replaced ? 'open' : ''}><summary>${strings.previewDestinations}</summary>
-          <ul class="v-files">${p.files.map(([path, action]) => `<li><code>${esc(path)}</code><span class="v-state ${action === 'replace' || action === 'remove' ? 'warn' : 'idle'}">${actions[action] ?? esc(action)}</span></li>`).join('')}</ul>
+          <ul class="v-files">${shownFiles.map(([path, action]) => `<li><code>${esc(path)}</code><span class="v-state ${action === 'replace' || action === 'remove' ? 'warn' : 'idle'}">${actions[action] ?? esc(action)}</span></li>`).join('')}${hiddenFiles > 0 ? `<li><span>… and ${hiddenFiles} more files</span></li>` : ''}</ul>
         </details>
       </div>`
     }).join('')

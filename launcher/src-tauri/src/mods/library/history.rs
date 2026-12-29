@@ -134,7 +134,9 @@ pub(super) fn undo(root: &Path) -> Result<String> {
             String::new()
         };
         ensure!(actual == *h, "{rel} was edited since. Nothing was undone.");
-        let wanted = &entry.before[rel];
+        let Some(wanted) = entry.before.get(rel) else {
+            anyhow::bail!("Damaged undo history for {rel}");
+        };
         if !wanted.is_empty() {
             ensure!(
                 digest(&blob(root, wanted)?)? == *wanted,
