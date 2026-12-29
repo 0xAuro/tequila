@@ -2319,8 +2319,10 @@ mod tests {
         fs::create_dir_all(&own).unwrap();
 
         let found = find_saves(&tequila, Some(&larp));
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].slots, 1);
+        // Other installations under LocalAppData may also have saves.
+        let mut chosen = found.iter().filter(|source| source.data_dir == larp);
+        assert_eq!(chosen.next().map(|source| source.slots), Some(1));
+        assert!(chosen.next().is_none());
 
         let message = import_saves(&larp, &tequila).unwrap();
         assert!(message.contains("Imported 1"), "{message}");
