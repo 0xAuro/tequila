@@ -867,4 +867,13 @@ export default {
   "Choose the game folder in Settings → Game & Paths first.": "Hãy chọn thư mục game trong Cài đặt → Game và đường dẫn trước.",
   "The shader-replace folder has no TEQUILA shader files. Re-extract shader-replace from tequila-win64.zip.": "Thư mục shader-replace không có tệp shader nào của TEQUILA. Hãy giải nén lại shader-replace từ tequila-win64.zip.",
   "{0} · keeps tequila.exe & launcher theme": "{0} · giữ nguyên tequila.exe và chủ đề trình khởi chạy",
+  "Open Tequila menu with controller": "Mở menu Tequila bằng tay cầm",
+  "A combination of controller buttons opens and closes Tequila's menu (F10). From the next start.": "Một tổ hợp nút tay cầm sẽ mở và đóng menu Tequila (F10). Áp dụng từ lần khởi động sau.",
+  "Controller button combination": "Tổ hợp nút tay cầm",
+  "Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.": "Nhấp các nút để thêm hoặc bỏ, hoặc ghi lại từ tay cầm. Nút bạn bấm đầu tiên vẫn có thể đến game.",
+  "Capture from controller": "Ghi từ tay cầm",
+  "Press the buttons on your controller together, then let go.": "Bấm cùng lúc các nút trên tay cầm rồi thả ra.",
+  "Pick at least one button. Until then the controller does not open the menu.": "Chọn ít nhất một nút. Trước đó tay cầm sẽ không mở menu.",
+  "A single button clashes with gameplay. Pick two or more.": "Một nút đơn sẽ xung đột với lối chơi. Hãy chọn từ hai nút.",
+  "No buttons were captured. Click them here instead.": "Không ghi được nút nào. Hãy nhấp chọn tại đây.",
 } satisfies Record<string, string>

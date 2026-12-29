@@ -695,4 +695,13 @@ export default {
   "Ray Tracing": "Trazado de rayos",
   "F10 menu style": "Estilo del menú F10",
   "Tequila: translucent Liquid Glass menu (default). Game: dark monochrome style matching the game's own pause and settings menu. Applies immediately.": "Tequila: menú Liquid Glass translúcido (predeterminado). Game: estilo oscuro monocromo similar al menú de pausa y ajustes del juego. Se aplica de inmediato.",
+  "Open Tequila menu with controller": "Abrir el menú de Tequila con el mando",
+  "A combination of controller buttons opens and closes Tequila's menu (F10). From the next start.": "Una combinación de botones del mando abre y cierra el menú de Tequila (F10). Desde el próximo inicio.",
+  "Controller button combination": "Combinación de botones del mando",
+  "Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.": "Haz clic en los botones para añadirlos o quitarlos, o captúralos desde un mando. El primer botón que pulses aún puede llegar al juego.",
+  "Capture from controller": "Capturar desde el mando",
+  "Press the buttons on your controller together, then let go.": "Pulsa a la vez los botones del mando y suéltalos.",
+  "Pick at least one button. Until then the controller does not open the menu.": "Elige al menos un botón. Hasta entonces el mando no abre el menú.",
+  "A single button clashes with gameplay. Pick two or more.": "Un solo botón choca con el juego. Elige dos o más.",
+  "No buttons were captured. Click them here instead.": "No se capturó ningún botón. Puedes marcarlos aquí.",
 } satisfies Record<string, string>

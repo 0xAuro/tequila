@@ -104,6 +104,7 @@ export const nativeOnlyFields: string[] = [
   'rdna2ShadowFix',
   'fastStartup',
   'sharper_textures',
+  'padMenu',
   // Upscaling / DLSS / FSR / Neural Rendering (Native)
   'dlss_preset',
   'fsr4_int8',
@@ -315,6 +316,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'keyboardMouse',
     label: 'Keyboard and mouse',
     description: 'Turn this off to play with a controller only. From the next start the game ignores the keyboard and the mouse, and the cursor stays free for other apps.',
+    control: 'toggle',
+  },
+  {
+    key: 'padMenu',
+    label: 'Open Tequila menu with controller',
+    description: 'A combination of controller buttons opens and closes Tequila\'s menu (F10). From the next start.',
     control: 'toggle',
   },
   {

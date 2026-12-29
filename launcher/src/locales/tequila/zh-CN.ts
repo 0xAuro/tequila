@@ -1398,4 +1398,13 @@ export default {
   "Ray Tracing": "光线追踪",
   "F10 menu style": "F10 菜单风格",
   "Tequila: translucent Liquid Glass menu (default). Game: dark monochrome style matching the game's own pause and settings menu. Applies immediately.": "Tequila：半透明液态玻璃菜单（默认）。Game：匹配游戏原生暂停与设置菜单的深色单色风格。立即生效。",
+  "Open Tequila menu with controller": "用手柄打开 Tequila 菜单",
+  "A combination of controller buttons opens and closes Tequila's menu (F10). From the next start.": "手柄按键组合可打开和关闭 Tequila 菜单（F10）。下次启动生效。",
+  "Controller button combination": "手柄按键组合",
+  "Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.": "点击按键进行添加或移除，或从手柄录入。最先按下的按键仍可能传给游戏。",
+  "Capture from controller": "从手柄录入",
+  "Press the buttons on your controller together, then let go.": "同时按下手柄上的按键，然后松开。",
+  "Pick at least one button. Until then the controller does not open the menu.": "请至少选择一个按键。在此之前手柄无法打开菜单。",
+  "A single button clashes with gameplay. Pick two or more.": "单个按键会与游戏操作冲突。请选择两个或更多。",
+  "No buttons were captured. Click them here instead.": "未录入任何按键。请在此处点选。",
 } satisfies Record<string, string>
