@@ -2476,7 +2476,7 @@ impl Worker {
         let mut heaps = lock(&card.heaps);
         let Heaps { all, compacted, .. } = &mut *heaps;
         for (kind, list) in all.iter_mut().enumerate() {
-            let mut spare = !moving;
+            let mut spare = !moving && !card.urgent() && card.options.pace;
             let nominal = card.heap_size(kind);
             for h in list {
                 if most == 0 {
@@ -3069,6 +3069,15 @@ mod tests {
             Worker::release_empty(&card);
             assert_eq!(card.memory().0, after * HEAP[1]);
             Worker::release_empty(&card);
+            if after == 1 {
+                // One spare empty heap stays briefly until its retention elapses.
+                assert_eq!(card.memory().0, HEAP[1]);
+                let old = Instant::now() - Duration::from_secs(60);
+                for h in lock(&card.heaps).all[1].iter_mut().flatten() {
+                    h.empty = Some(old);
+                }
+                Worker::release_empty(&card);
+            }
             assert_eq!(card.memory().0, 0);
         }
     }
