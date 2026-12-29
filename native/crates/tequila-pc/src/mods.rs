@@ -43,6 +43,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) mod bbc;
 mod homestead;
@@ -66,6 +67,21 @@ struct Loaded {
 }
 
 static LOADED: OnceLock<Loaded> = OnceLock::new();
+static ANY_LOADED: AtomicBool = AtomicBool::new(false);
+
+fn should_watch_generic_data_rpf(compat: bool, title_watch_enabled: bool, any_loaded: bool) -> bool {
+    compat && title_watch_enabled && any_loaded
+}
+
+/// Whether any root proxy or mod was loaded with compatibility and title watching enabled,
+/// so Native should arm the `data.rpf` DirectStorage watcher.
+pub(crate) fn generic_data_rpf_watch() -> bool {
+    should_watch_generic_data_rpf(
+        compat_enabled(),
+        title_watch::enabled(),
+        ANY_LOADED.load(Ordering::Acquire),
+    )
+}
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -1106,6 +1122,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     let may_load_others: Vec<String> = loaded.proxies.iter().cloned().chain(ROOT_PROXIES.iter().filter(beside).map(|name| (*name).to_owned())).collect();
     let waiting = later.iter().map(PathBuf::as_path).chain(truekeys_mod::deferred()).map(file_name);
     let all: Vec<String> = loaded.proxies.iter().chain(&loaded.mods).cloned().chain(waiting).collect();
+    ANY_LOADED.store(!all.is_empty() || !may_load_others.is_empty(), Ordering::Release);
     if !all.is_empty() {
         let said = |name: &str| std::env::var(name).ok();
         let keep = said("LARP_MODS_KEEP_JOB_HOOKS");
@@ -1710,6 +1727,14 @@ mod tests {
         for expected in ["xinput1_4.dll", "winmm.dll", "dinput8.dll", "version.dll"] {
             assert!(super::ROOT_PROXIES.contains(&expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn generic_data_rpf_watch_requires_compat_title_watch_and_loaded_mod() {
+        assert!(super::should_watch_generic_data_rpf(true, true, true));
+        assert!(!super::should_watch_generic_data_rpf(false, true, true));
+        assert!(!super::should_watch_generic_data_rpf(true, false, true));
+        assert!(!super::should_watch_generic_data_rpf(true, true, false));
     }
 
     #[test]
