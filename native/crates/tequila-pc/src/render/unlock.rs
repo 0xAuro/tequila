@@ -41,6 +41,12 @@ pub(super) fn xemfg_wanted() -> bool {
     !optiscaler_xefg_active() && var("LARP_XEMFG").as_deref() == Some("1")
 }
 
+/// Whether the player's library makes the pictures, with Intel's XeSS ("XeMFG standalone"). Asked several times a frame.
+pub(super) fn xemfg_makes() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    loaded() && !INT8_MAKES.load(Relaxed) && *WANTED.get_or_init(xemfg_wanted)
+}
+
 /// Whether OptiScaler v10 + `dlssg-to-xefg` Multi-Frame Generation is active for this launch.
 /// While true, MFG-Unlocker is strictly suppressed so the two frame-gen layers never conflict.
 pub(super) fn optiscaler_xefg_active() -> bool {

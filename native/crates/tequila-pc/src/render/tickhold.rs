@@ -934,7 +934,12 @@ fn rest_ms(n: u32) -> u64 {
 /// Whether the hold leaves the pacing to the driver for now.
 pub(super) fn given_up() -> bool {
     let until = REST_UNTIL.load(Relaxed);
-    until != 0 && now_ms() < until || FOLLOWS.get().is_some_and(Option::is_none)
+    until != 0 && now_ms() < until || blind()
+}
+
+/// Whether the card is not followed: there is nothing to hold a tick by.
+pub(super) fn blind() -> bool {
+    FOLLOWS.get().is_some_and(Option::is_none)
 }
 
 #[cold]
@@ -1008,7 +1013,8 @@ pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     }
     let focused = window_focused();
     let at = if keep {
-        if focused && state.stuck() {
+        // (With XeMFG the driver would not do better, but far worse: `reflex::xemfg`.)
+        if focused && state.stuck() && !super::reflex::xemfg() {
             give_up();
         }
         state.plan(frame, before)
