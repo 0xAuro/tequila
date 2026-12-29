@@ -660,9 +660,9 @@ fn builtins() -> Vec<Release> {
         (
             "vise",
             "VISE Runner",
-            "1.2.0",
-            "letilav0/VISE/releases/download/v1.2.0/VISE-Runner-Bundle-1.2.0-windows-x64.zip",
-            "52838d2a19b1d103f64c2664189b682c08ffa82b38c23d4b4d8aa0f9e6d97ee6",
+            "1.2.1",
+            "letilav0/VISE/releases/download/v1.2.1/VISE-Runner-Bundle-1.2.1-windows-x64.zip",
+            "b874dc72a866b4664751e998f58dc87a9cf3fdd95afe233f6984e1f7f20348aa",
         ),
         (
             "vicehook",
