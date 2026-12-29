@@ -68,6 +68,7 @@ struct Launcher {
     runner: process::Runner,
     discord: discord_rpc::DiscordRpcService,
     playtime: playtime::Tracker,
+    auto_play: bool,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -86,6 +87,7 @@ struct Bootstrap {
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
     playtime: playtime::PlaytimeSnapshot,
+    auto_play: bool,
 }
 
 #[tauri::command]
@@ -128,6 +130,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         definitions: settings::definitions(),
         notice,
         playtime: state.playtime.snapshot(),
+        auto_play: state.auto_play,
     }
 }
 
@@ -354,6 +357,128 @@ fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
 }
 
 #[tauri::command]
+fn preview_launch_command(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<process::LaunchCommandPreview> {
+    reply(process::preview_launch_command(&config, &state.base))
+}
+
+#[tauri::command]
+fn create_direct_shortcut() -> Reply<String> {
+    reply(create_desktop_play_shortcut())
+}
+
+#[cfg(windows)]
+fn create_desktop_play_shortcut() -> Result<String> {
+    let exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let desktop = desktop_dir()?;
+    let link_path = desktop.join("TEQUILA (Direct Launch).lnk");
+    create_shortcut_at(&link_path, &exe, "--play")?;
+    Ok(link_path.display().to_string())
+}
+
+#[cfg(not(windows))]
+fn create_desktop_play_shortcut() -> Result<String> {
+    anyhow::bail!("Desktop shortcuts are only supported on Windows")
+}
+
+#[cfg(windows)]
+fn desktop_dir() -> Result<PathBuf> {
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+    };
+    // SAFETY: `SHGetKnownFolderPath` allocates a wide string freed via `CoTaskMemFree`.
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)
+            .context("Locating Windows Desktop folder")?;
+        let text = raw.to_string().context("Decoding Desktop path");
+        CoTaskMemFree(Some(raw.0.cast()));
+        Ok(PathBuf::from(text?))
+    }
+}
+
+#[cfg(windows)]
+fn create_shortcut_at(link_path: &Path, target_exe: &Path, args: &str) -> Result<()> {
+    let link = link_path.to_path_buf();
+    let target = target_exe.to_path_buf();
+    let arguments = args.to_owned();
+    std::thread::spawn(move || -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{
+            Win32::{
+                System::Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+                    CoInitializeEx, CoUninitialize, IPersistFile,
+                },
+                UI::Shell::{IShellLinkW, ShellLink},
+            },
+            core::{Interface, PCWSTR},
+        };
+        let to_wide = |s: &std::ffi::OsStr| -> Vec<u16> {
+            s.encode_wide().chain(Some(0)).collect()
+        };
+        let target_w = to_wide(target.as_os_str());
+        let args_w = to_wide(std::ffi::OsStr::new(&arguments));
+        let desc_w = to_wide(std::ffi::OsStr::new("Launch TEQUILA directly into the game"));
+        let work_dir = target.parent().unwrap_or_else(|| Path::new(""));
+        let work_w = to_wide(work_dir.as_os_str());
+        let link_w = to_wide(link.as_os_str());
+        // SAFETY: dedicated thread initializes STA COM, creates ShellLink, saves `.lnk`, and uninitializes COM.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                .ok()
+                .context("Initializing COM for shortcut creation")?;
+            let result = (|| -> Result<()> {
+                let shell_link: IShellLinkW =
+                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                        .context("Creating Windows ShellLink object")?;
+                shell_link
+                    .SetPath(PCWSTR(target_w.as_ptr()))
+                    .context("Setting shortcut target")?;
+                shell_link
+                    .SetArguments(PCWSTR(args_w.as_ptr()))
+                    .context("Setting shortcut arguments")?;
+                shell_link
+                    .SetDescription(PCWSTR(desc_w.as_ptr()))
+                    .context("Setting shortcut description")?;
+                if !work_dir.as_os_str().is_empty() {
+                    shell_link
+                        .SetWorkingDirectory(PCWSTR(work_w.as_ptr()))
+                        .context("Setting shortcut working directory")?;
+                }
+                shell_link
+                    .SetIconLocation(PCWSTR(target_w.as_ptr()), 0)
+                    .context("Setting shortcut icon")?;
+                let persist: IPersistFile = shell_link
+                    .cast()
+                    .context("Querying IPersistFile on ShellLink")?;
+                persist
+                    .Save(PCWSTR(link_w.as_ptr()), true)
+                    .with_context(|| format!("Saving shortcut to {}", link.display()))?;
+                Ok(())
+            })();
+            CoUninitialize();
+            result
+        }
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("Shortcut thread panicked"))?
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn creates_direct_launch_lnk_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let lnk = dir.path().join("TEQUILA (Direct Launch).lnk");
+    let exe = std::env::current_exe().unwrap();
+    create_shortcut_at(&lnk, &exe, "--play").unwrap();
+    let meta = fs::metadata(&lnk).unwrap();
+    assert!(meta.is_file() && meta.len() > 64);
+}
+
+#[tauri::command]
 async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
     async_runtime::spawn_blocking(move || {
         let root = process::runtime_dir(&larp_exe).ok();
@@ -490,6 +615,45 @@ async fn install_update(
                 native::stop_later(&folder)?;
             }
             updater::install_and_restart(&app, &state.base, &larp_exe, allow_dev_updates(&state))
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn list_releases(state: State<'_, Launcher>) -> Reply<Vec<updater::ReleaseEntry>> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(updater::list_releases(allow_dev_updates(&state))))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn install_release(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    tag: String,
+    asset_url: String,
+    checksums_url: String,
+) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
+            ensure!(
+                !state.runner.busy(),
+                "Stop TEQUILA before switching versions"
+            );
+            ensure!(!native::running(), native::RUNNING);
+            if let Some(folder) = native::folder(&larp_exe) {
+                native::stop_later(&folder)?;
+            }
+            updater::install_release(&app, &state.base, &larp_exe, tag, asset_url, checksums_url)
         })())
     })
     .await
@@ -647,6 +811,7 @@ fn save_replacement_excludes_launch_and_scan_until_rollback_finishes() {
         runner: process::Runner::default(),
         discord: discord_rpc::DiscordRpcService::inert(),
         playtime: playtime::Tracker::load(PathBuf::new()),
+        auto_play: false,
     };
     let result: Result<()> = with_saves(&state, SaveAccess::Replace, || {
         assert!(state.operations.try_lock().is_err());
@@ -1063,12 +1228,13 @@ fn main() {
                 .as_ref()
                 .map(|c| c.discord.clone())
                 .unwrap_or_default();
+            let playtime = playtime::Tracker::load(base.clone());
             let discord = discord_rpc::DiscordRpcService::start(
                 app.handle().clone(),
                 base.clone(),
                 initial_discord,
+                playtime.clone(),
             );
-            let playtime = playtime::Tracker::load(base.clone());
             marketplace::installer::set_manifest(base.join("marketplace-installed.json"));
             app.manage(Launcher {
                 base,
@@ -1077,6 +1243,7 @@ fn main() {
                 runner: process::Runner::default(),
                 discord,
                 playtime,
+                auto_play: play,
             });
             if play {
                 let app = app.handle().clone();
@@ -1140,12 +1307,16 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            preview_launch_command,
+            create_direct_shortcut,
             native_progress_action,
             runtime_status,
             install_runtimes,
             import_runtime,
             check_update,
             install_update,
+            list_releases,
+            install_release,
             open_logs,
             support_bundle,
             make_report,
