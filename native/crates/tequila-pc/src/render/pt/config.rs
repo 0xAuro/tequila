@@ -121,9 +121,10 @@ pub fn boot_profile_mode() -> ProfileMode {
 
 pub(super) const POLL_FRAMES: u64 = 30;
 const FILE_NAME: &str = "pt_lite.ini";
-const KEYS: [(&str, &str); 23] = [
+const KEYS: [(&str, &str); 24] = [
     ("LARP_PT_MODE", "mode"),
     ("LARP_PT_ENABLE_SUN", "enable_sun"),
+    ("LARP_PT_SUN_CLOUDS", "sun_clouds"),
     ("LARP_PT_SUN_SPP", "sun_spp"),
     ("LARP_PT_SUN_RADIUS", "sun_radius_deg"),
     ("LARP_PT_SUN_RADIUS_DEG", "sun_radius_deg"),
@@ -233,6 +234,7 @@ fn ray_mask(text: &str) -> Option<u32> {
 pub(super) struct Params {
     pub(super) mode: Mode,
     pub(super) enable_sun: bool,
+    pub(super) sun_clouds: bool,
     pub(super) sun_spp: u32,
     pub(super) sun_radius_deg: f32,
     pub(super) sun_override: Override,
@@ -260,6 +262,7 @@ impl Default for Params {
         Self {
             mode: Mode::Final,
             enable_sun: false,
+            sun_clouds: true,
             sun_spp: 2,
             sun_radius_deg: 0.27,
             sun_override: Override::None,
@@ -334,6 +337,7 @@ impl Params {
         match key {
             "mode" => self.mode = Mode::parse(value).ok_or_else(bad)?,
             "enable_sun" => self.enable_sun = on()?,
+            "sun_clouds" => self.sun_clouds = on()?,
             "sun_spp" => self.sun_spp = count(16)?,
             "sun_radius_deg" => self.sun_radius_deg = number(0.05, 3.0)?,
             "sun_override" => self.sun_override = Override::parse(value).ok_or_else(bad)?,

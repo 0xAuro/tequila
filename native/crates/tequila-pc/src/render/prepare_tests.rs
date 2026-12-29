@@ -79,6 +79,18 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
 }
 
 #[test]
+fn windows_cache_ratio_keeps_driver_cache_when_truncated() {
+    const MIB: u64 = 1 << 20;
+    assert!(windows_cache_healthy(0, 0));
+    assert!(windows_cache_healthy(10 * MIB, 511 * MIB));
+    assert!(!windows_cache_healthy(298 * MIB, 3715 * MIB));
+    assert!(windows_cache_healthy(1500 * MIB, 3715 * MIB));
+    let code = 4000 * MIB;
+    assert!(windows_cache_healthy(code / 4, code));
+    assert!(!windows_cache_healthy(code / 4 - 1, code));
+}
+
+#[test]
 fn each_choice_of_the_players_has_a_marker_of_its_own() {
     use ReadyState::{Missing, WithoutWindowsCache};
     let folder = test_folder("ready-choices");

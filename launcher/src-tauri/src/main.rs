@@ -1000,6 +1000,7 @@ fn main() {
                 base.clone(),
                 initial_discord,
             );
+            marketplace::installer::set_manifest(base.join("marketplace-installed.json"));
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),
@@ -1100,6 +1101,8 @@ fn main() {
             mods::list_mods,
             mods::set_mod_profile,
             mods::manage_library,
+            mods::preview_mods,
+            mods::read_mod_settings,
             mods::set_mod_enabled,
             mods::install_mods,
             mods::remove_mod,

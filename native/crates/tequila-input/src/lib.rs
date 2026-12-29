@@ -13,6 +13,7 @@ pub mod aim;
 mod band;
 mod chord_gate;
 mod controls_ini;
+mod create_tap;
 mod engine;
 mod feedback;
 mod feel;
@@ -323,6 +324,11 @@ pub fn interface_at(place: [f32; 4]) {
 /// The start screen is answered for the player, until the world is there.
 pub fn answer_start_screen(on: bool) {
     frame::answer_start_screen(on);
+}
+
+/// Arms a one-shot virtual pad claim so Fast Startup can bind Player 0's pad without a simulated press.
+pub fn claim_virtual_pad() {
+    engine::claim_virtual_pad();
 }
 
 /// The pad shortcut must work even when the mouse hooks are disabled.

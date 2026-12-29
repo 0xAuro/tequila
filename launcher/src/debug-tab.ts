@@ -101,8 +101,11 @@ export function createDebugTab(host: Host) {
     const rows = found.slice(0, MOST).map(
       v => `
         <div class="debug-var">
-          <div>
-            <code>${v.name}</code> <span class="debug-engine">${ENGINES[v.in]}</span>
+          <div class="debug-var-info">
+            <div class="debug-var-head">
+              <code>${v.name}</code>
+              <span class="debug-engine" data-engine="${v.in}">${ENGINES[v.in]}</span>
+            </div>
             <p class="setting-desc">${esc(v.about ?? 'No description in the source.')}</p>
           </div>
           <button type="button" class="btn sm" data-action="debug-add" data-debug-name="${v.name}" aria-label="Add ${v.name}">Add</button>
