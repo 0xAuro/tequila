@@ -486,7 +486,8 @@ fn the_resolution_of_dlss_5_is_a_slider_in_steps_of_5_percent() {
         m.poll(0, &[]);
     };
     press(&mut m, f1::TOGGLE);
-    let (page, key) = (menu::PICTURE_PAGE, "neural_rendering_scale");
+    press(&mut m, menu::NEXT_PAGE);
+    let (page, key) = (menu::UPSCALING_PAGE, "neural_rendering_scale");
     assert_eq!(m.page, page);
     m.cursor[page] = m.rows().iter().position(|&k| k == key).unwrap();
     m.scroll();
