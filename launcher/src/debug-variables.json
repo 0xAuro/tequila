@@ -918,7 +918,7 @@
 {"name": "LARP_PC_RENDER_GPU_UPLOAD", "in": "classic", "about": "Which of the ways is measured the environment says: nothing for memory both reach, and for a card without it LARP_PC_RENDER_GPU_UPLOAD=0 LARP_CVV=0 with LARP_PC_RENDER_SHARED=1 or =bus.", "value": "0"},
 {"name": "LARP_PC_RENDER_HAND_ALL", "in": "native", "about": "LARP_PC_RENDER_HAND_ALL=1: every copy is made that the title's barriers alone would ask for.", "value": "1"},
 {"name": "LARP_PC_RENDER_HOME_SCOPE", "in": "native"},
-{"name": "LARP_PC_RENDER_IDLE_TARGETS", "in": "native", "about": "LARP_PC_RENDER_IDLE_TARGETS=0: large targets nobody uses keep their memory.", "value": "0"},
+{"name": "LARP_PC_RENDER_IDLE_TARGETS", "in": "native", "about": "LARP_PC_RENDER_IDLE_TARGETS=1: opt-in release of idle 4K targets (off by default because persistent-descriptor sampling is not tracked on the CPU).", "value": "1"},
 {"name": "LARP_PC_RENDER_KEEP", "in": "native", "about": "The folder for what is kept of pipelines (LARP_PC_RENDER_KEEP=0: nothing is).", "value": "0"},
 {"name": "LARP_PC_RENDER_KEEP_DRAWS", "in": "native", "about": "Keeps all that some mesh programs are given in one frame, so that they can be run and timed outside the game (docs/PC_RENDER.md, \"Mesh programs outside the game\"). LARP_PC_RENDER_KEEP_DRAWS=<file> names the programs and what they read: a line <hash> <slot>.<entry> ... with the entries of the …"},
 {"name": "LARP_PC_RENDER_LABELS", "in": "native", "about": "Who waits for whom (LARP_PC_RENDER_LABELS=1, a tool): the engine's waits, and what it has the card write behind its work, by address and value", "value": "1"},
