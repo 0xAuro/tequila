@@ -38,7 +38,17 @@ fn unlocker(value: Option<String>) -> Option<PathBuf> {
 
 /// Whether the library is wanted on a card that is not NVIDIA's too.
 pub(super) fn xemfg_wanted() -> bool {
-    var("LARP_XEMFG").as_deref() == Some("1")
+    !optiscaler_xefg_active() && var("LARP_XEMFG").as_deref() == Some("1")
+}
+
+/// Whether OptiScaler v10 + `dlssg-to-xefg` Multi-Frame Generation is active for this launch.
+/// While true, MFG-Unlocker is strictly suppressed so the two frame-gen layers never conflict.
+pub(super) fn optiscaler_xefg_active() -> bool {
+    var("LARP_OPTISCALER_XEFG").as_deref() == Some("1")
+}
+
+fn optiscaler_allows_unlocker(optiscaler_xefg: bool) -> bool {
+    !optiscaler_xefg
 }
 
 /// The two modes of the package (DLSS's and Ray Reconstruction's) for one of the option's.
@@ -150,11 +160,11 @@ impl Theirs {
 
     /// Those that are loaded, and those Windows would load from `program`, the folder of this program, as soon as somebody asks for one of its own by
     /// that name. That may be the driver, behind us: so they are loaded here.
-    fn look(program: Option<&Path>) -> Theirs {
+    fn look(program: Option<&Path>, allow_unlocker: bool) -> Theirs {
         let mut theirs = Theirs::default();
         let loaded = modules();
         for (library, has) in &loaded {
-            theirs.is(library, has[0], has[1]);
+            theirs.is(library, allow_unlocker && has[0], has[1]);
         }
         for file in program.into_iter().flat_map(|folder| PROXIES.map(|name| folder.join(name))) {
             let known = |(library, _): &(PathBuf, [bool; 2])| library.as_os_str().eq_ignore_ascii_case(file.as_os_str());
@@ -163,9 +173,12 @@ impl Theirs {
             }
             let Ok(bytes) = std::fs::read(&file) else { continue };
             let [unlocker, package] = [UNLOCKER_HAS, PACKAGE_HAS].map(|name| names(&bytes, name));
-            if unlocker || package {
+            if unlocker && !allow_unlocker {
+                tracing::info!("MFG Unlocker ({}): not loaded because OptiScaler + dlssg-to-xefg MFG is active", file.display());
+            }
+            if (allow_unlocker && unlocker) || package {
                 match load(&file) {
-                    Ok(_) => theirs.is(&file, unlocker, package),
+                    Ok(_) => theirs.is(&file, allow_unlocker && unlocker, package),
                     Err(why) => tracing::warn!("the player's own frame generation: not loaded: {why}"),
                 }
             }
@@ -346,15 +359,26 @@ pub(super) fn before_the_device() {
     if let (Some(value), None) = (&int8, modes) {
         tracing::warn!("DLSS INT8: LARP_DLSS_INT8 has no mode {value:?}");
     }
+    let optiscaler_xefg = optiscaler_xefg_active();
+    if optiscaler_xefg {
+        let mult = var("LARP_OPTISCALER_XEFG_MULT").unwrap_or_else(|| "auto".into());
+        tracing::info!("OptiScaler + dlssg-to-xefg MFG is active ({mult}x); MFG-Unlocker is suppressed for this launch");
+    }
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
-    let theirs = if var("LARP_FG_THEIRS").as_deref() == Some("0") { Theirs::default() } else { Theirs::look(program.as_deref()) };
+    let allow_unlocker = optiscaler_allows_unlocker(optiscaler_xefg);
+    let theirs = if var("LARP_FG_THEIRS").as_deref() == Some("0") { Theirs::default() } else { Theirs::look(program.as_deref(), allow_unlocker) };
     let [free, room] = theirs.leave(int8_makes());
-    if theirs.unlocker && theirs.package == Some(true) {
+    if allow_unlocker && theirs.unlocker && theirs.package == Some(true) {
         tracing::warn!("MFG Unlocker and DLSS INT8 are both here by the player's own hand: they do not bear each other. Remove one of them");
     }
-    UNLOCKER.store(theirs.unlocker, Relaxed);
+    UNLOCKER.store(allow_unlocker && theirs.unlocker, Relaxed);
     INT8_MAKES.store(theirs.package == Some(true), Relaxed);
-    let named = unlocker(var("LARP_MFG_UNLOCKER"));
+    let named = unlocker(var("LARP_MFG_UNLOCKER")).filter(|_| {
+        if !allow_unlocker {
+            tracing::info!("MFG Unlocker: suppressed because OptiScaler + dlssg-to-xefg MFG is active");
+        }
+        allow_unlocker
+    });
     let kept_out = [named.is_some() && !free, modes.is_some() && !room];
     if kept_out.contains(&true) {
         tracing::info!("the launcher's {} not loaded beside it (LARP_FG_THEIRS=0: all the same)", match kept_out {
@@ -516,8 +540,8 @@ mod tests {
         std::fs::write(folder.join("version.dll"), b"MZ another mod").unwrap();
         // (One that is of the package but is broken: Windows does not load it either.)
         std::fs::write(folder.join("winmm.dll"), b"MZ DlssgProxy_Name\0").unwrap();
-        assert_eq!(Theirs::look(Some(&folder)), Theirs::default());
-        assert_eq!(Theirs::look(None), Theirs::default());
+        assert_eq!(Theirs::look(Some(&folder), true), Theirs::default());
+        assert_eq!(Theirs::look(None, true), Theirs::default());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -527,11 +551,11 @@ mod tests {
     fn the_real_files_are_known_before_and_after_they_are_loaded() {
         let folder = PathBuf::from(std::env::var_os("TEQUILA_THEIRS").expect("a folder"));
         let package = std::env::var("TEQUILA_THEIRS_IS").as_deref() != Ok("unlocker");
-        assert_eq!(Theirs::look(None), Theirs::default());
+        assert_eq!(Theirs::look(None, true), Theirs::default());
         let expected = Theirs { unlocker: !package, package: package.then_some(true) };
-        assert_eq!(Theirs::look(Some(&folder)), expected);
-        assert_eq!(Theirs::look(None), expected, "as one the mods loader brought");
-        assert_eq!(Theirs::look(Some(&folder)), expected);
+        assert_eq!(Theirs::look(Some(&folder), true), expected);
+        assert_eq!(Theirs::look(None, true), expected, "as one the mods loader brought");
+        assert_eq!(Theirs::look(Some(&folder), true), expected);
     }
 
     #[test]
@@ -608,5 +632,11 @@ mod tests {
         let (ok, msg) = xemfg_status(&program, &unlocker);
         assert!(ok && msg.contains("xemfgStandalone=1"), "{msg}");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn optiscaler_xefg_suppresses_mfg_unlocker() {
+        assert!(optiscaler_allows_unlocker(false));
+        assert!(!optiscaler_allows_unlocker(true));
     }
 }

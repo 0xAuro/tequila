@@ -16,6 +16,7 @@ mod marketplace;
 mod migrate;
 mod mods;
 mod native;
+mod optiscaler_xefg;
 mod pcinfo;
 mod pcsetup;
 #[cfg(windows)]
@@ -157,6 +158,11 @@ fn read_debug_vars(text: String) -> debug_vars::Read {
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config.save(&state.base))?;
+    if let Ok(root) = process::runtime_dir(&config.paths.larp_exe) {
+        if let Some(warning) = process::sync_optiscaler_xefg(&root, &config) {
+            eprintln!("OptiScaler XeFG: {warning}");
+        }
+    }
     state.discord.update_config(config.discord);
     Ok(())
 }
@@ -337,7 +343,13 @@ fn runtime_operation(
     let root = process::runtime_dir(exe)?;
     action(&root)?;
     if let Ok(config) = Config::load(&state.base) {
-        process::renew_xemfg_pair(&root, &config);
+        if config.launch.optiscaler_xefg {
+            if let Some(warning) = process::sync_optiscaler_xefg(&root, &config) {
+                eprintln!("OptiScaler XeFG: {warning}");
+            }
+        } else {
+            process::renew_xemfg_pair(&root, &config);
+        }
     }
     Ok(runtimes::list(Some(&root)))
 }
@@ -351,8 +363,10 @@ async fn install_runtimes(
 ) -> Reply<Vec<runtimes::Status>> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
+        let optiscaler_xefg_active = Config::load(&state.base)
+            .is_ok_and(|config| config.launch.optiscaler_xefg);
         reply(runtime_operation(&state, &larp_exe, |root| {
-            runtimes::install(&app, root, id.as_deref())
+            runtimes::install(&app, root, id.as_deref(), optiscaler_xefg_active)
         }))
     })
     .await

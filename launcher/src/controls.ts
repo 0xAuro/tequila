@@ -259,6 +259,19 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'optiscalerXefg',
+    label: 'OptiScaler + dlssg-to-xefg MFG (RTX 20/30)',
+    description: 'Experimental, off by default. Replaces DLSS Frame Generation with Intel XeSS Multi-Frame Generation (2×–6×) via OptiScaler v10 and dlssg-to-xefg on NVIDIA RTX 20 and 30 series GPUs. Reuses the Intel XeSS runtime. Automatically disables MFG-Unlocker and XeMFG while active, and restores your files cleanly when turned off.',
+    control: 'toggle',
+  },
+  {
+    key: 'optiscalerXefgMultiplier',
+    label: 'OptiScaler XeFG Multiplier',
+    description: 'Frame generation multiplier written to OptiScaler.ini for dlssg-to-xefg (2× to 6×). Applies at the next launch.',
+    control: 'segmented',
+    choices: [['2', '2×'], ['3', '3×'], ['4', '4×'], ['5', '5×'], ['6', '6×']],
+  },
+  {
     key: 'frameCap',
     label: 'Total FPS Cap',
     description: 'Highest number of frames shown per second, generated ones included. With 60 and 2× Frame Generation the game draws 30; where nothing is generated, as on the map, it draws up to 60. Auto stays just below your screen\'s refresh rate, for G-SYNC and FreeSync. The frame rate setting above still limits the game\'s own frames: with RivaTuner or another limiter, pick 240 there and leave this off. From the next start.',
@@ -895,6 +908,8 @@ export const upscalingCoreFields: string[] = [
 export const frameGenFields: string[] = [
   'frame_generation',
   'frame_generator',
+  'optiscalerXefg',
+  'optiscalerXefgMultiplier',
   'useMfgUnlocker',
   'xemfgStandalone',
   'fgCamera',

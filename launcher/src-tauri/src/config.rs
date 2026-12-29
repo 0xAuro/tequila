@@ -188,6 +188,11 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
     /// The MFG Unlocker makes its pictures with Intel's XeSS ("XeMFG standalone", `xemfg.rs`). Off by default.
     pub xemfg_standalone: bool,
+    /// OptiScaler v10 + `dlssg-to-xefg` + Intel XeSS Multi-Frame Generation (2x–6x) for RTX 20/30 (`optiscaler_xefg.rs`).
+    /// Mutually exclusive with MFG-Unlocker and XeMFG standalone. Off by default.
+    pub optiscaler_xefg: bool,
+    /// Chosen multiplier for OptiScaler + `dlssg-to-xefg` (2..=6).
+    pub optiscaler_xefg_multiplier: u32,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
     /// One of [`FRAME_CAPS`]. Missing in files from before 0.8.2-rc5: off.
@@ -346,6 +351,8 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
             xemfg_standalone: false,
+            optiscaler_xefg: false,
+            optiscaler_xefg_multiplier: crate::optiscaler_xefg::DEFAULT_MULTIPLIER,
             fg_camera: FG_CAMERA_REAL.into(),
             frame_cap: FRAME_CAP_OFF.into(),
             debug_vars: String::new(),
@@ -664,6 +671,9 @@ impl Config {
         if !fg_engine_supported(&launch.dlss_int8_fg_engine) {
             launch.dlss_int8_fg_engine = defaults.dlss_int8_fg_engine;
         }
+        if !crate::optiscaler_xefg::valid_multiplier(launch.optiscaler_xefg_multiplier) {
+            launch.optiscaler_xefg_multiplier = defaults.optiscaler_xefg_multiplier;
+        }
         if !prepare_mode_supported(&launch.prepare_mode) {
             launch.prepare_mode = defaults.prepare_mode;
         }
@@ -713,6 +723,10 @@ impl Config {
         ensure!(fog_filter_supported(&options.fog_filter), "Turn the fog and smoke filter on or off");
         ensure!(dlss_int8_supported(&options.dlss_int8), "Choose a supported DLSS INT8 mode");
         ensure!(fg_engine_supported(&options.dlss_int8_fg_engine), "Choose DLSS or XeSS for DLSS INT8 frame generation");
+        ensure!(
+            crate::optiscaler_xefg::valid_multiplier(options.optiscaler_xefg_multiplier),
+            "Choose an OptiScaler XeFG multiplier between 2x and 6x"
+        );
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
             "Choose a ray tracing mode"
