@@ -637,6 +637,7 @@
 {"name": "LARP_MODS_DISABLE", "in": "native"},
 {"name": "LARP_MODS_DISABLE_JOB_HOOKS", "in": "native+classic", "about": "LARP_MODS_KEEP_JOB_HOOKS=1 keeps them in any case, 0 leaves them out with any mod; a switch of theirs that the player sets holds for that one. LARP_MODS_DISABLE_JOB_HOOKS=<name>,.. leaves out only those, to find the one that clashes."},
 {"name": "LARP_MODS_KEEP_JOB_HOOKS", "in": "native+classic", "about": "It is a heuristic: a mod that makes up an address as it runs is not seen. LARP_MODS_KEEP_JOB_HOOKS=0 is for that one.", "value": "1"},
+{"name": "LARP_MODS_TITLE_WATCH", "in": "native+classic", "about": "A mod that waits to be told of the title's load is told of it once it has loaded (title_watch; LARP_MODS_TITLE_WATCH=0 turns that off).", "value": "0"},
 {"name": "LARP_MOD_COMPAT", "in": "native", "about": "Disable classic mod compatibility independently of the regular mods folder."},
 {"name": "LARP_MOD_COMPAT_PATH", "in": "native", "about": "Classic-to-Native mod compatibility (LARP_MOD_COMPAT=0 restores the legacy loader and disables hook chaining): - Registered DLL search directories include <tequila_root> and every active mods folder via AddDllDirectory. - When loading mods from <tequila_root> (not native\\), PEB.Ldr FullDllName …", "value": "0"},
 {"name": "LARP_MOD_PE_COMPAT", "in": "native", "about": "(LARP_MOD_PE_COMPAT=1 forces; LARP_MOD_PE_COMPAT=0 disables.)", "value": "1"},

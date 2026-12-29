@@ -1,5 +1,36 @@
 # Changelog — Tequila
 
+## v0.8.3-rc2 (2026-12-29) — Unified RC2: OptiScaler 2×–6× MFG, Shader & Streaming Stutter Fixes, Full PT Foliage/Weather, Translation Mod Support & Marketplace Defaults
+
+- **Unified release:** all safe and stabilized experimental changes now ship in a single build (no separate `.exp` variant).
+- **Shader compatibility:** `render.pack` from v0.8.0 / v0.8.1 / v0.8.2 / v0.8.3-rc1 stays compatible. No reinstall or shader cache rebuild required.
+
+### Upscaling, Frame Generation & Neural Rendering
+- **OptiScaler + `dlssg-to-xefg` + Intel XeSS 3.0.2 (2×–6× MFG):** opt-in Multi-Frame Generation mode in **Settings → Upscaling** enabling 2× to 6× frame generation on NVIDIA RTX 20/30 series GPUs, with automated SHA-256-verified downloads, reversible `dxgi.dll` proxy/config staging, and automatic mutual exclusion with MFG Unlocker.
+- **Standalone XeMFG fixes:** fixed DLL placement, marker cleanup, status reporting, and toggle isolation for standalone XeMFG.
+- **DLSS 5 Neural Rendering Style & Preset:** added `nr_style` (`Standard`, `Natural`, `Cinematic`, `Style 3`) and `nr_preset` (`0–3`) across `settings.ini`, Classic & Native renderers, F1, F10 (`Upscaling`), and Launcher (`Settings → Upscaling → Neural Rendering`) in all locales.
+- **Camera-cut Frame Generation smoothness (`Ememas07/tequila #18`):** Native keeps Streamline DLSS-G enabled across camera cuts instead of stalling on teardown/rebuild (`LARP_PC_SL_KEEP_ON_CUT=0` reverts; by jorjanion).
+- **FSR Frame Generation pacing & cutscene stability (#304):** smoother FSR FG frame pacing and cutscene pause recovery.
+
+### Path Tracing, HDR & Visuals
+- **Full PT overcast & rain lighting fix (`Ememas07/tequila #22`):** fixes sun-cloud shadow projection space, CBV binding split, and missing tiled cascade hashes in Full Path Tracing (by jorjanion).
+- **Full PT shrub/fern & swaying tree-leaf shadows (`Ememas07/tequila #23`):** restores missing shrub/fern shadows and animates wind-swaying tree-leaf shadows in Path Tracing with live `plant_shadows` / `LARP_PT_PLANT_SHADOWS` control (by jorjanion).
+- **Opt-in Windows Dolby Vision compatibility (`Ememas07/tequila #16`):** new Native and Launcher setting (off by default) for Windows Dolby Vision displays (by albiiced).
+- **Refined PC keyboard prompt glyphs:** updated vector geometry for `Caps`, `Tab`, `Ctrl`, and `Alt` across Classic and Native (by Kole).
+
+### Shader Stutters, Streaming, CPU & VRAM
+- **Mid-game shader stutter reduction (Darner-style):** bounds per-frame graphics pipeline waits with `LARP_PIPELINE_WAIT_MS` (default `8 ms`) so unseen pipelines defer briefly instead of stalling the frame, adds opt-in `LARP_KEEP_GRAPHICS_PIPELINES=1` residency for high-RAM systems, and adds a Launcher `D3DSCache` size warning.
+- **Look-behind texture creation pacing:** paces brand-new in-world streamed texture creation with `LARP_PC_FILE_NEW_MS` (default `4 ms`/frame, `0` disables) while leaving loading screens and urgent textures unrestricted.
+- **Classic 8 Auto subrender workers on 16–23T CPUs (`Ememas07/tequila #20`):** restores 8 automatic subrender workers on 16–23 thread CPUs (including 8-core X3D) whenever Async Compute is off in `settings.ini` or via `LARP_ASYNC_COMPUTE=0` (by nbidal18).
+- **VRAM, ReBAR & memory fixes (#272, #275–#277, #290, #292, #347, #351, #352):** tracks evicted VRAM from both Dedicated and Shared usage while skipping UMA adapters, improves 8 GB card buffer residency, skips copying the unused frame-arena tail on non-ReBAR systems (saving 18 MiB/frame), limits default command-page lending to the 5-thread pool, and folds all stabilized upstream RC2 fixes (#312–#344).
+
+### Mods, Marketplace, Controls & Localization
+- **Title-watcher translation mod compatibility (`Ememas07/tequila #25`):** generic support on both Classic and Native for unmodified DLL mods that watch for the title image via `LdrRegisterDllNotification`, wrap `DStorageGetFactory`, and hook text lookups (such as community runtime localization mods), cleanly coexisting with VISF/VISE and Pause Menu hooks (`LARP_MODS_TITLE_WATCH=0` disables; by albiiced).
+- **Marketplace one-click default sources:** adds an opt-in **Add default sources** button to the Marketplace welcome view and Manage Sources panel (localized across all 15 launcher languages) with automatic duplicate skipping and partial-failure resilience.
+- **Mod Manager recovery (`Ememas07/tequila #17`):** recovers cleanly from mod files deleted outside the launcher and allows removing disabled manual mods (by albiiced).
+- **Controller, Pause Menu & 1P/3P improvements (`Ememas07/tequila #13`, `#14`, `#15`, `#24`):** customizable controller hotkey for F10, top-level Pause **Exit Game** row with confirmation dialog, smoother 1P/3P transitions with opt-in prompt (by albiiced), and Steam Input virtual pad support in Native mode (by schema-naps).
+- **Updater, Spanish F1 translations & docs (`Ememas07/tequila #19`, `#21`):** dev updater skips `*.exp` builds unless `TEQUILA_EXPERIMENTAL_UPDATES=1`, adds 620 Spanish F1 Trainer/Online/Controller translations (by ardu01), adds `TRANSLATING.md`, and refreshes `debug-variables.json` (1,710 variables).
+
 ## v0.8.3-rc1 (2026-12-29) — F10 Overhaul & Game Style, Full Launcher Parity, Mod Manager Updates & Fixes
 
 - **Shader compatibility:** `render.pack` from v0.8.0 / v0.8.1 / v0.8.2 stays compatible. No reinstall or shader cache rebuild required.
