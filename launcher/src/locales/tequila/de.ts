@@ -707,4 +707,12 @@ export default {
   "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Grafik, Upscaling, Ton und erweiterte Optionen gehen auf ihre Standardwerte zurück. Tastenbelegung, Ordner und Mods bleiben, wie sie sind.",
   "Your current settings are saved first; Undo reset brings them back.": "Deine jetzigen Einstellungen werden zuerst gesichert; „Zurücksetzen rückgängig“ bringt sie zurück.",
   "All settings are at their defaults. Undo reset brings yours back.": "Alle Einstellungen stehen auf Standard. „Zurücksetzen rückgängig“ bringt deine zurück.",
+  "NR Preset": "NR-Preset",
+  "NR Style": "NR-Stil",
+  "Standard": "Standard",
+  "Natural": "Natural",
+  "Cinematic": "Cinematic",
+  "Style 3": "Style 3",
+  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "Wählt das DLSS-5-Modellpreset (0 bis 3). Nicht verfügbare Presets fallen auf den DLL-Standard zurück; Ändern lädt das Modell neu.",
+  "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "Wählt den DLSS-5-Look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) oder Style 3 (3). Gilt sofort.",
 } satisfies Record<string, string>

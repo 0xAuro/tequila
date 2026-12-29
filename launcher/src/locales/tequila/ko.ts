@@ -707,4 +707,12 @@ export default {
   "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "그래픽, 업스케일링, 사운드 및 고급 옵션이 기본값으로 돌아갑니다. 키 설정, 폴더, 모드는 그대로 유지됩니다.",
   "Your current settings are saved first; Undo reset brings them back.": "현재 설정을 먼저 저장합니다. ‘초기화 되돌리기’로 복원할 수 있습니다.",
   "All settings are at their defaults. Undo reset brings yours back.": "모든 설정이 기본값입니다. ‘초기화 되돌리기’로 이전 설정을 복원할 수 있습니다.",
+  "NR Preset": "NR 프리셋",
+  "NR Style": "NR 스타일",
+  "Standard": "표준",
+  "Natural": "내추럴",
+  "Cinematic": "시네마틱",
+  "Style 3": "스타일 3",
+  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "DLSS 5 모델 프리셋(0~3)을 선택합니다. 사용할 수 없는 프리셋은 DLL 기본값으로 되돌아가며 변경 시 모델을 다시 불러옵니다.",
+  "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "DLSS 5 스타일(DLSSNR.Style)을 선택합니다: 표준(0), 내추럴(1), 시네마틱(2), 스타일 3(3). 즉시 적용됩니다.",
 } satisfies Record<string, string>

@@ -707,4 +707,12 @@ export default {
   "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Grafik, ölçekleme, ses ve gelişmiş seçenekler varsayılanlarına döner. Tuş atamaları, klasörler ve modlar olduğu gibi kalır.",
   "Your current settings are saved first; Undo reset brings them back.": "Önce şimdiki ayarların kaydedilir; “Sıfırlamayı geri al” onları geri getirir.",
   "All settings are at their defaults. Undo reset brings yours back.": "Tüm ayarlar varsayılanda. “Sıfırlamayı geri al” seninkileri geri getirir.",
+  "NR Preset": "NR Ön Ayarı",
+  "NR Style": "NR Stili",
+  "Standard": "Standard",
+  "Natural": "Natural",
+  "Cinematic": "Cinematic",
+  "Style 3": "Style 3",
+  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "DLSS 5 model ön ayarını (0–3) seçer. Kullanılamayanlar DLL varsayılanına döner; değiştirmek modeli yeniden yükler.",
+  "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "DLSS 5 görünümünü (DLSSNR.Style) seçer: Standard (0), Natural (1), Cinematic (2) veya Style 3 (3). Anında uygulanır.",
 } satisfies Record<string, string>

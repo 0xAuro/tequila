@@ -882,4 +882,12 @@ export default {
   "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Đồ họa, nâng cấp độ phân giải, âm thanh và các tùy chọn nâng cao trở về mặc định. Phím điều khiển, thư mục và mod giữ nguyên.",
   "Your current settings are saved first; Undo reset brings them back.": "Cài đặt hiện tại được lưu trước; “Hoàn tác đặt lại” sẽ đưa chúng trở lại.",
   "All settings are at their defaults. Undo reset brings yours back.": "Mọi cài đặt đã về mặc định. “Hoàn tác đặt lại” sẽ đưa cài đặt của bạn trở lại.",
+  "NR Preset": "Preset NR",
+  "NR Style": "Phong cách NR",
+  "Standard": "Standard",
+  "Natural": "Natural",
+  "Cinematic": "Cinematic",
+  "Style 3": "Style 3",
+  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "Chọn preset mô hình DLSS 5 (0 đến 3). Preset không khả dụng sẽ quay về mặc định DLL; đổi sẽ tải lại mô hình.",
+  "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "Chọn giao diện DLSS 5 (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) hoặc Style 3 (3). Áp dụng ngay.",
 } satisfies Record<string, string>

@@ -906,6 +906,8 @@ export const frameGenFields: string[] = [
 export const neuralRenderingFields: string[] = [
   'neural_rendering',
   'neural_rendering_scale',
+  'nr_preset',
+  'nr_style',
   'nr_passes',
   'nr_color_tone',
   'nr_intensity',
@@ -1019,6 +1021,8 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (needs the most VRAM; Series S draws it with DLSS up to 2560x1440).',
   neural_rendering: 'Experimental DLSS 5 lighting and detail. Requires native Windows, a current driver and an active upscaler. Install the signed RTX 50 or unsigned openNR RTX 20/30/40 package in Runtimes. Force on skips VRAM pressure, over-budget, guardrail and backoff pauses; it can overfill the card\'s memory and cause stutter. Uses more VRAM and reduces FPS.',
   neural_rendering_scale: 'Lower settings reduce GPU work and fine detail while keeping the display resolution unchanged.',
+  nr_preset: 'Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.',
+  nr_style: 'Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.',
   frame_warp: 'Experimental camera correction just before display. Requires an RTX GPU, an upscaler and nvngx_latewarp.dll from Runtimes. Works with frame generation off or set to DLSS.',
   frame_warp_reach: 'Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.',
   ray_reconstruction: 'DLSS Ray Reconstruction cleans up ray tracing instead of the game\'s own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card\'s memory and cause stutter.',
@@ -1112,6 +1116,18 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '75%', label: '75%' },
     { value: '50%', label: '50%' },
     { value: '25%', label: '25%' },
+  ],
+  nr_preset: [
+    { value: 'default', label: '0', matches: ['default', '0'] },
+    { value: '1', label: '1' },
+    { value: '2', label: '2' },
+    { value: '3', label: '3' },
+  ],
+  nr_style: [
+    { value: 'default', label: 'Standard', matches: ['default', 'standard', '0'] },
+    { value: 'natural', label: 'Natural', matches: ['natural', '1'] },
+    { value: 'cinematic', label: 'Cinematic', matches: ['cinematic', '2'] },
+    { value: '3', label: 'Style 3', matches: ['3', 'style 3'] },
   ],
   frame_warp: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },

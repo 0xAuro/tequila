@@ -135,6 +135,7 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     if of.target == Target::Hdr {
         return hdr_mode(text).map(|n| Some(n as usize));
     }
+    let text = if of.target == Target::NrStyle && text.trim().eq_ignore_ascii_case("style 3") { "3" } else { text };
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || {
         let n = match of.target {
@@ -615,6 +616,8 @@ fn tell(o: &Opt) {
         }
         Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
         Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
+        Target::NrPreset => crate::render::neural::ask_preset(value.map(|v| v as u32)),
+        Target::NrStyle => crate::render::neural::ask_style(value.map(|v| v as u32)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
@@ -2306,6 +2309,11 @@ mod tests {
     fn the_log_says_what_is_asked_of_dlss() {
         let all = opts("ray_reconstruction = on\nrr_preset = f\ndlss_preset = k");
         assert_eq!(dlss_state(&all), "ray_reconstruction = on, rr_preset = f, dlss_preset = k, beer_rr = default");
+        let nr = opts("nr_style = 1\nnr_preset = 2");
+        assert_eq!(opt(&mut nr.into_iter().collect::<Vec<_>>(), "nr_style").value(), Some(1.0));
+        let mut nr = opts("nr_style = Style 3\nnr_preset = 3");
+        assert_eq!(opt(&mut nr, "nr_style").value(), Some(3.0));
+        assert_eq!(opt(&mut nr, "nr_preset").value(), Some(3.0));
     }
 
     #[test]

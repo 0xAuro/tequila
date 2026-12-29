@@ -1722,6 +1722,17 @@ mod tests {
         }
         assert!(valid_choice("ray_reconstruction", RR_FORCE));
         assert!(valid_choice("neural_rendering", NR_FORCE));
+        for value in ["standard", "natural", "cinematic", "3"] {
+            assert!(valid_choice("nr_style", value), "{value}");
+        }
+        for value in ["0", "1", "2", "3"] {
+            assert!(valid_choice("nr_preset", value), "{value}");
+        }
+        let parsed = parse("[picture]\nnr_style = 2\nnr_preset = 1\n");
+        assert_eq!(parsed.get("nr_style").map(String::as_str), Some("cinematic"));
+        assert_eq!(parsed.get("nr_preset").map(String::as_str), Some("1"));
+        let parsed = parse("[picture]\nnr_style = Style 3\n");
+        assert_eq!(parsed.get("nr_style").map(String::as_str), Some("3"));
     }
 
     #[test]
