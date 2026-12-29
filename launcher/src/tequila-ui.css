@@ -1292,6 +1292,7 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
 .engine-state,
 .mfg-status,
 .exp-badge,
+.native-badge,
 .teq-engine-badge,
 .readiness-pill,
 .runtime-tag,
@@ -1400,10 +1401,16 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   white-space: normal;
 }
 
-.exp-badge {
+.exp-badge,
+.native-badge {
   min-height: 20px;
   padding: 1px 8px;
   font-size: 11.5px;
+}
+
+.native-badge {
+  --tone: var(--accent-ink);
+  --tone-fill: var(--accent-soft);
 }
 
 .btn .exp-badge {
