@@ -2703,7 +2703,7 @@ mod tests {
 
     #[test]
     fn env_value_accepts_unlisted_even_output_resolution_and_rejects_invalid() {
-        let def = larp_game::settings::find("resolution").expect("resolution setting");
+        let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == "resolution").expect("resolution setting");
         assert_eq!(
             env_value(def, " 3200x1350 "),
             Some(larp_game::settings::size(3200, 1350))
