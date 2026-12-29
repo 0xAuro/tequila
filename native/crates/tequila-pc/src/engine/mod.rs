@@ -203,7 +203,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     unsafe { ultra::full_reflections(base) };
     hair::install(base, image::BYTES);
     // SAFETY: by contract.
-    unsafe { tree_quality::install(crate::title::BUILD, base) }?;
+    if unsafe { tree_quality::install(crate::title::BUILD, base) }? {
+        crate::settings::trees_mended();
+    }
     // SAFETY: by contract.
     unsafe { tree_fade::install(crate::title::BUILD, base) };
     // SAFETY: the same.
