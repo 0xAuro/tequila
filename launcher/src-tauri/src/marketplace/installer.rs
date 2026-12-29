@@ -33,7 +33,7 @@ use super::{
 use crate::mods::{ini, library};
 use crate::mods::install::{
     Item, SETTINGS, Step, Undo, check_writable, copy, follow_plugins, has_extension,
-    installed_target, move_to_removed, same, send_hook_plugins, target,
+    installed_target, move_to_removed, same,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
