@@ -2,9 +2,9 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila v0.8.2** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
+**Tequila v0.9.0** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
-> **GPU support: NVIDIA RTX recommended.** AMD Radeon and Intel Arc are supported since v0.8 as **early support**: it does not work on every card yet.
+> **GPU support: NVIDIA RTX recommended.** AMD Radeon and Intel Arc are supported since v0.8 as **early support** (with major AMD RDNA layout, probe, and water-sparkle UX improvements in v0.9.0): it does not work on every card yet.
 
 > **Free and open-source, GPL-3.0-or-later** ([LICENSE](LICENSE)). Tequila builds on earlier open-source projects: where the code comes from and who made what is in [ATTRIBUTION.md](ATTRIBUTION.md).  
 > **No game files, copyrighted assets, or proprietary NVIDIA/AMD/Intel runtime DLLs are distributed in this repository or its releases.**
@@ -15,6 +15,14 @@
 - **Support development:** [Buy Me a Coffee](https://buymeacoffee.com/recompdev)
 
 ---
+
+## What's New in v0.9.0
+
+- **RenoDX.4 HDR & Native LUT fix (#191):** 21 live F10 HDR calibration/grading controls, fixed Native `b13 space50` LUT bindings, Ray Reconstruction 32+ jitter positions with no auto exposure (`Darner #1229`), Ray-Traced sun & local shadows above Low with foliage/fence alpha shadows, Steady Indirect Light far ceilings + opt-in `LARP_STEADY_LEAVES=1`, Classic dusk flicker fix (`Ememas07#26`), and crisp power cables with upscalers (`#359`).
+- **Full Ultrawide & custom resolutions (#314):** 16:9-shaped HUD, menus, films, credits, title cards, scopes/binoculars, and mini-games, cutscene pillarbox removal, `hud_placement` (`Centered` / `Screen edges`), official `3840x1200` (32:10) preset, and arbitrary even custom `WxH` resolutions (`640..=7680 × 360..=4320`).
+- **AMD Radeon, NVIDIA, CPU & VRAM performance:** AMD graphics-queue layout retention (`LARP_PC_RENDER_NEAR`) and 8-cell light probes (`Darner #1346`), Native RT BLAS/IB caches (`Darner #1364`), warm LIFO `futex` wakes, in-place barriers, batched view sweep, guarded RAM/priority policies (`#392`), `fast-bcpack 0.2.1` BC7 decode, DLSS 2× halved-FPS pacing fallback & RTX 40 3×/4× tick-hold (`#389`), NVIDIA Dev Mode cache-probe fix (`Ememas07#47`), RTX 50 616–620 shadow skip (`Ememas07#46`), low-RAM compute pipeline retention (`Ememas07#42`), and DualSense Bluetooth haptics CPU drop (~7% → ~1%).
+- **Map, Input, Mods & Launcher QoL:** pause map `Space` stars & cursor markers (`Ememas07#43`), vehicle radio stick-key prompts (`Ememas07#52`), TrueKeys pressure bar (`Ememas07#45`), post-hook `title_watch` mods (`Ememas07#41`), VISE conflict naming (`Ememas07#51`), **VISE v1.2.1**, **PS5 Pro RT** preset, Playtime toggles (UI + opt-in Discord RPC), Multi-monitor selector (`LARP_DISPLAY`), hardened Version Rollback, Copy Launch Command preview, Direct `--play` Shortcut, and complete translations across all 15 launcher languages.
+- **Shader note:** Native `render.pack` rebuilds automatically once on first launch (a few minutes; no reinstall needed).
 
 ## What's New in v0.8.2
 

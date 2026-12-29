@@ -153,6 +153,14 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **Hank** supplied the XeMFG frame pacing reports that exposed the focus and frame limit issues.
   - **MochaMishu** (LarpSandwich Native) and **TrustNo1** ([Darner 9b25fa7](https://git.gtahub.st/TrustNo1/Darner/commit/9b25fa7a3e3b8ee685859fb7000cb840c96de312), GPL-3.0-or-later) provided the hair coverage and blur adjustments adapted as optional Native DLSS shaders.
 
+- **Tequila v0.9.0** community and team contributions (all GPL-3.0-or-later):
+  - **recompdev**, **Marc Mas**, and **thefrizzynero**: RenoDX.4 & Native LUT integration, release engineering, cross-review hardening, Playtime toggles, multi-monitor `LARP_DISPLAY`, custom `WxH` resolutions, hardened Version Rollback, launch command preview, direct `--play` shortcut, and 15-locale polish.
+  - **Kole** (`Ememas07/tequila` #43, #45, #46, #47, #50, #51, #52): pause map `Space` stars and cursor markers, TrueKeys pressure bar lock preservation, RTX 50 616–620 shadow shader fallbacks, NVIDIA implicit shader cache probe fix, F9 panel side tooltip, VISE plugin conflict naming, and vehicle radio keyboard prompts.
+  - **xalow**: discovered and measured the Windows Developer Mode NVIDIA shader-cache probe stalls fixed in `Ememas07#47`.
+  - **TrustNo1** (**Darner** #1229, #1273, #1346, #1350, #1364, `738fa445`, `ef80b712`/`e2862ff6`): Ray Reconstruction 32+ jitter & no auto exposure, Steady Indirect Light far ceilings, AMD 8-cell light-probe loop, non-RT light culling, dynamic BLAS scratch & unpacked IB caches, 5 s spare file-texture heap retention, and AMD graphics-queue layout retention.
+  - **sikrohytv125** (`#314`): full 16:9 Ultrawide HUD, menus, films, credits, title cards, scopes/binoculars, mini-games (`larp-wide`), and `hud_placement`.
+  - **RenoDX** (**clshortfuse**, `#191`), **dd-drs** (`#359` power cables), **MagdalenaBaie** (`#392` warm LIFO wakes, in-place barriers, batched view sweep, guarded RAM/priority policies), **albiiced** (`Ememas07#41` post-hook `title_watch`), **onydhserf** (`Ememas07#42` low-RAM compute retention), **nbidal18** (`Ememas07#26` dusk matte light), **r3d** (`larp-more-better`), **808squigg** (`Fidelity`), **Rahkiin27**, **Ravan404**, **jorjanion**, **ardu01**, **schema-naps**, and **VISE v1.2.1**.
+
 ## AMD Anti-Lag 2 SDK
 
 Native uses `ffx_antilag2_dx12.h` from AMD under the MIT license.
