@@ -1,7 +1,9 @@
 //! The layouts of our textures in the list being recorded, and the barriers between its commands (`docs/PC_RENDER.md`, "Barriers").
 //!
-//! The rule that keeps lists independent of each other: every texture is at **home** (`COMMON`) when a list begins and when it ends. Home
-//! is good for reading and copying on any queue, so only three things leave it: what shaders write, targets, and depth.
+//! The rule that keeps lists independent of each other: every texture is at **home** when a list begins and when it ends. Home is good for
+//! reading and copying, so only three things leave it: what shaders write, targets, and depth. It is `COMMON`, which is good for that on any
+//! queue; but AMD's cards unpack the whole of a target or of depth on its way there. Where there is no queue but the graphics queue, those rest
+//! in its own `DIRECT_QUEUE_COMMON` ([`Tex::near`]), and are in `COMMON` only for work that says its own barriers ([`Tracker::open`]).
 //! These are enhanced texture barriers. Even a read-only depth layout persists across executions, and several lists
 //! can share one execution. Only changes still pending can be unwound without a barrier. The global wait covers buffers too.
 //!
@@ -28,7 +30,10 @@ use super::waits::{Dirty, Wait, Waits};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum Layout {
+    /// Read by anybody, and copied from and into.
     Home,
+    /// The same, for whoever takes a texture in `COMMON` and no other layout.
+    Open,
     /// Shaders write it.
     Written,
     Target,
@@ -38,9 +43,11 @@ pub(crate) enum Layout {
 }
 
 impl Layout {
-    fn api(self) -> D3D12_BARRIER_LAYOUT {
+    /// `near`: [`Tex::near`].
+    fn api(self, near: bool) -> D3D12_BARRIER_LAYOUT {
         match self {
-            Layout::Home => D3D12_BARRIER_LAYOUT_COMMON,
+            Layout::Home if near => D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            Layout::Home | Layout::Open => D3D12_BARRIER_LAYOUT_COMMON,
             Layout::Written => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
             Layout::Target => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
             Layout::Depth => D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
@@ -51,8 +58,7 @@ impl Layout {
     /// Who does something with a texture in this layout, and what.
     fn uses(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
         match self {
-            // (Read by anybody, and copied from and into.)
-            Layout::Home => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
+            Layout::Home | Layout::Open => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
             Layout::Written => (
                 D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
@@ -228,8 +234,9 @@ impl State {
 
     #[inline]
     fn track(&mut self, layout: Layout, in_place_wrote: &mut bool) {
-        self.wrote |= layout != Layout::Home;
-        *in_place_wrote |= layout != Layout::Home && self.tex.in_place.is_some();
+        let wrote = !matches!(layout, Layout::Home | Layout::Open);
+        self.wrote |= wrote;
+        *in_place_wrote |= wrote && self.tex.in_place.is_some();
         self.marks(layout);
     }
 }
@@ -254,6 +261,8 @@ impl Bound {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Change {
     resource: usize,
+    /// [`Tex::near`]. (Its twins are not.)
+    near: bool,
     id: u32,
     /// What shaders write in place of each of its planes (0: the texture has none such, or none so far).
     twins: [usize; 2],
@@ -470,15 +479,15 @@ impl Pending {
 }
 
 /// One texture barrier.
-fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D3D12_TEXTURE_BARRIER {
+fn barrier(resource: usize, near: bool, from: Layout, to: Layout, range: Option<Range>) -> D3D12_TEXTURE_BARRIER {
     let ((before, wrote), (after, does)) = (from.uses(), to.uses());
     D3D12_TEXTURE_BARRIER {
         SyncBefore: before,
         SyncAfter: after,
         AccessBefore: wrote,
         AccessAfter: does,
-        LayoutBefore: from.api(),
-        LayoutAfter: to.api(),
+        LayoutBefore: from.api(near),
+        LayoutAfter: to.api(near),
         // SAFETY: the texture's own pointer, which its state keeps alive; it is only lent (nothing counts it).
         pResource: unsafe { std::mem::transmute::<usize, std::mem::ManuallyDrop<Option<ID3D12Resource>>>(resource) },
         Subresources: range.map_or(D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() }, Range::api),
@@ -515,6 +524,16 @@ fn put(list: &ID3D12GraphicsCommandList7, waits: &Waits, globals: &mut Vec<D3D12
     n != 0
 }
 
+/// For a list that has no [`Tracker`]: `tex`, which is at home, goes to `COMMON` for work that takes it in no other layout, or (`open`: `false`) home again.
+pub(crate) fn lay_open(list: &ID3D12GraphicsCommandList7, tex: &Tex, open: bool) {
+    if !tex.near {
+        return;
+    }
+    let (from, to) = if open { (Layout::Home, Layout::Open) } else { (Layout::Open, Layout::Home) };
+    let mut globals = Vec::new();
+    put(list, &Waits::default(), &mut globals, &[barrier(windows::core::Interface::as_raw(&tex.resource) as usize, true, from, to, None)]);
+}
+
 /// Copies the parts of a texture whose twins take over, or give back.
 fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
     let [mips, slices] = c.of;
@@ -544,6 +563,7 @@ impl Change {
         Self {
             id: tex.id,
             resource: windows::core::Interface::as_raw(&tex.resource) as usize,
+            near: tex.near,
             twins: [0, 1].map(|p| state.twins.as_ref().and_then(|t| t.plane(p)).map_or(0, |t| windows::core::Interface::as_raw(t) as usize)),
             of: [mips, slices],
             from, to, range,
@@ -571,7 +591,7 @@ impl Change {
     /// wrong even on the last return. Keep SyncBefore broad at Home to cover any preceding
     /// SyncAfter, including transitions outside the tracker. The global wait also covers buffers.
     fn ordinary(&self, scope_home: bool) -> D3D12_TEXTURE_BARRIER {
-        let mut b = barrier(self.resource, self.from, self.to, self.range);
+        let mut b = barrier(self.resource, self.near, self.from, self.to, self.range);
         if scope_home && self.sampled {
             let access = D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0);
             if self.from == Layout::Home {
@@ -611,7 +631,7 @@ impl Change {
     fn of_twins(&self, from: Layout, to: Layout) -> impl Iterator<Item = D3D12_TEXTURE_BARRIER> {
         let (twins, of, parts) = (self.twins, self.range, self.parts());
         (parts.planes[0]..parts.planes[0] + parts.planes[1])
-            .map(move |plane| barrier(twins[plane as usize], from, to, of.map(|r| Range { planes: [0, 1], ..r })))
+            .map(move |plane| barrier(twins[plane as usize], false, from, to, of.map(|r| Range { planes: [0, 1], ..r })))
     }
 
     /// Whether the two have a subresource in common (of the same texture).
@@ -954,6 +974,16 @@ impl Tracker {
         }
     }
 
+    /// Work that says itself what it does with a texture finds all of it in `COMMON`; [`Self::after_visit`] says that it is over.
+    pub(crate) fn open(&mut self, tex: &Arc<Tex>) {
+        let whole = Range::whole(tex);
+        if !tex.near {
+            return self.visit(tex, whole);
+        }
+        let state = self.states.entry(tex.id).or_insert_with(|| State::new(tex));
+        Self::turn(&mut self.pending, &mut self.waits, &mut self.in_place_wrote, state, whole, |_, _| Layout::Open);
+    }
+
     /// What was at home for a command goes back to what the engine said.
     pub(crate) fn after_visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
@@ -1271,12 +1301,12 @@ impl Tracker {
                     (Layout::Written, to) => {
                         before.extend(c.of_twins(Layout::Written, Layout::Home));
                         if to != Layout::Home {
-                            after.push(barrier(c.resource, Layout::Home, to, c.range));
+                            after.push(barrier(c.resource, c.near, Layout::Home, to, c.range));
                         }
                     }
                     (from, _) => {
                         if from != Layout::Home {
-                            before.push(barrier(c.resource, from, Layout::Home, c.range));
+                            before.push(barrier(c.resource, c.near, from, Layout::Home, c.range));
                         }
                         after.extend(c.of_twins(Layout::Home, Layout::Written));
                     }
@@ -2764,5 +2794,149 @@ mod tests {
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// The layouts the barriers that wait go to, as the card is told them.
+    fn told(t: &Tracker) -> Vec<D3D12_BARRIER_LAYOUT> {
+        t.pending.changes.iter().map(|c| c.ordinary(t.scope_home).LayoutAfter).collect()
+    }
+
+    /// AMD's cards unpack a whole target or depth on its way to `COMMON`, which only other queues than the graphics queue need.
+    #[test]
+    fn targets_and_depth_rest_in_the_graphics_queues_own_layout_where_there_is_no_other_queue() {
+        let Some(gpu) = Gpu::get() else { return };
+        for (one, rest) in [(true, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON), (false, D3D12_BARRIER_LAYOUT_COMMON)] {
+            let textures = Textures::new(&gpu.device).expect("textures").on_one_queue(one);
+            let colour = texture(&textures, 1, 1, 28, TARGET | UNORDERED);
+            let depth = texture(&textures, 1, 1, 45, DEPTH);
+            let mut t = Tracker::default();
+            let whole = |tex: &Arc<Tex>, layout| Bound { tex: tex.clone(), range: Range::whole(tex), layout };
+            t.bind(&[whole(&colour, Layout::Target), whole(&depth, Layout::Depth)]);
+            t.forget();
+            t.unbind();
+            assert_eq!(told(&t), [rest; 2], "one queue: {one}");
+        }
+    }
+
+    /// What only shaders write is not packed that way, and the files' kind of texture is copied to on other queues.
+    #[test]
+    fn what_is_no_target_rests_in_the_layout_for_all_queues() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures").on_one_queue(true);
+        let written = texture(&textures, 1, 1, 28, UNORDERED);
+        let mut t = Tracker::default();
+        t.state(&written, Range::whole(&written), true, true);
+        t.forget();
+        t.state(&written, Range::whole(&written), false, true);
+        assert_eq!(told(&t), [D3D12_BARRIER_LAYOUT_COMMON]);
+    }
+
+    /// AMD's and NVIDIA's libraries, and passes of ours, begin with a texture in `COMMON` and leave it there.
+    #[test]
+    fn work_that_says_its_own_barriers_finds_textures_in_the_layout_for_all_queues() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures").on_one_queue(true);
+        let colour = texture(&textures, 1, 1, 28, TARGET | UNORDERED);
+        let depth = texture(&textures, 1, 1, 45, DEPTH);
+        let mut t = Tracker::default();
+        t.enter(true);
+        gpu.run(|l| {
+            t.bind(&[Bound { tex: colour.clone(), range: Range::whole(&colour), layout: Layout::Target }]);
+            t.emit(l);
+            t.open(&colour);
+            t.open(&depth);
+            assert_eq!(told(&t), [D3D12_BARRIER_LAYOUT_COMMON; 2]);
+            t.emit(l);
+            use crate::render::passes::{Is, turn};
+            turn(l, &colour.resource, Is::Home, Is::Written);
+            turn(l, &colour.resource, Is::Written, Is::Home);
+            turn(l, &depth.resource, Is::Home, Is::Read);
+            turn(l, &depth.resource, Is::Read, Is::Home);
+            t.after_visit(&colour, Range::whole(&colour));
+            t.after_visit(&depth, Range::whole(&depth));
+            t.memory();
+            t.leave();
+            t.emit(l);
+            assert_eq!((t.layout(&colour, 0), t.layout(&depth, 0)), (Layout::Home, Layout::Home));
+            t.enter(true);
+            t.bind(&[Bound { tex: colour.clone(), range: Range::whole(&colour), layout: Layout::Target }]);
+            t.emit(l);
+            t.leave();
+            t.emit(l);
+        });
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// Neural rendering and Frame Warp are given the title's own finished picture in the window's list, which no tracker follows.
+    #[test]
+    fn a_present_lays_the_titles_picture_open_for_who_takes_no_other_layout() {
+        let Some(gpu) = Gpu::get() else { return };
+        for one in [true, false] {
+            let textures = Textures::new(&gpu.device).expect("textures").on_one_queue(one);
+            let picture = texture(&textures, 1, 1, 28, TARGET);
+            let mut t = Tracker::default();
+            let drawn = |t: &mut Tracker, l: &ID3D12GraphicsCommandList7| {
+                t.enter(true);
+                t.bind(&[Bound { tex: picture.clone(), range: Range::whole(&picture), layout: Layout::Target }]);
+                t.emit(l);
+                t.leave();
+                t.emit(l);
+            };
+            let [from, to] = [(); 2].map(|()| crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE));
+            // SAFETY: an open list; the buffers live until it has run.
+            let work = |l: &ID3D12GraphicsCommandList7| unsafe { l.CopyBufferRegion(&to, 0, &from, 0, 256) };
+            gpu.run(|l| {
+                drawn(&mut t, l);
+                work(l);
+            });
+            gpu.run(|l| {
+                use crate::render::generate::{Lie, turn};
+                work(l);
+                lay_open(l, &picture, true);
+                // SAFETY: an open list; the picture lives until it has run.
+                unsafe {
+                    turn(l, &[&picture.resource], Lie::Home, Lie::Read);
+                    turn(l, &[&picture.resource], Lie::Read, Lie::Home);
+                }
+                lay_open(l, &picture, false);
+            });
+            gpu.run(|l| {
+                drawn(&mut t, l);
+                work(l);
+            });
+            let said = gpu.complaints();
+            assert!(said.is_empty(), "one queue: {one}: {}", said.join(" | "));
+        }
+    }
+
+    /// Its twins have the texels until then.
+    #[test]
+    fn depth_that_shaders_wrote_is_handed_back_before_work_that_says_its_own_barriers() {
+        let Some(gpu) = Gpu::get() else { return };
+        for one in [true, false] {
+            let textures = Textures::new(&gpu.device).expect("textures").on_one_queue(one);
+            let depth = texture(&textures, 1, 1, 118, DEPTH | UNORDERED);
+            assert!(depth.twins().is_some());
+            let mut t = Tracker::default();
+            t.enter(true);
+            gpu.run(|l| {
+                t.state(&depth, Range::whole(&depth), true, true);
+                t.emit(l);
+                let handed = t.counts.handed;
+                t.open(&depth);
+                t.emit(l);
+                assert!(t.counts.handed > handed, "one queue: {one}");
+                use crate::render::passes::{Is, turn};
+                turn(l, &depth.resource, Is::Home, Is::Read);
+                turn(l, &depth.resource, Is::Read, Is::Home);
+                t.after_visit(&depth, Range::whole(&depth));
+                t.memory();
+                t.leave();
+                t.emit(l);
+            });
+            let said = gpu.complaints();
+            assert!(said.is_empty(), "one queue: {one}: {}", said.join(" | "));
+        }
     }
 }

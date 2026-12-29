@@ -1711,7 +1711,7 @@ impl Recorder {
             // in Native's normal submission order before using the structures.
             unsafe { self.traces() };
         }
-        textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
+        textures.iter().for_each(|t| self.tracker.open(t));
         let at = Location::caller();
         // (Without the clock the kind stays the one it always was: nothing is worked out for it.)
         let kind = if clock::running().is_some() { clock::ours_kind(at) } else { clock::ASIDE };
