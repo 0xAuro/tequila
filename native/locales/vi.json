@@ -2715,5 +2715,6 @@
         "trainer.wetness.pick4": "làm khô",
         "trainer.wind.about": "Sức gió tối thiểu, từ gió nhẹ bên trái đến bão bên phải; tận cùng bên trái để gió theo từng thời tiết.",
         "trainer.wind.label": "Gió"
-    }
+    },
+    "look.reset_all.kept": "Tệp settings.ini trước đó được giữ lại: “Khôi phục cài đặt trước đó” trong trình khởi chạy sẽ đưa nó trở lại."
 }

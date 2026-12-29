@@ -13,6 +13,7 @@ import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
 import { hasReleaseNotes } from './release-notes'
 import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
+import { askBeforeReset } from './reset-dialog'
 import { allowsNative, recommendedPresetFor, upscalerModeChoices } from './preset'
 import { playSignatureSplash } from './splash'
 import {
@@ -216,6 +217,8 @@ let runtimesChecked = false
 let runtimeRequest = 0
 let settingsRequest = 0
 let hasSettingsBackup = false
+/** The launch options as they were before "Reset all", while what it saved is still the last backup. */
+let launchBeforeReset: LaunchOptions | null = null
 let presetBusy = false
 let ps5PresetValues: Values | null = null
 let configQueue: Promise<void> = Promise.resolve()
@@ -1291,6 +1294,7 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="replay-intro"]')) {
     btn.disabled = gameRuns()
   }
+  updateResetButtons()
 }
 
 /* ============================================================================
@@ -3192,6 +3196,7 @@ function drawSettingsTabContent(): void {
   if (resetBtn) {
     resetBtn.hidden = settingsTab === 'game' || settingsTab === 'debug'
   }
+  updateResetButtons()
 
   if (settingsTab === 'keybinds' && !bindingsState && !bindingsLoading && !bindingsError) {
     void refreshBindings()
@@ -3490,8 +3495,14 @@ function renderSettings(): string {
         </div>
         <div class="settings-header-right">
           <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>Auto-saved</span></span>
+          <button type="button" class="link-btn quiet" id="undo-reset-btn" data-action="undo-reset" hidden>
+            ${icons.revert}<span>Undo reset</span>
+          </button>
           <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
             ${icons.revert}<span>Reset tab</span>
+          </button>
+          <button type="button" class="link-btn quiet" id="reset-all-btn" data-action="reset-all">
+            ${icons.revert}<span>Reset all</span>
           </button>
         </div>
       </div>
@@ -4653,19 +4664,23 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_preset' | 'restore_settings_backup', target?: string): Promise<void> {
-  if (presetDisabled()) return
+async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_preset' | 'reset_settings' | 'restore_settings_backup', target?: string): Promise<boolean> {
+  if (presetDisabled()) return false
   const dataDir = config.paths.dataDir
   const applying = command !== 'restore_settings_backup'
   const focusId = document.querySelector<HTMLButtonElement>('.share-settings button:focus')?.id
   presetBusy = true
   updateChrome()
   void flushSettingWrites()
+  let done = false
   await queueSettingsWrite(async previousSaved => {
     if (!previousSaved) return
     values = await invoke<Values>(command, target ? { dataDir, console: target } : { dataDir })
+    done = true
     hasSettingsBackup = applying
-    setNotice(command === 'apply_console_preset'
+    // The backup is another one now, or used up.
+    launchBeforeReset = null
+    setNotice(command === 'reset_settings' ? 'All settings are at their defaults. Undo reset brings yours back.' : command === 'apply_console_preset'
       ? (target === 'series-x'
         ? 'Series X Preset applied (previous settings backed up to settings-old.ini)'
         : 'Series S Preset applied (previous settings backed up to settings-old.ini)')
@@ -4679,6 +4694,47 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_
   if (focusId && document.activeElement === document.body) {
     el(focusId)?.focus({ preventScroll: true })
   }
+  return done
+}
+
+function updateResetButtons(): void {
+  const undo = el<HTMLButtonElement>('undo-reset-btn')
+  if (undo) {
+    undo.hidden = !launchBeforeReset
+    undo.disabled = presetDisabled()
+  }
+  const all = el<HTMLButtonElement>('reset-all-btn')
+  if (all) all.disabled = presetDisabled()
+}
+
+/** Every setting of the file, and the launch options that the tabs show, at their defaults. */
+async function resetAllSettings(): Promise<void> {
+  if (presetDisabled() || !(await askBeforeReset())) return
+  const before = structuredClone(config.launch)
+  if (!(await replaceSettings('reset_settings'))) return
+  launchBeforeReset = before
+  for (const key of [
+    ...graphicsTabFields,
+    ...hdrColorFields,
+    ...postfxFields,
+    ...worldFields,
+    ...cameraFields,
+    ...interfaceOverlayFields,
+    ...upscalingTabFields,
+    ...rayTracingTabFields,
+    ...soundTabFields,
+    ...advancedResetFields(),
+  ]) resetLaunchOption(key)
+  drawSettingsTabContent()
+  await saveConfig('All settings reset').catch(() => undefined)
+}
+
+async function undoReset(): Promise<void> {
+  const before = launchBeforeReset
+  if (!before || !(await replaceSettings('restore_settings_backup'))) return
+  config.launch = before
+  drawSettingsTabContent()
+  await saveConfig('Previous settings restored').catch(() => undefined)
 }
 
 type ImportedSettings = { config: Config; values: Values; launchCount: number; settingsCount: number; tequila: string }
@@ -4732,6 +4788,7 @@ async function importSettings(): Promise<void> {
     config.launch = result.config.launch
     values = result.values
     hasSettingsBackup = true
+    launchBeforeReset = null
     setNotice(`Imported ${result.settingsCount} graphics settings and ${result.launchCount} launch options. Your previous settings were backed up.`)
   })
   presetBusy = false
@@ -4769,6 +4826,20 @@ function applyBestPreset(): void {
   refreshSettingsViewPreservingFocus()
 }
 
+const advancedResetFields = (): string[] => [
+  ...advancedEngineFields,
+  ...advancedOverrideFields,
+  ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
+]
+
+/** Puts a launch option back to its default. Whether `key` is one: a setting of the file is not. */
+function resetLaunchOption(key: string): boolean {
+  const def = definitions.get(key)
+  if ((def && !def.launchOnly) || !(key in boot.defaultLaunch)) return false
+  Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
+  return true
+}
+
 async function resetActiveSettingsTab(): Promise<void> {
   if (settingsTab === 'keybinds') {
     capturingBind = null
@@ -4801,17 +4872,11 @@ async function resetActiveSettingsTab(): Promise<void> {
   const resetKeys = (keys: string[]) => {
     let launchChanged = false
     for (const key of keys) {
-      if (key === 'resolution') {
-        config.launch.resolution = boot.defaultLaunch.resolution
-        launchChanged = true
-        continue
-      }
       const def = definitions.get(key)
       if (def && !def.launchOnly) {
         delete values[key]
         pendingSettingWrites[key] = 'default'
-      } else if (key in boot.defaultLaunch) {
-        Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
+      } else if (resetLaunchOption(key)) {
         launchChanged = true
       }
     }
@@ -4844,12 +4909,7 @@ async function resetActiveSettingsTab(): Promise<void> {
     keepAudioDeviceName('default')
   } else if (settingsTab === 'advanced') {
     tabLabel = 'Advanced'
-    const allAdv = [
-      ...advancedEngineFields,
-      ...advancedOverrideFields,
-      ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
-    ]
-    launchChanged = resetKeys(allAdv)
+    launchChanged = resetKeys(advancedResetFields())
   }
 
   drawSettingsTabContent()
@@ -5658,7 +5718,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     case 'restore-settings-backup':
-      await replaceSettings('restore_settings_backup')
+      if (launchBeforeReset) await undoReset()
+      else await replaceSettings('restore_settings_backup')
       break
     case 'export-settings':
       await exportSettings()
@@ -5690,6 +5751,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'reset-tab':
       await resetActiveSettingsTab()
+      break
+    case 'reset-all':
+      await resetAllSettings()
+      break
+    case 'undo-reset':
+      await undoReset()
       break
     case 'refresh-runtimes':
       await refreshRuntimes()

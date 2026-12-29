@@ -876,4 +876,10 @@ export default {
   "Pick at least one button. Until then the controller does not open the menu.": "Chọn ít nhất một nút. Trước đó tay cầm sẽ không mở menu.",
   "A single button clashes with gameplay. Pick two or more.": "Một nút đơn sẽ xung đột với lối chơi. Hãy chọn từ hai nút.",
   "No buttons were captured. Click them here instead.": "Không ghi được nút nào. Hãy nhấp chọn tại đây.",
+  "Reset all": "Đặt lại tất cả",
+  "Undo reset": "Hoàn tác đặt lại",
+  "Reset all settings?": "Đặt lại mọi cài đặt?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Đồ họa, nâng cấp độ phân giải, âm thanh và các tùy chọn nâng cao trở về mặc định. Phím điều khiển, thư mục và mod giữ nguyên.",
+  "Your current settings are saved first; Undo reset brings them back.": "Cài đặt hiện tại được lưu trước; “Hoàn tác đặt lại” sẽ đưa chúng trở lại.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Mọi cài đặt đã về mặc định. “Hoàn tác đặt lại” sẽ đưa cài đặt của bạn trở lại.",
 } satisfies Record<string, string>

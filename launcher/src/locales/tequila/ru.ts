@@ -701,4 +701,10 @@ export default {
   "Pick at least one button. Until then the controller does not open the menu.": "Выберите хотя бы одну кнопку. Пока геймпад не открывает меню.",
   "A single button clashes with gameplay. Pick two or more.": "Одна кнопка мешает игре. Выберите две или больше.",
   "No buttons were captured. Click them here instead.": "Кнопки не считаны. Отметьте их здесь.",
+  "Reset all": "Сбросить всё",
+  "Undo reset": "Отменить сброс",
+  "Reset all settings?": "Сбросить все настройки?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Графика, масштабирование, звук и расширенные параметры вернутся к значениям по умолчанию. Управление, папки и моды останутся как есть.",
+  "Your current settings are saved first; Undo reset brings them back.": "Текущие настройки сначала сохраняются; «Отменить сброс» вернёт их.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Все настройки по умолчанию. «Отменить сброс» вернёт ваши.",
 } satisfies Record<string, string>

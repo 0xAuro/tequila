@@ -701,4 +701,10 @@ export default {
   "Pick at least one button. Until then the controller does not open the menu.": "En az bir düğme seçin. O zamana kadar kumanda menüyü açmaz.",
   "A single button clashes with gameplay. Pick two or more.": "Tek düğme oynanışla çakışır. İki veya daha fazlasını seçin.",
   "No buttons were captured. Click them here instead.": "Hiçbir düğme yakalanmadı. Bunun yerine buradan tıklayın.",
+  "Reset all": "Tümünü sıfırla",
+  "Undo reset": "Sıfırlamayı geri al",
+  "Reset all settings?": "Tüm ayarlar sıfırlansın mı?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Grafik, ölçekleme, ses ve gelişmiş seçenekler varsayılanlarına döner. Tuş atamaları, klasörler ve modlar olduğu gibi kalır.",
+  "Your current settings are saved first; Undo reset brings them back.": "Önce şimdiki ayarların kaydedilir; “Sıfırlamayı geri al” onları geri getirir.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Tüm ayarlar varsayılanda. “Sıfırlamayı geri al” seninkileri geri getirir.",
 } satisfies Record<string, string>

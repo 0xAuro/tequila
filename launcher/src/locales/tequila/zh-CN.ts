@@ -1407,4 +1407,10 @@ export default {
   "Pick at least one button. Until then the controller does not open the menu.": "请至少选择一个按键。在此之前手柄无法打开菜单。",
   "A single button clashes with gameplay. Pick two or more.": "单个按键会与游戏操作冲突。请选择两个或更多。",
   "No buttons were captured. Click them here instead.": "未录入任何按键。请在此处点选。",
+  "Reset all": "全部重置",
+  "Undo reset": "撤销重置",
+  "Reset all settings?": "重置所有设置？",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "图形、超分辨率、声音和高级选项将恢复为默认值。按键绑定、文件夹和模组保持不变。",
+  "Your current settings are saved first; Undo reset brings them back.": "会先保存当前设置；“撤销重置”可将其恢复。",
+  "All settings are at their defaults. Undo reset brings yours back.": "所有设置均已恢复默认。“撤销重置”可恢复您之前的设置。",
 } satisfies Record<string, string>

@@ -704,4 +704,10 @@ export default {
   "Pick at least one button. Until then the controller does not open the menu.": "Elige al menos un botón. Hasta entonces el mando no abre el menú.",
   "A single button clashes with gameplay. Pick two or more.": "Un solo botón choca con el juego. Elige dos o más.",
   "No buttons were captured. Click them here instead.": "No se capturó ningún botón. Puedes marcarlos aquí.",
+  "Reset all": "Restablecer todo",
+  "Undo reset": "Deshacer restablecimiento",
+  "Reset all settings?": "¿Restablecer todos los ajustes?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Los gráficos, el escalado, el sonido y las opciones avanzadas vuelven a sus valores predeterminados. Los controles, las carpetas y los mods se quedan como están.",
+  "Your current settings are saved first; Undo reset brings them back.": "Primero se guardan tus ajustes actuales; «Deshacer restablecimiento» los recupera.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Todos los ajustes tienen sus valores predeterminados. «Deshacer restablecimiento» recupera los tuyos.",
 } satisfies Record<string, string>

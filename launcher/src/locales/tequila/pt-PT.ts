@@ -701,4 +701,10 @@ export default {
   "Pick at least one button. Until then the controller does not open the menu.": "Escolha pelo menos um botão. Até lá, o comando não abre o menu.",
   "A single button clashes with gameplay. Pick two or more.": "Um único botão entra em conflito com o jogo. Escolha dois ou mais.",
   "No buttons were captured. Click them here instead.": "Nenhum botão capturado. Assinale-os aqui.",
+  "Reset all": "Repor tudo",
+  "Undo reset": "Anular reposição",
+  "Reset all settings?": "Repor todas as definições?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Gráficos, upscaling, som e opções avançadas voltam às predefinições. Teclas, pastas e mods ficam como estão.",
+  "Your current settings are saved first; Undo reset brings them back.": "As tuas definições atuais são guardadas primeiro; “Anular reposição” recupera-as.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Todas as definições estão nas predefinições. “Anular reposição” recupera as tuas.",
 } satisfies Record<string, string>;

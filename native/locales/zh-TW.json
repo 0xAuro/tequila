@@ -2718,5 +2718,6 @@
         "trainer.wetness.pick4": "弄乾",
         "trainer.wind.about": "How strong the wind blows at least, from a breeze on the left to a storm on the right; far left leaves each weather its own wind.",
         "trainer.wind.label": "Wind"
-    }
+    },
+    "look.reset_all.kept": "先前的 settings.ini 已保留：在啟動器中點選「還原先前的設定」即可還原。"
 }

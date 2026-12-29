@@ -2719,5 +2719,6 @@
         "trainer.wetness.pick4": "sécher",
         "trainer.wind.about": "How strong the wind blows at least, from a breeze on the left to a storm on the right; far left leaves each weather its own wind.",
         "trainer.wind.label": "Wind"
-    }
+    },
+    "look.reset_all.kept": "Ton settings.ini d’avant est gardé : « Restaurer les réglages précédents » dans le lanceur le remet en place."
 }

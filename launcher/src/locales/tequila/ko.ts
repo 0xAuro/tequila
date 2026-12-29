@@ -701,4 +701,10 @@ export default {
   "Pick at least one button. Until then the controller does not open the menu.": "버튼을 하나 이상 선택하세요. 그 전에는 메뉴가 열리지 않습니다.",
   "A single button clashes with gameplay. Pick two or more.": "버튼 하나는 게임 조작과 겹칩니다. 두 개 이상 선택하세요.",
   "No buttons were captured. Click them here instead.": "입력된 버튼이 없습니다. 여기에서 클릭하세요.",
+  "Reset all": "모두 초기화",
+  "Undo reset": "초기화 되돌리기",
+  "Reset all settings?": "모든 설정을 초기화할까요?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "그래픽, 업스케일링, 사운드 및 고급 옵션이 기본값으로 돌아갑니다. 키 설정, 폴더, 모드는 그대로 유지됩니다.",
+  "Your current settings are saved first; Undo reset brings them back.": "현재 설정을 먼저 저장합니다. ‘초기화 되돌리기’로 복원할 수 있습니다.",
+  "All settings are at their defaults. Undo reset brings yours back.": "모든 설정이 기본값입니다. ‘초기화 되돌리기’로 이전 설정을 복원할 수 있습니다.",
 } satisfies Record<string, string>

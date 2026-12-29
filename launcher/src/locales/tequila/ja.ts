@@ -701,4 +701,10 @@ export default {
   "Pick at least one button. Until then the controller does not open the menu.": "ボタンを1つ以上選んでください。それまでメニューは開きません。",
   "A single button clashes with gameplay. Pick two or more.": "ボタン1つだけではゲーム操作と重なります。2つ以上選んでください。",
   "No buttons were captured. Click them here instead.": "ボタンを取り込めませんでした。ここでクリックしてください。",
+  "Reset all": "すべてリセット",
+  "Undo reset": "リセットを元に戻す",
+  "Reset all settings?": "すべての設定をリセットしますか？",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "グラフィック、アップスケーリング、サウンド、詳細設定が既定値に戻ります。キー割り当て、フォルダー、MODはそのままです。",
+  "Your current settings are saved first; Undo reset brings them back.": "現在の設定は先に保存されます。「リセットを元に戻す」で復元できます。",
+  "All settings are at their defaults. Undo reset brings yours back.": "すべての設定が既定値になりました。「リセットを元に戻す」で元の設定に戻せます。",
 } satisfies Record<string, string>

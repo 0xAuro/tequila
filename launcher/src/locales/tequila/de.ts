@@ -701,4 +701,10 @@ export default {
   "Pick at least one button. Until then the controller does not open the menu.": "Wähle mindestens eine Taste. Bis dahin öffnet der Controller das Menü nicht.",
   "A single button clashes with gameplay. Pick two or more.": "Eine einzelne Taste kollidiert mit dem Spiel. Wähle zwei oder mehr.",
   "No buttons were captured. Click them here instead.": "Keine Tasten erfasst. Klicke sie stattdessen hier an.",
+  "Reset all": "Alles zurücksetzen",
+  "Undo reset": "Zurücksetzen rückgängig",
+  "Reset all settings?": "Alle Einstellungen zurücksetzen?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Grafik, Upscaling, Ton und erweiterte Optionen gehen auf ihre Standardwerte zurück. Tastenbelegung, Ordner und Mods bleiben, wie sie sind.",
+  "Your current settings are saved first; Undo reset brings them back.": "Deine jetzigen Einstellungen werden zuerst gesichert; „Zurücksetzen rückgängig“ bringt sie zurück.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Alle Einstellungen stehen auf Standard. „Zurücksetzen rückgängig“ bringt deine zurück.",
 } satisfies Record<string, string>

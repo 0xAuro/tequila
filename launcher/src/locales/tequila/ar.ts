@@ -701,4 +701,10 @@ export default {
   "Pick at least one button. Until then the controller does not open the menu.": "اختر زرًا واحدًا على الأقل. حتى ذلك الحين لن تفتح ذراع التحكم القائمة.",
   "A single button clashes with gameplay. Pick two or more.": "يتعارض الزر الواحد مع اللعب. اختر زرين أو أكثر.",
   "No buttons were captured. Click them here instead.": "لم يُلتقط أي زر. انقر عليها هنا بدلًا من ذلك.",
+  "Reset all": "إعادة ضبط الكل",
+  "Undo reset": "التراجع عن إعادة الضبط",
+  "Reset all settings?": "إعادة ضبط كل الإعدادات؟",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "تعود خيارات الرسوميات ورفع الدقة والصوت والخيارات المتقدمة إلى قيمها الافتراضية. تبقى الأزرار والمجلدات والتعديلات كما هي.",
+  "Your current settings are saved first; Undo reset brings them back.": "تُحفظ إعداداتك الحالية أولاً، ويعيدها «التراجع عن إعادة الضبط».",
+  "All settings are at their defaults. Undo reset brings yours back.": "كل الإعدادات على قيمها الافتراضية. يعيد «التراجع عن إعادة الضبط» إعداداتك.",
 } satisfies Record<string, string>
