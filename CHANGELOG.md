@@ -14,6 +14,10 @@
 - **Trees, palms and fences have shadows of their own shape with ray-traced sun shadows:** a card of leaves was a solid triangle to the sun, so trees threw angular blocks, and chain-link fences and gratings threw no shadow at all. All twenty programs of the sun now look at the texture of what a ray meets, as those of the lamps do. A block of leaves is no longer traced with fewer rays than its surroundings. (After VODKA PRO and Fidelity by 808squigg.)
 - **No 16×16 steps along the sun's shadow maps on NVIDIA cards:** the last four of the tiled sun shadow writers decide for a whole tile, as on the console, and not for each half. `LARP_PAIRED_SHADOWS=0` is the way back, for all six. (From larp-more-better by r3d.)
 
+### Launcher
+- **PS5 Pro preset, as on the console:** the shadows of the sun and of lamps are ray traced (`rt_directional_shadows` and `rt_local_shadows = high`) and the shadow maps beside them small (`directional_shadow_quality` and `local_shadow_quality = low`); grass shadows, texture streaming and weapon textures are at Medium. **If you use the preset, press it again once.**
+- **Series X+ preset:** the PS5 Pro preset of before, under a new name beside it. Pick it if the ray-traced shadows of the new PS5 Pro preset cost you too many FPS; what each one does is in its tooltip.
+
 ## v0.8.3-rc2 (2026-12-29) — Unified RC2: OptiScaler 2×–6× MFG, Shader & Streaming Stutter Fixes, Full PT Foliage/Weather, Translation Mod Support & Marketplace Defaults
 
 - **Unified release:** all safe and stabilized experimental changes now ship in a single build (no separate `.exp` variant).

@@ -727,15 +727,19 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     // lights, long shadows below); the guarded options stay off (screen-space sun
     // shadows 0, VRS, tree tessellation, unclamped volumetrics: larp-hle clamps them).
     ("bvh_quality", "ultra"),
-    ("rt_directional_shadows", "low"),
+    // Rays cast the shadows of the sun and of the local lights, so the shadow maps are only for
+    // what the rays leave out, and small ones do (`directional_shadow_quality` and
+    // `local_shadow_quality` below). As on the console, and as Fidelity has it.
+    ("rt_directional_shadows", "high"),
+    ("rt_local_shadows", "high"),
     ("rt_lod_light_shadows", "on"),
     ("rt_dynamic_shadows", "on"),
     // Ultra GI produces white outdoor fog (see larp-hle's clamp_gi_ultra).
     ("global_illumination_quality", "high"),
     ("reflection_quality", "high"),
     ("mirror_quality", "high"),
-    ("directional_shadow_quality", "high"),
-    ("local_shadow_quality", "high"),
+    ("directional_shadow_quality", "low"),
+    ("local_shadow_quality", "low"),
     ("shadow_soft_shadows", "high"),
     ("directional_screen_space_shadow_quality", "0"),
     ("desired_fps", "60"),
@@ -756,14 +760,14 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("fur_display_quality", "high"),
     ("hair_gpu_memory_budget", "high"),
     ("hair_simulation_quality", "high"),
-    ("texture_streaming_quality", "high"),
+    ("texture_streaming_quality", "medium"),
     // The console's own value for both. "high", as before, was a step below it.
     ("ped_max_texture_quality", "ultra"),
     ("ped_prop_max_texture_quality", "ultra"),
     ("pom_quality", "high"),
     ("shadow_alpha_shadow_quality", "high"),
     ("shadow_alpha_tinted_shadows", "on"),
-    ("shadow_grass_shadows", "high"),
+    ("shadow_grass_shadows", "medium"),
     ("shadow_long_shadows", "on"),
     ("shadow_particle_shadows", "on"),
     ("tree_tessellation_enabled", "off"),
@@ -775,10 +779,21 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("water_lighting_quality", "high"),
     ("water_simulation_quality", "high"),
     ("water_surface_wave_sim_quality", "high"),
-    ("weapon_max_texture_quality", "high"),
+    ("weapon_max_texture_quality", "medium"),
     ("map_msaa", "on"),
     ("vrs_enabled", "off"),
     ("timecycle_quality", "medium"),
+];
+
+/// Series X+: what the PS5 Pro preset was before its shadows were ray traced, for those who would
+/// rather have the frames. These values in the place of PS5 Pro's, and no `rt_local_shadows`.
+const SERIES_X_PLUS: &[(&str, &str)] = &[
+    ("rt_directional_shadows", "low"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "high"),
+    ("texture_streaming_quality", "high"),
+    ("shadow_grass_shadows", "high"),
+    ("weapon_max_texture_quality", "high"),
 ];
 
 #[derive(Serialize)]
@@ -1066,21 +1081,12 @@ fn ps5_pro_values() -> Values {
         .collect()
 }
 
-/// Minimum dedicated VRAM required for the enlarged stream pool (`pager.rs`
-/// unlocks past 6.09 GiB only at >= 14 GiB), so PS5 Pro lowers texture
-/// streaming from `high` to `medium` below 14 GiB (e.g. 12 GB GPUs).
-const HIGH_STREAMING_MIN_VRAM_BYTES: u64 = 14 << 30;
-
 /// Adapts the PS5 Pro preset to the detected GPU vendor and VRAM so non-NVIDIA
-/// GPUs get native upscalers (`fsr` / `xess`), `ray_reconstruction = on` is
-/// only enabled on NVIDIA GPUs with >= 12 GB class VRAM, and GPUs under 14 GiB
-/// use `texture_streaming_quality = medium` to avoid 12 GB VRAM overflow.
+/// GPUs get native upscalers (`fsr` / `xess`) and `ray_reconstruction = on` is
+/// only enabled on NVIDIA GPUs with >= 12 GB class VRAM.
 fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
     let mut values = ps5_pro_values();
     let vram_bytes = gpu.map(|g| g.vram_bytes).unwrap_or(0);
-    if vram_bytes < HIGH_STREAMING_MIN_VRAM_BYTES {
-        values.insert("texture_streaming_quality".into(), "medium".into());
-    }
     match gpu.map(|g| g.vendor_id) {
         Some(VENDOR_NVIDIA) => {
             if vram_bytes < RR_PRESET_MIN_VRAM_BYTES {
@@ -1108,6 +1114,20 @@ fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
     }
     if values.get("ray_reconstruction").map(String::as_str) != Some("on") {
         values.insert("beer_rr".into(), "off".into());
+    }
+    values
+}
+
+/// The enlarged stream pool (`pager.rs`) is there from 14 GiB on: below, Series X+ keeps texture
+/// streaming at `medium`, so that a 12 GB card does not run over.
+const HIGH_STREAMING_MIN_VRAM_BYTES: u64 = 14 << 30;
+
+fn series_x_plus_values_for(gpu: Option<GpuPresetProfile>) -> Values {
+    let mut values = ps5_pro_values_for(gpu);
+    values.remove("rt_local_shadows");
+    values.extend(SERIES_X_PLUS.iter().map(|&(key, value)| (key.into(), value.into())));
+    if gpu.is_none_or(|gpu| gpu.vram_bytes < HIGH_STREAMING_MIN_VRAM_BYTES) {
+        values.insert("texture_streaming_quality".into(), "medium".into());
     }
     values
 }
@@ -1161,17 +1181,21 @@ fn without_native_quality(text: &str) -> String {
         .collect()
 }
 
+fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
+    apply_tuned_preset(data_dir, ps5_pro_values_for(gpu))
+}
+
 /// Saves the current settings.ini to settings-old.ini, then sets the graphics options: each
 /// one the preset does not name goes back to the title's own, so none stays from another
 /// preset or card. Every other line of the file is the player's and is kept.
-fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
+fn apply_tuned_preset(data_dir: &Path, preset: Values) -> Result<Values> {
     let own = load(data_dir)?;
     let mut values: Values = file_settings()
         .filter(|def| !def.at_launch)
         .filter(|def| def.page == Page::Untested || PICTURE_QUALITY.contains(&def.key))
         .map(|def| (def.key.into(), DEFAULT.into()))
         .collect();
-    values.extend(ps5_pro_values_for(gpu));
+    values.extend(preset);
     values.retain(|key, _| !PLAYERS_OWN.contains(&key.as_str()) || !own.contains_key(key));
     // "Force on" is on too, and the player's own word on what a small card may do.
     if let Some(rr) = values.get_mut("ray_reconstruction").filter(|rr| *rr == "on")
@@ -1281,13 +1305,25 @@ pub fn detected_vram() -> u64 {
 /// The graphics options the PS5 Pro preset sets on this PC, as `load` reads them back: the
 /// launcher shows the preset as the active one while the settings have them all.
 pub fn ps5_pro_preset_values() -> Result<Values> {
-    let mut values = ps5_pro_values_for(detect_gpu());
+    as_read_back(ps5_pro_values_for(detect_gpu()))
+}
+
+/// The same of Series X+.
+pub fn series_x_plus_preset_values() -> Result<Values> {
+    as_read_back(series_x_plus_values_for(detect_gpu()))
+}
+
+fn as_read_back(mut values: Values) -> Result<Values> {
     values.retain(|key, _| !PLAYERS_OWN.contains(&key.as_str()));
     Ok(parse(&rewrite("", &values)?))
 }
 
 pub fn apply_ps5_pro_preset(data_dir: &Path) -> Result<Values> {
     apply_ps5_pro_preset_for(data_dir, detect_gpu())
+}
+
+pub fn apply_series_x_plus_preset(data_dir: &Path) -> Result<Values> {
+    apply_tuned_preset(data_dir, series_x_plus_values_for(detect_gpu()))
 }
 
 pub fn restore_settings_backup(data_dir: &Path) -> Result<Values> {
@@ -1577,8 +1613,13 @@ mod tests {
         assert!(!changes.contains_key("graphics_quality_preset"));
         assert_eq!(changes["draw_scale"], "100%");
         assert_eq!(changes["directional_screen_space_shadow_quality"], "0");
-        assert_eq!(changes["local_shadow_quality"], "high");
-        assert_eq!(changes["directional_shadow_quality"], "high");
+        assert_eq!(changes["rt_local_shadows"], "high");
+        assert_eq!(changes["local_shadow_quality"], "low");
+        assert_eq!(changes["rt_directional_shadows"], "high");
+        assert_eq!(changes["directional_shadow_quality"], "low");
+        assert_eq!(changes["shadow_grass_shadows"], "medium");
+        assert_eq!(changes["texture_streaming_quality"], "medium");
+        assert_eq!(changes["weapon_max_texture_quality"], "medium");
         assert_eq!(changes["shadow_soft_shadows"], "high");
         assert_eq!(changes["async_compute_enabled"], "off");
         assert_eq!(changes["vrs_enabled"], "off");
@@ -1592,6 +1633,33 @@ mod tests {
             );
         }
         assert_eq!(parse(&rewrite("", &changes).unwrap()), changes);
+    }
+
+    #[test]
+    fn series_x_plus_is_ps5_pro_without_its_ray_traced_shadows() {
+        let temp = tempfile::tempdir().unwrap();
+        for (vram_bytes, streaming) in [(12 << 30, "medium"), ((14 << 30) - 1, "medium"), (14 << 30, "high")] {
+            let gpu = Some(GpuPresetProfile { vendor_id: VENDOR_NVIDIA, vram_bytes });
+            let (plus, pro) = (series_x_plus_values_for(gpu), ps5_pro_values_for(gpu));
+            assert!(plus.iter().all(|(key, value)| valid_choice(key, value)), "{plus:?}");
+            assert_eq!(plus["texture_streaming_quality"], streaming);
+            for &(key, value) in SERIES_X_PLUS.iter().filter(|(key, _)| *key != "texture_streaming_quality") {
+                assert_eq!(plus[key], value);
+                assert_ne!(pro[key], value, "{key}");
+            }
+            for (key, value) in &pro {
+                let own = key == "rt_local_shadows" || SERIES_X_PLUS.iter().any(|(own, _)| own == key);
+                assert!(own || plus[key] == *value, "{key}");
+            }
+            // One after the other: nothing of PS5 Pro stays, and both keep the player's own lines.
+            atomic_write(&path(temp.path()), b"[picture]\nhdr = on\n").unwrap();
+            assert_eq!(apply_ps5_pro_preset_for(temp.path(), gpu).unwrap()["rt_local_shadows"], "high");
+            let mut applied = apply_tuned_preset(temp.path(), plus.clone()).unwrap();
+            assert_eq!(applied.remove("hdr").as_deref(), Some("on"));
+            assert_eq!(applied, plus);
+        }
+        assert_eq!(series_x_plus_values_for(None)["texture_streaming_quality"], "medium");
+        assert_ne!(series_x_plus_preset_values().unwrap(), ps5_pro_preset_values().unwrap());
     }
 
     #[test]
@@ -1625,15 +1693,15 @@ mod tests {
             "[untested]\nhdr = 1\nray_reconstruction = 1\ngraphics_quality_preset = 3\n",
             "global_illumination_quality = ultra\nvolumetrics_raymarch_resolution_unclamped = on\n",
         );
-        for (vendor_id, vram_bytes, backend, rr, streaming) in [
-            (VENDOR_NVIDIA, 0, "dlss", "off", "medium"),
-            (VENDOR_NVIDIA, (10 << 30) - 1, "dlss", "off", "medium"),
-            (VENDOR_NVIDIA, 10 << 30, "dlss", "on", "medium"),
-            (VENDOR_NVIDIA, 11 << 30, "dlss", "on", "medium"),
-            (VENDOR_NVIDIA, 12 << 30, "dlss", "on", "medium"),
-            (VENDOR_INTEL, (14 << 30) - 1, "xess", "off", "medium"),
-            (VENDOR_AMD, 14 << 30, "fsr", "off", "high"),
-            (0xffff, 16 << 30, "fsr", "off", "high"),
+        for (vendor_id, vram_bytes, backend, rr) in [
+            (VENDOR_NVIDIA, 0, "dlss", "off"),
+            (VENDOR_NVIDIA, (10 << 30) - 1, "dlss", "off"),
+            (VENDOR_NVIDIA, 10 << 30, "dlss", "on"),
+            (VENDOR_NVIDIA, 11 << 30, "dlss", "on"),
+            (VENDOR_NVIDIA, 12 << 30, "dlss", "on"),
+            (VENDOR_INTEL, (14 << 30) - 1, "xess", "off"),
+            (VENDOR_AMD, 14 << 30, "fsr", "off"),
+            (0xffff, 16 << 30, "fsr", "off"),
         ] {
             atomic_write(&path(dir), stale.as_bytes()).unwrap();
             let gpu = Some(GpuPresetProfile {
@@ -1655,7 +1723,7 @@ mod tests {
             assert_eq!(values["upscaler"], backend);
             assert_eq!(values["frame_generator"], backend);
             assert_eq!(values["ray_reconstruction"], rr);
-            assert_eq!(values["texture_streaming_quality"], streaming);
+            assert_eq!(values["texture_streaming_quality"], "medium");
             assert_eq!(
                 values["reflex"],
                 if vendor_id == VENDOR_NVIDIA {
