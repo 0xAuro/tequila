@@ -91,6 +91,23 @@ function unescapeJsString(raw, quote) {
     .replaceAll('\\\\', '\\')
 }
 
+function extractFromRustSettings(filePath, into) {
+  if (!fs.existsSync(filePath)) return
+  const text = fs.readFileSync(filePath, 'utf8')
+  // Match Setting struct fields `label: "..."`, `description: "..."`
+  for (const m of text.matchAll(/\b(?:label|description)\s*:\s*"((?:[^"\\]|\\.)+)"/g)) {
+    const val = unescapeJson(m[1]).trim()
+    if (looksTranslatable(val)) into.add(val)
+  }
+  // Match helper calls like untested("key", "Label", "Description", ...) and ours("key", "Label", "Description", ...)
+  for (const m of text.matchAll(/\b(?:untested|ours|picture|simple)\(\s*"[^"]+"\s*,\s*"((?:[^"\\]|\\.)+)"\s*,\s*"((?:[^"\\]|\\.)+)"/g)) {
+    for (const raw of [m[1], m[2]]) {
+      const val = unescapeJson(raw).trim()
+      if (looksTranslatable(val)) into.add(val)
+    }
+  }
+}
+
 function extractFromTs(filePath, into) {
   if (!fs.existsSync(filePath)) return
   const text = fs.readFileSync(filePath, 'utf8')
@@ -107,14 +124,28 @@ function extractFromTs(filePath, into) {
     if (looksTranslatable(val)) into.add(val)
   }
 
+  // 2b. `notes: [ '...', '...' ]` arrays and `friendlyDescriptions` / `OPTION_LABELS` entries in controls.ts.
+  for (const m of text.matchAll(/\bnotes\s*:\s*\[([\s\S]*?)\]/g)) {
+    for (const s of m[1].matchAll(/(['"])((?:\\.|(?!\1)[^\\\r\n])+)\1/g)) {
+      const val = unescapeJsString(s[2], s[1]).trim()
+      if (looksTranslatable(val)) into.add(val)
+    }
+  }
+  for (const m of text.matchAll(/\bfriendlyDescriptions\s*:[\s\S]*?=\s*\{([\s\S]*?)\n\}/g)) {
+    for (const s of m[1].matchAll(/:\s*(['"])((?:\\.|(?!\1)[^\\\r\n])+)\1/g)) {
+      const val = unescapeJsString(s[2], s[1]).trim()
+      if (looksTranslatable(val)) into.add(val)
+    }
+  }
+
   // 3. HTML attributes translated by i18n.ts (`title`, `aria-label`, `placeholder`).
   for (const m of text.matchAll(/\b(?:title|aria-label|placeholder)="([^"${}\r\n]+)"/g)) {
     const val = decodeHtml(m[1]).trim()
     if (looksTranslatable(val)) into.add(val)
   }
 
-  // 4. Plain text inside common HTML tags in template literals (no interpolations).
-  for (const m of text.matchAll(/<(?:button|span|h[1-6]|p|label|th|dt|summary|option|a|strong|small|em)\b[^>]*>([^<>${}\r\n]+)<\/(?:button|span|h[1-6]|p|label|th|dt|summary|option|a|strong|small|em)>/g)) {
+  // 4. Plain text inside common HTML tags in template literals (including multi-line text, no interpolations).
+  for (const m of text.matchAll(/<(?:button|span|h[1-6]|p|label|th|dt|summary|option|a|strong|small|em)\b[^>]*>([^<>${}]+)<\/(?:button|span|h[1-6]|p|label|th|dt|summary|option|a|strong|small|em)>/g)) {
     const val = decodeHtml(m[1]).replace(/\s+/g, ' ').trim()
     if (looksTranslatable(val)) into.add(val)
   }
@@ -158,6 +189,14 @@ function collectAllKeys() {
   }
   extractFromTs(path.join(ROOT, 'index.html'), keys)
 
+  // Engine settings catalogs rendered dynamically in the Launcher Settings tab.
+  for (const rel of [
+    '../crates/larp-game/src/settings.rs',
+    '../native/crates/larp-game/src/settings.rs',
+  ]) {
+    extractFromRustSettings(path.join(ROOT, rel), keys)
+  }
+
   // Drop keys already present in the shared base catalog across all shipped languages.
   const baseFiles = fs.readdirSync(LOCALES).filter(f => f.endsWith('.ts'))
   let commonBase = null
@@ -176,7 +215,7 @@ function collectAllKeys() {
   }
 
   const out = [...keys]
-    .filter(k => existingTequila.has(k) || !commonBase?.has(k))
+    .filter(k => !/<\/?[a-z][^>]*>/i.test(k) && (existingTequila.has(k) || !commonBase?.has(k)))
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   return out
 }
