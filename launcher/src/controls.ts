@@ -1126,12 +1126,6 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'on', label: 'On' },
     { value: 'force on', label: 'Force on' },
   ],
-  neural_rendering_scale: [
-    { value: 'default', label: '100%', matches: ['default', '100%'] },
-    { value: '75%', label: '75%' },
-    { value: '50%', label: '50%' },
-    { value: '25%', label: '25%' },
-  ],
   nr_preset: [
     { value: 'default', label: '0', matches: ['default', '0'] },
     { value: '1', label: '1' },

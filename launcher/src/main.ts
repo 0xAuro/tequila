@@ -1369,6 +1369,7 @@ const SLIDER_KEYS = new Set([
   'nr_structure',
   'nr_tone',
   'nr_color_tone',
+  'neural_rendering_scale',
 ])
 
 function formatSliderReadout(
@@ -1421,6 +1422,11 @@ function formatSliderReadout(
     const parsed = Number.parseInt(val, 10)
     const clamped = Number.isFinite(parsed) ? Math.min(100, Math.max(0, parsed)) : defPct
     return { text: `${clamped}%`, isDefault: false, index: Math.round(clamped / 5), min: 0, max: 20, pct: clamped }
+  }
+  if (key === 'neural_rendering_scale') {
+    const parsed = val === 'default' ? 100 : Number.parseInt(val, 10)
+    const percent = Number.isFinite(parsed) ? Math.min(100, Math.max(25, parsed)) : 100
+    return { text: `${percent}%`, isDefault: percent === 100, index: Math.round(percent / 5), min: 5, max: 20, pct: ((percent - 25) / 75) * 100 }
   }
   if (val === 'default') {
     return { text: 'Auto (2.40)', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
@@ -6613,7 +6619,7 @@ function wireEvents(): void {
       } else if (key === 'gamma') {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
-      } else if (key === 'audio_volume') {
+      } else if (key === 'audio_volume' || key === 'neural_rendering_scale') {
         saveTitleSetting(key, idx === 20 ? 'default' : `${idx * 5}%`, undefined, 180)
         syncSliderInPlace(key)
       } else if (key === 'color_temperature') {
