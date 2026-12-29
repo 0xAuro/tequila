@@ -142,3 +142,28 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **Kole**: updated vector geometry for `Caps`, `Tab`, `Ctrl`, and `Alt` PC keyboard prompt glyphs.
   - **Darner** by **TrustNo1**: per-frame pipeline wait budget (`LARP_PIPELINE_WAIT_MS`) and opt-in graphics pipeline residency (`LARP_KEEP_GRAPHICS_PIPELINES`) design adapted for Native.
   - **Upstream `recompdev/tequila` contributors** (#272, #275–#277, #290, #292, #304, #312–#344, #347, #351, #352): **recompdev**, **thefrizzynero**, **dd-drs**, **MagdalenaBaie**, **otormund**, **alejandroxv**, **BadmanMassive**, **Shorty**, **Dugurinho**, **Sebastiannnnnnnnnnnnnnnn**, **sikrohytv125**, **ALei2310**, **napfkuchen1**, **JSa25**, and **Marc Mas**.
+  - **zadyma** (`Ememas07/tequila` #32) contributed Native AMD Anti-Lag 2 support, expanded Radeon RT shadow support, the FSR frame generation motion fix and the optional water sparkle workaround.
+  - **Hank** supplied the XeMFG frame pacing reports that exposed the focus and frame limit issues.
+
+## AMD Anti-Lag 2 SDK
+
+Native uses `ffx_antilag2_dx12.h` from AMD under the MIT license.
+
+Copyright (c) 2024 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
