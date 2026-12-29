@@ -401,7 +401,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsHapticsGainDb',
     label: 'Haptics Gain',
-    description: 'Adjusts DualSense actuator strength (-24 to +24 dB). Leave blank for automatic (0 dB with PS5 feel, +8 dB without).',
+    description: 'Adjusts DualSense actuator strength (-24 to +24 dB). Leave blank for automatic (-6 dB with PS5 feel to match PC DualSense level, +8 dB without).',
     control: 'integer',
     placeholder: 'Auto',
     unit: 'dB',
@@ -610,11 +610,14 @@ export const launchFields: LaunchFieldMeta[] = [
 ]
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
-  { id: 'graphics', label: 'Graphics' },
-  { id: 'upscaling', label: 'Upscaling & Frame Gen' },
+  { id: 'graphics', label: 'Display' },
+  { id: 'upscaling', label: 'Upscaling' },
   { id: 'raytracing', label: 'Ray Tracing' },
+  { id: 'hdrfx', label: 'HDR & FX' },
+  { id: 'world', label: 'World' },
+  { id: 'interface', label: 'Interface' },
   { id: 'sound', label: 'Sound' },
-  { id: 'keybinds', label: 'Keybinds' },
+  { id: 'keybinds', label: 'Controls' },
   { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
   { id: 'debug', label: 'Debug' },

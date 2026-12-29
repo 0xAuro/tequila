@@ -3115,7 +3115,7 @@ function drawSettingsTabContent(): void {
   settingsSearch.stale()
   host.innerHTML = settingsTabHtml(settingsTab, search)
   lightFoundSetting()
-  if (settingsTab === 'game') updateChrome()
+  if (settingsTab === 'game' || settingsTab === 'interface') updateChrome()
   if (settingsTab === 'debug') debugTab.drawn()
 }
 
@@ -3127,15 +3127,40 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
       <div class="adv-section">
         <h3 class="adv-section-title">Display &amp; Window</h3>
         <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
-      </div>
+      </div>`
+  }
+
+  if (id === 'hdrfx') {
+    return `
       <div class="adv-section">
         <h3 class="adv-section-title">HDR &amp; Color</h3>
         <div class="flat-rows">${hdrColorFields.map(renderFieldByKey).join('')}</div>
       </div>
       <div class="adv-section">
-        <h3 class="adv-section-title">Effects</h3>
+        <h3 class="adv-section-title">Effects &amp; Weather</h3>
         <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
       </div>`
+  }
+
+  if (id === 'world') {
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">World Detail &amp; Textures</h3>
+        <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Camera</h3>
+        <div class="flat-rows">${cameraFields.map(renderFieldByKey).join('')}</div>
+      </div>`
+  }
+
+  if (id === 'interface') {
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">F10 Menu, F9 Overlay &amp; HUD</h3>
+        <div class="flat-rows">${interfaceOverlayFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      ${renderAppearanceSection()}`
   }
 
   if (id === 'upscaling') {
@@ -3181,18 +3206,9 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
   if (id === 'game') {
     return `
       <div class="adv-section">
-        <h3 class="adv-section-title">Menu &amp; Interface</h3>
-        <div class="flat-rows">${interfaceOverlayFields.map(renderFieldByKey).join('')}</div>
-      </div>
-      <div class="adv-section">
-        <h3 class="adv-section-title">Camera &amp; World</h3>
-        <div class="flat-rows">${[...cameraFields, ...worldFields].map(renderFieldByKey).join('')}</div>
-      </div>
-      <div class="adv-section">
         <h3 class="adv-section-title">Startup &amp; General</h3>
         <div class="flat-rows">${gameTabLaunchFields.map(renderFieldByKey).join('')}</div>
       </div>
-      ${renderAppearanceSection()}
       ${renderDiscordRpcSection()}
       <div class="adv-section">
         <h3 class="adv-section-title">Paths &amp; Driver Profile</h3>
@@ -4720,10 +4736,19 @@ async function resetActiveSettingsTab(): Promise<void> {
   let launchChanged = false
   let tabLabel = ''
   if (settingsTab === 'graphics') {
-    tabLabel = 'Graphics'
-    launchChanged = resetKeys([...graphicsTabFields, ...hdrColorFields, ...postfxFields])
+    tabLabel = 'Display'
+    launchChanged = resetKeys(graphicsTabFields)
+  } else if (settingsTab === 'hdrfx') {
+    tabLabel = 'HDR & FX'
+    launchChanged = resetKeys([...hdrColorFields, ...postfxFields])
+  } else if (settingsTab === 'world') {
+    tabLabel = 'World'
+    launchChanged = resetKeys([...worldFields, ...cameraFields])
+  } else if (settingsTab === 'interface') {
+    tabLabel = 'Interface'
+    launchChanged = resetKeys(interfaceOverlayFields)
   } else if (settingsTab === 'upscaling') {
-    tabLabel = 'Upscaling & Frame Gen'
+    tabLabel = 'Upscaling'
     launchChanged = resetKeys(upscalingTabFields)
   } else if (settingsTab === 'raytracing') {
     tabLabel = 'Ray Tracing'
