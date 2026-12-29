@@ -16,6 +16,7 @@ use larp_shader::emit::{self, HostShader};
 use larp_shader::{Container, FourCC, HwStage, NativeProgram};
 
 mod ballots;
+mod strands;
 pub mod bindings;
 mod handed;
 mod ours;
@@ -222,7 +223,15 @@ pub fn recipe(card: Card) -> String {
     }
     let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
     let ours = ours::digests(card.no_rays).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
-    format!("all {}{ours}", all.finalize().to_hex())
+    let mut recipe = format!("all {}{ours}", all.finalize().to_hex());
+    // Separate recipe entries allow incremental rebuilds of just these two programs.
+    if strands::enabled() {
+        let version = of(blake3::hash(include_bytes!("strands.rs")).as_bytes());
+        for hash in strands::HASHES {
+            recipe.push_str(&format!("\n{hash:016x} {version:016x}"));
+        }
+    }
+    recipe
 }
 
 /// A pack another version made of the same game for the same card, and its [`recipe`].
@@ -360,6 +369,14 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
     if stage == Stage::Pixel {
         // (With the quad mask it is the translation's: ours leave no pixels out.)
         out.push(titles(Stage::Quad, USUAL, None).map_err(|why| Missing { hash, stage: Some(Stage::Quad), why }));
+    }
+    if strands::HASHES.contains(&hash) && strands::enabled()
+        && let Some(base) = out.iter().flatten().find(|m| m.stage == stage && m.form == USUAL && !m.ours)
+    {
+        match guarded(|| strands::variant(hash, container, native.clone(), base)) {
+            Ok(variant) => out.push(Ok(variant)),
+            Err(why) => eprintln!("Native: fine hair unavailable for {hash:016x}: {why}"),
+        }
     }
     if tight.has(container, stage) {
         out.extend(packed(hash, stage, container, &native, &out));
@@ -912,7 +929,7 @@ mod tests {
             files.iter().flat_map(|f| f.lines()).filter(|l| !l.contains("LOOKED_AT: &str")).for_each(|l| _ = all.update(l.as_bytes()).update(b"\n"));
             all.finalize().to_hex()[..16].to_owned()
         };
-        const LOOKED_AT: &str = "49b9ce9d1b6f4dc2";
+        const LOOKED_AT: &str = "7d1be1be787cd389";
         assert_eq!(word(&MAKER), LOOKED_AT);
         // A card without rays has packs of its own.
         assert_ne!(identity(CARD), identity(Card { no_rays: true, ..CARD }));

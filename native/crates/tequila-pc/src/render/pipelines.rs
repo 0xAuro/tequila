@@ -916,6 +916,10 @@ impl Pipelines {
         self.most
     }
 
+    pub(super) fn has_hair_pair(&self) -> bool {
+        self.shared.pack.hair_pair()
+    }
+
     /// The pipeline of description `of`, for a draw or dispatch that wants it now. `quad`: the form that leaves out pixels of each four by
     /// the quad mask (of no account for compute). Keep what it returns: each search writes the whole description down as its key.
     pub fn get(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
@@ -1887,6 +1891,11 @@ impl Programs {
         let shader = |stage, hash| {
             let program = match p.form {
                 0 => pack.program(hash, stage),
+                super::pack::FINE_HAIR if p.graphics.is_some() => match (hash, stage) {
+                    (super::pack::STRANDS, Stage::Vertex) | (super::pack::HAIR_BLUR, Stage::Pixel) =>
+                        pack.second(hash, stage, p.form).ok_or_else(|| "missing fine hair program".to_string())?,
+                    _ => pack.program(hash, stage),
+                },
                 // (Of a draw's programs only one is ours as a rule: the other is the title's in any case.)
                 super::pack::TITLES if p.graphics.is_some() => pack.second(hash, stage, super::pack::TITLES).unwrap_or_else(|| pack.program(hash, stage)),
                 form => pack.second(hash, stage, form).unwrap_or_else(|| Err(format!("no form {form} of {} program {hash:016x} in the pack", super::pack::name(stage)))),
