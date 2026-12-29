@@ -257,6 +257,16 @@ pub(super) fn groups() -> Option<[[u64; 2]; 2]> {
     Some([of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?, of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?])
 }
 
+/// A fresh DXGI diagnostic sample: usage and raw budget for LOCAL and NON_LOCAL, independently.
+/// Keep the paired `groups` contract for admission and the shared overlay.
+pub(crate) fn segments() -> [Option<[u64; 2]>; 2] {
+    segments_with(memory_of)
+}
+
+fn segments_with(of: impl Fn(DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]>) -> [Option<[u64; 2]>; 2] {
+    [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(of)
+}
+
 /// The same in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
     let strayed = super::strayed::bytes();
@@ -462,6 +472,18 @@ mod tests {
         let there = state(None, || Some([5886 << 20, 6971 << 20]));
         assert!(there.contains("5886 of 6971 MiB") && !there.contains("dxgi_removal_reason"), "{there}");
         assert!(!state(None, || None).contains("dxgi_removal_reason"));
+    }
+
+    #[test]
+    fn a_missing_dxgi_segment_does_not_hide_the_other() {
+        let local = Some([3 << 20, 7 << 20]);
+        let shared = Some([0, 0]); // A successful zero is not a failed query, including on UMA.
+        for expected in [[local, None], [None, shared], [local, shared], [None, None]] {
+            assert_eq!(
+                segments_with(|kind| expected[usize::from(kind == DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)]),
+                expected
+            );
+        }
     }
 
     #[test]

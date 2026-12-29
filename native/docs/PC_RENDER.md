@@ -1121,10 +1121,13 @@ About 160 of the title's programs run in a form we wrote anew (`shaders/replace`
 ### Whose memory it is
 
 `render/ledger.rs`. Windows says how much of the card's memory the game has, and each part of ours how much it asked for. The upscaler's library makes
-textures with the same device, though, and the driver keeps programs there, so the sums do not meet. With `LARP_PC_RENDER_MEMORY=1` every heap and every
-texture with memory of its own is written down as it is made, whoever makes it, and struck out when it goes. The log has the sums by library, and what is
-left of Windows' number: the driver's own. Whenever that grows or shrinks by 16 MiB it has a line at once. `LARP_PC_RENDER_MEMORY=<file>`: the file has
-every place in the code that has memory now, the largest first, with who called it.
+textures with the same device, though, and the driver keeps programs there, so the sums do not meet. With `LARP_PC_RENDER_MEMORY=1` the ledger tracks
+heap and committed-resource creation calls on the instrumented device, removes entries when objects are released and groups live allocations by library.
+It reports both DXGI segments independently (process usage / raw budget), the effective local budget after the player's cap, and the signed difference
+between local usage and tracked local allocations. A missing reading is N/A, not zero. The difference can be negative: allocation and residency are
+different measures, sampled at different times; it does not measure the driver's memory. A sustained change of 16 MiB is logged. With
+`LARP_PC_RENDER_MEMORY=<file>` the latest timestamped sample and live allocation sites replace the previous snapshot, largest sites first.
+The Native-specific overlay can also display either valid segment. The shared overlay and memory-control paths keep their existing paired samples.
 
 `LARP_PC_RENDER_PROVE=1` holds the two against each other while the game runs (`prove.rs`, `compared.rs`):
 
