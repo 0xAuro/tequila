@@ -411,7 +411,7 @@ impl Menu {
                 Err(e) => format!("Cleared {}, could not save ({e}).", control.label),
             },
             _ if crate::panels::is_overlay_key(vk.into()) => {
-                format!("{} is the performance overlay's key (HDR & FX page).", mnk::vk_name(vk))
+                format!("{} is the performance overlay's key (Interface page).", mnk::vk_name(vk))
             }
             _ => {
                 let name = mnk::vk_name(vk);
@@ -481,7 +481,7 @@ impl Menu {
             "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
         };
         rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-        Panel { columns: COLUMNS, rows }
+        Panel { columns: COLUMNS, rows, tabs: panel_tabs(), active_tab: CONTROLS_PAGE }
     }
 }
 
