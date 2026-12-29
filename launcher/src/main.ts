@@ -12,6 +12,7 @@ import { initPicker } from './picker/picker'
 import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
 import { hasReleaseNotes } from './release-notes'
+import { formatPlaytime, formatSessionElapsed, livePlaytime } from './playtime'
 import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
 import { askBeforeReset } from './reset-dialog'
 import { allowsNative, recommendedPresetFor, upscalerModeChoices } from './preset'
@@ -98,6 +99,7 @@ import type {
   Package,
   PathCheckState,
   Paths,
+  Playtime,
   PresetId,
   ProblemReport,
   ProcessKind,
@@ -192,6 +194,15 @@ const app = document.querySelector<HTMLDivElement>('#app')!
 /* Application State */
 let boot: Bootstrap
 let config: Config
+let playtime: Playtime = {
+  totalSeconds: 0,
+  sessions: 0,
+  lastPlayedAt: null,
+  lastSessionSeconds: 0,
+  activeSessionSeconds: null,
+  sessionStartedAtMs: null,
+}
+let playtimeTimer: number | undefined
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
 let values: Values = {}
@@ -1548,14 +1559,63 @@ function updateHeroLiveReadout(): void {
     ].join(' · ')
   }
   const sinceEl = el('telemetry-since')
+  const sessionEl = el('telemetry-session')
+  const totalEl = el('telemetry-total-playtime')
   const fpsEl = el('telemetry-fps')
   const msEl = el('telemetry-ms')
+  const live = livePlaytime(playtime)
   if (sinceEl) sinceEl.textContent = telemetry.startedAt ? clockTime(telemetry.startedAt) : '—'
+  if (sessionEl) sessionEl.textContent = live.sessionSeconds != null ? formatSessionElapsed(live.sessionSeconds) : '—'
+  if (totalEl) totalEl.textContent = formatPlaytime(live.totalSeconds)
   if (fpsEl) {
     fpsEl.innerHTML = telemetry.fps != null ? `${telemetry.fps.toFixed(1)}<small>fps</small>` : '—'
   }
   if (msEl) {
     msEl.innerHTML = telemetry.frameMs != null ? `${telemetry.frameMs.toFixed(1)}<small>ms</small>` : '—'
+  }
+}
+
+function playtimeTooltip(data: Playtime, sessionSeconds: number | null): string {
+  const parts: string[] = []
+  if (data.sessions > 0) {
+    parts.push(`${data.sessions} ${data.sessions === 1 ? 'session' : 'sessions'}`)
+  }
+  if (sessionSeconds != null) {
+    parts.push(`Current session: ${formatSessionElapsed(sessionSeconds)}`)
+  } else if (data.lastSessionSeconds > 0) {
+    parts.push(`Last session: ${formatPlaytime(data.lastSessionSeconds)}`)
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Tracks time spent in-game (excludes shader prep and benchmarks)'
+}
+
+function updatePlaytimeUi(): void {
+  const live = livePlaytime(playtime)
+  const hero = el('hero-playtime')
+  if (hero) {
+    const val = el('hero-playtime-val')
+    const liveWrap = el('hero-playtime-live-wrap')
+    const liveVal = el('hero-playtime-live')
+    if (val) val.textContent = formatPlaytime(live.totalSeconds)
+    if (liveWrap && liveVal) {
+      const running = live.sessionSeconds != null
+      liveWrap.hidden = !running
+      if (running) liveVal.textContent = formatSessionElapsed(live.sessionSeconds!)
+    }
+    hero.title = playtimeTooltip(playtime, live.sessionSeconds)
+  }
+  const sessionEl = el('telemetry-session')
+  if (sessionEl) sessionEl.textContent = live.sessionSeconds != null ? formatSessionElapsed(live.sessionSeconds) : '—'
+  const totalEl = el('telemetry-total-playtime')
+  if (totalEl) totalEl.textContent = formatPlaytime(live.totalSeconds)
+}
+
+function syncPlaytimeTicker(): void {
+  const active = playtime.sessionStartedAtMs != null
+  if (active && playtimeTimer === undefined) {
+    playtimeTimer = window.setInterval(updatePlaytimeUi, 1000)
+  } else if (!active && playtimeTimer !== undefined) {
+    window.clearInterval(playtimeTimer)
+    playtimeTimer = undefined
   }
 }
 
@@ -1980,6 +2040,14 @@ function renderPlay(): string {
         <div class="live-stat">
           <span class="live-stat-label">Playing since</span>
           <span class="live-stat-val" id="telemetry-since">—</span>
+        </div>
+        <div class="live-stat">
+          <span class="live-stat-label">Session</span>
+          <span class="live-stat-val" id="telemetry-session" data-no-i18n>—</span>
+        </div>
+        <div class="live-stat">
+          <span class="live-stat-label">Total played</span>
+          <span class="live-stat-val" id="telemetry-total-playtime" data-no-i18n>—</span>
         </div>
         <div class="live-runtime" id="telemetry-runtime" hidden></div>
       </section>
@@ -7002,6 +7070,12 @@ function mountShell(): void {
                     <h1 class="page-title" id="topbar-title">Play</h1>
                     <p class="page-meta" id="topbar-meta"></p>
                   </div>
+                  <div class="hero-playtime" id="hero-playtime" aria-label="Time played">
+                    ${icons.clock}
+                    <span>Time played</span>
+                    <strong id="hero-playtime-val" data-no-i18n>0m</strong>
+                    <span id="hero-playtime-live-wrap" hidden><span class="hero-playtime-sep">·</span> <span class="hero-playtime-live" id="hero-playtime-live" data-no-i18n>00:00</span></span>
+                  </div>
                   <button type="button" class="hero-status-pill" data-action="rail-status" title="Open Console / Show details">
                     <span class="dot" id="rail-status-dot"></span>
                     <span class="rail-status-text" id="rail-status-text" aria-live="polite">Initializing…</span>
@@ -7102,9 +7176,12 @@ async function main(): Promise<void> {
   ])
   boot = started
   config = boot.config
+  playtime = boot.playtime
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
   outsideGame = running === true
   benchmarkAvailable = benchmark === true
+  syncPlaytimeTicker()
+  updatePlaytimeUi()
   void refreshBenchmark()
   syncGameRunning()
 
@@ -7193,6 +7270,11 @@ async function main(): Promise<void> {
       discordStatus = payload
       updateDiscordStatusLine()
       if (payload.gameRunning !== gameRuns()) void lookForGame()
+    }),
+    listen<Playtime>('playtime-updated', ({ payload }) => {
+      playtime = payload
+      syncPlaytimeTicker()
+      updatePlaytimeUi()
     }),
   ])
 

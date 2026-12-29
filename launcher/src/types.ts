@@ -158,6 +158,15 @@ export interface Definition {
   launchOnly: boolean
 }
 
+export interface Playtime {
+  totalSeconds: number
+  sessions: number
+  lastPlayedAt: number | null
+  lastSessionSeconds: number
+  activeSessionSeconds: number | null
+  sessionStartedAtMs: number | null
+}
+
 export interface Bootstrap {
   appVersion: string
   config: Config
@@ -165,6 +174,7 @@ export interface Bootstrap {
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+  playtime: Playtime
 }
 
 export interface UpdateInfo {

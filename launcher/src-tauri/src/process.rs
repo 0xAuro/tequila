@@ -1492,6 +1492,7 @@ struct Output {
     status: Status,
     /// A game is there, not only what is made before it.
     game_pid: Option<u32>,
+    track_playtime: bool,
     launcher_minimized: bool,
     held: Held,
 }
@@ -1504,10 +1505,19 @@ impl Output {
 
     fn game_runs(&mut self, pid: u32, message: &str) {
         self.game_pid = Some(pid);
+        if self.track_playtime {
+            self.app.state::<crate::Launcher>().playtime.begin(&self.app);
+        }
         self.message(message);
     }
 
     fn hand_off_to_game(&mut self) {
+        if self.track_playtime && self.game_pid.is_some() {
+            self.app
+                .state::<crate::Launcher>()
+                .playtime
+                .checkpoint(&self.app);
+        }
         if !self.launcher_minimized
             && let Some(pid) = self.game_pid
             && let Some(window) = self.app.get_webview_window("main")
@@ -1519,6 +1529,12 @@ impl Output {
 
     fn game_ended(&mut self) {
         self.game_pid = None;
+        if self.track_playtime {
+            self.app
+                .state::<crate::Launcher>()
+                .playtime
+                .end(Some(&self.app));
+        }
         if self.launcher_minimized
             && let Some(window) = self.app.get_webview_window("main")
         {
@@ -1713,6 +1729,7 @@ impl Runner {
                 failed: false,
             },
             game_pid: None,
+            track_playtime: kind == Kind::Play && !benchmark,
             launcher_minimized: false,
             held: Held::default(),
         };

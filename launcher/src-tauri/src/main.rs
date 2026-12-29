@@ -25,6 +25,7 @@ mod platform {
     pub(crate) use windows::dll_search;
 }
 mod players;
+mod playtime;
 
 #[cfg(not(test))]
 mod process;
@@ -66,6 +67,7 @@ struct Launcher {
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
     discord: discord_rpc::DiscordRpcService,
+    playtime: playtime::Tracker,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -83,6 +85,7 @@ struct Bootstrap {
     default_launch: LaunchOptions,
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    playtime: playtime::PlaytimeSnapshot,
 }
 
 #[tauri::command]
@@ -119,7 +122,13 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
         notice,
+        playtime: state.playtime.snapshot(),
     }
+}
+
+#[tauri::command]
+fn get_playtime(state: State<'_, Launcher>) -> playtime::PlaytimeSnapshot {
+    state.playtime.snapshot()
 }
 
 // `(async)` = off the window's own thread, here and below. These read and write files (each save waits for the disk) or
@@ -609,6 +618,7 @@ fn save_replacement_excludes_launch_and_scan_until_rollback_finishes() {
         settings_io: Arc::default(),
         runner: process::Runner::default(),
         discord: discord_rpc::DiscordRpcService::inert(),
+        playtime: playtime::Tracker::load(PathBuf::new()),
     };
     let result: Result<()> = with_saves(&state, SaveAccess::Replace, || {
         assert!(state.operations.try_lock().is_err());
@@ -1030,6 +1040,7 @@ fn main() {
                 base.clone(),
                 initial_discord,
             );
+            let playtime = playtime::Tracker::load(base.clone());
             marketplace::installer::set_manifest(base.join("marketplace-installed.json"));
             app.manage(Launcher {
                 base,
@@ -1037,6 +1048,7 @@ fn main() {
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
                 discord,
+                playtime,
             });
             if play {
                 let app = app.handle().clone();
@@ -1068,12 +1080,14 @@ fn main() {
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 let state = window.state::<Launcher>();
+                state.playtime.end(None);
                 state.discord.shutdown();
                 let _ = state.runner.stop();
             }
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            get_playtime,
             hardware_info,
             audio::audio_outputs,
             check_path,
