@@ -422,6 +422,29 @@ fn a_structure_is_as_big_as_what_the_card_takes_for_it() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+#[test]
+fn hook_and_recorder_share_only_the_devices_exact_prebuild_answers() {
+    let Some((gpu, r)) = rays() else { return };
+    if !r.on() {
+        return;
+    }
+    let tri = triangles([PACKED, SMALL], [300, 200], 0x10, 0x20, 8);
+    for count in [1, 32, 40, 256, 257] {
+        let geometry = vec![tri; count];
+        let of = Inputs::new(BOTTOM, ALLOW_UPDATE | FAST_TRACE, count as u32, geometry.as_ptr() as u64);
+        let want = r.raw_sizes(&of, &geometry);
+        let before = r.counts.asked.load(Relaxed);
+        // SAFETY: the local description and array stay alive for the hook.
+        assert_eq!(unsafe { r.sizes_of(std::ptr::from_ref(&of) as usize) }, want);
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(r.sizes(&of, &geometry), want));
+        });
+        let cached = rt_v2() && structures_opt() && count <= 256;
+        assert_eq!(r.counts.asked.load(Relaxed) - before, if cached { 1 } else { 2 });
+    }
+    assert!(gpu.complaints().is_empty());
+}
+
 /// Numbers that look like chance and are the same every time.
 fn chance(seed: &mut u64) -> u32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

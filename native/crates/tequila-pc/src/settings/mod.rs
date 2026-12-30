@@ -40,16 +40,19 @@ struct Opt {
     running: Option<usize>,
     /// What an environment variable says.
     env: Option<f64>,
+    /// A texture distance between the menu's steps, until the player picks a step or resets it.
+    texture_scale: Option<f64>,
     /// The engine's own value, as its first settings have it.
     own: Option<f64>,
 }
 
 impl Opt {
     fn value(&self) -> Option<f64> {
-        self.env.or_else(|| self.running.map(|i| self.def.choices[i].value))
+        self.env.or(self.texture_scale).or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
     fn select(&mut self, pick: Option<usize>) -> bool {
+        self.texture_scale = None;
         self.pick = pick;
         if matches!(when_of(self.def), When::Start(_)) {
             return false;
@@ -322,7 +325,7 @@ fn environment(of: &Setting) -> Option<f64> {
     value
 }
 
-/// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
+/// The last valid choice wins. A generated default for a texture scale yields to an explicit value.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     options_with(path, file, foreign::count())
 }
@@ -330,7 +333,7 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
 /// `legacy`: other programs' keys may count as ours ([`foreign`]).
 fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
     let mut brought = Vec::new();
-    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, running: None, env: environment(def), own: None }).collect();
+    let mut opts: Vec<_> = SETTINGS.iter().map(|def| Opt { def, pick: None, running: None, env: environment(def), texture_scale: None, own: None }).collect();
     for line in file.strays() {
         tracing::warn!("settings: {} line {line}: no `key = value`", path.display());
     }
@@ -365,8 +368,23 @@ fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
             }
             continue;
         }
-        match choice(o.def, e.value) {
-            Some(pick) => o.pick = pick,
+        let pick = choice(o.def, e.value);
+        if pick.is_none() && let Some((min, max)) = texture_distance(e.key)
+            && let Ok(n) = e.value.parse::<f64>() && (min..=max).contains(&n)
+        {
+            o.pick = None;
+            o.texture_scale = Some(n);
+            continue;
+        }
+        match pick {
+            // An edit in [picture] may precede the generated 'default' in [untested].
+            Some(None) if (o.pick.is_some() || o.texture_scale.is_some()) && texture_distance(e.key).is_some() => {
+                tracing::info!("settings: {at}: keeping the explicit {} above this duplicate default", e.key);
+            }
+            Some(pick) => {
+                o.pick = pick;
+                o.texture_scale = None;
+            }
             // (`#` begins a comment here, so `adapter = #2` reads as nothing, too: the start reads that key by itself, `start::card_options`.)
             None if e.key == "adapter" && e.value.trim().is_empty() => o.pick = None,
             None if anothers_value(e.key, e.value) => {
@@ -478,6 +496,26 @@ fn keep_lines(path: &Path, lines: &[(&str, &str)], section: &str) -> std::io::Re
     let mut file = file::File::parse(&before.clone().unwrap_or_else(file::default_text));
     for (key, value) in lines {
         file.set(key, value, section);
+        if *value == "default" && texture_distance(key).is_some() {
+            // File::set replaces only the last occurrence. Preserve earlier overrides as comments
+            // so a menu reset still counts when the file is read again.
+            let mut duplicates: Vec<_> = file.entries().filter(|e| e.key == *key).map(|e| e.line).collect();
+            duplicates.pop();
+            if !duplicates.is_empty() {
+                let text = file.text();
+                let mut reset = String::with_capacity(text.len());
+                for (i, line) in text.trim_start_matches('\u{feff}').split_inclusive('\n').enumerate() {
+                    if i == 0 && text.starts_with('\u{feff}') {
+                        reset.push('\u{feff}');
+                    }
+                    if duplicates.contains(&(i + 1)) {
+                        reset.push_str("; ");
+                    }
+                    reset.push_str(line);
+                }
+                file = file::File::parse(&reset);
+            }
+        }
     }
     write(path, before.as_deref(), &file.text())
 }
@@ -622,7 +660,7 @@ fn tell(o: &Opt) {
         Target::HudPlacement => crate::render::laid::set_radar_at_edge(value == Some(1.0)),
         Target::HudScale => crate::render::laid::set_radar_scale(value.unwrap_or(1.0) as f32),
         Target::Warmth => crate::render::laid::set_warmth(value.unwrap_or(0.0) as f32),
-        Target::SharperTextures => engine::finer::want(value == Some(1.0)),
+        Target::SharperTextures => engine::texture_distance::sharper(value),
         Target::NrPasses => crate::render::neural::ask_passes(value.unwrap_or(1.0) as u32),
         Target::NrColorTone => crate::render::neural::ask_color(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
@@ -660,7 +698,10 @@ fn tell(o: &Opt) {
         }
         Target::Darkening => engine::effects::darken(value.map(|v| v as f32)),
         Target::Light(of) => crate::render::light::set(of, value),
-        Target::MipBias => crate::render::samplers::set_bias(value),
+        Target::MipBias => {
+            crate::render::samplers::set_bias(value);
+            engine::texture_distance::bias(value);
+        }
         Target::Upscaler => crate::render::upscaler::ask(value.map(|v| v as u32)),
         Target::UpscalerScale => crate::render::upscaler::ask_part(value),
         Target::DlssPreset => crate::render::dlss::ask_model(value.map(|v| v as u32)),
@@ -832,9 +873,13 @@ pub(crate) struct Shown {
     pub(crate) fixed: Option<(String, &'static str)>,
 }
 
-/// [`Target::layer_default`], and of the upscaler's mode what the renderer takes (`render::upscaler`): the table, which is Tequila's, leaves that open.
+/// Reflect Native's active streaming hook and the renderer's default upscaler mode.
 fn layer_default(target: Target) -> Option<&'static str> {
-    if target == Target::UpscalerScale { Some("quality") } else { target.layer_default() }
+    match target {
+        Target::UpscalerScale => Some("quality"),
+        Target::SharperTextures if engine::texture_distance::automatic() => Some("auto"),
+        _ => target.layer_default(),
+    }
 }
 
 /// All options that do something here and can be chosen while the game runs.
@@ -844,7 +889,7 @@ pub(crate) fn shown() -> Vec<Shown> {
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: if sound::is(o.def) { sound::shown(o.def) } else { o.def },
-        usual: layer_default(o.def.target).map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
+        usual: layer_default(o.def.target).map(str::to_owned).or_else(|| o.texture_scale.or(o.own).map(|v| o.text(v))).unwrap_or_default(),
         // The camera can change just for this session while an F7 save is pending.
         pick: if o.def.target == Target::FirstPerson { o.running } else { o.pick },
         running: o.running,
@@ -1207,6 +1252,18 @@ fn counts(key: &'static str, chosen: Option<f64>, own: f64, output: Option<(u32,
     crate::render::raw::holds(key).or_else(|| held::held(key, chosen, Some(own)))
 }
 
+/// Native has a separate larp-game. Mirror the near and middle tiers and bounds of
+/// crates/larp-game/src/settings.rs::texture_distance, leaving distant and lower material tiers alone.
+fn texture_distance(key: &str) -> Option<(f64, f64)> {
+    let bounds = match key {
+        "tex_lod_scale_global" | "tex_lod_scale_buildings" | "tex_lod_scale_objects" | "tex_lod_scale_hd" | "tex_lod_scale_orphan_hd" => (0.25, 4.0),
+        "tex_lod_scale_mat_high" => (0.0625, 1.0),
+        _ => return None,
+    };
+    static ON: OnceLock<bool> = OnceLock::new();
+    ON.get_or_init(|| std::env::var_os("LARP_DRAW_TEXTURE_DISTANCE").is_none() || larp_core::switch::on("LARP_DRAW_TEXTURE_DISTANCE")).then_some(bounds)
+}
+
 /// What the option for how far things are drawn makes of the engine's own value of a field; none: it does not concern this one.
 fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
     Some(match key {
@@ -1217,6 +1274,10 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
         // (From which size on something is left out: it goes the other way, and only things closer than usual are.)
         "small_cull_threshold" if scale < 1.0 && own > 0.0 => (own / scale).min(4.0),
         "small_cull_threshold" if scale < 1.0 => ((1.0 - scale) * 2.5).clamp(0.0, 4.0),
+        _ if own > 0.0 => {
+            let (min, max) = texture_distance(key)?;
+            (own * scale).clamp(min, max)
+        }
         _ => return None,
     })
 }
@@ -1359,7 +1420,8 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
-        let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key)) || (larger && held::BY_UPSCALER.contains(&key))) else { continue };
+        let by_distance = farther && (BY_DISTANCE.contains(&key) || texture_distance(key).is_some());
+        let Some(own) = o.own.filter(|_| changed.contains(&key) || by_distance || (larger && held::BY_UPSCALER.contains(&key))) else { continue };
         let v = counts(key, o.value(), own, s.output).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
@@ -1371,7 +1433,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
 /// The engine asks once a frame whether its settings want something done. What the player changed meanwhile goes to it then, the way its own menus
 /// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
 extern "system" fn asked(manager: usize) -> u64 {
-    engine::finer::frame();
+    engine::texture_distance::frame();
     look_at_keys();
     if late::step_is() != late::Step::Done
         && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
@@ -2346,6 +2408,99 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run with LARP_DRAW_TEXTURE_DISTANCE=0 to verify the original INI and distance rules"]
+    fn draw_texture_rollback_keeps_the_old_file_and_block_rules() {
+        let key = "tex_lod_scale_global";
+        assert_eq!(at_distance(key, 1.0, 1.5), None);
+        assert_eq!(at_distance("lod_scale", 1.0, 1.5), Some(1.5));
+        for (ini, expected) in [("2", Some(2.0)), ("3", None), ("2\n[untested]\ntex_lod_scale_global = default", None)] {
+            assert_eq!(opt(&mut opts(&format!("[picture]\n{key}={ini}")), key).value(), expected);
+        }
+    }
+
+    #[test]
+    fn texture_distance_uses_only_near_fields_and_their_own_bounds() {
+        let near = ["global", "buildings", "objects", "hd", "orphan_hd", "mat_high"];
+        for def in SETTINGS.iter().filter(|d| d.key.starts_with("tex_lod_scale_")) {
+            let key = def.key;
+            let base = if key == "tex_lod_scale_mat_high" { 0.25 } else { 1.0 };
+            assert_eq!(at_distance(key, base, 1.0), None);
+            assert_eq!(at_distance(key, 0.0, 1.5), None);
+            if near.contains(&key.trim_start_matches("tex_lod_scale_")) {
+                assert_eq!(at_distance(key, base, 1.5), Some(base * 1.5), "{key}");
+                assert_eq!(at_distance(key, base, 0.2), Some(base * 0.25), "{key}");
+                assert_eq!(at_distance(key, base * 3.0, 1.5), Some(base * 4.0), "{key}");
+            } else {
+                assert_eq!(at_distance(key, base, 1.5), None, "{key}");
+                assert_eq!(at_distance(key, base, 0.5), None, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn texture_distance_follows_live_changes_without_compounding_or_overriding_explicit_fields() {
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        let ini = "[picture]\ndraw_scale = 150%\ntex_lod_scale_global = 3\n[untested]\ntex_lod_scale_global = default\ntex_lod_scale_objects = 2";
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(ini), output: None, changed: vec![] };
+        let pick = |s: &mut State, key: &'static str, text| {
+            assert!(opt(&mut s.opts, key).select(choice(setting(key), text).unwrap()));
+            s.changed.push(key);
+        };
+        // SAFETY: a full test block, at the retail offsets for global, high, medium, buildings, objects, HD, orphan HD and distant.
+        unsafe {
+            let fields = [0x528, 0x52c, 0x530, 0x538, 0x53c, 0x540, 0x544, 0x548];
+            let values = || fields.map(|at| block.get(at, Kind::F32));
+            let original = [1.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0, 2.0];
+            for (at, v) in fields.into_iter().zip(original) {
+                block.put(at, Kind::F32, v);
+            }
+            for _ in 0..2 {
+                applying(&mut s, block);
+                assert_eq!(values(), [3.0, 0.375, 0.5, 1.5, 2.0, 1.5, 1.5, 2.0]);
+            }
+            pick(&mut s, "draw_scale", "50%");
+            changing(&mut s, block);
+            assert_eq!(values(), [3.0, 0.125, 0.5, 0.5, 2.0, 0.5, 0.5, 2.0]);
+            pick(&mut s, "tex_lod_scale_global", "default");
+            changing(&mut s, block);
+            assert_eq!(values()[0], 0.5);
+            pick(&mut s, "draw_scale", "default");
+            pick(&mut s, "tex_lod_scale_objects", "default");
+            changing(&mut s, block);
+            assert_eq!(values(), original);
+        }
+    }
+
+    #[test]
+    fn texture_distance_ini_accepts_either_section_and_finite_in_range_numbers() {
+        let key = "tex_lod_scale_global";
+        let read = |text: &str| opt(&mut opts(text), key).value();
+        for section in ["picture", "untested"] {
+            for (text, expected) in [("2", Some(2.0)), ("1.375", Some(1.375)), ("4", Some(4.0)), ("4.5", None), ("0.2", None), ("NaN", None), ("inf", None)] {
+                assert_eq!(read(&format!("[{section}]\n{key} = {text} ; comment")), expected);
+            }
+        }
+        assert_eq!(read(&format!("{key}=3\n{key}=2\n{key}=oops")), Some(2.0));
+        assert_eq!(read(&format!("{key}=2\n{key}=1.25")), Some(1.25));
+        assert_eq!(opt(&mut opts("tex_lod_scale_lod=3.125"), "tex_lod_scale_lod").value(), None);
+    }
+
+    #[test]
+    fn texture_distance_menu_reset_clears_duplicate_overrides_across_sections() {
+        let key = "tex_lod_scale_global";
+        let path = std::env::temp_dir().join(format!("tequila-texture-{}.ini", std::process::id()));
+        let text = format!("\u{feff}[picture]\r\n{key} = 2 ; custom\r\n[untested]\r\n{key} = default\r\n");
+        assert_eq!(opt(&mut opts(&text), key).value(), Some(2.0));
+        std::fs::write(&path, &text).unwrap();
+        keep(&path, setting(key), "default").unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(saved, text.replacen(key, &format!("; {key}"), 1));
+        assert_eq!(opt(&mut opts(&saved), key).value(), None);
+    }
+
+    #[test]
     fn a_change_goes_into_a_copy_of_what_the_engine_has() {
         let at = |key: &str| match setting(key).target {
             Target::Field { at, kind } => (at, kind),
@@ -2375,7 +2530,7 @@ mod tests {
         };
         pick(&mut s, "frame_rate", "default");
         assert_eq!((turn(&mut s).as_str(), get("frame_rate")), ("frame_rate = 30", 30.0));
-        // How far things are drawn is three fields, except what the player has set by itself.
+        // An explicit choice wins over draw distance.
         pick(&mut s, "draw_scale", "50%");
         pick(&mut s, "small_cull_threshold", "4");
         turn(&mut s);

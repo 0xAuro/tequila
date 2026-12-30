@@ -45,6 +45,9 @@ use crate::d3d::err;
 use crate::system::pieces;
 use crate::title::get;
 
+#[path = "fade.rs"]
+pub(super) mod fade;
+
 /// Slots of the title's records (`view_heap_layout.hlsli`: the numbers are built into the programs).
 pub(crate) const TITLE: u32 = 606_782;
 /// Beside the length of a buffer view: it is one for writing.
@@ -308,7 +311,7 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 #[derive(Clone)]
 enum Keep {
     Ours(Arc<Tex>),
-    File(FileTexture),
+    File(FileTexture, Option<fade::Levels>),
 }
 
 /// A descriptor can reach its window even after the object is gone or the
@@ -697,6 +700,7 @@ pub(crate) struct Views {
     /// and publish changes under the shard lock. Buffer-to-buffer writes only read it.
     kept: Option<Box<[AtomicBool]>>,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
+    fades: Option<fade::Fades>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
     frame: AtomicU64,
@@ -746,10 +750,11 @@ impl ReadKey {
     // Adapted from VK v0.9.2 FedTableSrvCache (GPL-3.0-or-later). Different
     // lengths at one base would otherwise compete for the same two slots.
     #[inline]
-    fn index(&self, spread: bool) -> usize {
-        // Mix after hashing so equal-length reads retain exactly the old
-        // collision pattern, even for regularly spaced aligned addresses.
-        let base = (self.address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+    fn index(&self, spread: bool, shifted: bool) -> usize {
+        // Shifted raw views can end at the same byte. Use their actual
+        // starts so they leave room for other reads of the aligned base.
+        let start = if spread && shifted { self.address | u64::from(self.shift) } else { self.address };
+        let base = (start.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
         if spread { base ^ (self.count.wrapping_mul(0x9e37_79b9) >> 26) as usize } else { base }
     }
 }
@@ -761,20 +766,102 @@ impl ReadKey {
 struct ReadSet([(ReadKey, u32); 2]);
 const _: () = assert!(size_of::<ReadSet>() == 64);
 
+/// Only decoded SRVs from records enter this cache. A raw view starts on
+/// 16 bytes, so its low bits can hold the shift. Records have 16 stride
+/// bits. Typed views need only the format (both stride and texel follow
+/// from it). Bit 47 separates the two, above every valid title address.
+#[derive(Clone, Copy, Default)]
+struct ReadSlot {
+    start: u64,
+    count: u32,
+    slot: u32,
+}
+
+impl ReadSlot {
+    #[inline]
+    fn start(key: ReadKey) -> u64 {
+        const TYPED: u64 = super::space::SPAN;
+        const _: () = assert!(TYPED == 1 << 47);
+        debug_assert!(key.address < TYPED);
+        if key.format == 0 {
+            debug_assert!(key.address & 15 == 0 && key.shift < 16 && key.stride <= u32::from(u16::MAX));
+            key.address | u64::from(key.shift) | u64::from(key.stride) << 48
+        } else {
+            key.address | TYPED | u64::from(key.format) << 48
+        }
+    }
+}
+
+#[repr(align(64))]
+#[derive(Clone, Copy, Default)]
+struct FourReads([ReadSlot; 4]);
+const _: () = assert!(size_of::<FourReads>() == 64);
+
+/// Both layouts use one 4 KiB allocation per recorder. The valid mask
+/// invalidates all ways at a list boundary without clearing that storage.
+enum Recent {
+    Two(Box<[ReadSet; 64]>),
+    Four(Box<[FourReads; 64]>),
+}
+
+impl Recent {
+    #[inline]
+    fn find(&self, index: usize, key: ReadKey) -> Option<u32> {
+        match self {
+            Self::Two(sets) => sets[index].0.iter().find(|p| p.0 == key).map(|p| p.1),
+            Self::Four(sets) => {
+                let start = ReadSlot::start(key);
+                sets[index].0.iter().find(|p| p.start == start && p.count == key.count).map(|p| p.slot)
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, index: usize, key: ReadKey, slot: u32, keep: bool) {
+        match self {
+            Self::Two(sets) => {
+                let bucket = &mut sets[index].0;
+                bucket[1] = if keep { bucket[0] } else { Default::default() };
+                bucket[0] = (key, slot);
+            }
+            Self::Four(sets) => {
+                let bucket = &mut sets[index].0;
+                if keep {
+                    bucket.copy_within(..3, 1);
+                } else {
+                    // First insert in a list (or OPT2 off). No stale way may hit.
+                    bucket[1..].fill(ReadSlot::default());
+                }
+                bucket[0] = ReadSlot { start: ReadSlot::start(key), count: key.count, slot };
+            }
+        }
+    }
+}
+
 /// A recorder owns its blocks. Within a list an ordinary buffer SRV in one of them
 /// is immutable in both heaps. A slot used for a patch or a copy is never inserted.
 pub(super) struct DrawViews {
     block: u64,
     used: u32,
     valid: u64,
-    recent: Box<[ReadSet]>,
+    recent: Recent,
     written: u64,
     reused: u64,
 }
 
 impl DrawViews {
     pub(super) fn new() -> Self {
-        Self { block: 0, used: BLOCK, valid: 0, recent: vec![ReadSet::default(); 64].into_boxed_slice(), written: 0, reused: 0 }
+        static V2: OnceLock<bool> = OnceLock::new();
+        Self::with_cache(*V2.get_or_init(|| super::dlss_inputs::says("LARP_PC_VIEWS_V2")))
+    }
+
+    fn with_cache(v2: bool) -> Self {
+        let recent = if v2 {
+            Recent::Four(Box::new([FourReads::default(); 64]))
+        } else {
+            Recent::Two(Box::new([ReadSet::default(); 64]))
+        };
+        Self { block: 0, used: BLOCK, valid: 0, recent, written: 0, reused: 0 }
     }
 
     pub(super) fn begin(&mut self, new_frame: bool) {
@@ -874,6 +961,7 @@ impl Views {
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            fades: fade::Fades::new(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
@@ -914,7 +1002,7 @@ impl Views {
     /// The whole texture of the files that the title has a handle of, for a list that is recorded now.
     pub(crate) fn whole_file(&self, handle: u64) -> Option<FileTexture> {
         let t = self.files.now(handle, None, BRING)?;
-        self.past(Keep::File(t.clone()));
+        self.past(Keep::File(t.clone(), None));
         Some(t)
     }
 
@@ -965,7 +1053,7 @@ impl Views {
     /// made there: it need not make it twice. (The caller owns the slot, as for any write.)
     #[inline]
     fn write(&self, slot: u32, make: impl Fn(D3D12_CPU_DESCRIPTOR_HANDLE)) {
-        let write = |seen: &Heap| {
+        self.write_pair(slot, |seen| {
             make(self.plain.at(slot));
             if self.options.opt2 {
                 // SAFETY: one slot of our own heaps, written just now in the plain one.
@@ -973,7 +1061,12 @@ impl Views {
             } else {
                 make(seen.at(slot));
             }
-        };
+        });
+    }
+
+    // Also used when only the visible heap gets a fractional mip view.
+    #[inline]
+    fn write_pair(&self, slot: u32, write: impl FnOnce(&Heap)) {
         if let Some(d) = &self.deferred && slot < TITLE {
             let mut dirty = d.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let active = d.active.load(Relaxed);
@@ -1537,6 +1630,9 @@ impl Views {
         let turn = self.advance_turn(slot);
         let before = self.replace_keep(&mut shard, slot, keep);
         drop(shard);
+        if matches!(before, Some(Keep::File(_, Some(_)))) {
+            self.cancel_fade(slot);
+        }
         if let Some(k) = before {
             self.past(k);
         }
@@ -1694,7 +1790,7 @@ impl Views {
         let is = |r: &ID3D12Resource| r.as_raw() as usize == stood;
         match keep {
             Some(Keep::Ours(t)) => is(&t.resource) || t.twins().is_some_and(|t| t.all().any(is)),
-            Some(Keep::File(t)) => is(t.resource()),
+            Some(Keep::File(t, _)) => is(t.resource()),
             None => false,
         }
     }
@@ -2237,16 +2333,14 @@ impl Views {
         if let Some(v) = view.or_else(|| self.draw_buffer(says.as_ref()?)) {
             // Twelve-byte texels may require a second window and additional tile
             // mappings. UAVs must register their write range even on a repeat.
-            let cache = !v.unordered && !matches!(v.form, Form::Typed { texel: 12, .. });
+            let cache = !v.unordered && !matches!(v.form, Form::Typed { texel: 12, .. }) && v.address < super::space::SPAN;
             let bytes = v.own_bytes();
             let key = ReadKey::of(&v);
-            let index = key.index(self.options.optimize && self.options.opt2);
+            let index = key.index(self.options.optimize && self.options.opt2, matches!(ring.recent, Recent::Four(_)));
             let bit = 1 << index;
-            // Aligned raw views with different shifts, lengths or strides
-            // often alternate at the same address. Probe the displaced SRV
-            // only on a miss. Both ways belong exclusively to this list.
-            if cache && ring.valid & bit != 0
-                && let Some(&(_, slot)) = ring.recent[index].0.iter().find(|p| p.0 == key)
+            let valid = ring.valid & bit != 0;
+            if cache && valid
+                && let Some(slot) = ring.recent.find(index, key)
                 && self.same_buffer(slot, &v, bytes)
             {
                 ring.reused += 1;
@@ -2261,9 +2355,7 @@ impl Views {
                 self.stand_draw(v.address, bytes);
             }
             if self.buffer_range(slot, &v, bytes) && cache {
-                let bucket = &mut ring.recent[index].0;
-                bucket[1] = if self.options.opt2 && ring.valid & bit != 0 { bucket[0] } else { Default::default() };
-                bucket[0] = (key, slot);
+                ring.recent.insert(index, key, slot, self.options.opt2 && valid);
                 ring.valid |= bit;
             }
             return slot;
@@ -2400,7 +2492,7 @@ impl Views {
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         shard.get(&slot).map(|k| match k {
             Keep::Ours(t) => format!("tex{}", t.id),
-            Keep::File(t) => super::listing::file(t),
+            Keep::File(t, _) => super::listing::file(t),
         })
     }
 
@@ -2417,7 +2509,7 @@ impl Views {
                 Some((t.resource.clone(), t.view(None, false)?.0, Some(t)))
             }
             Keep::Ours(t) => Some((t.resource.clone(), t.view(None, false)?.0, Some(t.clone()))),
-            Keep::File(t) => Some((t.resource().clone(), t.words, None)),
+            Keep::File(t, _) => Some((t.resource().clone(), t.words, None)),
         }
     }
 
@@ -2621,7 +2713,7 @@ impl Views {
             match self.files.now(handle, words, BRING) {
                 Some(t) => {
                     self.texture(slot, t.resource(), Some(&t.words), false);
-                    self.past(Keep::File(t));
+                    self.past(Keep::File(t, None));
                 }
                 None => {
                     no_view();
@@ -2674,15 +2766,18 @@ impl Views {
 
     /// A slot shows this texture of the files from now on (`None`: nothing). `coming`: one it waits for is on its way.
     fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool) {
-        match &what {
-            Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
-            None => self.null(slot, 4),
+        let (levels, fading) = self.fades.as_ref().map_or((None, false), |f| f.show(self, slot, what.as_ref()));
+        if !fading {
+            match &what {
+                Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
+                None => self.null(slot, 4),
+            }
         }
         let before = if what.is_none() && self.unkept(slot) {
             None
         } else {
             let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-            self.replace_keep(&mut shard, slot, what.map(Keep::File))
+            self.replace_keep(&mut shard, slot, what.map(|t| Keep::File(t, levels)))
         };
         self.waits_for(slot, coming);
         if let Some(k) = before {
@@ -2690,10 +2785,10 @@ impl Views {
         }
     }
 
-    /// Whether the slot waits for a texture of the files that is worth waiting for ([`Self::bring`]).
+    /// Named reads must also finish any fade before work that might run only once.
     #[inline]
     pub(crate) fn is_coming(&self, slot: u32) -> bool {
-        self.waits.get(slot as usize).is_some_and(|w| w.load(Acquire) & WORTH != 0)
+        self.waits.get(slot as usize).is_some_and(|w| w.load(Acquire) & WORTH != 0 || self.read_by_name(slot))
     }
 
     /// The view in `slot` is about to be read by work the engine may do only once: it copies a tile of a map out of a texture it has just loaded, and
@@ -2704,6 +2799,9 @@ impl Views {
         let began = Instant::now();
         let waits = &self.waits[slot as usize];
         let now = waits.load(Acquire);
+        if now & WORTH == 0 {
+            return self.finish_fade(slot);
+        }
         let (first, limit) = (now / CAME, if now & OFTEN != 0 { BRING_AGAIN } else { BRING });
         // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
         // behind it was not: nobody waits for a third.)
@@ -2724,6 +2822,7 @@ impl Views {
                 tracing::info!("PC renderer: slot {slot} ({w:#x}) was waited for in vain: {}", self.files.said_of(slot));
             }
         }
+        self.finish_fade(slot);
     }
 
     /// The engine wrote sampler `slot`.
@@ -2800,6 +2899,9 @@ impl Views {
             d.rotate(self);
         }
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        if let Some(fades) = &self.fades {
+            fades.advance(self);
+        }
         self.samplers_anew();
         self.places.frame();
         self.vacate(now);
@@ -3169,6 +3271,10 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 }
 
 #[cfg(test)]
+#[path = "views_fade_tests.rs"]
+mod fade_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
@@ -3281,69 +3387,91 @@ mod tests {
     #[test]
     #[ignore = "parallel CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
     fn parallel_draw_view_cost() {
+        measure_draw_views(false);
+    }
+
+    #[test]
+    #[ignore = "parallel CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn parallel_views_v2_cost() {
+        measure_draw_views(true);
+    }
+
+    fn measure_draw_views(compare_v2: bool) {
         use std::hint::black_box;
         use std::sync::Barrier;
 
         const THREADS: usize = 4;
         const LISTS: usize = 512;
         const WIDTH: usize = 32;
-        const PASSES: usize = 2;
-        const CALLS: usize = THREADS * LISTS * WIDTH * PASSES;
         let gpu = Gpu::get().expect("D3D12 device");
         let mut v = lighting_views(&gpu);
         v.options.opt2 = true;
         let address = 9u64 << 30;
         v.space.hold(address, 65536).unwrap();
-        // Each group of four reads either uses four distinct bases or four
-        // lengths at one base. Keep both the workload and list boundaries
-        // identical. Call draw_slot directly in both modes to isolate the
-        // index change from the recorder's pre-existing uncached rollback.
-        for (label, groups, lengths) in [("equal lengths", 0, 1), ("distinct bases", 0, 4), ("mixed", 2, 4), ("shared bases", 8, 4)] {
+        // Exercise both the original range hash and the four-way cache in
+        // isolation. Shifted reads end together, with the same aligned count.
+        let cases: &[(&str, usize, usize, usize, bool)] = if compare_v2 {
+            &[
+                ("unique", 0, 1, 1, false), ("repeat", 0, 1, 2, false), ("mixed shifts", 2, 1, 2, false),
+                ("four shifts", 8, 1, 2, false), ("four strides", 8, 1, 2, true),
+            ]
+        } else {
+            &[("equal lengths", 0, 1, 2, false), ("distinct bases", 0, 4, 2, false), ("mixed", 2, 4, 2, false), ("shared bases", 8, 4, 2, false)]
+        };
+        for &(label, groups, lengths, passes, strides) in cases {
+            let calls = THREADS * LISTS * WIDTH * passes;
             let reads = [256, 512, 1024, 2048].map(|spacing| {
                 std::array::from_fn::<_, WIDTH, _>(|i| {
                     let base = if i / 4 < groups { i & !3 } else { i };
-                    placed_read(&v, address + base as u64 * spacing, 0, 32 + (i % lengths) as u32, 39, 0)
+                    if strides {
+                        let stride = 4 << (i % 4);
+                        return placed_read(&v, address + base as u64 * spacing, 0, 128 / stride, 0, stride);
+                    }
+                    let skip = if compare_v2 { i - base } else { 0 };
+                    placed_read(&v, address + base as u64 * spacing, skip as u64, (32 + i % lengths - skip) as u32, 39, 0)
                 })
             });
             let mut samples = [Vec::new(), Vec::new()];
             let mut writes = [0; 2];
-            for round in 0..14 {
+            for round in 0..18 {
                 for mode in [round % 2, 1 - round % 2] {
-                    v.options.optimize = mode != 0;
+                    v.options.optimize = compare_v2 || mode != 0;
+                    let four = compare_v2 && mode != 0;
                     // No commands are submitted. All recorders have retired
                     // before the next sample starts using these slots again.
                     v.blocks = Blocks::new(v.blocks.count);
                     let barrier = Barrier::new(THREADS);
                     let (v, reads, barrier) = (&v, &reads, &barrier);
-                    let mut elapsed = Duration::ZERO;
+                    let mut span: Option<(Instant, Instant)> = None;
                     let mut written = 0;
                     std::thread::scope(|scope| {
                         let workers: Vec<_> = (0..THREADS).map(|_| scope.spawn(move || {
-                            let mut ring = DrawViews::new();
+                            let mut ring = DrawViews::with_cache(four);
                             barrier.wait();
                             let start = Instant::now();
                             for list in 0..LISTS {
                                 ring.begin(false);
-                                for _ in 0..PASSES {
+                                for _ in 0..passes {
                                     for w in &reads[list % reads.len()] {
                                         // SAFETY: immutable records live until all workers finish.
                                         black_box(unsafe { v.draw_slot(&mut ring, black_box(w.as_ptr() as u64)) });
                                     }
                                 }
                             }
-                            (start.elapsed(), ring.written, ring.reused)
+                            (start, Instant::now(), ring.written, ring.reused)
                         })).collect();
                         for worker in workers {
-                            let (time, made, reused) = worker.join().unwrap();
-                            assert_eq!(made + reused, (CALLS / THREADS) as u64);
-                            elapsed = elapsed.max(time);
+                            let (start, end, made, reused) = worker.join().unwrap();
+                            assert_eq!(made + reused, (calls / THREADS) as u64);
+                            span = Some(span.map_or((start, end), |(a, b)| (a.min(start), b.max(end))));
                             written += made;
                         }
                     });
                     assert_eq!(v.blocks.over.load(Relaxed), 0);
                     writes[mode] = written;
                     if round >= 2 {
-                        samples[mode].push(elapsed.as_nanos() as f64 / CALLS as f64);
+                        let (start, end) = span.unwrap();
+                        samples[mode].push((end - start).as_nanos() as f64 / calls as f64);
                     }
                 }
             }
@@ -3351,7 +3479,8 @@ mod tests {
                 times.sort_by(f64::total_cmp);
                 let mid = times.len() / 2;
                 let median = (times[mid - 1] + times[mid]) / 2.0;
-                eprintln!("{THREADS} threads, {label}, spread={mode}: median {median:.2} ns/call, {} writes/{CALLS}", writes[mode]);
+                let option = if compare_v2 { "v2" } else { "spread" };
+                eprintln!("{THREADS} threads, {label}, {option}={mode}: median {median:.2} ns/call, {} writes/{calls}", writes[mode]);
             }
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
@@ -3370,6 +3499,7 @@ mod tests {
         assert_eq!(options.defer, defer_on_wine());
         assert_eq!(options.opt2, super::super::dlss_inputs::says("LARP_PC_VIEWS_OPT2"));
         assert_eq!(options.opt3, super::super::dlss_inputs::says("LARP_PC_VIEWS_OPT3"));
+        assert_eq!(matches!(DrawViews::new().recent, Recent::Four(_)), super::super::dlss_inputs::says("LARP_PC_VIEWS_V2"));
     }
 
     #[test]
@@ -3834,13 +3964,67 @@ mod tests {
             let words = [0, decode::BUFFER, 0, 0, first, 0, count, stride, 0, 0];
             reads.push(decode::buffer(&words, false, 65536).unwrap());
         }
+        let packed = |k: ReadKey| (ReadSlot::start(k), k.count);
         for a in &reads {
             let key = ReadKey::of(a);
             assert!(key != ReadKey::default());
             for b in &reads {
                 assert_eq!(key == ReadKey::of(b), a == b, "{a:?} vs {b:?}");
+                assert_eq!(packed(key) == packed(ReadKey::of(b)), a == b, "{a:?} vs {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn one_cache_line_keeps_four_strides_and_clears_all_ways_at_once() {
+        let mut ring = DrawViews::with_cache(true);
+        let keys = [1, 4, 16, 65535].map(|stride| ReadKey {
+            address: super::super::space::SPAN - 128, count: 32, stride, shift: 0, format: 0,
+        });
+        let index = keys[0].index(true, true);
+        for (i, key) in keys.into_iter().enumerate() {
+            assert_eq!(key.index(true, true), index);
+            ring.recent.insert(index, key, RING + i as u32, i != 0);
+        }
+        for (i, key) in keys.into_iter().enumerate() {
+            assert_eq!(ring.recent.find(index, key), Some(RING + i as u32));
+        }
+        ring.recent.insert(index, keys[0], RING + 4, false);
+        assert_eq!(ring.recent.find(index, keys[0]), Some(RING + 4));
+        for key in &keys[1..] {
+            assert_eq!(ring.recent.find(index, *key), None);
+        }
+    }
+
+    #[test]
+    fn four_shifted_reads_survive_together_only_in_the_current_list() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut v = lighting_views(&gpu);
+        v.options.opt2 = true;
+        let address = 9u64 << 30;
+        v.space.hold(address, 65536).unwrap();
+        let reads = [0, 1, 2, 3].map(|i| placed_read(&v, address, i, 32 - i as u32, 39, 0));
+        for four in [false, true] {
+            let mut ring = DrawViews::with_cache(four);
+            let draw = |ring: &mut DrawViews, i: usize| {
+                // SAFETY: the four records live unchanged throughout the test.
+                let slot = unsafe { v.draw_slot(ring, reads[i].as_ptr() as u64) };
+                assert_eq!(v.shift(slot), i as u32);
+                assert_eq!(v.bytes_in(slot), (v.space.va(address + i as u64 * 4), 128, false));
+                slot
+            };
+            let first = [0, 1, 2, 3].map(|i| draw(&mut ring, i));
+            for (i, slot) in first.into_iter().enumerate() {
+                assert_eq!(draw(&mut ring, i) == slot, four);
+            }
+            assert_eq!((ring.written, ring.reused), if four { (4, 4) } else { (8, 0) });
+            ring.begin(false);
+            for i in [0, 3, 2, 1] {
+                assert!(!first.contains(&draw(&mut ring, i)));
+            }
+            assert_eq!(ring.written, if four { 8 } else { 12 });
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

@@ -187,6 +187,12 @@ impl Default for InPlace {
     }
 }
 
+/// `LARP_PC_BARRIER_V2=0` restores the original transfer, list-end and overlap paths.
+pub(super) fn barrier_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_BARRIER_V2"))
+}
+
 /// The most subresources whose layouts are kept without an allocation: as many as fit where the pointer to more would be. That is a whole chain
 /// of levels.
 const FEW: usize = 22;
@@ -308,6 +314,8 @@ struct Change {
     restored: bool,
     /// DENY_SHADER_RESOURCE textures cannot be named for shader reads even at home.
     sampled: bool,
+    /// Processor-visible writes can trigger a readback before the next shader.
+    in_place: bool,
 }
 
 /// What a dispatch does to a plane of a depth texture whose twins shaders write.
@@ -342,6 +350,7 @@ pub(crate) fn known(program: u64) -> Option<(&'static [u32], u32)> {
 /// The texture barriers to come. Those of one batch go into one call, in no order; what changes a part a second time waits for the next.
 #[derive(Clone, Default)]
 struct Pending {
+    v2: bool,
     /// LARP_PC_BARRIER_OPT=0 keeps the original scan, range packing and UAV deferral.
     optimize: bool,
     /// Conservative membership filter for the borrowed resource pointers in changes.
@@ -628,6 +637,7 @@ impl Change {
             anew: [false; 2],
             restored: false,
             sampled: tex.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as u32 == 0,
+            in_place: tex.in_place.is_some(),
         }
     }
 
@@ -784,7 +794,7 @@ impl Tracker {
         let elide = super::dlss_inputs::says("LARP_PC_LAYOUT_ELIDE");
         Self {
             lighting: super::dlss_inputs::says("LARP_PC_LIGHTING_OPT"),
-            pending: Pending { optimize: super::dlss_inputs::says("LARP_PC_BARRIER_OPT"), ..Pending::default() },
+            pending: Pending { v2: barrier_v2(), optimize: super::dlss_inputs::says("LARP_PC_BARRIER_OPT"), ..Pending::default() },
             elide,
             dense: opt2(),
             in_place: InPlace::default(),
@@ -1220,6 +1230,11 @@ impl Tracker {
         }
         let compact = self.elide && self.pending.unwind(&mut self.states);
         for state in self.states.values_mut() {
+            // As in LarpSandwich Native's Tracker::leave. After unwind a sleeping UAV
+            // or a texture used earlier in the segment often has nothing to return.
+            if self.pending.v2 && state.now.iter().all(|&l| l == Layout::Home) {
+                continue;
+            }
             if compact && state.twins.is_none() {
                 self.pending.home(state);
             } else {
@@ -1316,8 +1331,24 @@ impl Tracker {
     /// hand-offs or anything across an overlapping batch.
     pub(crate) fn emit_transfer(&mut self, list: &ID3D12GraphicsCommandList7) {
         self.transfers = self.transfers.wrapping_add(1);
+        let v2 = self.pending.v2 && self.pending.optimize;
+        if v2 && self.pending.changes.is_empty() {
+            return self.emit_said(list);
+        }
         self.settle();
-        if !self.defer_uavs || !self.pending.before.is_empty() || self.pending.changes.iter().any(Change::hands_over) {
+        if !self.defer_uavs || !self.pending.before.is_empty() {
+            return self.emit_said(list);
+        }
+        // First uses can arrive after open_list. Leave a whole batch of ordinary
+        // COMMON -> UAV entries pending through an unrelated transfer. Never split
+        // a batch that already has a wait, a target release or a twin handover.
+        // The next emit_said consumes it even without a restore_uavs notification.
+        if v2 && self.waits.none() && self.pending.changes.iter().all(|c| {
+            c.from == Layout::Home && c.to == Layout::Written && c.twins[0] == 0 && !c.in_place
+        }) {
+            return;
+        }
+        if self.pending.changes.iter().any(Change::hands_over) {
             return self.emit_said(list);
         }
         let restore = |c: &Change| c.restored && c.to == Layout::Written;
@@ -1592,6 +1623,116 @@ mod tests {
         assert_eq!(costs, [(2, 2), (1, 0)]);
     }
 
+    fn uav_clear(gpu: &Gpu, uav: &Tex) -> impl Fn(&ID3D12GraphicsCommandList7, u32) {
+        // SAFETY: matching R32_UINT views of the same texture, held through execution.
+        let [visible, cpu] = [D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_FLAG_NONE].map(|flags| unsafe {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: flags, NodeMask: 0 };
+            let heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&desc).unwrap();
+            gpu.device.CreateUnorderedAccessView(&uav.resource, None, None, heap.GetCPUDescriptorHandleForHeapStart());
+            heap
+        });
+        // SAFETY: callers put the texture in UAV layout and retain both heaps through execution.
+        move |l, value| unsafe {
+            l.SetDescriptorHeaps(&[Some(visible.clone())]);
+            l.ClearUnorderedAccessViewUint(visible.GetGPUDescriptorHandleForHeapStart(), cpu.GetCPUDescriptorHandleForHeapStart(), &uav.resource, &[value; 4], &[]);
+        }
+    }
+
+    #[test]
+    fn first_uses_wait_through_copies_until_a_real_uav_user() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let [src, dst, uav] = [(); 3].map(|_| texture(&textures, 1, 1, 42, UNORDERED));
+        let bytes = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 64 * 256, D3D12_RESOURCE_FLAG_NONE);
+        let rows = |tex: &Tex, into| gpu.copy_rows(&tex.resource, &bytes, DXGI_FORMAT_R32_UINT, [64; 2], 256, into);
+        let clear = uav_clear(&gpu, &uav);
+        for consume in [false, true] {
+            let costs = [false, true].map(|v2| {
+                let mut t = Tracker { elide: true, dense: true, scope_home: true, defer_uavs: true, ..Default::default() };
+                t.pending.optimize = true;
+                t.pending.v2 = v2;
+                let pixels: Vec<_> = (0..64 * 256).map(|i| (i * 13) as u8 ^ u8::from(v2)).collect();
+                gpu.write_buffer(&bytes, 0, &pixels);
+                rows(&src, true);
+                rows(&uav, true);
+                let value = 0xabcd1234u32 + u32::from(v2);
+                gpu.run(|l| {
+                    t.open_list(true);
+                    t.state(&uav, Range::whole(&uav), true, true);
+                    t.emit_transfer(l);
+                    assert_eq!(t.pending.changes.len(), usize::from(v2));
+                    // SAFETY: identical textures in COMMON, independent of the pending UAV.
+                    unsafe { l.CopyResource(&dst.resource, &src.resource) };
+                    t.wait(Wait::COPIED);
+                    if consume {
+                        t.restore_uavs();
+                        t.emit_said(l);
+                        assert_eq!(t.layout(&uav, 0), Layout::Written);
+                        assert!(t.pending.changes.is_empty() && t.waits.none());
+                        clear(l, value);
+                        t.memory();
+                    }
+                    let mut touched = Vec::new();
+                    t.touched(|id, wrote| touched.push((id, wrote)));
+                    assert_eq!(touched, [(uav.id, true)]);
+                    t.leave();
+                    assert!(!t.waits.none());
+                    t.emit_said(l);
+                    assert_eq!(t.layout(&uav, 0), Layout::Home);
+                });
+                rows(&dst, false);
+                assert_eq!(gpu.read_buffer(&bytes, 0, 64 * 256), pixels);
+                rows(&uav, false);
+                assert_eq!(gpu.read_buffer(&bytes, 0, 64 * 256), if consume { value.to_le_bytes().repeat(64 * 64) } else { pixels });
+                assert_eq!(gpu.complaints(), Vec::<String>::new());
+                (t.counts.emitted, t.counts.textures)
+            });
+            assert_eq!(costs, if consume { [(3, 2), (2, 2)] } else { [(2, 2), (1, 0)] });
+        }
+    }
+
+    #[test]
+    fn first_uses_keep_existing_batches_and_survive_a_discarded_continuation() {
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let [a, b] = [(); 2].map(|_| texture(&textures, 2, 1, 28, TARGET | UNORDERED));
+        let whole = Range::whole(&a);
+        let mut t = Tracker { elide: true, dense: true, scope_home: true, defer_uavs: true, ..Default::default() };
+        t.pending.optimize = true;
+        t.pending.v2 = true;
+        gpu.run(|l| {
+            t.open_list(true);
+            t.state(&a, whole, true, true);
+            t.wait(Wait::COPIED);
+            t.emit_transfer(l);
+            assert_eq!((t.counts.emitted, t.counts.textures), (1, 1));
+            t.visit(&a, whole);
+            t.state(&b, whole, true, true);
+            t.emit_transfer(l);
+            assert_eq!((t.counts.emitted, t.counts.textures), (2, 3));
+            t.visit(&b, whole);
+            t.emit_transfer(l);
+            // SAFETY: both textures were released to COMMON before this copy.
+            unsafe { l.CopyResource(&b.resource, &a.resource) };
+            t.wait(Wait::COPIED);
+            t.leave();
+            t.emit_said(l);
+            t.segment();
+            t.open_list(true);
+            t.state(&b, Range::one(0, 2, 1), true, true);
+            t.emit_said(l);
+            t.state(&b, Range::one(1, 2, 1), true, true);
+            t.emit_transfer(l);
+            assert_eq!(t.pending.changes.len(), 1);
+            t.carry();
+            t.split().finish(l);
+            // SAFETY: finish returned mip 0 and discarded the unissued entry of mip 1.
+            unsafe { l.CopyResource(&a.resource, &b.resource) };
+        });
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     #[test]
     fn lighting_first_uses_preserve_barriers_and_touches() {
         let Some(gpu) = checked_gpu() else { return };
@@ -1652,21 +1793,91 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "GPU timestamps and CPU recording cost, run optimized with --nocapture"]
+    fn barrier_v2_transfer_cost() {
+        // As in LarpSandwich Native's barriers_cost.rs, bracket repeated work with
+        // GPU timestamps. Record both paths in alternating order on the same device.
+        const N: u64 = 256;
+        let gpu = checked_gpu().expect("D3D12 device");
+        let textures = Textures::new(&gpu.device).unwrap();
+        let [src, dst, uav] = [(); 3].map(|_| texture(&textures, 1, 1, 42, UNORDERED));
+        let clear = uav_clear(&gpu, &uav);
+        let times = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        // SAFETY: two timestamps resolved into a 16-byte buffer on the direct queue.
+        let rate = unsafe {
+            gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries).unwrap();
+            gpu.queue.GetTimestampFrequency().unwrap() as f64
+        };
+        let queries = queries.unwrap();
+        for consume in [false, true] {
+            let mut samples = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+            for round in 0..22 {
+                for mode in [round % 2, 1 - round % 2] {
+                    let mut t = Tracker::recording(false);
+                    t.pending.v2 = mode == 1;
+                    let mut cpu = 0;
+                    // SAFETY: matching textures, UAV and queries live through gpu.run.
+                    gpu.run(|l| unsafe {
+                        l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                        let start = std::time::Instant::now();
+                        for i in 0..N {
+                            t.open_list(true);
+                            t.state(&uav, Range::whole(&uav), true, true);
+                            t.emit_transfer(l);
+                            l.CopyResource(&dst.resource, &src.resource);
+                            t.wait(Wait::COPIED);
+                            if consume {
+                                t.restore_uavs();
+                                t.emit_said(l);
+                                clear(l, i as u32);
+                                t.memory();
+                            }
+                            t.leave();
+                            t.emit_said(l);
+                            t.segment();
+                        }
+                        cpu = start.elapsed().as_nanos();
+                        l.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        l.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
+                    });
+                    let bytes = gpu.read_buffer(&times, 0, 16);
+                    let tick = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+                    if round >= 2 {
+                        samples[mode].0.push(cpu as f64 / N as f64);
+                        samples[mode].1.push((tick(8) - tick(0)) as f64 * 1e9 / rate / N as f64);
+                    }
+                    assert_eq!(gpu.complaints(), Vec::<String>::new());
+                }
+            }
+            for (mode, (mut cpu, mut card)) in samples.into_iter().enumerate() {
+                cpu.sort_by(f64::total_cmp);
+                card.sort_by(f64::total_cmp);
+                eprintln!("UAV user={consume} v2={mode} median {:.1} ns CPU recording, {:.1} ns GPU per iteration", cpu[cpu.len() / 2], card[card.len() / 2]);
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
     fn barrier_list_cost() {
         use std::hint::black_box;
         use std::time::Instant;
         let gpu = checked_gpu().expect("D3D12 device");
         let textures = Textures::new(&gpu.device).unwrap();
-        for (name, count, mips, slices) in [("single", 5, 1, 1), ("wide", 32, 1, 1), ("mixed", 8, 6, 4)] {
+        for (name, count, active, mips, slices) in [("single", 5, 5, 1, 1), ("wide", 32, 32, 1, 1), ("mixed", 8, 8, 6, 4), ("sparse", 32, 2, 1, 1)] {
             let views: Vec<_> = (0..count).map(|_| texture(&textures, mips, slices, 28, UNORDERED)).collect();
-            let mut trackers = [false, true].map(|optimize| {
+            let mut trackers = [(false, false), (true, false), (true, true)].map(|(optimize, v2)| {
                 let mut t = Tracker { elide: true, dense: true, scope_home: true, defer_uavs: true, ..Default::default() };
                 t.pending.optimize = optimize;
-                for tex in &views {
+                t.pending.v2 = v2;
+                for (i, tex) in views.iter().enumerate() {
                     let whole = Range::whole(tex);
                     if mips == 1 {
                         t.state(tex, whole, true, false);
+                        if i >= active {
+                            t.state(tex, whole, false, false);
+                        }
                     } else {
                         t.state(tex, Range { mips: [0, 3], ..whole }, true, false);
                         t.state(tex, Range { mips: [4, 2], slices: [1, 2], ..whole }, true, false);
@@ -1675,7 +1886,7 @@ mod tests {
                 t
             });
             // Simulate submission by consuming the settled batch. Device creation,
-            // API calls, allocation warmup and the first two rounds are untimed.
+            // API calls, allocation warmup and the first three rounds are untimed.
             let record = |t: &mut Tracker| {
                 t.open_list(true);
                 t.restore_uavs();
@@ -1691,25 +1902,26 @@ mod tests {
             };
             let costs = trackers.each_mut().map(record);
             if mips > 1 {
-                assert_eq!(costs, [(128, 64), (16, 32)]);
+                assert_eq!(costs, [(128, 64), (16, 32), (16, 32)]);
             } else {
-                assert_eq!(costs, [(count, 2 * count); 2]);
+                assert_eq!(costs, [(active, 2 * active); 3]);
             }
-            let mut samples = [Vec::new(), Vec::new()];
-            for round in 0..22 {
-                for mode in [round % 2, 1 - round % 2] {
+            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+            for round in 0..24 {
+                for mode in [round % 3, (round + 1) % 3, (round + 2) % 3] {
                     let start = Instant::now();
                     for _ in 0..2048 {
                         black_box(record(&mut trackers[mode]));
                     }
-                    if round >= 2 {
+                    if round >= 3 {
                         samples[mode].push(start.elapsed().as_nanos() as f64 / 2048.);
                     }
                 }
             }
             for (mode, mut times) in samples.into_iter().enumerate() {
                 times.sort_by(f64::total_cmp);
-                eprintln!("{name} barrier_opt={mode} median {:.1} ns/list, {} built on entry, {} transitions/list", times[times.len() / 2], costs[mode].0, costs[mode].1);
+                eprintln!("{name} barrier_opt={} v2={} median {:.1} ns/list, {} built on entry, {} transitions/list",
+                    u8::from(mode != 0), u8::from(mode == 2), times[times.len() / 2], costs[mode].0, costs[mode].1);
             }
         }
     }
@@ -2001,6 +2213,7 @@ mod tests {
         let compute = Tracker::recording(true);
         assert!(!compute.scope_home && !compute.defer_uavs);
         let direct = Tracker::recording(false);
+        assert_eq!(direct.pending.v2, super::super::dlss_inputs::says("LARP_PC_BARRIER_V2"));
         assert_eq!(direct.elide, super::super::dlss_inputs::says("LARP_PC_LAYOUT_ELIDE"));
         assert_eq!(direct.defer_uavs, direct.elide && super::super::dlss_inputs::says("LARP_PC_RENDER_DEFER_UAVS"));
         let textures = Textures::new(&gpu.device).unwrap();
@@ -2119,9 +2332,10 @@ mod tests {
         let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
         let all = [&colours[0], &colours[1], &depth];
         for defer_uavs in [false, true] {
-            let costs = [(false, false), (true, false), (true, true)].map(|(dense, optimize)| {
+            let costs = [(false, false, false), (true, false, false), (true, true, false), (true, true, true)].map(|(dense, optimize, v2)| {
                 let mut t = Tracker { elide: true, scope_home: true, defer_uavs, dense, ..Default::default() };
                 t.pending.optimize = optimize;
+                t.pending.v2 = v2;
                 let mut card: Map<u32, Vec<Layout>> = all.iter().map(|x| (x.id, vec![Layout::Home; shape(x).iter().product::<u32>() as usize])).collect();
                 let (mut told, mut barriers) = (Vec::new(), 0);
                 // (The same numbers for both.)
@@ -2167,7 +2381,7 @@ mod tests {
                                 t.visit(&colours[1], part);
                                 t.emit_transfer(l);
                                 assert!([0, 1].iter().all(|&i| t.layout(&colours[i], 9) == Layout::Home));
-                                assert!(t.pending.changes.iter().all(|c| c.restored));
+                                assert!(t.pending.changes.iter().all(|c| c.restored || v2 && c.from == Layout::Home && c.to == Layout::Written));
                                 let place = |tex: &Tex| D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::ManuallyDrop::new(Some(tex.resource.clone())),
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -2219,9 +2433,10 @@ mod tests {
                 assert_eq!(gpu.complaints(), Vec::<String>::new(), "settled: {dense}");
                 (told, t.counts.emitted, barriers)
             });
-            let [(plain, calls, barriers), (settled, fewer, less), (packed, _, _)] = costs;
+            let [(plain, calls, barriers), (settled, fewer, less), (packed, _, _), (delayed, _, _)] = costs;
             assert_eq!(plain, settled);
             assert_eq!(plain, packed);
+            assert_eq!(plain, delayed);
             assert!(fewer < calls && less < barriers, "{fewer} calls of {calls}, {less} barriers of {barriers}");
         }
     }

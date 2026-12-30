@@ -36,7 +36,20 @@ use crate::d3d::err;
 use crate::title::get;
 
 mod numbers;
+mod prebuild;
+pub(super) use prebuild::{MAX_GEOMETRIES, Prebuild};
 pub(super) mod room;
+
+/// LARP_PC_RT_V2=0 restores RC2 sizing, decode lookup, bindings and build ordering.
+pub(super) fn rt_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_V2"))
+}
+
+pub(super) fn structures_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_STRUCTURES_OPT").map_or(true, |v| enabled(&v)))
+}
 
 /// Roll back batch-local input sharing, binding and build command optimizations together.
 pub(super) fn rt_opt() -> bool {
@@ -457,7 +470,7 @@ pub(crate) struct Counts {
     pub(super) disabled: AtomicU64,
     pub(super) listed: AtomicU64,
     pub(super) no_queue: AtomicU64,
-    /// Sizes the engine asked for; memory it took and gave back; what there was none for.
+    /// Driver size queries after both caches, memory taken and given back, and failures.
     pub(super) asked: AtomicU64,
     taken: AtomicU64,
     given_back: AtomicU64,
@@ -523,6 +536,7 @@ impl<T: Send + 'static> Drops<T> {
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
+    prebuild: prebuild::Shared,
     structures: Field,
     _numbers: Option<numbers::Numbers>,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
@@ -779,6 +793,7 @@ impl Rays {
         let reaper = if async_drop { Reaper::shared() } else { None };
         Ok(Rays {
             device: own,
+            prebuild: prebuild::Shared::new(builds && rt_v2() && structures_opt()),
             nothing,
             least,
             on: super::light::rays() && tier >= D3D12_RAYTRACING_TIER_1_1.0,
@@ -862,8 +877,14 @@ impl Rays {
     // What the engine asks.
     // -----------------------------------------------------------------------
 
-    /// How big a structure gets.
+    /// The hook has no recorder. A recorder miss can often use the very answer
+    /// that sized the allocation, even when a different worker made the call.
     pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
+        self.prebuild.get(of, geometries, || self.raw_sizes(of, geometries))
+    }
+
+    /// How big a structure gets, directly from this device.
+    pub(super) fn raw_sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
         self.counts.asked.fetch_add(1, Relaxed);
         if !self.builds {
             return [NOBODY; 3];
