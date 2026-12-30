@@ -1492,17 +1492,17 @@ function renderCustomResolutionControlsHtml(current: string, disabled = false): 
   const [wVal, hVal] = currentCustomResInputs(current)
   const dis = disabled ? ' disabled' : ''
   return `
-    <div class="custom-res-inline" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;">
-      <input type="text" inputmode="numeric" class="input" data-custom-res="w"
+    <div class="custom-res-inline">
+      <input type="text" inputmode="numeric" class="input custom-res-input" data-custom-res="w"
         value="${esc(wVal)}" placeholder="Width" aria-label="Custom resolution width"
-        autocomplete="off" spellcheck="false" style="width:82px;"${dis}>
-      <span aria-hidden="true">×</span>
-      <input type="text" inputmode="numeric" class="input" data-custom-res="h"
+        autocomplete="off" spellcheck="false"${dis}>
+      <span class="custom-res-sep" aria-hidden="true">×</span>
+      <input type="text" inputmode="numeric" class="input custom-res-input" data-custom-res="h"
         value="${esc(hVal)}" placeholder="Height" aria-label="Custom resolution height"
-        autocomplete="off" spellcheck="false" style="width:82px;"${dis}>
+        autocomplete="off" spellcheck="false"${dis}>
       <button type="button" class="btn sm primary" data-action="apply-custom-res"${dis}>Apply</button>
-      <span class="custom-res-hint" style="width:100%;font-size:12px;opacity:0.75;">Even numbers, ${CUSTOM_RES_BOUNDS.minWidth}–${CUSTOM_RES_BOUNDS.maxWidth} × ${CUSTOM_RES_BOUNDS.minHeight}–${CUSTOM_RES_BOUNDS.maxHeight}</span>
-      ${customResError ? `<span class="pad-chord-warning" role="alert" style="width:100%;font-size:12px;">${esc(customResError)}</span>` : ''}
+      <span class="custom-res-hint">Even numbers, ${CUSTOM_RES_BOUNDS.minWidth}–${CUSTOM_RES_BOUNDS.maxWidth} × ${CUSTOM_RES_BOUNDS.minHeight}–${CUSTOM_RES_BOUNDS.maxHeight}</span>
+      ${customResError ? `<span class="pad-chord-warning custom-res-error" role="alert">${esc(customResError)}</span>` : ''}
     </div>`
 }
 
@@ -1527,8 +1527,8 @@ function renderResolutionSelectHtml(id: string, disabled = false): string {
   const showCustom = customResOpen || isCustomSaved
   const customLabel = isCustomSaved ? t('Custom ({0})…', formatChoiceLabel(current)) : 'Custom…'
   return `
-    <div class="resolution-control-stack" style="display:flex;flex-direction:column;align-items:flex-end;width:100%;">
-      <div class="select-wrap" style="width:100%;">
+    <div class="resolution-control-stack">
+      <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="resolution"${disabled ? ' disabled' : ''}>
           <option value="default"${current === 'default' && !customResOpen ? ' selected' : ''}>Auto (Desktop)</option>
           ${resolutionOptionsHtml(resolutionChoices(), showCustom ? '' : current)}
@@ -2124,7 +2124,7 @@ function renderPlay(): string {
 
   return `
     <div class="play-stack">
-      <button type="button" class="v-play-strip" data-tab="Mods"><span>${icons.mods}<strong>Mod Manager</strong></span><span id="play-mod-state">${esc(modsPage.summary())}</span><span>Manage ${icons.chevron}</span></button>
+      <button type="button" class="v-play-strip" data-tab="Mods"><span>${icons.mods}<strong>Mod Manager</strong></span><span id="play-mod-state">${esc(modsPage.summary())}</span><span class="v-play-strip-action"><span>Manage</span>${icons.arrowRight}</span></button>
       <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
         <div class="live-stat">
           <span class="live-stat-label">Frame rate</span>
@@ -2587,12 +2587,12 @@ function renderPs5ProPills(): string {
   const undo = hasSettingsBackup
     ? `<button type="button" class="ps5-undo" data-action="restore-settings-backup" title="Restore previous settings" aria-label="Restore previous settings"${disabled}>${icons.revert}</button>`
     : ''
-  const pill = (action: string, name: string, presetValues: Values | null, title: string) =>
-    `<button type="button" class="ps5-pill" data-action="${action}" aria-pressed="${presetActive(presetValues)}" title="${title}"${disabled}><span class="ps5-pill-glyph">${icons.spark}</span><span class="ps5-pill-text">${name}</span></button>`
+  const pill = (action: string, name: string, presetValues: Values | null, title: string, extraClass = '') =>
+    `<button type="button" class="ps5-pill${extraClass ? ` ${extraClass}` : ''}" data-action="${action}" aria-pressed="${presetActive(presetValues)}" title="${title}"${disabled}><span class="ps5-pill-glyph">${icons.spark}</span><span class="ps5-pill-text">${name}</span></button>`
   return `<span class="ps5-sep" aria-hidden="true"></span>${
     pill('apply-ps5-pro-preset', 'PS5 Pro', ps5PresetValues, 'Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first.')
   }${
-    pill('apply-ps5-pro-rt-preset', 'PS5 Pro RT', ps5RtPresetValues, 'The PS5 Pro preset with ray-traced sun and local shadows, matching the picture of a real PS5 Pro. Costs more FPS. Your current settings are saved first.')
+    pill('apply-ps5-pro-rt-preset', 'PS5 Pro RT', ps5RtPresetValues, 'The PS5 Pro preset with ray-traced sun and local shadows, matching the picture of a real PS5 Pro. Costs more FPS. Your current settings are saved first.', 'ps5-pill-gold')
   }${undo}`
 }
 
@@ -3066,8 +3066,8 @@ function renderDiscordRpcSection(): string {
               </div>
               <p class="setting-desc">Automatically fetched from the server config (<code>discord-rpc.json</code>) or build-time default. Leave blank unless you want to use your own Discord Developer app.</p>
             </div>
-            <div class="setting-control-cell" style="display:flex;gap:8px;align-items:center;">
-              <input id="dc-client-id" class="input" type="text" data-discord="clientId" value="${esc(dc.clientId)}" placeholder="Server default" spellcheck="false" style="width:200px;">
+            <div class="setting-control-cell">
+              <input id="dc-client-id" class="input" type="text" data-discord="clientId" value="${esc(dc.clientId)}" placeholder="Server default" spellcheck="false">
               <button type="button" class="btn sm" data-action="open-link" data-link="discord-dev">Portal</button>
             </div>
           </div>
@@ -3583,14 +3583,14 @@ function renderVersionRollbackSection(): string {
   if (releasesList) {
     if (releasesList.length === 0) {
       bodyControls = `
-        <span class="setting-desc" style="margin:0;">No verifiable releases found.</span>
+        <span class="setting-desc rollback-empty">No verifiable releases found.</span>
         <button type="button" class="btn sm" data-action="load-releases"${releasesLoading || updateInstalling ? ' disabled' : ''}>
           ${icons.refresh}<span>Reload</span>
         </button>`
     } else {
       bodyControls = `
-        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;width:100%;">
-          <div class="select-wrap" style="min-width:220px;">
+        <div class="rollback-controls">
+          <div class="select-wrap rollback-select-wrap">
             <select id="rollback-release-select" class="select-native" data-rollback-select${busy ? ' disabled' : ''}>
               ${releasesList
                 .map(
