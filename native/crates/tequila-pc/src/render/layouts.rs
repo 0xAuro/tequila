@@ -1214,6 +1214,11 @@ impl Tracker {
         self.emitted
     }
 
+    #[cfg(test)]
+    pub(super) fn defers_first_uses(&self) -> bool {
+        self.pending.v2 && self.pending.optimize && self.defer_uavs
+    }
+
     /// A list ends: everything goes home. Its [`Self::written`].
     pub(crate) fn leave(&mut self) -> Vec<Arc<Tex>> {
         self.carried = false;

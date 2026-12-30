@@ -2322,7 +2322,7 @@ fn texture_changes_between_split_lists_reach_the_next_command() {
     }
     // With LARP_PC_BARRIER_V2=1, a's unused Home->Written stays pending across list 1's copy,
     // so Said::Texture(Written->Home) cancels the round trip and only b transitions to Written.
-    let expected = if lean() && !super::layouts::barrier_v2() { 2 } else { 1 };
+    let expected = if lean() && !d.rec.tracker.defers_first_uses() { 2 } else { 1 };
     assert_eq!(d.rec.tracker.counts.textures, expected, "a goes home if emitted and carried, b to written");
     d.rec.end();
     d.quiet();
