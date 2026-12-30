@@ -26,7 +26,7 @@ mod early;
 pub mod effects;
 mod entity_components;
 mod event_pool;
-mod exit_game;
+pub(crate) mod exit_game;
 mod fade_in;
 mod far_objects;
 pub(crate) mod fast_startup;
